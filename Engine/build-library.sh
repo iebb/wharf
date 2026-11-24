@@ -1,16 +1,23 @@
 #!/bin/bash
 # Build the Wharf rclone c-archive for the iOS simulator and device.
-# Only the local, sftp, and smb backends are imported.
+# Only the verified local, SFTP, SMB, WebDAV, S3 and FTP backends are imported.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 RCLONE_SHA="c0cef5e872f937727c89bfab71d6be11480f4d40"
 mkdir -p Engine/out Engine/src
 
-if command -v airbuild-cache >/dev/null 2>&1; then
+# Scripts may invoke this builder several times in the same disposable checkout.
+# Restore once: re-extracting the module cache hits readonly Go module files and
+# can overwrite newly built slices/diagnostics with the previous cache snapshot.
+if command -v airbuild-cache >/dev/null 2>&1 && [[ ! -f Engine/out/.restored-this-builder ]]; then
   airbuild-cache restore --key wharf-go --path "$HOME/go/pkg/mod" --path "$HOME/Library/Caches/go-build" --path Engine/src || true
   airbuild-cache restore --key wharf-lib --path Engine/out || true
+  touch Engine/out/.restored-this-builder
 fi
+# Module inspection tools can preserve read-only module permissions in cached diagnostics.
+# Keep restored outputs writable so the disposable Builder can clean up its work tree.
+chmod -R u+w Engine/out 2>/dev/null || true
 
 STAMP="$(python3 - <<'PY'
 import hashlib, pathlib
@@ -22,7 +29,8 @@ for p in sorted(root.rglob("*")):
         continue
     if any(part in {"src", "out"} for part in p.parts):
         continue
-    if p.suffix != ".go":
+    if not (p.suffix == ".go" or p.name in {"go.mod", "go.sum"} or
+            p == root / "build-library.sh" or "third_party" in p.parts):
         continue
     h.update(p.relative_to(root).as_posix().encode())
     h.update(b"\0")
@@ -31,10 +39,6 @@ print(h.hexdigest())
 PY
 )"
 
-if [[ -f Engine/out/STAMP && "$(cat Engine/out/STAMP)" == "$STAMP" && -f Engine/out/iphoneos/libwharf.a && -f Engine/out/iphonesimulator/libwharf.a && -f Engine/out/verify ]]; then
-  echo "wharf engine cache hit"
-  exit 0
-fi
 
 command -v go >/dev/null 2>&1 || brew install go
 go version
@@ -50,11 +54,37 @@ if [[ ! -d "$SRC/.git" ]] || [[ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null || t
 fi
 test "$(git -C "$SRC" rev-parse HEAD)" = "$RCLONE_SHA"
 
+# Reset build dependency control from the immutable pin on every invocation.
+# Cached checkouts must not revive a previous module graph or local replacement.
+git -C "$SRC" show "$RCLONE_SHA:go.mod" > "$SRC/go.mod"
+git -C "$SRC" show "$RCLONE_SHA:go.sum" > "$SRC/go.sum"
+python3 - "$ROOT" "$SRC" <<'PY'
+import json, pathlib, subprocess, sys
+root, src = map(pathlib.Path, sys.argv[1:])
+control = json.loads(subprocess.check_output(['go','mod','edit','-json'], cwd=root/'Engine'))
+for requirement in control.get('Require', []):
+    subprocess.check_call(['go','mod','edit','-require='+requirement['Path']+'@'+requirement['Version']], cwd=src)
+for replacement in control.get('Replace', []):
+    old, new = replacement['Old'], replacement['New']
+    if new.get('Version'):
+        raise SystemExit('Wharf replacement must be local checked-in source')
+    local = (root/'Engine'/new['Path']).resolve()
+    if not local.is_dir() or root/'Engine/third_party' not in local.parents:
+        raise SystemExit('Wharf replacement must live inside Engine/third_party')
+    subprocess.check_call(['go','mod','edit','-replace='+old['Path']+'='+str(local)], cwd=src)
+PY
+
 rm -rf "$SRC/wharfbridge" "$SRC/wharfverify"
 mkdir -p "$SRC/wharfbridge/engine" "$SRC/wharfverify"
 cp Engine/core/engine.go "$SRC/wharfbridge/engine/engine.go"
 cp Engine/bridge/main.go "$SRC/wharfbridge/main.go"
 cp Engine/verify/main.go "$SRC/wharfverify/main.go"
+
+if [[ -f Engine/out/STAMP && "$(cat Engine/out/STAMP)" == "$STAMP" && -f Engine/out/iphoneos/libwharf.a && -f Engine/out/iphonesimulator/libwharf.a && -f Engine/out/verify && -f Engine/out/fork-verification.json ]]; then
+  echo "wharf engine cache hit"
+  exit 0
+fi
+
 
 build_slice() {
   local slice="$1" sdk="$2" target="$3"
@@ -83,6 +113,32 @@ build_slice iphonesimulator iphonesimulator arm64-apple-ios26.0-simulator
     go build -trimpath -ldflags='-s -w' -o "$ROOT/Engine/out/verify" ./wharfverify
 )
 "$ROOT/Engine/out/verify" -ping
+
+# Check the compiled package graph and final c-archives, not only source imports.
+python3 - "$ROOT" "$SRC" <<'PY'
+import hashlib, json, os, pathlib, subprocess, sys
+root, src = map(pathlib.Path, sys.argv[1:]); fork = (root/'Engine/third_party/go-smb2').resolve()
+result = {'slices': {}, 'excludedModule': 'github.com/cloudsoda/sddl'}
+for slice_name in ('iphoneos', 'iphonesimulator'):
+    env = dict(os.environ, GOOS='ios', GOARCH='arm64', CGO_ENABLED='1', CC=str(root/'Engine/out'/('cc-'+slice_name)))
+    raw = subprocess.check_output(['go','list','-deps','-json','./wharfbridge'], cwd=src, env=env).decode()
+    (root/'Engine/out'/('fork-packages-'+slice_name+'.json')).write_text(raw)
+    decoder=json.JSONDecoder(); pos=0; packages=[]
+    while pos<len(raw):
+        while pos<len(raw) and raw[pos].isspace(): pos+=1
+        if pos==len(raw): break
+        obj,pos=decoder.raw_decode(raw,pos); packages.append(obj)
+    if any('github.com/cloudsoda/sddl' in p['ImportPath'] for p in packages): raise SystemExit('SDDL remains in compiled dependency graph')
+    smb=[p for p in packages if p['ImportPath']=='github.com/cloudsoda/go-smb2']
+    if len(smb)!=1 or pathlib.Path(smb[0]['Dir']).resolve()!=fork: raise SystemExit('SMB local replacement is not active')
+    archive=root/'Engine/out'/slice_name/'libwharf.a'
+    strings=subprocess.check_output(['strings',str(archive)])
+    matches=[line.decode(errors='replace') for line in strings.splitlines() if b'cloudsoda/sddl' in line or b'sddl.' in line]
+    if matches: raise SystemExit('SDDL symbols/code metadata retained in '+slice_name+': '+str(matches[:10]))
+    result['slices'][slice_name]={'compiledPackages':len(packages),'localSMBDirectory':str(fork),'module':smb[0]['Module'],'sddlInDependencyGraph':False,'sddlArchiveStringMatches':matches,'archiveSHA256':hashlib.sha256(archive.read_bytes()).hexdigest()}
+(root/'Engine/out/fork-verification.json').write_text(json.dumps(result,indent=2)+'\n')
+print('Verified local SMB fork; no SDDL packages or code/symbol metadata in either iOS archive')
+PY
 
 printf '%s\n' "$STAMP" > Engine/out/STAMP
 if command -v airbuild-cache >/dev/null 2>&1; then

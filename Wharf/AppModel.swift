@@ -4,13 +4,33 @@ import SwiftUI
 import UIKit
 
 enum Service: String, Codable, CaseIterable, Identifiable {
-    case smb
-    case sftp
+    case smb, sftp, webdav, s3, s3Compatible, ftp
 
+    // Add services here only after their protocol checks pass.
+    static let verified: [Service] = [.smb, .sftp, .webdav, .s3, .s3Compatible, .ftp]
     var id: String { rawValue }
-    var title: String { self == .smb ? "SMB" : "SFTP" }
-    var symbol: String { self == .smb ? "server.rack" : "terminal" }
-    var detail: String { self == .smb ? "Files on a shared folder." : "Files on an SSH server." }
+    var title: String {
+        switch self {
+        case .smb: "SMB"
+        case .sftp: "SFTP"
+        case .webdav: "WebDAV"
+        case .s3: "Amazon S3"
+        case .s3Compatible: "S3-Compatible"
+        case .ftp: "FTP"
+        }
+    }
+    var symbol: String { self == .sftp ? "terminal" : (isS3 ? "externaldrive.connected.to.line.below" : "server.rack") }
+    var isS3: Bool { self == .s3 || self == .s3Compatible }
+    var detail: String {
+        switch self {
+        case .smb: "Files on a shared folder."
+        case .sftp: "Files on an SSH server."
+        case .webdav: "Files on a WebDAV server, including Nextcloud."
+        case .s3: "Files in an Amazon S3 bucket."
+        case .s3Compatible: "Files in an S3-compatible store."
+        case .ftp: "Files on an FTP server."
+        }
+    }
 }
 
 struct Connection: Codable, Identifiable, Hashable {
@@ -26,6 +46,8 @@ struct Connection: Codable, Identifiable, Hashable {
     var usesPrivateKey: Bool
     var hostKey: String
     var fingerprint: String
+    var bucket: String?
+    var region: String?
 }
 
 struct PickedFolder: Codable, Identifiable, Hashable {
@@ -68,7 +90,7 @@ enum BrowserLayout: String {
     case list, grid
 }
 
-struct TransferJob: Identifiable {
+struct TransferJob: Identifiable, Codable {
     var id: String
     var action: String
     var name: String
@@ -77,6 +99,7 @@ struct TransferJob: Identifiable {
     var sourceLabel: String
     var destination: LocationRef
     var destinationDirectory: String
+    var destinationName: String
     var destinationLabel: String
     var state: String
     var bytes: Int64
@@ -202,6 +225,8 @@ enum FileText {
         let failure = error as? EngineFailure
         let code = failure?.code ?? "other"
         switch code {
+        case "fingerprint", "fingerprint-changed":
+            return ListingPresentation(title: "Check Server Identity", message: "Edit this connection and test it to review the server fingerprint before connecting.", offerEdit: isConnection, offerGoUp: false, offerRetry: false, detail: nil)
         case "auth":
             return ListingPresentation(title: "Can't Sign In", message: "Check the sign-in details for “\(name)”.", offerEdit: isConnection, offerGoUp: false, offerRetry: true, detail: nil)
         case "offline":
@@ -222,6 +247,7 @@ enum FileText {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var connections: [Connection] = []
+    @Published var savedConnectionID: UUID?
     @Published var pickedFolders: [PickedFolder] = []
     @Published var failedConnections: Set<UUID> = []
     @Published var transfers: [TransferJob] = []
@@ -234,7 +260,7 @@ final class AppModel: ObservableObject {
     private let support: URL
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "ad.neko.wharf.network")
-    private var seeded = false
+    private var grantedFolders: [UUID: URL] = [:]
 
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -244,6 +270,16 @@ final class AppModel: ObservableObject {
         try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         load()
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["WHARF_UI_FIXTURES"] == "1" {
+            let testFolder = localRoot.appendingPathComponent("Verification files", isDirectory: true)
+            if !FileManager.default.fileExists(atPath: testFolder.path) {
+                try? FileManager.default.createDirectory(at: testFolder, withIntermediateDirectories: true)
+                try? Data("Wharf local transfer verification.\n".utf8).write(to: testFolder.appendingPathComponent("Sample.txt"))
+                try? Data("A second test document.\n".utf8).write(to: testFolder.appendingPathComponent("Other.txt"))
+            }
+        }
+        #endif
         monitor.pathUpdateHandler = { [weak self] path in
             let unsatisfied = path.status != .satisfied
             Task { @MainActor in self?.offline = unsatisfied }
@@ -270,6 +306,12 @@ final class AppModel: ObservableObject {
     func load() {
         connections = read([Connection].self, name: "connections.json") ?? []
         pickedFolders = read([PickedFolder].self, name: "folders.json") ?? []
+        transfers = read([TransferJob].self, name: "transfers.json") ?? []
+        for i in transfers.indices where ["waiting", "copying", "moving"].contains(transfers[i].state) {
+            transfers[i].state = "failed"
+            transfers[i].code = "interrupted"
+            transfers[i].message = "Wharf closed before the result was confirmed. Check both locations before retrying."
+        }
     }
 
     func saveConnections() {
@@ -281,6 +323,7 @@ final class AppModel: ObservableObject {
     }
 
     func remove(_ connection: Connection) {
+        KeychainStore.delete(account: KeychainStore.accessKeyAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.passwordAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.keyAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.passphraseAccount(connection.id))
@@ -289,7 +332,8 @@ final class AppModel: ObservableObject {
         saveConnections()
     }
 
-    func upsert(_ connection: Connection, password: String?, keyPEM: String?, passphrase: String?) throws {
+    func upsert(_ connection: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
+        if let accessKey { try KeychainStore.set(accessKey, account: KeychainStore.accessKeyAccount(connection.id)) }
         if let password {
             try KeychainStore.set(password, account: KeychainStore.passwordAccount(connection.id))
         }
@@ -299,6 +343,7 @@ final class AppModel: ObservableObject {
         if let passphrase {
             try KeychainStore.set(passphrase, account: KeychainStore.passphraseAccount(connection.id))
         }
+        let isNew = !connections.contains(where: { $0.id == connection.id })
         if let index = connections.firstIndex(where: { $0.id == connection.id }) {
             connections[index] = connection
         } else {
@@ -306,18 +351,25 @@ final class AppModel: ObservableObject {
         }
         failedConnections.remove(connection.id)
         saveConnections()
+        if isNew { savedConnectionID = connection.id }
     }
 
-    func addFolder(url: URL) throws {
+    @discardableResult
+    func addFolder(url: URL, replacing id: UUID? = nil) throws -> PickedFolder {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-        let folder = PickedFolder(id: UUID(), name: url.lastPathComponent, bookmark: data)
-        pickedFolders.append(folder)
+        let folder = PickedFolder(id: id ?? UUID(), name: url.lastPathComponent, bookmark: data)
+        if let index = pickedFolders.firstIndex(where: { $0.id == folder.id }) {
+            grantedFolders.removeValue(forKey: folder.id)?.stopAccessingSecurityScopedResource()
+            pickedFolders[index] = folder
+        } else { pickedFolders.append(folder) }
         saveFolders()
+        return folder
     }
 
     func removeFolder(_ folder: PickedFolder) {
+        grantedFolders.removeValue(forKey: folder.id)?.stopAccessingSecurityScopedResource()
         pickedFolders.removeAll { $0.id == folder.id }
         saveFolders()
     }
@@ -331,7 +383,7 @@ final class AppModel: ObservableObject {
     }
 
     func list(location: LocationRef, path: String) async throws -> [EngineItem] {
-        if offline && location != .local {
+        if offline, case .connection = location {
             throw EngineFailure(code: "offline", message: "", data: nil)
         }
         let spec = try spec(for: location, directory: path)
@@ -361,7 +413,7 @@ final class AppModel: ObservableObject {
         saveConnections()
     }
 
-    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool) async throws {
+    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil) async throws {
         let src = try spec(for: source, directory: sourceDirectory)
         let dst = try spec(for: destination, directory: destinationDirectory)
         let response = try await EngineClient.call(EngineRequest(
@@ -370,7 +422,7 @@ final class AppModel: ObservableObject {
             src: src,
             dst: dst,
             srcPath: name,
-            dstPath: name,
+            dstPath: destinationName ?? name,
             replace: replace
         ))
         guard let id = response.data?.id else { return }
@@ -383,6 +435,7 @@ final class AppModel: ObservableObject {
             sourceLabel: title(for: source),
             destination: destination,
             destinationDirectory: destinationDirectory,
+            destinationName: destinationName ?? name,
             destinationLabel: title(for: destination),
             state: "waiting",
             bytes: 0,
@@ -394,13 +447,16 @@ final class AppModel: ObservableObject {
             newNames: [],
             replace: replace
         ), at: 0)
+        write(transfers, name: "transfers.json")
     }
 
     func refreshTransfers() async {
-        for index in transfers.indices {
-            let state = transfers[index].state
+        for id in transfers.map(\.id) {
+            guard let beforeIndex = transfers.firstIndex(where: { $0.id == id }) else { continue }
+            let state = transfers[beforeIndex].state
             guard state == "waiting" || state == "copying" || state == "moving" else { continue }
-            guard let data = try? await EngineClient.call(EngineRequest(op: "transferStatus", id: transfers[index].id)).data else { continue }
+            guard let data = try? await EngineClient.call(EngineRequest(op: "transferStatus", id: id)).data,
+                let index = transfers.firstIndex(where: { $0.id == id }) else { continue }
             let previous = transfers[index].bytes
             let previousDate = transfers[index].sampleDate
             transfers[index].state = data.state ?? state
@@ -427,6 +483,7 @@ final class AppModel: ObservableObject {
                 transfers[index].sampleDate = now
             }
         }
+        write(transfers, name: "transfers.json")
     }
 
     func cancel(_ job: TransferJob) async {
@@ -444,12 +501,14 @@ final class AppModel: ObservableObject {
             sourceDirectory: sourceDirectory,
             destination: job.destination,
             destinationDirectory: job.destinationDirectory,
-            replace: job.replace
+            replace: job.replace,
+            destinationName: job.destinationName
         )
     }
 
     func clearFinished() {
         transfers.removeAll { !["waiting", "copying", "moving"].contains($0.state) }
+        write(transfers, name: "transfers.json")
     }
 
     func spec(for location: LocationRef, directory: String) throws -> EngineSpec {
@@ -460,7 +519,10 @@ final class AppModel: ObservableObject {
             guard let folder = pickedFolders.first(where: { $0.id == id }), let url = resolvedFolder(folder) else {
                 throw EngineFailure(code: "denied", message: "Access Needed", data: nil)
             }
-            _ = url.startAccessingSecurityScopedResource()
+            if grantedFolders[id] == nil {
+                guard url.startAccessingSecurityScopedResource() else { throw EngineFailure(code: "denied", message: "Access Needed", data: nil) }
+                grantedFolders[id] = url
+            }
             return EngineSpec(kind: "local", root: appending(url, directory).path)
         case .connection(let id):
             guard let connection = connections.first(where: { $0.id == id }) else {
@@ -491,6 +553,20 @@ final class AppModel: ObservableObject {
                     share: connection.share,
                     guest: connection.guest
                 )
+            case .ftp:
+                return EngineSpec(kind: "ftp", root: relative, host: connection.address, port: String(connection.port ?? 21), user: connection.user, pass: KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? "")
+            case .webdav:
+                var spec = EngineSpec(kind: "webdav", root: relative, user: connection.user, pass: KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? "")
+                spec.url = connection.address
+                return spec
+            case .s3, .s3Compatible:
+                var spec = EngineSpec(kind: "s3", root: joined(connection.bucket ?? "", relative))
+                spec.endpoint = connection.service == .s3Compatible ? connection.address : ""
+                spec.region = connection.region ?? ""
+                spec.provider = connection.service == .s3 ? "AWS" : "Other"
+                spec.accessKey = KeychainStore.get(account: KeychainStore.accessKeyAccount(connection.id)) ?? ""
+                spec.secretKey = KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? ""
+                return spec
             }
         }
     }
@@ -507,17 +583,6 @@ final class AppModel: ObservableObject {
         if directory.isEmpty || directory == "." { return name }
         if name.isEmpty { return directory }
         return directory + "/" + name
-    }
-
-    private func seedLocalFilesIfNeeded() {
-        let marker = support.appendingPathComponent("seeded")
-        guard !FileManager.default.fileExists(atPath: marker.path) else { return }
-        let notes = localRoot.appendingPathComponent("Notes", isDirectory: true)
-        try? FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
-        try? Data("Wharf keeps these files on this device.\n".utf8).write(to: localRoot.appendingPathComponent("Welcome.txt"))
-        try? Data("A note kept in Wharf.\n".utf8).write(to: notes.appendingPathComponent("Ideas.txt"))
-        FileManager.default.createFile(atPath: marker.path, contents: Data())
-        seeded = true
     }
 
     private func read<T: Decodable>(_ type: T.Type, name: String) -> T? {

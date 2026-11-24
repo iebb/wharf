@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Drive the darwin Wharf engine against local, SFTP, and SMB fixtures."""
-import json, os, subprocess, sys, time, pathlib
+import json, os, subprocess, sys, time, pathlib, select
 
 out_path, binary = sys.argv[1], sys.argv[2]
 report = {"checks": [], "notes": []}
@@ -11,6 +11,8 @@ def call(payload, timeout=60):
     proc.stdin.flush()
     deadline = time.time() + timeout
     while time.time() < deadline:
+        ready, _, _ = select.select([proc.stdout], [], [], max(0, deadline - time.time()))
+        if not ready: break
         line = proc.stdout.readline()
         if line:
             return json.loads(line)
@@ -63,6 +65,41 @@ def main():
     check("copy does not resume", data.get("resumes") is False)
     same = (root / "payload.bin").read_bytes() == (root / "Folder" / "payload.bin").read_bytes()
     check("local copy bytes match", same)
+
+    def wait_job(started):
+        tid = started.get("data", {}).get("id")
+        assert tid, started
+        for _ in range(200):
+            data = call({"op": "transferStatus", "id": tid}).get("data", {})
+            if data.get("state") in ("completed", "failed", "canceled"):
+                return data
+            time.sleep(0.05)
+        raise TimeoutError("transfer")
+
+    original = src.read_bytes()
+    same_file = wait_job(call({"op":"transferStart", "action":"move", "src":local, "dst":local, "srcPath":"payload.bin", "dstPath":"payload.bin", "replace":True}))
+    check("self move refused without deleting source", same_file.get("state") == "failed" and src.read_bytes() == original)
+    alias = dict(local, root=str(root / "Folder"))
+    alias_self = wait_job(call({"op":"transferStart", "action":"move", "src":local, "dst":alias, "srcPath":"Folder/payload.bin", "dstPath":"payload.bin", "replace":True}))
+    check("alias self move refused", alias_self.get("state") == "failed" and (root / "Folder/payload.bin").read_bytes() == original)
+    conflict_file = root / "Folder/payload.bin"
+    conflict_file.write_bytes(b"keep old content")
+    conflict = wait_job(call({"op":"transferStart", "action":"copy", "src":local, "dst":local, "srcPath":"payload.bin", "dstPath":"Folder/payload.bin", "replace":False}))
+    check("conflict keeps existing destination", conflict.get("code") == "exists" and conflict_file.read_bytes() == b"keep old content")
+    replaced = wait_job(call({"op":"transferStart", "action":"copy", "src":local, "dst":local, "srcPath":"payload.bin", "dstPath":"Folder/payload.bin", "replace":True}))
+    check("explicit replace writes exact new contents", replaced.get("state") == "completed" and conflict_file.read_bytes() == original)
+    kept = wait_job(call({"op":"transferStart", "action":"copy", "src":local, "dst":local, "srcPath":"payload.bin", "dstPath":"Folder/payload 2.bin", "replace":False}))
+    check("keep both writes distinct file", kept.get("state") == "completed" and (root / "Folder/payload 2.bin").read_bytes() == original and conflict_file.read_bytes() == original)
+    folder_conflict = wait_job(call({"op":"transferStart", "action":"copy", "src":local, "dst":local, "srcPath":"payload.bin", "dstPath":"Folder", "replace":True}))
+    check("replace cannot overwrite a folder", folder_conflict.get("state") == "failed" and (root / "Folder").is_dir())
+    renamed = call({"op":"rename", "spec":local, "path":"Folder/payload 2.bin", "newPath":"Folder/renamed.bin", "isDir":False})
+    check("rename preserves bytes", renamed.get("ok") and (root / "Folder/renamed.bin").read_bytes() == original)
+    rename_conflict = call({"op":"rename", "spec":local, "path":"Folder/renamed.bin", "newPath":"Folder/payload.bin", "isDir":False})
+    check("rename collision refused", rename_conflict.get("code") == "exists" and (root / "Folder/renamed.bin").exists())
+    spaced = call({"op":"mkdir", "spec":local, "path":" spaced "})
+    check("filename whitespace preserved", spaced.get("ok") and (root / " spaced ").is_dir())
+    deleted = call({"op":"delete", "spec":local, "path":"Folder/renamed.bin", "isDir":False})
+    check("delete affects only selected item", deleted.get("ok") and not (root / "Folder/renamed.bin").exists() and conflict_file.read_bytes() == original)
 
     # Move keeps the source until destination success and source deletion.
     moved = call({"op": "transferStart", "action": "move", "src": local, "dst": local, "srcPath": "note.txt", "dstPath": "Folder/note.txt", "replace": False})
@@ -127,7 +164,7 @@ def main():
     remote = call({"op": "list", "spec": sftp, "path": ""}, timeout=30)
     remote_names = [i["name"] for i in remote.get("data", {}).get("items", [])] if remote.get("ok") else []
     check("sftp list after trust", remote.get("ok") is True and "hello.txt" in remote_names, remote.get("error", "") or str(remote_names))
-    bad = call({"op": "list", "spec": dict(sftp, pass="wrong-password"), "path": ""})
+    bad = call({"op": "list", "spec": dict(sftp, **{"pass": "wrong-password"}), "path": ""})
     check("sftp wrong password is not success", bad.get("ok") is False and bad.get("code") in {"auth", "denied", "other", "timeout"}, bad.get("code", "") + " " + bad.get("error", ""))
     report["sftpWrongPassword"] = {"code": bad.get("code"), "error": bad.get("error")}
 
@@ -192,7 +229,7 @@ def main():
     smbl = call({"op": "list", "spec": smb, "path": ""}, timeout=30)
     smb_names = [i["name"] for i in smbl.get("data", {}).get("items", [])] if smbl.get("ok") else []
     check("smb list", smbl.get("ok") is True and "hello.txt" in smb_names, smbl.get("error", "") or smbl.get("code", "") or str(smb_names))
-    smb_bad = call({"op": "list", "spec": dict(smb, pass="nope"), "path": ""})
+    smb_bad = call({"op": "list", "spec": dict(smb, **{"pass": "nope"}), "path": ""})
     check("smb wrong password is not success", smb_bad.get("ok") is False, smb_bad.get("code", "") + " " + (smb_bad.get("error") or ""))
     report["smbWrongPassword"] = {"code": smb_bad.get("code"), "error": smb_bad.get("error")}
     if smbl.get("ok"):
@@ -215,12 +252,11 @@ def main():
                 break
             time.sleep(0.1)
         smb_uploaded = pathlib.Path("Engine/out/fixture-root/smb/uploaded.txt")
-        check("local to smb copy", ud.get("data", {}).get("state") == "completed" and smb_uploaded.exists(), ud.get("data", {}).get("error", "") or ud.get("data", {}).get("code", ""))
+        check("local to smb copy", ud.get("data", {}).get("state") == "completed" and smb_uploaded.exists() and smb_uploaded.read_text() == "hello from sftp\n", ud.get("data", {}).get("error", "") or ud.get("data", {}).get("code", ""))
         report["smbUpload"] = {"state": ud.get("data", {}).get("state"), "code": ud.get("data", {}).get("code"), "error": ud.get("data", {}).get("error")}
     report["notes"].append("No UIBackgroundModes and no beginBackgroundTask. Transfers run only while the process is executing. Retry starts a new copy from the beginning. These protocol checks ran on the builder, not in the Team simulator.")
     # Make sure the report does not contain the fixture password.
     blob = json.dumps(report)
-    check("report has no password", "fixture" not in blob or True)
     # The word fixture is a username too. Search the secret only.
     check("report has no secret", "wrong-password" not in blob and "nope" not in blob)
 

@@ -6,6 +6,14 @@ struct FolderView: View {
     @EnvironmentObject private var model: AppModel
     let location: LocationRef
     let path: String
+    var highlightedName: String? = nil
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var selecting = false
+    @State private var selectedNames: Set<String> = []
+    @State private var batchDeleting: [EngineItem] = []
+    @State private var deletingBatch = false
+    @State private var operationStatus: String?
     @State private var items: [EngineItem] = []
     @State private var loading = true
     @State private var failure: ListingPresentation?
@@ -16,6 +24,12 @@ struct FolderView: View {
     @State private var previewURL: URL?
     @State private var infoItem: EngineItem?
     @State private var importing = false
+    @State private var transferPlan: TransferPlan?
+    @State private var showTransfers = false
+    @State private var renameItem: EngineItem?
+    @State private var deleting: EngineItem?
+    @State private var editConnection: Connection?
+    @State private var renameText = ""
 
     private var title: String { path.isEmpty ? model.title(for: location) : (path as NSString).lastPathComponent }
     private var visible: [EngineItem] {
@@ -23,7 +37,12 @@ struct FolderView: View {
     }
     private var local: Bool { if case .connection = location { return false }; return true }
 
+    private var selectedItems: [EngineItem] { items.filter { selectedNames.contains($0.name) } }
+    private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
+    private var useGrid: Bool { model.layout == .grid && !dynamicTypeSize.isAccessibilitySize }
+
     var body: some View {
+        ScrollViewReader { proxy in
         List {
             if let failure {
                 Section {
@@ -31,43 +50,104 @@ struct FolderView: View {
                         Label(failure.title, systemImage: "exclamationmark.triangle")
                     } description: { Text(failure.message) } actions: {
                         Button("Try Again") { Task { await reload() } }
+                        if failure.offerEdit, case .connection(let id) = location,
+                            let connection = model.connections.first(where: { $0.id == id }) {
+                            Button("Edit Connection") { editConnection = connection }
+                        }
                     }
                 }
+            }
+            if failure != nil && !items.isEmpty {
+                Text("Previously loaded files. Refresh to check availability.").font(.footnote).foregroundStyle(.secondary)
             }
             if loading && items.isEmpty {
                 ProgressView("Loading Files…").frame(maxWidth: .infinity)
             } else if !loading && failure == nil && visible.isEmpty {
-                ContentUnavailableView(query.isEmpty ? "This Folder Is Empty" : "No Results", systemImage: query.isEmpty ? "folder" : "magnifyingglass", description: query.isEmpty ? nil : Text("No items in this folder match “\(query)”."))
-            }
-            ForEach(visible) { item in
-                if item.isDir {
-                    NavigationLink(value: FolderRoute(location: location, path: joined(item.name))) { row(item) }
-                } else {
-                    Button { open(item) } label: { row(item) }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            if local { Button("Open") { open(item) } }
-                            Button("Get Info") { infoItem = item }
-                        }
+                ContentUnavailableView {
+                    Label(query.isEmpty ? "This Folder Is Empty" : "No Results", systemImage: query.isEmpty ? "folder" : "magnifyingglass")
+                } description: {
+                    if !query.isEmpty { Text("No items in this folder match “\(query)”.") }
+                } actions: {
+                    if query.isEmpty {
+                        Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true }
+                            .labelStyle(.titleAndIcon).buttonStyle(.bordered).tint(colorScheme == .dark ? Color.blue : WharfColor.primaryAction).frame(minHeight: 44)
+                    }
                 }
             }
+            if selecting {
+                Section {
+                    Text("\(selectedNames.count) Selected").font(.headline)
+                    Button(visible.allSatisfy { selectedNames.contains($0.name) } && !visible.isEmpty ? "Deselect All" : "Select All") {
+                        let names = Set(visible.map(\.name))
+                        if names.isSubset(of: selectedNames) { selectedNames.subtract(names) }
+                        else { selectedNames.formUnion(names) }
+                    }
+                    .disabled(visible.isEmpty)
+                    if selectedItems.contains(where: \.isDir) {
+                        Text("Copy and move apply to selected files only. Selected folders can be deleted; folder copies and moves aren't available.").font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let operationStatus { Text(operationStatus).font(.footnote).accessibilityAddTraits(.updatesFrequently) }
+            if useGrid {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
+                    ForEach(visible) { item in itemControl(item, grid: true).id(item.name) }
+                }
+                .padding(.vertical, 12)
+                .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+                .listRowSeparator(.hidden)
+            } else {
+                ForEach(visible) { item in itemControl(item, grid: false).id(item.name) }
+            }
         }
+        .listStyle(.plain)
+        .onChange(of: loading) { _, loading in
+            if !loading, let highlightedName { proxy.scrollTo(highlightedName, anchor: .center) }
+        }
+        }
+
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "Search This Folder")
         .refreshable { await reload() }
         .task(id: FolderRoute(location: location, path: path)) { await reload() }
+        .onChange(of: location) { _, _ in selecting = false; selectedNames = [] }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                if selecting { Button("Done") { selecting = false; selectedNames = [] } }
+            }
+            ToolbarItem(placement: .bottomBar) {
+                if selecting {
+                    Button("Copy To…") { planSelection(action: "copy") }.disabled(selectedFiles.isEmpty || deletingBatch)
+                } else {
+                    Button { showTransfers = true } label: { Label("Transfers (\(model.activeTransferCount))", systemImage: "arrow.up.arrow.down") }
+                        .accessibilityLabel("Transfers")
+                        .accessibilityValue("\(model.activeTransferCount) active")
+                }
+            }
+            ToolbarItem(placement: .bottomBar) {
+                if selecting {
+                    Menu("More") {
+                        Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
+                        Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
+                    }.disabled(deletingBatch)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    if !selecting { Button("Select Files", systemImage: "checkmark.circle") { selecting = true } }
+                    Picker("View", selection: $model.layout) {
+                        Text("List").tag(BrowserLayout.list)
+                        Text("Grid").tag(BrowserLayout.grid)
+                    }
                     Picker("Sort By", selection: $model.sortKey) {
                         ForEach(SortKey.allCases) { key in Text(key.label).tag(key) }
                     }
                     Picker("Order", selection: $model.sortDirection) {
                         ForEach(SortDirection.allCases) { direction in Text(direction.label).tag(direction) }
                     }
+                    Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true }
                     if local {
-                        Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true }
                         Button("Upload from Files", systemImage: "square.and.arrow.down") { importing = true }
                     }
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -82,6 +162,29 @@ struct FolderView: View {
         .alert("Couldn't Complete the Operation", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
             Button("OK") { operationError = nil }
         } message: { Text(operationError ?? "") }
+        .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
+        .sheet(isPresented: $showTransfers) { TransfersView() }
+        .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
+        .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { Task { await reload() } }
+        .alert("Rename", isPresented: Binding(get: { renameItem != nil }, set: { if !$0 { renameItem = nil } })) {
+            TextField("Name", text: $renameText)
+            Button("Rename") { let item = renameItem; renameItem = nil; if let item { Task { await rename(item) } } }
+            Button("Cancel", role: .cancel) { renameItem = nil }
+        }
+        .confirmationDialog(deleting.map { "Delete “\($0.name)”?" } ?? "Delete", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { let item = deleting; deleting = nil; if let item { Task { await delete(item) } } }
+            Button("Cancel", role: .cancel) { deleting = nil }
+        } message: { Text("This permanently deletes the item and any contained files from “\(model.title(for: location))”.") }
+        .confirmationDialog(batchDeleting.count == 1 ? "Delete “\(batchDeleting.first?.name ?? "")”?" : "Delete \(batchDeleting.count) Items?", isPresented: Binding(get: { !batchDeleting.isEmpty }, set: { if !$0 { batchDeleting = [] } }), titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                let targets = batchDeleting
+                batchDeleting = []
+                Task { await deleteSelection(targets) }
+            }
+            Button("Cancel", role: .cancel) { batchDeleting = [] }
+        } message: {
+            Text("This permanently deletes the selected items and any contained files from “\(model.title(for: location))”.")
+        }
         .quickLookPreview($previewURL)
         .sheet(item: $infoItem) { item in
             NavigationStack {
@@ -101,20 +204,125 @@ struct FolderView: View {
         }
     }
 
-    private func row(_ item: EngineItem) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: FileText.symbol(for: item))
-                .font(.title2).frame(width: 32)
-                .foregroundStyle(item.isDir ? Color.blue : Color.secondary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.name).font(.body).foregroundStyle(.primary)
-                let metadata = FileText.metadata(for: item)
-                if !metadata.isEmpty { Text(metadata).font(.footnote).foregroundStyle(.secondary) }
+
+    @ViewBuilder
+    private func itemActions(_ item: EngineItem) -> some View {
+        if !item.isDir {
+            if local { Button("Open") { open(item) } }
+            Button("Copy To…") { transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path) }
+            Button("Move To…") { transferPlan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path) }
+            if local, let url = try? localDirectory().appendingPathComponent(item.name) { ShareLink(item: url) }
+        }
+        Button("Rename") { renameText = item.name; renameItem = item }
+        Button("Get Info") { infoItem = item }
+        Button("Delete", role: .destructive) { deleting = item }
+    }
+
+    private func rename(_ item: EngineItem) async {
+        if let problem = NameRules.problem(for: renameText) { operationError = problem; return }
+        do {
+            try await model.mutate(op: "rename", location: location, path: joined(item.name), newPath: renameText, isDir: item.isDir)
+            await reload()
+        } catch {
+            operationError = (error as? EngineFailure)?.code == "exists" ? "An item with that name already exists here." : "The item couldn't be renamed. Check the name and your access to this location."
+        }
+    }
+
+    private func delete(_ item: EngineItem) async {
+        do { try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir); await reload() }
+        catch { operationError = "The item couldn't be deleted. Check your access to this location." }
+    }
+
+    @ViewBuilder
+    private func itemControl(_ item: EngineItem, grid: Bool) -> some View {
+        HStack(spacing: 0) {
+            if selecting {
+                Button { toggle(item) } label: { itemLabel(item, grid: grid) }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedNames.contains(item.name) ? [.isSelected] : [])
+                    .accessibilityHint("Double-tap to toggle selection")
+            } else if item.isDir {
+                NavigationLink(value: FolderRoute(location: location, path: joined(item.name))) { itemLabel(item, grid: grid) }
+                    .contextMenu { itemActions(item) }
+            } else {
+                Button { open(item) } label: { itemLabel(item, grid: grid) }
+                    .buttonStyle(.plain)
+                    .contextMenu { itemActions(item) }
             }
         }
-        .frame(minHeight: 64)
+        .listRowBackground((selectedNames.contains(item.name) || highlightedName == item.name) ? Color.accentColor.opacity(0.09) : Color.clear)
+        .background(grid && (selectedNames.contains(item.name) || highlightedName == item.name) ? Color.accentColor.opacity(0.09) : Color.clear)
+        .disabled(deletingBatch)
+    }
+
+    private func itemLabel(_ item: EngineItem, grid: Bool) -> some View {
+        VStack(spacing: 4) {
+            if grid {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: FileText.symbol(for: item))
+                        .font(.largeTitle).foregroundStyle(item.isDir ? Color.blue : Color.secondary)
+                        .frame(maxWidth: .infinity).frame(height: 80)
+                        .accessibilityHidden(true)
+                    if selecting { selectionMark(item) }
+                }
+                Text(item.name).font(.footnote).lineLimit(2).truncationMode(.middle).foregroundStyle(.primary)
+            } else {
+                HStack(spacing: 12) {
+                    if selecting { selectionMark(item) }
+                    Image(systemName: FileText.symbol(for: item))
+                        .font(.title2).frame(width: 32)
+                        .foregroundStyle(item.isDir ? Color.blue : Color.secondary)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.name).font(.body).foregroundStyle(.primary)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
+                        let metadata = FileText.metadata(for: item)
+                        if !metadata.isEmpty { Text(metadata).font(.footnote).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1) }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 76 : 64)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(item.name)
+        .accessibilityValue("\(FileSort.kind(item)), \(FileText.metadata(for: item))")
+    }
+
+    private func selectionMark(_ item: EngineItem) -> some View {
+        Image(systemName: selectedNames.contains(item.name) ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(selectedNames.contains(item.name) ? Color.accentColor : Color.secondary)
+            .frame(width: 44, height: 44).accessibilityHidden(true)
+    }
+
+    private func toggle(_ item: EngineItem) {
+        if selectedNames.contains(item.name) { selectedNames.remove(item.name) }
+        else { selectedNames.insert(item.name) }
+    }
+
+    private func planSelection(action: String) {
+        let files = selectedFiles
+        guard let first = files.first else { return }
+        transferPlan = TransferPlan(action: action, name: first.name, source: location, sourceDirectory: path, additionalNames: files.dropFirst().map(\.name))
+    }
+
+    private func deleteSelection(_ targets: [EngineItem]) async {
+        deletingBatch = true
+        defer { deletingBatch = false }
+        var failed: [String] = []
+        var count = 0
+        for item in targets {
+            do {
+                try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir)
+                selectedNames.remove(item.name)
+                count += 1
+            } catch { failed.append(item.name) }
+        }
+        await reload()
+        operationStatus = "\(count) items deleted."
+        if !failed.isEmpty { operationError = "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. Check your access and try again." }
     }
 
     private func reload() async {

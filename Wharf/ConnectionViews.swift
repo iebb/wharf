@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct AddConnectionView: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var model: AppModel
     @State private var query = ""
     @State private var service: Service?
 
@@ -43,13 +44,14 @@ struct AddConnectionView: View {
                 }
             }
             .navigationDestination(item: $service) { item in
-                ConnectionFormView(service: item, existing: nil)
+                ConnectionEditor(service: item, existing: nil)
             }
         }
+        .onChange(of: model.savedConnectionID) { _, id in if id != nil { dismiss() } }
     }
 
     private var services: [Service] {
-        Service.allCases.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.detail.localizedStandardContains(query) }
+        Service.verified.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.detail.localizedStandardContains(query) }
     }
 }
 
@@ -59,7 +61,19 @@ struct EditConnectionView: View {
 
     var body: some View {
         NavigationStack {
-            ConnectionFormView(service: connection.service, existing: connection)
+            ConnectionEditor(service: connection.service, existing: connection)
+        }
+    }
+}
+
+struct ConnectionEditor: View {
+    let service: Service
+    let existing: Connection?
+    var body: some View {
+        if service == .smb || service == .sftp {
+            ConnectionFormView(service: service, existing: existing)
+        } else {
+            StorageConnectionForm(service: service, existing: existing)
         }
     }
 }
@@ -82,6 +96,7 @@ struct ConnectionFormView: View {
     @State private var passphrase = ""
     @State private var keyPEM = ""
     @State private var keyChosen = false
+    @State private var keyReplaced = false
     @State private var hostKey = ""
     @State private var fingerprint = ""
     @State private var testing = false
@@ -99,35 +114,33 @@ struct ConnectionFormView: View {
     var body: some View {
         Form {
             Section {
-                TextField("Name", text: $name)
-                    .textContentType(.name)
-                    .accessibilityIdentifier("connection-name")
+                labeled("Name") {
+                    TextField("Name", text: $name)
+                        .textContentType(.name)
+                        .accessibilityIdentifier("connection-name")
+                }
                 Text("Choose a name for this connection.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             Section {
-                TextField("Address", text: $address, prompt: Text(service == .smb ? "nas.local" : "server.example.com"))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .accessibilityIdentifier("connection-address")
+                labeled("Address") {
+                    TextField("Address", text: $address, prompt: Text(service == .smb ? "nas.local" : "server.example.com"))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                        .accessibilityIdentifier("connection-address")
+                }
                 if service == .sftp {
-                    TextField("Port", text: $portText, prompt: Text("22"))
-                        .keyboardType(.numberPad)
-                        .accessibilityLabel("Port")
+                    labeled("Port") { TextField("Port", text: $portText).keyboardType(.numberPad).accessibilityLabel("Port") }
                 }
                 if service == .smb {
-                    TextField("Share", text: $share)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    labeled("Share") { TextField("Share", text: $share).textInputAutocapitalization(.never).autocorrectionDisabled() }
                     Toggle("Sign In as Guest", isOn: $guest)
                 }
                 if !guest {
-                    TextField("User Name", text: $user)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("connection-user")
+                    labeled("User Name") {
+                        TextField("User Name", text: $user).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .accessibilityIdentifier("connection-user")
+                    }
                     if service == .sftp {
                         Picker("Authentication", selection: $usesPrivateKey) {
                             Text("Password").tag(false)
@@ -144,29 +157,24 @@ struct ConnectionFormView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                        SecureField("Passphrase", text: $passphrase)
-                            .accessibilityLabel("Passphrase")
+                        labeled("Passphrase") { SecureField("Passphrase", text: $passphrase).accessibilityLabel("Passphrase") }
                         Text("Optional")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
-                        SecureField("Password", text: $password)
-                            .accessibilityLabel("Password")
-                            .accessibilityIdentifier("connection-password")
+                        labeled("Password") {
+                            SecureField("Password", text: $password).accessibilityLabel("Password").accessibilityIdentifier("connection-password")
+                        }
                     }
                 }
             }
             Section {
-                TextField("Start in Folder", text: $startFolder)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                labeled("Start in Folder") { TextField("Start in Folder", text: $startFolder).textInputAutocapitalization(.never).autocorrectionDisabled() }
                 Text("Optional")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 if service == .smb {
-                    TextField("Port", text: $portText, prompt: Text("445"))
-                        .keyboardType(.numberPad)
-                        .accessibilityLabel("Port")
+                    labeled("Port") { TextField("Port", text: $portText).keyboardType(.numberPad).accessibilityLabel("Port") }
                     Text("Optional")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -198,6 +206,7 @@ struct ConnectionFormView: View {
                 }
             }
         }
+        .disabled(testing)
         .navigationTitle(existing == nil ? service.title : "Edit Connection")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -212,11 +221,20 @@ struct ConnectionFormView: View {
                     .accessibilityIdentifier("save-connection")
             }
         }
+        .alert("Check Connection Details", isPresented: Binding(get: { !validation.isEmpty }, set: { if !$0 { validation = "" } })) {
+            Button("OK", role: .cancel) { validation = "" }
+        } message: { Text(validation) }
         .onAppear(perform: load)
         .onChange(of: name) { _, _ in markDirty() }
         .onChange(of: address) { _, _ in invalidateTest() }
         .onChange(of: password) { _, _ in invalidateTest() }
         .onChange(of: user) { _, _ in invalidateTest() }
+        .onChange(of: portText) { _, _ in invalidateTest() }
+        .onChange(of: share) { _, _ in invalidateTest() }
+        .onChange(of: startFolder) { _, _ in invalidateTest() }
+        .onChange(of: guest) { _, _ in invalidateTest() }
+        .onChange(of: usesPrivateKey) { _, _ in invalidateTest() }
+        .onChange(of: passphrase) { _, _ in invalidateTest() }
         .interactiveDismissDisabled(dirty)
         .confirmationDialog("Discard Changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("Discard Changes", role: .destructive) { dismiss() }
@@ -229,6 +247,7 @@ struct ConnectionFormView: View {
             if let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) {
                 keyPEM = text
                 keyChosen = true
+                keyReplaced = true
                 usesPrivateKey = true
                 dirty = true
                 testOK = false
@@ -248,6 +267,13 @@ struct ConnectionFormView: View {
                 onCancel: { showTrust = false }
             )
         }
+    }
+
+    private func labeled<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.footnote).foregroundStyle(.secondary)
+            content()
+        }.padding(.vertical, 3)
     }
 
     private func load() {
@@ -328,7 +354,7 @@ struct ConnectionFormView: View {
             port: validatedPort(),
             user: user.trimmingCharacters(in: .whitespaces),
             share: share.trimmingCharacters(in: .whitespaces),
-            startFolder: startFolder.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
+            startFolder: startFolder.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
             guest: guest,
             usesPrivateKey: service == .sftp && usesPrivateKey,
             hostKey: hostKey,
@@ -341,9 +367,11 @@ struct ConnectionFormView: View {
         let connection = draft()
         let newPassword = password.isEmpty ? nil : password
         let newKey = keyPEM.isEmpty ? nil : keyPEM
-        let newPhrase = passphrase.isEmpty ? nil : passphrase
-        try? model.upsert(connection, password: newPassword, keyPEM: newKey, passphrase: newPhrase)
-        dismiss()
+        let newPhrase = keyReplaced ? passphrase : (passphrase.isEmpty ? nil : passphrase)
+        do {
+            try model.upsert(connection, password: newPassword, keyPEM: newKey, passphrase: newPhrase)
+            dismiss()
+        } catch { validation = "The sign-in details couldn't be saved. Try again." }
     }
 
     private func test() async {
@@ -413,8 +441,8 @@ struct ConnectionFormView: View {
                 port: String(connection.port ?? 22),
                 user: connection.user,
                 pass: connection.usesPrivateKey ? "" : (password.isEmpty ? savedPassword : password),
-                keyPEM: keyPEM.isEmpty ? savedKey : keyPEM,
-                keyPass: passphrase.isEmpty ? savedPhrase : passphrase,
+                keyPEM: connection.usesPrivateKey ? (keyPEM.isEmpty ? savedKey : keyPEM) : "",
+                keyPass: connection.usesPrivateKey ? ((keyReplaced || !passphrase.isEmpty) ? passphrase : savedPhrase) : "",
                 hostKey: hostKey
             )
         } else {

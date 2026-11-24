@@ -50,11 +50,19 @@ struct LicencesView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(Self.notice)
-                    .font(.footnote)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(20)
-                    .textSelection(.enabled)
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    Text("Source code for the unmodified MPL libraries is available here under the terms in the notices below.")
+                    Link("go-cleanhttp 0.5.2 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-cleanhttp/@v/v0.5.2.zip")!)
+                    Link("go-retryablehttp 0.7.8 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-retryablehttp/@v/v0.7.8.zip")!)
+                    Link("go-uuid 1.0.3 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-uuid/@v/v1.0.3.zip")!)
+                    ForEach(Self.noticeSections.indices, id: \.self) { index in
+                        Text(verbatim: Self.noticeSections[index])
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                }
+                .font(.footnote)
+                .padding(20)
             }
             .background(Color(.systemBackground))
             .navigationTitle("Open Source Licences")
@@ -67,7 +75,27 @@ struct LicencesView: View {
         }
     }
 
-    static let notice = """
+    // Lay out bounded portions as they become visible, rather than the entire
+    // dependency notice in one Text view. Joining the portions preserves every character.
+    static let noticeSections: [String] = {
+        let text = notice
+        var result: [String] = []
+        var start = text.startIndex
+        while start < text.endIndex {
+            let end = text.index(start, offsetBy: 4096, limitedBy: text.endIndex) ?? text.endIndex
+            result.append(String(text[start..<end]))
+            start = end
+        }
+        return result
+    }()
+
+    static var notice: String {
+        guard let url = Bundle.main.url(forResource: "ThirdPartyLicences", withExtension: "txt"),
+              let contents = try? String(contentsOf: url, encoding: .utf8) else { return fallbackNotice }
+        return contents
+    }
+
+    static let fallbackNotice = """
     Wharf includes rclone.
 
     Copyright (C) 2012 by Nick Craig-Wood http://www.craig-wood.com/nick/

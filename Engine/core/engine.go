@@ -12,15 +12,20 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/rclone/rclone/backend/ftp"
 	"github.com/rclone/rclone/backend/local"
+	"github.com/rclone/rclone/backend/s3"
 	"github.com/rclone/rclone/backend/sftp"
 	"github.com/rclone/rclone/backend/smb"
+	"github.com/rclone/rclone/backend/webdav"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/config/configmap"
@@ -32,6 +37,9 @@ import (
 // Blank imports would not record which backends we meant to ship.
 // Referencing the packages keeps the build honest if a registration is dropped.
 var (
+	_ = webdav.NewFs
+	_ = s3.NewFs
+	_ = ftp.NewFs
 	_ = local.NewFs
 	_ = sftp.NewFs
 	_ = smb.NewFs
@@ -41,8 +49,8 @@ func init() {
 	ci := fs.GetConfig(context.Background())
 	ci.LogLevel = fs.LogLevelOff
 	// rclone's operations package imports the crypt backend. Keep it out of
-	// the registry so the app cannot open it. local, sftp, and smb stay.
-	allowed := map[string]bool{"local": true, "sftp": true, "smb": true}
+	// the registry so the app cannot open it. Only the shipped backends stay.
+	allowed := map[string]bool{"local": true, "sftp": true, "smb": true, "webdav": true, "s3": true, "ftp": true}
 	kept := fs.Registry[:0]
 	for _, item := range fs.Registry {
 		if allowed[item.Name] {
@@ -53,17 +61,23 @@ func init() {
 }
 
 type spec struct {
-	Kind    string `json:"kind"`
-	Root    string `json:"root"`
-	Host    string `json:"host"`
-	Port    string `json:"port"`
-	User    string `json:"user"`
-	Pass    string `json:"pass"`
-	KeyPEM  string `json:"keyPEM"`
-	KeyPass string `json:"keyPass"`
-	HostKey string `json:"hostKey"`
-	Share   string `json:"share"`
-	Guest   bool   `json:"guest"`
+	URL       string `json:"url"`
+	Endpoint  string `json:"endpoint"`
+	Region    string `json:"region"`
+	AccessKey string `json:"accessKey"`
+	SecretKey string `json:"secretKey"`
+	Provider  string `json:"provider"`
+	Kind      string `json:"kind"`
+	Root      string `json:"root"`
+	Host      string `json:"host"`
+	Port      string `json:"port"`
+	User      string `json:"user"`
+	Pass      string `json:"pass"`
+	KeyPEM    string `json:"keyPEM"`
+	KeyPass   string `json:"keyPass"`
+	HostKey   string `json:"hostKey"`
+	Share     string `json:"share"`
+	Guest     bool   `json:"guest"`
 }
 
 type request struct {
@@ -96,6 +110,8 @@ type transfer struct {
 	hasTotal    bool
 	errText     string
 	code        string
+	sourceKnown bool
+	destKnown   bool
 	sourceOK    bool
 	destExists  bool
 	destBytes   int64
@@ -106,6 +122,7 @@ type transfer struct {
 }
 
 var (
+	mutationMu  sync.Mutex
 	transfersMu sync.Mutex
 	transfers   = map[string]*transfer{}
 )
@@ -192,7 +209,7 @@ func probe(req request) string {
 func probeHostKey(host, port string, timeout time.Duration) (fingerprint, hostKey string, err error) {
 	var captured ssh.PublicKey
 	cfg := &ssh.ClientConfig{
-		User: "wharf",
+		User:    "wharf",
 		Timeout: timeout,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			captured = key
@@ -273,6 +290,8 @@ func mkdir(req request) string {
 }
 
 func rename(req request) string {
+	mutationMu.Lock()
+	defer mutationMu.Unlock()
 	if req.Spec == nil {
 		return fail("other", "missing location", nil)
 	}
@@ -290,6 +309,17 @@ func rename(req request) string {
 	to, err := cleanRemote(req.NewPath)
 	if err != nil {
 		return fail("other", "Enter a name this location allows.", nil)
+	}
+	if from == to {
+		return okData(map[string]any{})
+	}
+	exists, _, _, checkErr := objectInfo(ctx, f, to)
+	if checkErr != nil {
+		code, msg := classify(checkErr, secrets)
+		return fail(code, msg, nil)
+	}
+	if exists {
+		return fail("exists", "An item with that name already exists here.", nil)
 	}
 	if req.IsDir {
 		err = operations.DirMove(ctx, f, from, to)
@@ -309,6 +339,8 @@ func rename(req request) string {
 }
 
 func deletePath(req request) string {
+	mutationMu.Lock()
+	defer mutationMu.Unlock()
 	if req.Spec == nil {
 		return fail("other", "missing location", nil)
 	}
@@ -364,6 +396,8 @@ func stat(req request) string {
 }
 
 func simple(req request, fn func(context.Context, fs.Fs, string) error) string {
+	mutationMu.Lock()
+	defer mutationMu.Unlock()
 	if req.Spec == nil {
 		return fail("other", "missing location", nil)
 	}
@@ -426,6 +460,16 @@ func transferStart(req request) string {
 }
 
 func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, replace bool) {
+	mutationMu.Lock()
+	defer mutationMu.Unlock()
+	if tr.ctx.Err() != nil {
+		finishErr(tr, nil, tr.ctx.Err())
+		return
+	}
+	if sameTarget(srcSpec, dstSpec, srcPath, dstPath) {
+		finishErr(tr, nil, errors.New("Choose a different destination."))
+		return
+	}
 	defer func() {
 		if recover() != nil {
 			tr.mu.Lock()
@@ -475,7 +519,15 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 			before[path.Base(entry.Remote())] = true
 		}
 	}
-	existed, _, _, _ := objectInfo(ctx, dstFs, dstPath)
+	existed, _, destinationIsDir, statErr := objectInfo(ctx, dstFs, dstPath)
+	if statErr != nil {
+		finishErr(tr, secrets, statErr)
+		return
+	}
+	if existed && destinationIsDir {
+		finishErr(tr, secrets, errors.New("A folder with that name already exists here."))
+		return
+	}
 	if existed && !replace {
 		tr.mu.Lock()
 		tr.state = "failed"
@@ -546,15 +598,26 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		return
 	}
 	if tr.action == "move" {
+		// Check the written destination before deleting any source.
+		destination, verifyErr := dstFs.NewObject(ctx, dstPath)
+		if verifyErr != nil {
+			finishErr(tr, secrets, verifyErr)
+			return
+		}
+		if total >= 0 && destination.Size() != total {
+			finishErr(tr, secrets, errors.New("The destination size could not be confirmed. The original was kept."))
+			return
+		}
+		tr.mu.Lock()
 		if tr.ctx.Err() != nil {
-			tr.mu.Lock()
 			tr.state = "canceled"
 			tr.code = "canceled"
 			tr.mu.Unlock()
 			recordOutcome(tr, srcFs, dstFs, srcPath, dstPath, before)
 			return
 		}
-		setState("moving")
+		tr.state = "moving"
+		tr.mu.Unlock()
 		delCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		delErr := srcObj.Remove(delCtx)
 		cancel()
@@ -580,8 +643,8 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 func recordOutcome(tr *transfer, srcFs, dstFs fs.Fs, srcPath, dstPath string, before map[string]bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	sourceOK, _, _, _ := objectInfo(ctx, srcFs, srcPath)
-	destExists, destBytes, _, _ := objectInfo(ctx, dstFs, dstPath)
+	sourceOK, _, _, sourceErr := objectInfo(ctx, srcFs, srcPath)
+	destExists, destBytes, _, destErr := objectInfo(ctx, dstFs, dstPath)
 	parent := path.Dir(dstPath)
 	if parent == "." {
 		parent = ""
@@ -597,6 +660,8 @@ func recordOutcome(tr *transfer, srcFs, dstFs fs.Fs, srcPath, dstPath string, be
 		sort.Strings(created)
 	}
 	tr.mu.Lock()
+	tr.sourceKnown = sourceErr == nil
+	tr.destKnown = destErr == nil
 	tr.sourceOK = sourceOK
 	tr.destExists = destExists
 	tr.destBytes = destBytes
@@ -645,8 +710,8 @@ func transferStatus(id string) string {
 		"hasTotal":             tr.hasTotal,
 		"error":                tr.errText,
 		"code":                 tr.code,
-		"sourcePresent":        tr.sourceOK,
-		"destinationExists":    tr.destExists,
+		"sourcePresent":        knownBool(tr.sourceKnown, tr.sourceOK),
+		"destinationExists":    knownBool(tr.destKnown, tr.destExists),
 		"destinationBytes":     tr.destBytes,
 		"newNames":             tr.newNames,
 		"resumes":              false,
@@ -661,7 +726,14 @@ func transferCancel(id string) string {
 	if tr == nil {
 		return fail("other", "transfer not found", nil)
 	}
-	tr.cancel()
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.state == "moving" {
+		return fail("finishing", "The copy is complete and the original is being removed.", nil)
+	}
+	if tr.state == "waiting" || tr.state == "copying" {
+		tr.cancel()
+	}
 	return okData(map[string]any{"id": id})
 }
 
@@ -678,7 +750,7 @@ func openFs(ctx context.Context, spec spec) (fs.Fs, []string, error) {
 		if err != nil {
 			return nil, secrets, err
 		}
-		opened, err := f.NewFs(ctx, "wharf-local", root, configmap.Simple{})
+		opened, err := f.NewFs(ctx, "wharf-local", root, backendConfig(f, configmap.Simple{}))
 		return opened, secrets, err
 	case "sftp":
 		if strings.TrimSpace(spec.HostKey) == "" {
@@ -721,7 +793,7 @@ func openFs(ctx context.Context, spec spec) (fs.Fs, []string, error) {
 			return nil, secrets, err
 		}
 		root := strings.Trim(spec.Root, "/")
-		opened, err := info.NewFs(ctx, "wharf-sftp", root, m)
+		opened, err := info.NewFs(ctx, "wharf-sftp", root, backendConfig(info, m))
 		if errors.Is(err, fs.ErrorIsFile) && opened != nil {
 			return opened, secrets, nil
 		}
@@ -759,7 +831,88 @@ func openFs(ctx context.Context, spec spec) (fs.Fs, []string, error) {
 		if extra := strings.Trim(spec.Root, "/"); extra != "" {
 			root = share + "/" + extra
 		}
-		opened, err := info.NewFs(ctx, "wharf-smb", root, m)
+		opened, err := info.NewFs(ctx, "wharf-smb", root, backendConfig(info, m))
+		if errors.Is(err, fs.ErrorIsFile) && opened != nil {
+			return opened, secrets, nil
+		}
+		return opened, secrets, err
+	case "webdav", "s3", "ftp":
+		m := configmap.Simple{}
+		root := strings.Trim(spec.Root, "/")
+		switch spec.Kind {
+		case "webdav":
+			if err := serviceURL(spec.URL); err != nil {
+				return nil, secrets, err
+			}
+			m.Set("url", spec.URL)
+			m.Set("vendor", "other")
+			m.Set("user", spec.User)
+		case "ftp":
+			if strings.TrimSpace(spec.Host) == "" {
+				return nil, secrets, errors.New("host is required")
+			}
+			port := spec.Port
+			if port == "" {
+				port = "21"
+			}
+			m.Set("host", spec.Host)
+			m.Set("port", port)
+			m.Set("user", spec.User)
+			m.Set("tls", "false")
+			m.Set("explicit_tls", "false")
+		case "s3":
+			provider := spec.Provider
+			if provider == "" {
+				provider = "AWS"
+			}
+			if provider != "AWS" && provider != "Other" {
+				return nil, secrets, errors.New("unsupported S3 provider")
+			}
+			if spec.AccessKey == "" || spec.SecretKey == "" {
+				return nil, secrets, errors.New("S3 access key and secret key are required")
+			}
+			if spec.Endpoint != "" {
+				if err := serviceURL(spec.Endpoint); err != nil {
+					return nil, secrets, err
+				}
+			} else if provider == "Other" {
+				return nil, secrets, errors.New("S3 endpoint is required")
+			}
+			region := spec.Region
+			if region == "" {
+				region = "us-east-1"
+			}
+			m.Set("provider", provider)
+			m.Set("region", region)
+			m.Set("endpoint", spec.Endpoint)
+			// Static per-call credentials. Never consult AWS environment, profiles,
+			// metadata services or shared credential/config files.
+			m.Set("env_auth", "false")
+			m.Set("access_key_id", spec.AccessKey)
+			m.Set("secret_access_key", spec.SecretKey)
+			m.Set("session_token", "")
+			if spec.Endpoint != "" {
+				m.Set("force_path_style", "true")
+				// AWS's trailer checksum path requires HTTPS. With a custom
+				// HTTP endpoint use rclone's documented non-seeking signer.
+				if strings.HasPrefix(spec.Endpoint, "http://") {
+					m.Set("use_unsigned_payload", "true")
+				}
+			}
+		}
+		if spec.Kind != "s3" && spec.Pass != "" {
+			obscured, err := obscure.Obscure(spec.Pass)
+			if err != nil {
+				return nil, secrets, err
+			}
+			secrets = append(secrets, obscured)
+			m.Set("pass", obscured)
+		}
+		info, err := fs.Find(spec.Kind)
+		if err != nil {
+			return nil, secrets, err
+		}
+		opened, err := info.NewFs(ctx, "wharf-"+spec.Kind, root, backendConfig(info, m))
 		if errors.Is(err, fs.ErrorIsFile) && opened != nil {
 			return opened, secrets, nil
 		}
@@ -773,7 +926,7 @@ var errFingerprintRequired = errors.New("sftp host key is not trusted")
 
 func secretValues(spec spec) []string {
 	var out []string
-	for _, value := range []string{spec.Pass, spec.KeyPEM, spec.KeyPass} {
+	for _, value := range []string{spec.Pass, spec.KeyPEM, spec.KeyPass, spec.AccessKey, spec.SecretKey} {
 		if len(value) >= 3 {
 			out = append(out, value)
 		}
@@ -800,6 +953,26 @@ func objectInfo(ctx context.Context, f fs.Fs, remote string) (exists bool, size 
 		_ = entries
 		return true, -1, true, nil
 	}
+	// Some SMB servers return a status which is not wrapped as
+	// ErrorObjectNotFound. A successful parent listing establishes absence
+	// without treating an auth/permission/stat error as "safe to overwrite".
+	parent := path.Dir(remote)
+	if parent == "." {
+		parent = ""
+	}
+	if entries, listErr := f.List(ctx, parent); listErr == nil {
+		for _, entry := range entries {
+			matches := path.Base(entry.Remote()) == path.Base(remote)
+			if f.Features().CaseInsensitive {
+				matches = strings.EqualFold(path.Base(entry.Remote()), path.Base(remote))
+			}
+			if matches {
+				_, dir := entry.(fs.Directory)
+				return true, entry.Size(), dir, nil
+			}
+		}
+		return false, -1, false, nil
+	}
 	lower := strings.ToLower(err.Error())
 	if strings.Contains(lower, "is a directory") || strings.Contains(lower, "not a file") {
 		return true, -1, true, nil
@@ -808,8 +981,9 @@ func objectInfo(ctx context.Context, f fs.Fs, remote string) (exists bool, size 
 }
 
 func cleanRemote(p string) (string, error) {
-	p = strings.TrimSpace(p)
-	p = strings.ReplaceAll(p, "\\", "/")
+	if strings.Contains(p, "\\") {
+		return "", errors.New("invalid path")
+	}
 	p = strings.Trim(p, "/")
 	if p == "" || p == "." {
 		return "", nil
@@ -918,4 +1092,105 @@ func failData(code, message string, data any) string {
 		return `{"ok":false,"code":"other","error":"couldn't encode the result"}`
 	}
 	return string(body)
+}
+
+// Guard self-copy/move even when different saved locations point to the same root.
+func sameTarget(a, b spec, src, dst string) bool {
+	if a.Kind != b.Kind {
+		return false
+	}
+	if a.Kind == "local" {
+		left, _ := filepath.Abs(filepath.Join(a.Root, src))
+		right, _ := filepath.Abs(filepath.Join(b.Root, dst))
+		if real, err := filepath.EvalSymlinks(left); err == nil {
+			left = real
+		}
+		if real, err := filepath.EvalSymlinks(right); err == nil {
+			right = real
+		}
+		return left == right
+	}
+	if a.Kind == "webdav" {
+		left, leftErr := url.Parse(a.URL)
+		right, rightErr := url.Parse(b.URL)
+		if leftErr != nil || rightErr != nil {
+			return false
+		}
+		return serviceAuthority(left) == serviceAuthority(right) && path.Join(left.Path, a.Root, src) == path.Join(right.Path, b.Root, dst)
+	}
+	if a.Kind == "s3" && s3Identity(a.Endpoint) != s3Identity(b.Endpoint) {
+		return false
+	}
+	if a.Kind == "ftp" {
+		if a.Port == "" {
+			a.Port = "21"
+		}
+		if b.Port == "" {
+			b.Port = "21"
+		}
+	}
+	if !strings.EqualFold(a.Host, b.Host) || a.Port != b.Port || a.User != b.User || !strings.EqualFold(a.Share, b.Share) {
+		return false
+	}
+	left := path.Join(a.Root, src)
+	right := path.Join(b.Root, dst)
+	if a.Kind == "smb" {
+		return strings.EqualFold(left, right)
+	}
+	return left == right
+}
+
+func knownBool(known, value bool) any {
+	if !known {
+		return nil
+	}
+	return value
+}
+
+// Direct NewFs calls need registered defaults (including SFTP's subsystem).
+// Read only these defaults plus the explicit in-memory settings. No config file,
+// environment overrides, or config setter ever receives credentials.
+func backendConfig(info *fs.RegInfo, explicit configmap.Simple) *configmap.Map {
+	defaults := configmap.Simple{}
+	for _, option := range info.Options {
+		defaults[option.Name] = option.String()
+	}
+	mapper := configmap.New()
+	mapper.AddGetter(explicit, configmap.PriorityNormal)
+	mapper.AddGetter(defaults, configmap.PriorityDefault)
+	return mapper
+}
+
+// Credentials belong in explicit fields, never in a persisted URL or its query.
+func serviceURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return errors.New("Enter an HTTP or HTTPS service URL without credentials, query, or fragment.")
+	}
+	return nil
+}
+
+func serviceAuthority(u *url.URL) string {
+	port := u.Port()
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	return scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port
+}
+
+func s3Identity(endpoint string) string {
+	if endpoint == "" {
+		return "aws"
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	host := strings.ToLower(u.Hostname())
+	// AWS bucket identity is independent of its regional/global service address.
+	if (host == "s3.amazonaws.com" || (strings.HasPrefix(host, "s3.") || strings.HasPrefix(host, "s3-")) && (strings.HasSuffix(host, ".amazonaws.com") || strings.HasSuffix(host, ".amazonaws.com.cn"))) && strings.Trim(u.Path, "/") == "" {
+		return "aws"
+	}
+	return serviceAuthority(u) + "/" + strings.Trim(u.Path, "/")
 }

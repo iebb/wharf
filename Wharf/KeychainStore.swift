@@ -5,20 +5,21 @@ enum KeychainStore {
     private static let service = "ad.neko.wharf"
 
     static func set(_ value: String, account: String) throws {
-        delete(account: account)
-        guard !value.isEmpty else { return }
-        let data = Data(value.utf8)
-        let query: [String: Any] = [
+        let match: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecValueData as String: data,
+        ]
+        if value.isEmpty { delete(account: account); return }
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        let status = SecItemAdd(query as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainError(status: status)
-        }
+        let updated = SecItemUpdate(match as CFDictionary, attributes as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw KeychainError(status: updated) }
+        let status = SecItemAdd(match.merging(attributes) { _, new in new } as CFDictionary, nil)
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
     }
 
     static func get(account: String) -> String? {
@@ -44,6 +45,7 @@ enum KeychainStore {
         SecItemDelete(query as CFDictionary)
     }
 
+    static func accessKeyAccount(_ id: UUID) -> String { "access-key.\(id.uuidString)" }
     static func passwordAccount(_ id: UUID) -> String { "password.\(id.uuidString)" }
     static func keyAccount(_ id: UUID) -> String { "key.\(id.uuidString)" }
     static func passphraseAccount(_ id: UUID) -> String { "passphrase.\(id.uuidString)" }

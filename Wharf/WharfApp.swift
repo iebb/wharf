@@ -31,7 +31,7 @@ struct RootView: View {
                 }
             } else {
                 NavigationSplitView {
-                    LocationsView(phonePath: $phonePath, padPath: $padPath, selected: $selected)
+                    LocationsView(isSidebar: true, phonePath: $phonePath, padPath: $padPath, selected: $selected)
                         .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 360)
                 } detail: {
                     NavigationStack(path: $padPath) {

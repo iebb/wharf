@@ -1,0 +1,357 @@
+import SwiftUI
+
+struct TransferPlan: Identifiable {
+    let id = UUID()
+    let action: String
+    let name: String
+    let source: LocationRef
+    let sourceDirectory: String
+    var additionalNames: [String] = []
+    var names: [String] { [name] + additionalNames }
+}
+
+struct DestinationPicker: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let plan: TransferPlan
+    @State private var location: LocationRef?
+    @State private var directory = ""
+    @State private var items: [EngineItem] = []
+    @State private var loading = false
+    @State private var loaded = false
+    @State private var message: String?
+    @State private var conflict: ConflictDecision?
+    @State private var continueDecisions = false
+    @State private var cancelBatch = false
+    @State private var starting = false
+    @State private var remainingNames: [String]?
+    @State private var choices: [TransferChoice] = []
+    @State private var decisionIndex = 0
+    @State private var reservedNames: Set<String> = []
+    @State private var showNewFolder = false
+    @State private var newFolderName = ""
+    @State private var creationError: String?
+    @State private var loadID = UUID()
+
+    private struct ConflictDecision: Identifiable {
+        let id = UUID()
+        let sourceName: String
+        let proposedName: String
+        let canReplace: Bool
+        let index: Int
+    }
+
+    private struct TransferChoice {
+        var sourceName: String
+        var destinationName: String
+        var replace: Bool
+    }
+    private var pendingNames: [String] { remainingNames ?? plan.names }
+    private var pickerTitle: String {
+        let verb = plan.action == "move" ? "Move" : "Copy"
+        return plan.names.count == 1 ? "\(verb) “\(plan.name)” To" : "\(verb) \(plan.names.count) Items To"
+    }
+
+    private var sameParent: Bool { location == plan.source && directory == plan.sourceDirectory }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let location {
+                    Section {
+                        Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }
+                        Button("New Folder", systemImage: "folder.badge.plus") { newFolderName = ""; showNewFolder = true }
+                        Text(model.title(for: location)).font(.headline)
+                        if !directory.isEmpty {
+                            Text(directory).font(.footnote).foregroundStyle(.secondary)
+                            Button("Go Up") { directory = parent(directory); Task { await load() } }
+                        }
+                    }
+                    if loading { ProgressView("Loading Files…") }
+                    if let message {
+                        Text(message).foregroundStyle(.red)
+                        Button("Try Again") { Task { await load() } }
+                    }
+                    ForEach(items.filter(\.isDir)) { item in
+                        Button { directory = joined(directory, item.name); Task { await load() } } label: {
+                            Label(item.name, systemImage: "folder")
+                        }
+                    }
+                    if loaded && items.filter(\.isDir).isEmpty { Text("No Folders").foregroundStyle(.secondary) }
+                    if sameParent {
+                        Text(plan.action == "move" ? "Choose a different folder. Moving files to their current folder makes no change." : "Keep Both creates a second copy here. Replacing the source file with itself isn't available.").font(.footnote)
+                    }
+                } else {
+                    Section("Locations") {
+                        Button(model.deviceName) { choose(.local) }
+                        ForEach(model.pickedFolders) { folder in Button(folder.name) { choose(.folder(folder.id)) } }
+                    }
+                    Section("Connections") {
+                        ForEach(model.connections) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
+                    }
+                }
+            }
+            .navigationTitle(pickerTitle)
+            .disabled(starting || loading)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(starting) } }
+            .safeAreaInset(edge: .bottom) {
+                Button(plan.action == "move" ? "Move Here" : "Copy Here") {
+                    prepareDecisions()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(location == nil || !loaded || loading || starting || (sameParent && plan.action == "move"))
+                .padding().frame(maxWidth: .infinity).background(.bar)
+            }
+            .interactiveDismissDisabled(starting)
+            .sheet(item: $conflict, onDismiss: {
+                if cancelBatch { dismiss() }
+                else if continueDecisions { continueDecisions = false; advanceDecisions() }
+            }) { decision in
+                NavigationStack {
+                    Form {
+                        Section {
+                            Text("“\(decision.sourceName)” Already Exists").font(.headline)
+                            Text("Choose what to do with the item already in this folder. Each conflict is decided separately.")
+                        }
+                        Section {
+                            if decision.canReplace {
+                                Button("Replace", role: .destructive) { decide(decision, name: decision.sourceName, replace: true) }
+                                Text("Replace permanently overwrites the existing file.").font(.footnote)
+                            }
+                            Button("Keep Both") { decide(decision, name: decision.proposedName, replace: false) }
+                            Text("Save as “\(decision.proposedName)”.").font(.footnote)
+                            Button("Skip") { skip(decision) }
+                            Button("Cancel Transfer", role: .cancel) { choices = []; cancelBatch = true; conflict = nil }
+                        }
+                    }
+                    .navigationTitle("File Conflict")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+                .interactiveDismissDisabled()
+                .presentationDetents([.large])
+            }
+            .alert("New Folder", isPresented: $showNewFolder) {
+                TextField("Name", text: $newFolderName)
+                Button("Create") { Task { await createFolder() } }
+                Button("Cancel", role: .cancel) { }
+            }
+            .alert("Couldn't Create Folder", isPresented: Binding(get: { creationError != nil }, set: { if !$0 { creationError = nil } })) {
+                Button("OK") { creationError = nil }
+            } message: { Text(creationError ?? "") }
+
+        }
+    }
+
+    private func choose(_ target: LocationRef) {
+        location = target; directory = ""; Task { await load() }
+    }
+
+    private func load() async {
+        guard let location else { return }
+        let requestID = UUID()
+        loadID = requestID
+        let requestedDirectory = directory
+        loading = true; loaded = false; message = nil
+        defer { if loadID == requestID { loading = false } }
+        do {
+            let result = try await model.list(location: location, path: requestedDirectory)
+            guard loadID == requestID else { return }
+            items = FileSort.apply(result, key: .name, direction: .ascending)
+            loaded = true
+        } catch {
+            guard loadID == requestID else { return }
+            items = []
+            message = FileText.listing(error, name: model.title(for: location), isConnection: true).message
+        }
+    }
+
+    private func prepareDecisions() {
+        choices = []; decisionIndex = 0
+        continueDecisions = false; cancelBatch = false
+        reservedNames = Set(items.map(\.name))
+        advanceDecisions()
+    }
+
+    private func advanceDecisions() {
+        while decisionIndex < pendingNames.count {
+            let name = pendingNames[decisionIndex]
+            if reservedNames.contains(name) {
+                conflict = ConflictDecision(
+                    sourceName: name,
+                    proposedName: NameRules.keepBothName(original: name, existing: reservedNames),
+                    canReplace: !sameParent && items.first(where: { $0.name == name })?.isDir == false,
+                    index: decisionIndex
+                )
+                return
+            }
+            choices.append(TransferChoice(sourceName: name, destinationName: name, replace: false))
+            reservedNames.insert(name)
+            decisionIndex += 1
+        }
+        starting = true
+        Task { await startBatch() }
+    }
+
+    private func decide(_ decision: ConflictDecision, name: String, replace: Bool) {
+        guard conflict?.id == decision.id, decisionIndex == decision.index else { return }
+        choices.append(TransferChoice(sourceName: decision.sourceName, destinationName: name, replace: replace))
+        reservedNames.insert(name)
+        finishDecision(decision)
+    }
+
+    private func skip(_ decision: ConflictDecision) {
+        guard conflict?.id == decision.id, decisionIndex == decision.index else { return }
+        finishDecision(decision)
+    }
+
+    private func finishDecision(_ decision: ConflictDecision) {
+        decisionIndex = decision.index + 1
+        continueDecisions = true
+        conflict = nil
+    }
+
+    private func startBatch() async {
+        guard let location else { return }
+        starting = true
+        defer { starting = false }
+        // Keep only unstarted files after a partial start failure; retry never duplicates queued jobs.
+        remainingNames = choices.map(\.sourceName)
+        for choice in choices {
+            do {
+                try await model.startTransfer(action: plan.action, name: choice.sourceName, source: plan.source, sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: directory, replace: choice.replace, destinationName: choice.destinationName)
+                remainingNames?.removeAll { $0 == choice.sourceName }
+            } catch {
+                message = "“\(choice.sourceName)” couldn't start. Previously started files remain in Transfers. Try again for the remaining files, or cancel and keep your selection."
+                // Refresh before a retry so newly created conflicts get a fresh decision.
+                if let refreshed = try? await model.list(location: location, path: directory) { items = refreshed }
+                return
+            }
+        }
+        dismiss()
+    }
+
+    private func createFolder() async {
+        guard let location else { return }
+        let name = newFolderName
+        let destinationDirectory = directory
+        if let problem = NameRules.problem(for: name) { creationError = problem; return }
+        loading = true
+        do {
+            try await model.mutate(op: "mkdir", location: location, path: joined(destinationDirectory, name), isDir: true)
+            directory = joined(destinationDirectory, name)
+            await load()
+        } catch {
+            loading = false
+            creationError = (error as? EngineFailure)?.code == "exists" ? "An item with that name already exists here." : "The folder couldn't be created. Check the name and your access to this location."
+        }
+    }
+
+    private func joined(_ parent: String, _ name: String) -> String { parent.isEmpty ? name : parent + "/" + name }
+    private func parent(_ path: String) -> String { let result = (path as NSString).deletingLastPathComponent; return result == "." ? "" : result }
+}
+
+struct TransfersView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var retryPlan: TransferPlan?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var orderedJobs: [TransferJob] {
+        model.transfers.filter { isActive($0) } + model.transfers.filter { !isActive($0) }
+    }
+    private func isActive(_ job: TransferJob) -> Bool { ["waiting", "copying", "moving"].contains(job.state) }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("Keep Wharf open while transferring. Retry starts a new copy from the beginning.").font(.footnote).foregroundStyle(.secondary)
+                }
+                if model.transfers.isEmpty {
+                    ContentUnavailableView("No Transfers", systemImage: "arrow.left.arrow.right", description: Text("Copies and moves appear here."))
+                }
+                ForEach(orderedJobs) { job in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(job.name).font(.headline)
+                        Text(job.action == "move" ? "Move" : "Copy").font(.subheadline)
+                        Text("From: \(job.sourceLabel) / \(sourceDirectory(job))").font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text("To: \(job.destinationLabel) / \(job.destinationDirectory.isEmpty ? "Root" : job.destinationDirectory) / \(job.destinationName)").font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Label(label(job.state), systemImage: stateSymbol(job.state))
+                        if ["waiting", "copying", "moving"].contains(job.state) {
+                            if let total = job.total, total > 0 {
+                                ProgressView(value: min(Double(job.bytes), Double(total)), total: Double(total))
+                                Text("\(FileText.bytes(job.bytes)) of \(FileText.bytes(total))").font(.caption)
+                            } else { ProgressView(); Text(FileText.bytes(job.bytes)).font(.caption) }
+                            if job.state != "moving" {
+                                Button("Cancel Transfer", role: .destructive) { Task { await model.cancel(job) } }
+                                    .frame(minHeight: 44).accessibilityLabel("Cancel Transfer for \(job.name)")
+                            } else { Text("Copy confirmed. Removing the original…").font(.footnote) }
+                        }
+                        if job.state == "completed" || job.code == "source-delete" {
+                            NavigationLink(value: CompletedFileRoute(folder: FolderRoute(location: job.destination, path: job.destinationDirectory), name: job.destinationName)) {
+                                Label("Show in Folder", systemImage: "folder").frame(minHeight: 44)
+                            }
+                        }
+                        if job.code == "source-delete" {
+                            Text("Copied to “\(job.destinationLabel)”, but the original couldn't be deleted.").font(.footnote)
+                        } else if !job.message.isEmpty { Text(job.message).font(.footnote) }
+                        if job.state == "canceled" {
+                            if job.sourcePresent == true { Text("The original is still in its source folder.").font(.footnote) }
+                            if job.destinationExists == true { Text("A file remains at the destination. Check it before retrying.").font(.footnote) }
+                        }
+                        if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" {
+                            Button("Retry") {
+                                let parent = (job.sourcePath as NSString).deletingLastPathComponent
+                                retryPlan = TransferPlan(action: job.action, name: job.name, source: job.source, sourceDirectory: parent == "." ? "" : parent)
+                            }
+                        }
+                    }.padding(.vertical, 6)
+                }
+            }
+            .navigationTitle("Transfers")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Clear Finished") { model.clearFinished() }.disabled(model.transfers.isEmpty) }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .navigationDestination(for: CompletedFileRoute.self) { route in
+                FolderView(location: route.folder.location, path: route.folder.path, highlightedName: route.name)
+            }
+            .navigationDestination(for: FolderRoute.self) { route in
+                FolderView(location: route.location, path: route.path)
+            }
+            .sheet(item: $retryPlan) { plan in DestinationPicker(plan: plan) }
+        }
+        .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+    }
+
+    private func sourceDirectory(_ job: TransferJob) -> String {
+        let parent = (job.sourcePath as NSString).deletingLastPathComponent
+        return parent.isEmpty || parent == "." ? "Root" : parent
+    }
+
+    private func stateSymbol(_ state: String) -> String {
+        switch state {
+        case "completed": "checkmark.circle"
+        case "failed": "exclamationmark.circle"
+        case "canceled": "xmark.circle"
+        default: "arrow.up.arrow.down"
+        }
+    }
+
+    private func label(_ state: String) -> String {
+        switch state {
+        case "waiting": "Waiting"
+        case "copying": "Copying"
+        case "moving": "Moving"
+        case "completed": "Completed"
+        case "canceled": "Canceled"
+        default: "Failed"
+        }
+    }
+}
+
+private struct CompletedFileRoute: Hashable {
+    var folder: FolderRoute
+    var name: String
+}

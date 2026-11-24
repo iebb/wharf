@@ -12,6 +12,12 @@ struct EngineSpec: Codable, Sendable {
     var hostKey: String = ""
     var share: String = ""
     var guest: Bool = false
+    var url: String = ""
+    var endpoint: String = ""
+    var region: String = ""
+    var accessKey: String = ""
+    var secretKey: String = ""
+    var provider: String = ""
 }
 
 struct EngineRequest: Codable, Sendable {

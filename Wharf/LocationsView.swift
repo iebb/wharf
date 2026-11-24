@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 struct LocationsView: View {
     @EnvironmentObject private var model: AppModel
-    @Environment(\.horizontalSizeClass) private var sizeClass
+    var isSidebar = false
     @Binding var phonePath: [FolderRoute]
     @Binding var padPath: [FolderRoute]
     @Binding var selected: LocationRef?
@@ -16,6 +16,9 @@ struct LocationsView: View {
     @State private var pendingRemoval: Connection?
     @State private var pendingFolderRemoval: PickedFolder?
     @State private var importFolder = false
+    @State private var reauthorizeFolder: PickedFolder?
+    @State private var folderError = false
+    @State private var showTransfers = false
 
     var body: some View {
         List {
@@ -25,12 +28,28 @@ struct LocationsView: View {
                         .accessibilityIdentifier("on-my-device")
                 }
                 ForEach(model.pickedFolders.filter { matches($0.name) }) { folder in
-                    locationButton(.folder(folder.id), title: folder.name, symbol: "folder")
-                        .contextMenu {
-                            Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
-                        }
+                    let needsAccess = model.resolvedFolder(folder) == nil
+                    Button {
+                        if needsAccess { reauthorizeFolder = folder; importFolder = true }
+                        else { open(.folder(folder.id)) }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder").frame(width: 32).foregroundStyle(.blue).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(folder.name).foregroundStyle(.primary)
+                                if needsAccess { Text("Access Needed").font(.footnote).foregroundStyle(.secondary) }
+                            }
+                        }.frame(minHeight: 64)
+                    }
+                    .tag(LocationRef.folder(folder.id))
+                    .listRowBackground(isSidebar && selected == .folder(folder.id) ? Color.accentColor.opacity(0.12) : Color.clear)
+                    .accessibilityAddTraits(selected == .folder(folder.id) ? [.isSelected] : [])
+                    .contextMenu {
+                        Button("Choose Folder Again") { reauthorizeFolder = folder; importFolder = true }
+                        Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
+                    }
                 }
-                Button("Add Folder from Files") { importFolder = true }
+                Button("Add Folder from Files") { reauthorizeFolder = nil; importFolder = true }
                     .accessibilityIdentifier("add-folder")
             }
             Section("Connections") {
@@ -52,13 +71,21 @@ struct LocationsView: View {
                 ForEach(model.connections.filter { matches($0.name) || matches($0.address) }) { connection in
                     connectionRow(connection)
                 }
-                Button("Add Connection") { showAdd = true }
-                    .accessibilityIdentifier("add-connection")
+                if !model.connections.isEmpty || !query.isEmpty {
+                    Button("Add Connection") { showAdd = true }.accessibilityIdentifier("add-connection")
+                }
             }
         }
         .navigationTitle("Wharf")
         .searchable(text: $query, prompt: "Find a Location")
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if !isSidebar {
+                    Button { showTransfers = true } label: { Image(systemName: "arrow.left.arrow.right") }
+                        .accessibilityLabel("Transfers")
+                        .accessibilityValue("\(model.activeTransferCount) active")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showSettings = true } label: {
                     Image(systemName: "gearshape")
@@ -67,12 +94,22 @@ struct LocationsView: View {
                 .accessibilityIdentifier("settings")
             }
         }
-        .sheet(isPresented: $showAdd) { AddConnectionView() }
+        .sheet(isPresented: $showTransfers) { TransfersView() }
+        .sheet(isPresented: $showAdd, onDismiss: openSavedConnection) { AddConnectionView() }
         .sheet(item: $editing) { connection in EditConnectionView(connection: connection) }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .fileImporter(isPresented: $importFolder, allowedContentTypes: [.folder]) { result in
-            if let url = try? result.get() { try? model.addFolder(url: url) }
+            switch result {
+            case .success(let url):
+                do { let folder = try model.addFolder(url: url, replacing: reauthorizeFolder?.id); open(.folder(folder.id)) }
+                catch { folderError = true }
+            case .failure: break
+            }
+            reauthorizeFolder = nil
         }
+        .alert("Access Needed", isPresented: $folderError) {
+            Button("OK", role: .cancel) { }
+        } message: { Text("Choose the folder again from Files to give Wharf access.") }
         .confirmationDialog(
             pendingRemoval.map { "Remove “\($0.name)”?" } ?? "",
             isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
@@ -100,12 +137,18 @@ struct LocationsView: View {
         }
     }
 
+    private func openSavedConnection() {
+        guard let id = model.savedConnectionID else { return }
+        model.savedConnectionID = nil
+        open(.connection(id))
+    }
+
     private func matches(_ value: String) -> Bool {
         query.isEmpty || value.localizedStandardContains(query)
     }
 
     private func open(_ location: LocationRef) {
-        if sizeClass == .compact {
+        if !isSidebar {
             phonePath.append(FolderRoute(location: location, path: ""))
         } else {
             selected = location
@@ -125,8 +168,13 @@ struct LocationsView: View {
                 Spacer()
             }
             .frame(minHeight: 64)
+            .padding(.horizontal, 8)
+            .background(isSidebar && selected == location ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
         }
+        .tag(location)
         .accessibilityLabel(title)
+        .listRowBackground(Color.clear)
+        .accessibilityAddTraits(selected == location ? [.isSelected] : [])
     }
 
     private func connectionRow(_ connection: Connection) -> some View {
@@ -139,7 +187,7 @@ struct LocationsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(connection.name)
                         .foregroundStyle(.primary)
-                    Text(connection.address)
+                    Text(connection.service.isS3 ? "\(connection.bucket ?? "") · \(connection.region ?? "")" : connection.address)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if model.failedConnections.contains(connection.id) {
@@ -156,6 +204,9 @@ struct LocationsView: View {
             }
             .frame(minHeight: 64)
         }
+        .tag(LocationRef.connection(connection.id))
+        .listRowBackground(isSidebar && selected == .connection(connection.id) ? Color.accentColor.opacity(0.12) : Color.clear)
+        .accessibilityAddTraits(selected == .connection(connection.id) ? [.isSelected] : [])
         .accessibilityLabel(connection.name)
         .accessibilityIdentifier("connection-\(connection.name)")
         .contextMenu {

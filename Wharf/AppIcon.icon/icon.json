@@ -1,0 +1,28 @@
+{
+  "fill": {
+    "solid": "srgb:0.02745,0.36078,0.78431,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "name": "Wharf folder and pier",
+          "image-name": "Wharf.svg",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.2
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      },
+      "specular": true
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}
