@@ -2,3 +2,6 @@
 build/
 *.xcuserstate
 xcuserdata/
+
+Engine/src/
+Engine/out/

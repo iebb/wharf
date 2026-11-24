@@ -12,28 +12,28 @@
 			containerPortal = 8238217991C4C82D1BCE751B /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = 2E69B1330A3161295C9DCB01;
-			remoteInfo = AirbuildApp;
+			remoteInfo = Wharf;
 		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		A1B2C3D40000000000000002 /* AirbuildAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AirbuildAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-		E1D1C645818EB0816572F68E /* AirbuildApp.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AirbuildApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1B2C3D40000000000000002 /* WharfTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WharfTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		E1D1C645818EB0816572F68E /* Wharf.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Wharf.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
-		A1B2C3D40000000000000003 /* AirbuildAppTests */ = {
+		A1B2C3D40000000000000003 /* WharfTests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
-			path = AirbuildAppTests;
+			path = WharfTests;
 			sourceTree = "<group>";
 		};
-		32FA6C0B59B4A7B42DDCEA33 /* AirbuildApp */ = {
+		32FA6C0B59B4A7B42DDCEA33 /* Wharf */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			explicitFileTypes = {
 			};
 			explicitFolders = (
 			);
-			path = AirbuildApp;
+			path = Wharf;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -42,8 +42,8 @@
 		4B2A5E79F7D5BFD1F7DCE292 = {
 			isa = PBXGroup;
 			children = (
-				32FA6C0B59B4A7B42DDCEA33 /* AirbuildApp */,
-				A1B2C3D40000000000000003 /* AirbuildAppTests */,
+				32FA6C0B59B4A7B42DDCEA33 /* Wharf */,
+				A1B2C3D40000000000000003 /* WharfTests */,
 				A0906AD77C76E090572F0E63 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -51,8 +51,8 @@
 		A0906AD77C76E090572F0E63 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				E1D1C645818EB0816572F68E /* AirbuildApp.app */,
-				A1B2C3D40000000000000002 /* AirbuildAppTests.xctest */,
+				E1D1C645818EB0816572F68E /* Wharf.app */,
+				A1B2C3D40000000000000002 /* WharfTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -60,21 +60,21 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		A1B2C3D40000000000000004 /* AirbuildAppTests */ = {
+		A1B2C3D40000000000000004 /* WharfTests */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = A1B2C3D40000000000000005;
 			buildPhases = (A1B2C3D40000000000000006 /* Sources */,);
 			buildRules = ();
 			dependencies = (A1B2C3D40000000000000007 /* App dependency */,);
-			fileSystemSynchronizedGroups = (A1B2C3D40000000000000003 /* AirbuildAppTests */,);
-			name = AirbuildAppTests;
-			productName = AirbuildAppTests;
-			productReference = A1B2C3D40000000000000002 /* AirbuildAppTests.xctest */;
+			fileSystemSynchronizedGroups = (A1B2C3D40000000000000003 /* WharfTests */,);
+			name = WharfTests;
+			productName = WharfTests;
+			productReference = A1B2C3D40000000000000002 /* WharfTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
-		2E69B1330A3161295C9DCB01 /* AirbuildApp */ = {
+		2E69B1330A3161295C9DCB01 /* Wharf */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 8C42E519CFA30563C7D495EB /* Build configuration list for PBXNativeTarget "AirbuildApp" */;
+			buildConfigurationList = 8C42E519CFA30563C7D495EB /* Build configuration list for PBXNativeTarget "Wharf" */;
 			buildPhases = (
 				485B7BB5562F3ABD154D4B35 /* Sources */,
 				64723A455F920BBCE48BF909 /* Resources */,
@@ -84,13 +84,13 @@
 			dependencies = (
 			);
 			fileSystemSynchronizedGroups = (
-				32FA6C0B59B4A7B42DDCEA33 /* AirbuildApp */,
+				32FA6C0B59B4A7B42DDCEA33 /* Wharf */,
 			);
-			name = AirbuildApp;
+			name = Wharf;
 			packageProductDependencies = (
 			);
-			productName = AirbuildApp;
-			productReference = E1D1C645818EB0816572F68E /* AirbuildApp.app */;
+			productName = Wharf;
+			productReference = E1D1C645818EB0816572F68E /* Wharf.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -110,7 +110,7 @@
 					};
 				};
 			};
-			buildConfigurationList = 5075F2191BCB6FFD9AB675B1 /* Build configuration list for PBXProject "AirbuildApp" */;
+			buildConfigurationList = 5075F2191BCB6FFD9AB675B1 /* Build configuration list for PBXProject "Wharf" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -124,8 +124,8 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				2E69B1330A3161295C9DCB01 /* AirbuildApp */,
-				A1B2C3D40000000000000004 /* AirbuildAppTests */,
+				2E69B1330A3161295C9DCB01 /* Wharf */,
+				A1B2C3D40000000000000004 /* WharfTests */,
 			);
 		};
 /* End PBXProject section */
@@ -159,7 +159,7 @@
 /* Begin PBXTargetDependency section */
 		A1B2C3D40000000000000007 /* App dependency */ = {
 			isa = PBXTargetDependency;
-			target = 2E69B1330A3161295C9DCB01 /* AirbuildApp */;
+			target = 2E69B1330A3161295C9DCB01 /* Wharf */;
 			targetProxy = A1B2C3D40000000000000001 /* App proxy */;
 		};
 /* End PBXTargetDependency section */
@@ -169,9 +169,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				PRODUCT_BUNDLE_IDENTIFIER = build.airbuild.starter.tests;
-				TARGETED_DEVICE_FAMILY = 1;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/AirbuildApp.app/AirbuildApp";
+				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf.tests;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Wharf.app/Wharf";
 			};
 			name = Debug;
 		};
@@ -179,9 +179,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				PRODUCT_BUNDLE_IDENTIFIER = build.airbuild.starter.tests;
-				TARGETED_DEVICE_FAMILY = 1;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/AirbuildApp.app/AirbuildApp";
+				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf.tests;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Wharf.app/Wharf";
 			};
 			name = Release;
 		};
@@ -257,21 +257,34 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				INFOPLIST_KEY_CFBundleDisplayName = "Airbuild App";
+				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Wharf uses your local network to find and connect to file servers you choose.";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-force_load",
+					"$(SRCROOT)/Engine/out/$(PLATFORM_NAME)/libwharf.a",
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-lresolv",
+				);
+				SWIFT_OBJC_BRIDGING_HEADER = Bridge/WharfBridge.h;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = build.airbuild.starter;
-				PRODUCT_NAME = AirbuildApp;
+				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf;
+				PRODUCT_NAME = Wharf;
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = YES;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -340,28 +353,41 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				INFOPLIST_KEY_CFBundleDisplayName = "Airbuild App";
+				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Wharf uses your local network to find and connect to file servers you choose.";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-force_load",
+					"$(SRCROOT)/Engine/out/$(PLATFORM_NAME)/libwharf.a",
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-lresolv",
+				);
+				SWIFT_OBJC_BRIDGING_HEADER = Bridge/WharfBridge.h;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = build.airbuild.starter;
-				PRODUCT_NAME = AirbuildApp;
+				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf;
+				PRODUCT_NAME = Wharf;
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = YES;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		A1B2C3D40000000000000005 /* Build configuration list for PBXNativeTarget "AirbuildAppTests" */ = {
+		A1B2C3D40000000000000005 /* Build configuration list for PBXNativeTarget "WharfTests" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				A1B2C3D40000000000000008 /* Debug */,
@@ -370,7 +396,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		5075F2191BCB6FFD9AB675B1 /* Build configuration list for PBXProject "AirbuildApp" */ = {
+		5075F2191BCB6FFD9AB675B1 /* Build configuration list for PBXProject "Wharf" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				19E964B74B00A4CB2EF3C8A9 /* Debug */,
@@ -379,7 +405,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		8C42E519CFA30563C7D495EB /* Build configuration list for PBXNativeTarget "AirbuildApp" */ = {
+		8C42E519CFA30563C7D495EB /* Build configuration list for PBXNativeTarget "Wharf" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				2E90AD925E4ACFB91CB0744B /* Debug */,
