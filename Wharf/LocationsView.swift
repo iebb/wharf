@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct LocationsView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
     var isSidebar = false
     @Binding var phonePath: [FolderRoute]
     @Binding var padPath: [FolderRoute]
@@ -152,8 +153,12 @@ struct LocationsView: View {
         if !isSidebar {
             phonePath.append(FolderRoute(location: location, path: ""))
         } else {
-            selected = location
-            padPath = []
+            // The highlight moves only once an open viewer has closed, so
+            // keeping an unsaved draft leaves it on the original location.
+            viewer.chooseLocation(location) { stack in
+                selected = location
+                padPath = stack
+            }
         }
     }
 

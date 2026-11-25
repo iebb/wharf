@@ -30,7 +30,10 @@ struct VideoViewerScreen: View {
     @State private var showQueue = false
 
     var body: some View {
-        ViewerChrome(title: playback.current?.name ?? "", inColumn: false, barBackground: WharfColor.playerSurround) {
+        // In the iPad column a bar fill would span under the floating sidebar
+        // too; there it's clear (still with white ink) and the surround
+        // behind the bar darkens only the pane.
+        ViewerChrome(title: playback.current?.name ?? "", inColumn: false, barBackground: presented ? WharfColor.playerSurround : .clear) {
             viewer.closeSurface()
         } actions: {
             if let file = playback.current {

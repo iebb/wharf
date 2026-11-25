@@ -52,3 +52,30 @@ struct ViewerRouterTests {
         #expect(modes == ["audio"])
     }
 }
+
+/// Choosing a sidebar location while a viewer is open.
+struct SidebarChoiceTests {
+    let other = LocationRef.connection(UUID())
+
+    @Test func withNothingOpenAChoiceShowsTheTopLevel() {
+        #expect(ViewerCenter.folderStack(choosing: .local, openFolder: nil).isEmpty)
+    }
+
+    @Test func anotherLocationShowsItsTopLevel() {
+        let open = FolderRoute(location: .local, path: "Verification files")
+        #expect(ViewerCenter.folderStack(choosing: other, openFolder: open).isEmpty)
+    }
+
+    @Test func theOpenFilesLocationShowsItsFolder() {
+        let open = FolderRoute(location: other, path: "Media/Audio/Live")
+        #expect(ViewerCenter.folderStack(choosing: other, openFolder: open) == [
+            FolderRoute(location: other, path: "Media"),
+            FolderRoute(location: other, path: "Media/Audio"),
+            FolderRoute(location: other, path: "Media/Audio/Live"),
+        ])
+    }
+
+    @Test func aFileAtTheTopLevelShowsTheTopLevel() {
+        #expect(ViewerCenter.folderStack(choosing: .local, openFolder: FolderRoute(location: .local, path: "")).isEmpty)
+    }
+}

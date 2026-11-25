@@ -170,6 +170,43 @@ final class ViewerCenter: ObservableObject {
         if surface == .editor, editorSession?.isDirty == true { editorCloseRequest += 1 } else { closeSurface() }
     }
 
+    /// The folder of the file the viewer shows, if one is open.
+    var openFolder: FolderRoute? {
+        switch surface {
+        case .video, .nowPlaying: playback.current.map { FolderRoute(location: $0.location, path: $0.directory) }
+        case .images: gallery.flatMap { $0.files.indices.contains($0.index) ? $0.files[$0.index] : nil }
+            .map { FolderRoute(location: $0.location, path: $0.directory) }
+        case .editor: editor.map { FolderRoute(location: $0.id.location, path: $0.id.directory) }
+        case nil: nil
+        }
+    }
+
+    /// A sidebar location was chosen. An open viewer closes first, so the
+    /// sidebar and the pane agree; an unsaved draft asks before it goes, and
+    /// `show` runs only once it has gone.
+    func chooseLocation(_ location: LocationRef, show: @escaping ([FolderRoute]) -> Void) {
+        let stack = Self.folderStack(choosing: location, openFolder: openFolder)
+        guard surface != nil else { show(stack); return }
+        if surface == .editor, editorSession?.isDirty == true {
+            afterEditorClose = { show(stack) }
+            editorCloseRequest += 1
+        } else {
+            closeSurface()
+            show(stack)
+        }
+    }
+
+    /// The folders to show for a chosen location: its top level, or down to
+    /// the open file's folder when the file is in that location.
+    nonisolated static func folderStack(choosing location: LocationRef, openFolder: FolderRoute?) -> [FolderRoute] {
+        guard let openFolder, openFolder.location == location else { return [] }
+        var path = ""
+        return openFolder.path.split(separator: "/").map { part in
+            path = path.isEmpty ? String(part) : path + "/" + part
+            return FolderRoute(location: location, path: path)
+        }
+    }
+
     /// The editor's Cancel: keep the draft and drop what was waiting on it.
     func keepEditorOpen() {
         afterEditorClose = nil
