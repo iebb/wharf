@@ -129,7 +129,6 @@ struct EditorView: View {
                     controller: controller,
                     onEdit: { session.markEdited() }
                 )
-                .ignoresSafeArea(.container, edges: .bottom)
             }
         case .tooLarge:
             unavailable("This file is too large to open in Wharf.")
@@ -300,7 +299,15 @@ final class EditorController {
 
     @discardableResult
     func goToLine(_ line: Int) -> Bool {
-        textView?.goToLine(max(line, 1) - 1) ?? false
+        guard let textView, textView.goToLine(max(line, 1) - 1) else { return false }
+        // The jump raises the keyboard, which then covers the line. Scroll again
+        // once the editor has been resized for it.
+        Task { [weak textView] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let textView else { return }
+            textView.scrollRangeToVisible(textView.selectedRange)
+        }
+        return true
     }
 }
 
