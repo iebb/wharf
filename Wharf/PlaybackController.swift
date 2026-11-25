@@ -177,11 +177,18 @@ final class PlaybackController: ObservableObject {
     func play() {
         guard phase == .ready else { return }
         activateSession()
+        // A track that has played to the end starts again from the beginning.
+        if isAtEnd { seek(to: 0) }
         player.playImmediately(atRate: rate)
     }
 
     func pause() {
         player.pause()
+    }
+
+    private var isAtEnd: Bool {
+        guard let item = player.currentItem, item.duration.isNumeric, item.duration.seconds > 0 else { return false }
+        return player.currentTime().seconds >= item.duration.seconds - 0.25
     }
 
     func togglePlayPause() {
