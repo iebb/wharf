@@ -76,7 +76,7 @@ PY
 
 rm -rf "$SRC/wharfbridge" "$SRC/wharfverify"
 mkdir -p "$SRC/wharfbridge/engine" "$SRC/wharfverify"
-cp Engine/core/engine.go "$SRC/wharfbridge/engine/engine.go"
+cp Engine/core/*.go "$SRC/wharfbridge/engine/"
 cp Engine/bridge/main.go "$SRC/wharfbridge/main.go"
 cp Engine/verify/main.go "$SRC/wharfverify/main.go"
 

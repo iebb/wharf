@@ -33,7 +33,7 @@ def main():
         check(f"backend {hidden} hidden", hidden not in names)
     check("no resume", ping.get("data", {}).get("resumes") is False)
     check("no background completion", ping.get("data", {}).get("backgroundCompletion") is False)
-    check("no range server", ping.get("data", {}).get("rangeServer") is False)
+    check("range server capability advertised", ping.get("data", {}).get("rangeServer") is True)
 
     root = pathlib.Path("Engine/out/local-root")
     if root.exists():

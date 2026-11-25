@@ -278,6 +278,7 @@ final class AppModel: ObservableObject {
                 try? Data("Wharf local transfer verification.\n".utf8).write(to: testFolder.appendingPathComponent("Sample.txt"))
                 try? Data("A second test document.\n".utf8).write(to: testFolder.appendingPathComponent("Other.txt"))
             }
+            Task.detached(priority: .utility) { await DebugMediaFixtures.make(in: testFolder) }
         }
         #endif
         monitor.pathUpdateHandler = { [weak self] path in

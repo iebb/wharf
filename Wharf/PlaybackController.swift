@@ -1,0 +1,429 @@
+import AVFoundation
+import AVKit
+import MediaPlayer
+import SwiftUI
+
+enum PlaybackFailure: Equatable {
+    /// AVFoundation verified it can't play this file's format.
+    case unsupported
+    /// Reading the file failed; the code is the engine's mapped cause.
+    case read(code: String)
+}
+
+enum PlaybackText {
+    static func readMessage(code: String) -> String {
+        switch code {
+        case "auth": String(localized: "Check the sign-in details for this connection.")
+        case "offline": String(localized: "Connect to a network, then try again.")
+        case "timeout": String(localized: "The server didn't respond. Check that you can reach it from this network.")
+        case "notfound": String(localized: "It may have been moved or deleted.")
+        case "denied": String(localized: "You don't have permission to open this file.")
+        default: String(localized: "Check the connection and try again.")
+        }
+    }
+
+    static func time(_ seconds: Double) -> String {
+        let value = seconds.isFinite ? max(0, seconds) : 0
+        return Duration.seconds(value).formatted(.time(pattern: value >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+
+    /// Format failures AVFoundation reports for containers or codecs it can't play.
+    static func isFormatError(_ error: Error) -> Bool {
+        let error = error as NSError
+        let avCodes: Set<Int> = [
+            AVError.Code.fileFormatNotRecognized.rawValue,
+            AVError.Code.failedToParse.rawValue,
+            AVError.Code.decoderNotFound.rawValue,
+            AVError.Code.decodeFailed.rawValue,
+            AVError.Code.operationNotSupportedForAsset.rawValue,
+            AVError.Code.incompatibleAsset.rawValue,
+        ]
+        if error.domain == AVFoundationErrorDomain, avCodes.contains(error.code) { return true }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? Error { return isFormatError(underlying) }
+        return false
+    }
+}
+
+/// One player for the app: a queue built from a folder, Now Playing and
+/// remote commands, and the audio session while something is playing.
+@MainActor
+final class PlaybackController: ObservableObject {
+    enum Phase: Equatable { case idle, loading, ready, failed(PlaybackFailure) }
+
+    @Published private(set) var queue: [FileRef] = []
+    @Published private(set) var index: Int?
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var isPlaying = false
+    @Published private(set) var elapsed: Double = 0
+    @Published private(set) var duration: Double?
+    @Published private(set) var seekable = false
+    @Published private(set) var embeddedTitle: String?
+    @Published private(set) var artist: String?
+    @Published private(set) var artwork: UIImage?
+    @Published private(set) var hasVideo = false
+    @Published private(set) var multipleRoutes = false
+    @Published private(set) var rate: Float = 1
+
+    let player = AVPlayer()
+    private let model: AppModel
+    private(set) var session: StreamSession?
+    private var loadID = UUID()
+    private var timeObserver: Any?
+    private var playerObservation: NSKeyValueObservation?
+    private var itemObservation: NSKeyValueObservation?
+    private var itemTokens: [NSObjectProtocol] = []
+    private var tokens: [NSObjectProtocol] = []
+    private var commandTargets: [(MPRemoteCommand, Any)] = []
+    private let routeDetector = AVRouteDetector()
+
+    init(model: AppModel) {
+        self.model = model
+        player.automaticallyWaitsToMinimizeStalling = true
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, time.isNumeric, self.phase == .ready else { return }
+                self.elapsed = time.seconds
+            }
+        }
+        playerObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let playing = player.timeControlStatus != .paused
+            Task { @MainActor in
+                guard let self, self.isPlaying != playing else { return }
+                self.isPlaying = playing
+                self.publishNowPlaying()
+            }
+        }
+        let center = NotificationCenter.default
+        tokens.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let began = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
+            // Pause on a call or alarm. Never resume by ourselves afterwards:
+            // the person presses Play when they want it back.
+            MainActor.assumeIsolated { if began { self?.pause() } }
+        })
+        tokens.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            MainActor.assumeIsolated {
+                if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { self?.pause() }
+            }
+        })
+        tokens.append(center.addObserver(forName: .AVRouteDetectorMultipleRoutesDetectedDidChange, object: routeDetector, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.multipleRoutes = self.routeDetector.multipleRoutesDetected
+            }
+        })
+    }
+
+    var current: FileRef? { index.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
+    var upNext: [FileRef] { index.map { Array(queue.dropFirst($0 + 1)) } ?? [] }
+    var hasNext: Bool { index.map { $0 + 1 < queue.count } ?? false }
+    var title: String { embeddedTitle ?? current?.name ?? "" }
+    var isActive: Bool { phase != .idle && current != nil }
+
+    // MARK: Queue
+
+    func start(_ files: [FileRef], at start: Int) {
+        queue = files
+        load(min(max(0, start), files.count - 1))
+    }
+
+    func playNext(_ file: FileRef) {
+        guard let index else { start([file], at: 0); return }
+        queue.insert(file, at: index + 1)
+        updateCommands()
+    }
+
+    func addToQueue(_ file: FileRef) {
+        guard index != nil else { start([file], at: 0); return }
+        queue.append(file)
+        updateCommands()
+    }
+
+    func jump(to file: FileRef) {
+        guard let position = queue.firstIndex(of: file) else { return }
+        load(position)
+    }
+
+    func removeUpNext(at offsets: IndexSet) {
+        guard let index else { return }
+        let absolute = IndexSet(offsets.map { $0 + index + 1 })
+        queue.remove(atOffsets: absolute)
+        updateCommands()
+    }
+
+    func moveUpNext(from source: IndexSet, to destination: Int) {
+        guard let index else { return }
+        queue.move(fromOffsets: IndexSet(source.map { $0 + index + 1 }), toOffset: destination + index + 1)
+        updateCommands()
+    }
+
+    func next() {
+        guard let index, index + 1 < queue.count else { return }
+        load(index + 1)
+    }
+
+    func previous() {
+        guard let index else { return }
+        if elapsed > 3 || index == 0 { seek(to: 0) } else { load(index - 1) }
+    }
+
+    func retry() {
+        guard let index else { return }
+        load(index, resumeAt: elapsed)
+    }
+
+    // MARK: Transport
+
+    func play() {
+        guard phase == .ready else { return }
+        activateSession()
+        player.playImmediately(atRate: rate)
+    }
+
+    func pause() {
+        player.pause()
+    }
+
+    func togglePlayPause() {
+        isPlaying ? pause() : play()
+    }
+
+    func seek(to seconds: Double) {
+        guard seekable, phase == .ready else { return }
+        let target = max(0, min(seconds, duration ?? seconds))
+        elapsed = target
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor in self?.publishNowPlaying() }
+        }
+    }
+
+    func skip(by seconds: Double) {
+        seek(to: elapsed + seconds)
+    }
+
+    func setRate(_ value: Float) {
+        rate = value
+        player.defaultRate = value
+        if isPlaying { player.rate = value }
+        publishNowPlaying()
+    }
+
+    func close() {
+        loadID = UUID()
+        teardownItem()
+        queue = []
+        index = nil
+        phase = .idle
+        isPlaying = false
+        routeDetector.isRouteDetectionEnabled = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        for (command, target) in commandTargets { command.removeTarget(target) }
+        commandTargets = []
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    // MARK: Loading
+
+    private func load(_ position: Int, resumeAt: Double = 0) {
+        guard queue.indices.contains(position) else { return }
+        let id = UUID()
+        loadID = id
+        teardownItem()
+        index = position
+        let file = queue[position]
+        phase = .loading
+        elapsed = resumeAt
+        duration = nil
+        embeddedTitle = nil
+        artist = nil
+        artwork = nil
+        seekable = false
+        hasVideo = ViewerRouter.route(for: file.name) == .video
+        publishNowPlaying()
+        updateCommands()
+        Task {
+            do {
+                let spec = try model.spec(for: file.location, directory: file.directory)
+                let url: URL
+                var opened: StreamSession?
+                if spec.kind == "local" {
+                    url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
+                } else {
+                    let stream = try await StreamSession.open(spec: spec, path: file.name)
+                    opened = stream
+                    url = stream.url
+                }
+                guard id == loadID else { await opened?.close(); return }
+                session = opened
+                seekable = opened?.seekable ?? true
+                // An AirPlay receiver can't reach this device's loopback bridge,
+                // so remote video plays here and only its audio may be routed.
+                player.allowsExternalPlayback = opened == nil
+                let asset = AVURLAsset(url: url)
+                let (playable, time) = try await asset.load(.isPlayable, .duration)
+                guard id == loadID else { return }
+                guard playable else { phase = .failed(.unsupported); publishNowPlaying(); return }
+                let visual = (try? await asset.loadTracks(withMediaCharacteristic: .visual)) ?? []
+                let metadata = await Self.metadata(of: asset)
+                guard id == loadID else { return }
+                hasVideo = !visual.isEmpty
+                if time.isNumeric, time.seconds > 0 { duration = time.seconds }
+                embeddedTitle = metadata.title
+                artist = metadata.artist
+                artwork = metadata.artwork.flatMap(UIImage.init(data:))
+                let item = AVPlayerItem(asset: asset)
+                observe(item, id: id)
+                player.replaceCurrentItem(with: item)
+                if resumeAt > 0, seekable {
+                    player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600), completionHandler: { _ in })
+                }
+                phase = .ready
+                routeDetector.isRouteDetectionEnabled = true
+                multipleRoutes = routeDetector.multipleRoutesDetected
+                installCommands()
+                play()
+                updateCommands()
+                publishNowPlaying()
+            } catch {
+                await fail(error, id: id)
+            }
+        }
+    }
+
+    private func fail(_ error: Error, id: UUID) async {
+        guard id == loadID else { return }
+        let failure: PlaybackFailure
+        if let engine = error as? EngineFailure {
+            failure = .read(code: engine.code)
+        } else if let stats = await session?.stats(), let code = stats.code, !code.isEmpty {
+            // The remote read failed: that's the cause, not the file's format.
+            failure = .read(code: code)
+        } else if PlaybackText.isFormatError(error) {
+            failure = .unsupported
+        } else {
+            failure = .read(code: "other")
+        }
+        guard id == loadID else { return }
+        player.pause()
+        phase = .failed(failure)
+        publishNowPlaying()
+    }
+
+    private func observe(_ item: AVPlayerItem, id: UUID) {
+        itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            let error = item.error ?? EngineFailure(code: "other", message: "", data: nil)
+            Task { @MainActor in await self?.fail(error, id: id) }
+        }
+        let center = NotificationCenter.default
+        itemTokens.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, id == self.loadID else { return }
+                if self.hasNext { self.next() } else { self.pause() }
+            }
+        })
+        itemTokens.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] note in
+            let error = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error) ?? EngineFailure(code: "other", message: "", data: nil)
+            Task { @MainActor in await self?.fail(error, id: id) }
+        })
+    }
+
+    private func teardownItem() {
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        itemObservation = nil
+        for token in itemTokens { NotificationCenter.default.removeObserver(token) }
+        itemTokens = []
+        if let session {
+            self.session = nil
+            Task { await session.close() }
+        }
+    }
+
+    private struct Metadata: Sendable {
+        var title: String?
+        var artist: String?
+        var artwork: Data?
+    }
+
+    private nonisolated static func metadata(of asset: AVURLAsset) async -> Metadata {
+        guard let items = try? await asset.load(.commonMetadata) else { return Metadata() }
+        func first(_ identifier: AVMetadataIdentifier) -> AVMetadataItem? {
+            AVMetadataItem.metadataItems(from: items, filteredByIdentifier: identifier).first
+        }
+        var result = Metadata()
+        if let item = first(.commonIdentifierTitle) { result.title = try? await item.load(.stringValue) }
+        if let item = first(.commonIdentifierArtist) { result.artist = try? await item.load(.stringValue) }
+        if let item = first(.commonIdentifierArtwork) { result.artwork = try? await item.load(.dataValue) }
+        if result.title?.trimmingCharacters(in: .whitespaces).isEmpty == true { result.title = nil }
+        return result
+    }
+
+    private func activateSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: hasVideo ? .moviePlayback : .default)
+        try? session.setActive(true)
+    }
+
+    // MARK: Now Playing and remote commands
+
+    private func publishNowPlaying() {
+        guard let file = current else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            // The file or embedded title only: never a server address or path.
+            MPMediaItemPropertyTitle: embeddedTitle ?? file.name,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: (hasVideo ? MPNowPlayingInfoMediaType.video : .audio).rawValue,
+            MPNowPlayingInfoPropertyPlaybackQueueCount: queue.count,
+        ]
+        if let index { info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = index }
+        if let artist { info[MPMediaItemPropertyArtist] = artist }
+        if let duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        if let artwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func installCommands() {
+        guard commandTargets.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        func add(_ command: MPRemoteCommand, _ action: @escaping @MainActor () -> Void) {
+            let target = command.addTarget { _ in
+                Task { @MainActor in action() }
+                return .success
+            }
+            commandTargets.append((command, target))
+        }
+        add(center.playCommand) { [weak self] in self?.play() }
+        add(center.pauseCommand) { [weak self] in self?.pause() }
+        add(center.togglePlayPauseCommand) { [weak self] in self?.togglePlayPause() }
+        add(center.nextTrackCommand) { [weak self] in self?.next() }
+        add(center.previousTrackCommand) { [weak self] in self?.previous() }
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.preferredIntervals = [15]
+        add(center.skipForwardCommand) { [weak self] in self?.skip(by: 15) }
+        add(center.skipBackwardCommand) { [weak self] in self?.skip(by: -15) }
+        let position = center.changePlaybackPositionCommand.addTarget { event in
+            guard let time = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime else { return .commandFailed }
+            Task { @MainActor [weak self] in self?.seek(to: time) }
+            return .success
+        }
+        commandTargets.append((center.changePlaybackPositionCommand, position))
+    }
+
+    private func updateCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.nextTrackCommand.isEnabled = hasNext
+        center.previousTrackCommand.isEnabled = current != nil
+        let canSeek = seekable && phase == .ready
+        center.skipForwardCommand.isEnabled = canSeek
+        center.skipBackwardCommand.isEnabled = canSeek
+        center.changePlaybackPositionCommand.isEnabled = canSeek && duration != nil
+    }
+}

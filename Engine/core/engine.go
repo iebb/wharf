@@ -1,6 +1,7 @@
 // Package engine is the in-process rclone bridge for Wharf.
 // Passwords stay in memory for the call. This package never writes them to
-// config, logs, or a loopback URL. No range server is started.
+// config, logs, or a loopback URL. The playback range bridge (stream.go)
+// starts only while a file is open for playback.
 package engine
 
 import (
@@ -156,7 +157,7 @@ func Call(raw string) string {
 			"backends":             names,
 			"resumes":              false,
 			"backgroundCompletion": false,
-			"rangeServer":          false,
+			"rangeServer":          true,
 		})
 	case "probe":
 		return probe(req)
@@ -176,6 +177,12 @@ func Call(raw string) string {
 		return transferStatus(req.ID)
 	case "transferCancel":
 		return transferCancel(req.ID)
+	case "streamOpen":
+		return streamOpen(req)
+	case "streamStats":
+		return streamStats(req.ID)
+	case "streamClose":
+		return streamClose(req.ID)
 	default:
 		return fail("other", "unknown operation", nil)
 	}

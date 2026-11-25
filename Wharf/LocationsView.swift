@@ -77,6 +77,7 @@ struct LocationsView: View {
             }
         }
         .navigationTitle("Wharf")
+        .modifier(MiniPlayerUnlessSidebar(isSidebar: isSidebar))
         .searchable(text: $query, prompt: "Find a Location")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -216,6 +217,16 @@ struct LocationsView: View {
     }
 }
 
+/// The iPad sidebar sits beside a folder that already shows the mini-player.
+private struct MiniPlayerUnlessSidebar: ViewModifier {
+    let isSidebar: Bool
+    func body(content: Content) -> some View {
+        if isSidebar { content } else { content.miniPlayerInset() }
+    }
+}
+
 enum WharfColor {
     static let primaryAction = Color(red: 0, green: 90 / 255, blue: 193 / 255)
+    /// Video surround in either appearance (#080B10).
+    static let playerSurround = Color(red: 8 / 255, green: 11 / 255, blue: 16 / 255)
 }

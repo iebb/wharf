@@ -2,18 +2,31 @@ import SwiftUI
 
 @main
 struct WharfApp: App {
-    @StateObject private var model = AppModel()
+    @StateObject private var model: AppModel
+    @StateObject private var playback: PlaybackController
+    @StateObject private var viewer: ViewerCenter
+
+    init() {
+        let model = AppModel()
+        let playback = PlaybackController(model: model)
+        _model = StateObject(wrappedValue: model)
+        _playback = StateObject(wrappedValue: playback)
+        _viewer = StateObject(wrappedValue: ViewerCenter(model: model, playback: playback))
+    }
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(model)
+                .environmentObject(playback)
+                .environmentObject(viewer)
         }
     }
 }
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("appearance") private var appearance = "system"
     @State private var phonePath: [FolderRoute] = []
@@ -38,8 +51,10 @@ struct RootView: View {
                         if let selected {
                             FolderView(location: selected, path: "")
                                 .id(selected)
+                                .viewerColumn(isTop: padPath.isEmpty)
                                 .navigationDestination(for: FolderRoute.self) { child in
                                     FolderView(location: child.location, path: child.path)
+                                        .viewerColumn(isTop: padPath.last == child)
                                 }
                         }
                     }
@@ -48,6 +63,8 @@ struct RootView: View {
             }
         }
         .tint(.blue)
+        .viewerRoot()
+        .onChange(of: sizeClass, initial: true) { _, size in viewer.regularWidth = size == .regular }
         .preferredColorScheme(scheme)
         .task {
             while !Task.isCancelled {
