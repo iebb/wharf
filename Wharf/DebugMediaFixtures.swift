@@ -8,7 +8,12 @@ enum DebugMediaFixtures {
     static func make(in folder: URL) async {
         let video = folder.appendingPathComponent("Harbour Walk.mp4")
         if !FileManager.default.fileExists(atPath: video.path) { try? await writeVideo(to: video) }
-        for (name, title, frequency) in [("Morning Tide.m4a", "Morning Tide", 440.0), ("Evening Tide.m4a", "Evening Tide", 330.0)] {
+        // The long title checks wrapping in Now Playing at accessibility sizes.
+        for (name, title, frequency) in [
+            ("Morning Tide.m4a", "Morning Tide", 440.0),
+            ("Evening Tide.m4a", "Evening Tide", 330.0),
+            ("Slow Tide.m4a", "The Slow Tide Coming In Over the Harbour Wall at First Light", 262.0),
+        ] {
             let url = folder.appendingPathComponent(name)
             if !FileManager.default.fileExists(atPath: url.path) { try? await writeAudio(to: url, title: title, frequency: frequency) }
         }
