@@ -40,7 +40,9 @@ struct VideoViewerScreen: View {
             }
         } content: {
             ZStack {
-                WharfColor.playerSurround.ignoresSafeArea()
+                // In the iPad column the sidebar floats over the detail's leading
+                // inset; a surround reaching under it would grey the sidebar.
+                WharfColor.playerSurround.ignoresSafeArea(edges: presented ? .all : .vertical)
                 switch playback.phase {
                 case .ready:
                     PlayerViewControllerView(player: playback.player).ignoresSafeArea(edges: presented ? .bottom : [])
@@ -171,12 +173,11 @@ struct PlaybackFailureView: View {
             if let file = playback.current {
                 switch failure {
                 case .unsupported:
-                    Button("Share") { viewer.share(file) }.frame(minHeight: 44)
                     Button("Copy To…") { viewer.copy(file) }.frame(minHeight: 44)
                 case .read:
                     Button("Try Again") { playback.retry() }.buttonStyle(.borderedProminent).frame(minHeight: 44)
                 }
-                if playback.hasNext { Button("Next") { playback.next() }.frame(minHeight: 44) }
+                if playback.hasNext { Button("Skip to Next File") { playback.next() }.frame(minHeight: 44) }
                 Button("Cancel", role: .cancel) {
                     playback.close()
                     viewer.surface = nil
@@ -270,7 +271,7 @@ struct NowPlayingView: View {
                     .font(.system(size: 72, weight: .regular))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(.secondarySystemGroupedBackground))
+                    .background(Color(.secondarySystemBackground))
             }
         }
         .frame(width: side, height: side)

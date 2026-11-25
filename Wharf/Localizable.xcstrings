@@ -108,10 +108,13 @@
       "comment" : "File information label or placeholder for a copy’s file name."
     },
     "Next" : {
-      "comment" : "Audio player control or playback error action: plays the next queued file."
+      "comment" : "Audio player control: plays the next queued file."
     },
     "Next Image" : {
       "comment" : "Accessibility label of the image viewer next-image button."
+    },
+    "Skip to Next File" : {
+      "comment" : "Playback error action: skips to the next queued file."
     },
     "Nothing else is queued." : {
       "comment" : "Empty Up Next state when no more media files are queued."
