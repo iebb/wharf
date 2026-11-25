@@ -7,14 +7,28 @@ import TreeSitterMarkdownRunestone
 import TreeSitterPythonRunestone
 import TreeSitterSwiftRunestone
 
+/// The editor for the file ViewerCenter has open, full screen or in the
+/// iPad column.
+struct EditorViewerScreen: View {
+    @EnvironmentObject private var viewer: ViewerCenter
+    var inColumn = false
+
+    var body: some View {
+        if let file = viewer.editor, let session = viewer.editorSession {
+            EditorView(file: file, session: session, inColumn: inColumn).id(file.id)
+        }
+    }
+}
+
 struct EditorView: View {
     @EnvironmentObject private var model: AppModel
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("editorLineNumbers") private var showLineNumbers = true
     @AppStorage("editorWrapLines") private var wrapLines = true
     let file: EditorFile
-    @State private var session: EditorSession?
+    let session: EditorSession?
+    var inColumn = false
     @State private var controller = EditorController()
     @State private var confirmClose = false
     @State private var closeAfterSave = false
@@ -38,21 +52,29 @@ struct EditorView: View {
     private var isLocal: Bool { if case .connection = documentID.location { return false }; return true }
 
     var body: some View {
-        NavigationStack {
-            content
-                .navigationTitle(name)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { toolbar }
-                .safeAreaInset(edge: .bottom, spacing: 0) { statusBar }
+        Group {
+            if inColumn {
+                // The column draws its own bar, so nothing from the folder's
+                // toolbar sits over the editor.
+                ViewerChrome(title: name, inColumn: true, unsaved: dirty, done: requestClose) {
+                    trailingActions
+                } content: {
+                    content.safeAreaInset(edge: .bottom, spacing: 0) { statusBar }
+                }
+            } else {
+                NavigationStack {
+                    content
+                        .navigationTitle(name)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { toolbar }
+                        .safeAreaInset(edge: .bottom, spacing: 0) { statusBar }
+                }
+            }
         }
-        .task(id: file.id) {
-            let session = self.session ?? EditorSession(id: file.id, io: EngineTextFileIO(model: model))
-            self.session = session
-            await session.open(file.id)
-            #if DEBUG
-            EditorFixtures.changeAfterOpenIfRequested(session.id, model: model)
-            #endif
-        }
+        // Moving between the column and full screen rebuilds the text view;
+        // hand the draft to the session so the new one shows it.
+        .onDisappear { if dirty { session?.keepDraft(controller.text) } }
+        .onChange(of: viewer.editorCloseRequest) { confirmClose = true }
         .task(id: savedLocation) {
             guard savedLocation != nil else { return }
             try? await Task.sleep(for: .seconds(4))
@@ -61,38 +83,38 @@ struct EditorView: View {
         .interactiveDismissDisabled(dirty)
         .confirmationDialog("Save Changes to “\(name)”?", isPresented: $confirmClose, titleVisibility: .visible) {
             Button("Save") { closeAfterSave = true; Task { await save() } }
-            Button("Don't Save", role: .destructive) { dismiss() }
-            Button("Cancel", role: .cancel) { }
+            Button("Don't Save", role: .destructive) { viewer.closeSurface() }
+            Button("Cancel", role: .cancel) { viewer.keepEditorOpen() }
         }
         .alert("“\(name)” Has Changed", isPresented: $showChanged) {
             Button("Save a Copy…") { beginSaveCopy() }
             Button("Replace Remote File", role: .destructive) { confirmReplace = true }
-            Button("Cancel", role: .cancel) { closeAfterSave = false }
+            Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             Text("The version in “\(locationTitle)” changed after you opened it.")
         }
         .alert("Replace “\(name)”?", isPresented: $confirmReplace) {
             Button("Replace Remote File", role: .destructive) { Task { await save(replace: true) } }
-            Button("Cancel", role: .cancel) { closeAfterSave = false }
+            Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             Text("The existing item will be overwritten.")
         }
         .alert("Couldn't Save “\(name)”", isPresented: $showFailed) {
             Button("Try Again") { Task { await save() } }
             Button("Save a Copy…") { beginSaveCopy() }
-            Button("Cancel", role: .cancel) { closeAfterSave = false }
+            Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             Text("Your edits are still open. Check the connection and try again.")
         }
         .alert("Couldn't Save “\(name)”", isPresented: Binding(get: { partialTemp != nil }, set: { if !$0 { partialTemp = nil } })) {
             Button("Save a Copy…") { beginSaveCopy() }
-            Button("Cancel", role: .cancel) { closeAfterSave = false }
+            Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             Text("Your edits are still open. The new version was saved as “\(partialTemp ?? "")”, but it couldn't replace the original.")
         }
         .alert("Read Only", isPresented: $showReadOnly) {
             Button("Save a Copy…") { beginSaveCopy() }
-            Button("Cancel", role: .cancel) { closeAfterSave = false }
+            Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             Text("You don't have permission to change this file.")
         }
@@ -104,7 +126,7 @@ struct EditorView: View {
         .alert("Save a Copy", isPresented: $showSaveCopy) {
             TextField("Name", text: $copyName)
             Button("Save") { Task { await saveCopy() } }
-            Button("Cancel", role: .cancel) { closeAfterSave = false }
+            Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             if let copyProblem { Text(copyProblem) }
         }
@@ -168,20 +190,33 @@ struct EditorView: View {
         return FileText.listing(error, name: locationTitle, isConnection: !isLocal).message
     }
 
+    private func requestClose() {
+        if dirty { confirmClose = true } else { viewer.closeSurface() }
+    }
+
+    /// Ends a close that was waiting on a save; the draft stays open.
+    private func cancelClose() {
+        closeAfterSave = false
+        viewer.keepEditorOpen()
+    }
+
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .cancellationAction) {
-            Button("Done") { if dirty { confirmClose = true } else { dismiss() } }
+            Button("Done", action: requestClose)
         }
         ToolbarItem(placement: .principal) { titleView }
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            if session?.canSave == true {
-                Button("Save") { Task { await save() } }
-                    .disabled(!dirty || session?.saving == true)
-                    .keyboardShortcut("s", modifiers: .command)
-            }
-            if session?.phase == .ready { moreMenu }
+        ToolbarItemGroup(placement: .topBarTrailing) { trailingActions }
+    }
+
+    @ViewBuilder
+    private var trailingActions: some View {
+        if session?.canSave == true {
+            Button("Save") { Task { await save() } }
+                .disabled(!dirty || session?.saving == true)
+                .keyboardShortcut("s", modifiers: .command)
         }
+        if session?.phase == .ready { moreMenu }
     }
 
     private var titleView: some View {
@@ -272,7 +307,7 @@ struct EditorView: View {
         case .saved:
             savedLocation = locationTitle
             AccessibilityNotification.Announcement(String(localized: "Saved to “\(locationTitle)”")).post()
-            if closeAfterSave { dismiss() }
+            if closeAfterSave { viewer.closeSurface() }
         case .changed: showChanged = true
         case .readOnly: showReadOnly = true
         case .exists:

@@ -73,6 +73,8 @@ struct ViewerChrome<Content: View, Actions: View>: View {
     let title: String
     let inColumn: Bool
     var barBackground: Color?
+    /// The editor's unsaved indicator beside the title.
+    var unsaved = false
     let done: () -> Void
     @ViewBuilder var actions: Actions
     @ViewBuilder var content: Content
@@ -86,9 +88,17 @@ struct ViewerChrome<Content: View, Actions: View>: View {
                     HStack(spacing: 4) { actions }.frame(minHeight: 44)
                 }
                 .overlay {
-                    Text(title).font(.headline).lineLimit(1).truncationMode(.middle)
-                        .padding(.horizontal, 96)
-                        .accessibilityAddTraits(.isHeader)
+                    HStack(spacing: 6) {
+                        Text(title).font(.headline).lineLimit(1).truncationMode(.middle)
+                        if unsaved {
+                            Image(systemName: "circle.fill").font(.system(size: 8)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 96)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(title))
+                    .accessibilityValue(unsaved ? Text("Unsaved Changes") : Text(verbatim: ""))
+                    .accessibilityAddTraits(.isHeader)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 4)
@@ -353,7 +363,7 @@ struct MiniPlayerBar: View {
     var body: some View {
         let name = playback.current?.name ?? ""
         HStack(spacing: 12) {
-            Button { viewer.surface = playback.hasVideo ? .video : .nowPlaying } label: {
+            Button { viewer.present(playback.hasVideo ? .video : .nowPlaying) } label: {
                 HStack(spacing: 12) {
                     Group {
                         if let artwork = playback.artwork {

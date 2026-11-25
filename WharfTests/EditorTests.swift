@@ -180,6 +180,25 @@ struct EditorSessionTests {
         #expect(!session.isDirty)
     }
 
+    @Test func draftSurvivesRebuildAndKeepsConflictCheck() async {
+        let io = FakeTextIO()
+        io.files = [a.path: Data("let a = 1\n".utf8)]
+        let session = EditorSession(id: a, io: io)
+        await session.open(a)
+        let opened = session.loaded?.revision
+        // Not dirty: nothing to keep.
+        session.keepDraft("ignored")
+        #expect(session.loaded?.text == "let a = 1\n")
+        session.markEdited()
+        session.keepDraft("let a = 2\n")
+        #expect(session.loaded?.text == "let a = 2\n")
+        #expect(session.loaded?.revision != opened)
+        #expect(session.isDirty)
+        // The draft still saves against the version that was opened.
+        io.files[a.path] = Data("let a = 99\n".utf8)
+        #expect(await session.save(text: "let a = 2\n") == .changed)
+    }
+
     @Test func editsDuringSaveStayUnsaved() async {
         let io = FakeTextIO()
         io.files = [a.path: Data("1".utf8)]

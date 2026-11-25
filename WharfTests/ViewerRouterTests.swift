@@ -10,10 +10,20 @@ struct ViewerRouterTests {
         ("photo.JPG", .image), ("scan.heic", .image), ("pic.png", .image),
         ("report.pdf", .quickLook), ("deck.pptx", .quickLook), ("sheet.xlsx", .quickLook), ("letter.docx", .quickLook),
         ("README.md", .editor), ("main.swift", .editor), ("config.yaml", .editor), ("notes.txt", .editor), ("index.html", .editor),
-        ("archive.zip", .unsupported), ("blob.bin", .unsupported), ("Makefile", .unsupported), ("", .unsupported),
+        ("tool.py", .editor), ("settings.json", .editor), ("Makefile", .editor), ("table.csv", .quickLook),
+        ("archive.zip", .unsupported), ("blob.bin", .unsupported), ("notes", .unsupported), ("", .unsupported),
     ])
     func routesByType(name: String, route: ViewerRoute) {
         #expect(ViewerRouter.route(for: name) == route)
+    }
+
+    /// Edit is offered exactly for the files Open sends to the editor.
+    @Test(arguments: ["main.swift", "README.md", "Makefile", "table.csv", "film.mkv", "report.pdf", "blob.bin"])
+    func editActionFollowsTheRouter(name: String) {
+        let item = EngineItem(name: name, path: name, isDir: false, size: 1, hasSize: true)
+        let file = EditorRoute.file(for: item, location: .local, directory: "Docs")
+        #expect((file != nil) == (ViewerRouter.route(for: name) == .editor))
+        if let file { #expect(file.id.path == "Docs/\(name)") }
     }
 
     @Test func playableMatchesPlayerRoutes() {

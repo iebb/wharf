@@ -51,13 +51,12 @@ struct RootView: View {
                         if let selected {
                             FolderView(location: selected, path: "")
                                 .id(selected)
-                                .viewerColumn(isTop: padPath.isEmpty)
                                 .navigationDestination(for: FolderRoute.self) { child in
                                     FolderView(location: child.location, path: child.path)
-                                        .viewerColumn(isTop: padPath.last == child)
                                 }
                         }
                     }
+                    .viewerColumn()
                 }
                 .navigationSplitViewStyle(.balanced)
             }

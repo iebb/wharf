@@ -171,6 +171,7 @@ struct FolderView: View {
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
         .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { Task { await reload() } }
+        .onChange(of: viewer.editorClosures) { Task { await reload() } }
         .alert("Rename", isPresented: Binding(get: { renameItem != nil }, set: { if !$0 { renameItem = nil } })) {
             TextField("Name", text: $renameText)
             Button("Rename") { let item = renameItem; renameItem = nil; if let item { Task { await rename(item) } } }
@@ -213,7 +214,7 @@ struct FolderView: View {
     private func itemActions(_ item: EngineItem) -> some View {
         if !item.isDir {
             Button("Open") { open(item) }
-            if let file = EditorRoute.file(for: item, location: location, directory: path) { Button("Edit") { _ = file; open(item) } }
+            if EditorRoute.file(for: item, location: location, directory: path) != nil { Button("Edit") { open(item) } }
             if playback.isActive && ViewerRouter.isPlayable(item.name) {
                 Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { playback.playNext(FileRef(item, location: location, directory: path)) }
                 Button("Add to Queue", systemImage: "text.append") { playback.addToQueue(FileRef(item, location: location, directory: path)) }

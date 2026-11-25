@@ -14,20 +14,18 @@ enum ViewerRouter {
     static let audioExtensions: Set<String> = ["mp3", "m4a", "m4b", "aac", "alac", "wav", "aif", "aiff", "aifc", "caf", "flac", "opus", "ogg", "oga", "wma", "ape"]
     static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "gif", "tif", "tiff", "bmp", "webp"]
     static let documentExtensions: Set<String> = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "key", "pages", "numbers", "rtf", "csv", "usdz"]
-    static let textExtensions: Set<String> = [
-        "txt", "text", "md", "markdown", "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf", "log", "env",
-        "swift", "c", "h", "m", "mm", "cpp", "hpp", "cc", "py", "js", "jsx", "ts", "tsx", "go", "rs", "java", "kt",
-        "rb", "php", "sh", "zsh", "bash", "css", "scss", "html", "htm", "sql",
-    ]
 
+    /// The only place that decides which viewer opens a file. Text and code
+    /// go to the editor when it knows the name (EditorLanguage), which also
+    /// covers extensionless files such as Makefile.
     static func route(for name: String) -> ViewerRoute {
         let ext = (name as NSString).pathExtension.lowercased()
-        if ext.isEmpty { return .unsupported }
         if videoExtensions.contains(ext) { return .video }
         if audioExtensions.contains(ext) { return .audio }
         if imageExtensions.contains(ext) { return .image }
         if documentExtensions.contains(ext) { return .quickLook }
-        if textExtensions.contains(ext) { return .editor }
+        if EditorLanguage.detect(fileName: name) != nil { return .editor }
+        if ext.isEmpty { return .unsupported }
         guard let type = UTType(filenameExtension: ext) else { return .unsupported }
         if type.conforms(to: .movie) { return .video }
         if type.conforms(to: .audio) { return .audio }
@@ -89,13 +87,13 @@ struct ShareFile: Identifiable {
 }
 
 enum ViewerHost {
-    case root, video, nowPlaying, images
+    case root, video, nowPlaying, images, editor
 }
 
 /// Opens files from the browser and owns what the viewers present.
 @MainActor
 final class ViewerCenter: ObservableObject {
-    enum Surface: Equatable { case video, nowPlaying, images }
+    enum Surface: Equatable { case video, nowPlaying, images, editor }
 
     @Published var surface: Surface?
     @Published var gallery: ImageGallery?
@@ -109,6 +107,15 @@ final class ViewerCenter: ObservableObject {
     /// Window width; on iPad an opened file gets a third column at 1100 pt or more.
     @Published var availableWidth: CGFloat = 0
     @Published var regularWidth = false
+    /// The open text or code file and its session. The session lives here so
+    /// an unsaved draft survives moving between the column and full screen.
+    @Published private(set) var editor: EditorFile?
+    private(set) var editorSession: EditorSession?
+    /// Asks the open editor to confirm closing its unsaved draft.
+    @Published var editorCloseRequest = 0
+    /// Counts editor closes, so the folder can show a saved file's new size.
+    @Published private(set) var editorClosures = 0
+    private var afterEditorClose: (() -> Void)?
 
     let model: AppModel
     let playback: PlaybackController
@@ -140,10 +147,37 @@ final class ViewerCenter: ObservableObject {
         case .video: return .video
         case .nowPlaying: return .nowPlaying
         case .images: return .images
+        case .editor: return .editor
         }
     }
 
+    /// Shows a surface. Beside the folder, the list stays usable while the
+    /// editor is open, so an unsaved draft is confirmed before it's replaced.
+    func present(_ surface: Surface) {
+        whenEditorReleased { self.surface = surface }
+    }
+
+    private func whenEditorReleased(_ action: @escaping () -> Void) {
+        guard surface == .editor, editorSession?.isDirty == true else { action(); return }
+        afterEditorClose = action
+        editorCloseRequest += 1
+    }
+
+    /// The column was closed by the system; an unsaved draft asks first.
+    func requestCloseColumn() {
+        if surface == .editor, editorSession?.isDirty == true { editorCloseRequest += 1 } else { closeSurface() }
+    }
+
+    /// The editor's Cancel: keep the draft and drop what was waiting on it.
+    func keepEditorOpen() {
+        afterEditorClose = nil
+    }
+
     func open(_ item: EngineItem, location: LocationRef, directory: String, siblings: [EngineItem]) {
+        whenEditorReleased { self.route(item, location: location, directory: directory, siblings: siblings) }
+    }
+
+    private func route(_ item: EngineItem, location: LocationRef, directory: String, siblings: [EngineItem]) {
         let file = FileRef(item, location: location, directory: directory)
         switch ViewerRouter.route(for: item.name) {
         case .video, .audio:
@@ -172,14 +206,26 @@ final class ViewerCenter: ObservableObject {
     func playFolder(_ items: [EngineItem], location: LocationRef, directory: String) {
         let files = items.filter { !$0.isDir && ViewerRouter.isPlayable($0.name) }.map { FileRef($0, location: location, directory: directory) }
         guard let first = files.first else { return }
-        playback.start(files, at: 0)
-        surface = ViewerRouter.route(for: first.name) == .video ? .video : .nowPlaying
+        whenEditorReleased {
+            self.playback.start(files, at: 0)
+            self.surface = ViewerRouter.route(for: first.name) == .video ? .video : .nowPlaying
+        }
     }
 
-    /// Text and code files. The editor (branch phase2-editor) replaces this
-    /// hook; until then they open read-only in Quick Look.
+    /// Text and code files open in the editor.
     func openEditor(_ file: FileRef) {
-        openDocument(file)
+        let id = EditorDocumentID(location: file.location, path: file.path)
+        if surface == .editor, editor?.id == id { return }
+        let session = EditorSession(id: id, io: EngineTextFileIO(model: model))
+        editorSession = session
+        editor = EditorFile(id: id)
+        surface = .editor
+        Task {
+            await session.open(id)
+            #if DEBUG
+            EditorFixtures.changeAfterOpenIfRequested(session.id, model: model)
+            #endif
+        }
     }
 
     func openDocument(_ file: FileRef) {
@@ -206,7 +252,16 @@ final class ViewerCenter: ObservableObject {
     func closeSurface() {
         if surface == .video { playback.close() }
         if surface == .images { gallery = nil }
+        if surface == .editor {
+            editor = nil
+            editorSession = nil
+            editorClosures += 1
+        }
         surface = nil
+        if let next = afterEditorClose {
+            afterEditorClose = nil
+            next()
+        }
     }
 
     func cancelFetch() {
@@ -285,6 +340,7 @@ private struct ViewerRootModifier: ViewModifier {
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewer.availableWidth = $0 }
             .fullScreenCover(isPresented: cover(.video)) { VideoViewerScreen(presented: true) }
             .fullScreenCover(isPresented: cover(.images)) { ImageViewerScreen() }
+            .fullScreenCover(isPresented: cover(.editor)) { EditorViewerScreen() }
             .sheet(isPresented: nowPlaying) { NowPlayingView() }
             .quickLookPreview($viewer.quickLookURL)
             .alert(
@@ -392,19 +448,19 @@ struct ActivityView: UIViewControllerRepresentable {
 /// The viewer shown in the iPad third column at 1100 pt or more.
 extension View {
     /// At 1100 pt or more an opened file gets its own column beside the
-    /// folder. It's attached to the top folder inside the stack: once a folder
-    /// is pushed, the split view drops anything placed outside the stack.
-    func viewerColumn(isTop: Bool) -> some View { modifier(ViewerColumnHost(isTop: isTop)) }
+    /// folder. Apply it to the folder's navigation stack, not inside it: the
+    /// folder's toolbar and search then stay over the file list, and the
+    /// column has only its own bar.
+    func viewerColumn() -> some View { modifier(ViewerColumnHost()) }
 }
 
 private struct ViewerColumnHost: ViewModifier {
     @EnvironmentObject private var viewer: ViewerCenter
-    let isTop: Bool
 
     func body(content: Content) -> some View {
         content.inspector(isPresented: Binding(
-            get: { isTop && viewer.columnMode && viewer.surface != nil },
-            set: { if !$0 && isTop && viewer.columnMode { viewer.closeSurface() } }
+            get: { viewer.columnMode && viewer.surface != nil },
+            set: { if !$0 && viewer.columnMode { viewer.requestCloseColumn() } }
         )) {
             ViewerColumn().inspectorColumnWidth(min: 360, ideal: 410, max: 410)
         }
@@ -419,6 +475,7 @@ struct ViewerColumn: View {
         case .video: VideoViewerScreen(presented: false)
         case .nowPlaying: NowPlayingView(inColumn: true)
         case .images: ImageViewerScreen(inColumn: true)
+        case .editor: EditorViewerScreen(inColumn: true)
         case nil: EmptyView()
         }
     }

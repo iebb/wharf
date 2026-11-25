@@ -253,6 +253,7 @@ final class EditorSession {
     @ObservationIgnored private let io: TextFileIO
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var edits = 0
+    @ObservationIgnored private var drafts = 0
 
     var readOnly: Bool { permissionReadOnly || sizeReadOnly }
     var canSave: Bool { phase == .ready && !readOnly }
@@ -303,6 +304,15 @@ final class EditorSession {
             loaded = LoadedText(revision: token, id: id, text: text, language: language, highlighted: !sizeReadOnly)
             phase = .ready
         }
+    }
+
+    /// Keeps the unsaved text while the editor view is rebuilt, e.g. when the
+    /// iPad window resizes between the column and full screen. Draft
+    /// revisions are negative so they never match a read's revision.
+    func keepDraft(_ text: String) {
+        guard phase == .ready, isDirty, let loaded else { return }
+        drafts += 1
+        self.loaded = LoadedText(revision: -drafts, id: loaded.id, text: text, language: loaded.language, highlighted: loaded.highlighted)
     }
 
     /// Called by the editor for each change; cheap on large files.

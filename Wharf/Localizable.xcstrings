@@ -1,18 +1,51 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%@ of %@" : {
+      "comment" : "Loading byte progress or accessible playback position: transferred bytes of total bytes, or elapsed time of duration. Both values are formatted quantities."
+    },
     "%@, %@, %@ line endings" : {
       "comment" : "Accessibility label of the editor status line: language, text encoding, line ending (such as LF)."
+    },
+    "%lld of %lld" : {
+      "comment" : "Image viewer position: one-based index of total image count."
+    },
+    "-%@" : {
+      "comment" : "Audio player remaining time. %@ is the formatted remaining duration; the minus sign denotes time left."
+    },
+    "Add to Queue" : {
+      "comment" : "File context action: appends the media file to the player queue."
+    },
+    "AirPlay" : {
+      "comment" : "Accessibility label of the system audio route picker. Keep the Apple feature name."
     },
     "Airbuild is ready" : {},
     "An item with that name already exists here." : {
       "comment" : "Save a Copy: the chosen name is taken."
     },
+    "Back 15 Seconds" : {
+      "comment" : "Accessibility label of the audio control that skips back fifteen seconds."
+    },
     "Can't Open “%@”" : {
       "comment" : "Unsupported file title. %@ is the file name."
     },
+    "Can't Play “%@”" : {
+      "comment" : "Playback failure title, used only when AVFoundation identifies an unsupported format. %@ is the file name."
+    },
     "Cancel" : {
       "comment" : "Dismisses a dialog without acting."
+    },
+    "Check the connection and try again." : {
+      "comment" : "Fallback explanation for a media or image read failure; does not claim file corruption."
+    },
+    "Check the sign-in details for this connection." : {
+      "comment" : "Mapped authentication failure while reading media or an image."
+    },
+    "Close Player" : {
+      "comment" : "Player menu: stops playback and closes the player."
+    },
+    "Connect to a network, then try again." : {
+      "comment" : "Mapped offline failure while reading media or an image."
     },
     "Copy To…" : {
       "comment" : "Copies the item to another location."
@@ -35,11 +68,23 @@
     "Find" : {
       "comment" : "Editor menu: shows the find bar."
     },
+    "Forward 15 Seconds" : {
+      "comment" : "Accessibility label of the audio control that skips ahead fifteen seconds."
+    },
+    "Get Info" : {
+      "comment" : "Viewer action and screen title: shows file details."
+    },
     "Go" : {
       "comment" : "Go to Line: moves to the entered line."
     },
     "Go to Line" : {
       "comment" : "Editor menu item and prompt title."
+    },
+    "It may have been moved or deleted." : {
+      "comment" : "Mapped missing-file failure while reading media or an image."
+    },
+    "Kind" : {
+      "comment" : "File information label for file type or extension."
     },
     "Line" : {
       "comment" : "Placeholder for the line number in Go to Line."
@@ -47,17 +92,80 @@
     "Line Numbers" : {
       "comment" : "Editor menu toggle for the line-number gutter."
     },
+    "Loading…" : {
+      "comment" : "Media player or image viewer: waiting for the file to load."
+    },
+    "Location" : {
+      "comment" : "File information label for the containing saved location."
+    },
     "Made with AirBuild" : {
       "comment" : "Credit at the bottom of Settings. Keep the name AirBuild as is."
     },
     "More" : {
-      "comment" : "Editor menu of find and view options."
+      "comment" : "Viewer or editor menu containing actions and view options."
     },
     "Name" : {
-      "comment" : "Placeholder for the copy's file name."
+      "comment" : "File information label or placeholder for a copy’s file name."
+    },
+    "Next" : {
+      "comment" : "Audio player control or playback error action: plays the next queued file."
+    },
+    "Next Image" : {
+      "comment" : "Accessibility label of the image viewer next-image button."
+    },
+    "Nothing else is queued." : {
+      "comment" : "Empty Up Next state when no more media files are queued."
+    },
+    "Now Playing" : {
+      "comment" : "Audio player screen title and queue section for the current file."
+    },
+    "Now Playing, %@" : {
+      "comment" : "Accessibility label of the mini-player button that opens the player. %@ is the current media title."
+    },
+    "OK" : {
+      "comment" : "Dismisses a viewer read error."
+    },
+    "Open" : {
+      "comment" : "File context action: opens the appropriate viewer."
     },
     "Opening “%@”…" : {
-      "comment" : "Editor loading state. %@ is the file name."
+      "comment" : "Viewer or editor loading state. %@ is the file name."
+    },
+    "Path" : {
+      "comment" : "File information label for the path within the location."
+    },
+    "Pause" : {
+      "comment" : "Media player: pauses playback."
+    },
+    "Pause %@" : {
+      "comment" : "Accessibility label of the player pause button. %@ is the file name."
+    },
+    "Play" : {
+      "comment" : "Media player: starts or resumes playback."
+    },
+    "Play %@" : {
+      "comment" : "Accessibility label of the player play button. %@ is the file name."
+    },
+    "Play Folder" : {
+      "comment" : "Folder action: starts the playable media files in the folder."
+    },
+    "Play Next" : {
+      "comment" : "File context action: inserts the media file after the currently playing file."
+    },
+    "Playback Position" : {
+      "comment" : "Accessibility label of the audio playback scrubber."
+    },
+    "Playback Speed" : {
+      "comment" : "Media player menu and accessibility label for the playback-rate control."
+    },
+    "Player Options" : {
+      "comment" : "Accessibility label of the mini-player options menu."
+    },
+    "Previous" : {
+      "comment" : "Audio player control: plays the previous queued file."
+    },
+    "Previous Image" : {
+      "comment" : "Accessibility label of the image viewer previous-image button."
     },
     "Read Only" : {
       "comment" : "Editor state when the file can't be changed."
@@ -86,9 +194,24 @@
     "Saved to “%@”" : {
       "comment" : "Confirmation after the write is verified. %@ is the location name."
     },
+    "Seeking isn't available for this file." : {
+      "comment" : "Audio player explanation when the source does not support seeking."
+    },
+    "Share" : {
+      "comment" : "Viewer action: opens the system share sheet for the file."
+    },
+    "Size" : {
+      "comment" : "File information label for the known file byte size."
+    },
+    "Stopped at %@" : {
+      "comment" : "Playback failure state: retained playback position. %@ is formatted elapsed time."
+    },
     "Tap count: %lld" : {},
     "The existing item will be overwritten." : {
       "comment" : "Message when confirming Replace Remote File."
+    },
+    "The server didn't respond. Check that you can reach it from this network." : {
+      "comment" : "Mapped timeout failure while reading media or an image; does not claim file corruption."
     },
     "The version in “%@” changed after you opened it." : {
       "comment" : "Save conflict message. %@ is the location name, such as a connection."
@@ -99,11 +222,20 @@
     "This file is too large to open in Wharf." : {
       "comment" : "Shown when a file is above the view limit."
     },
+    "This file's format isn't supported." : {
+      "comment" : "Playback failure explanation, used only when AVFoundation identifies an unsupported format."
+    },
+    "This image couldn't be decoded." : {
+      "comment" : "Image viewer error when the downloaded bytes cannot be decoded as an image."
+    },
     "Try Again" : {
       "comment" : "Repeats the failed action."
     },
     "Unsaved Changes" : {
       "comment" : "Accessibility value of the editor title when there are unsaved edits."
+    },
+    "Up Next" : {
+      "comment" : "Media player queue title and action that opens the queue."
     },
     "Wharf can only edit text saved as UTF-8 or UTF-16." : {
       "comment" : "Shown for text in other encodings, which the editor doesn't convert."
