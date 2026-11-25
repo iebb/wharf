@@ -28,8 +28,8 @@ def check(name, ok, detail=""):
 def main():
     ping = call({"op": "ping"})
     names = set(ping.get("data", {}).get("backends", []))
-    check("backends local sftp smb", {"local", "sftp", "smb"} <= names, ",".join(sorted(names)))
-    for hidden in ("webdav", "s3", "ftp", "http", "b2", "mega", "crypt"):
+    check("phase 1 backends exposed", {"local", "sftp", "smb", "webdav", "s3", "ftp"} <= names, ",".join(sorted(names)))
+    for hidden in ("http", "b2", "mega", "crypt"):
         check(f"backend {hidden} hidden", hidden not in names)
     check("no resume", ping.get("data", {}).get("resumes") is False)
     check("no background completion", ping.get("data", {}).get("backgroundCompletion") is False)
