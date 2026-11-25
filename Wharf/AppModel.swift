@@ -278,6 +278,7 @@ final class AppModel: ObservableObject {
                 try? Data("Wharf local transfer verification.\n".utf8).write(to: testFolder.appendingPathComponent("Sample.txt"))
                 try? Data("A second test document.\n".utf8).write(to: testFolder.appendingPathComponent("Other.txt"))
             }
+            EditorFixtures.install(in: localRoot)
         }
         #endif
         monitor.pathUpdateHandler = { [weak self] path in

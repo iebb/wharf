@@ -92,6 +92,12 @@ struct LicencesView: View {
     static var notice: String {
         guard let url = Bundle.main.url(forResource: "ThirdPartyLicences", withExtension: "txt"),
               let contents = try? String(contentsOf: url, encoding: .utf8) else { return fallbackNotice }
+        // The editor's Swift packages are listed separately; generate-licenses.sh
+        // rewrites ThirdPartyLicences.txt from the Go graph only.
+        if let editorURL = Bundle.main.url(forResource: "EditorLicences", withExtension: "txt"),
+           let editor = try? String(contentsOf: editorURL, encoding: .utf8) {
+            return contents + "\n\n" + String(repeating: "=", count: 78) + "\n\n" + editor
+        }
         return contents
     }
 

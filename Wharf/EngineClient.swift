@@ -36,6 +36,17 @@ struct EngineRequest: Codable, Sendable {
     var host: String?
     var port: String?
     var trustedHostKey: String?
+    var data: String?
+    var maxBytes: Int64?
+    var expected: FileVersion?
+    var createOnly: Bool?
+}
+
+/// The content an editor opened, as measured by the engine.
+struct FileVersion: Codable, Hashable, Sendable {
+    var size: Int64
+    var modTime: String?
+    var sha256: String
 }
 
 struct EngineItem: Codable, Identifiable, Hashable, Sendable {
@@ -73,6 +84,12 @@ struct EngineData: Codable, Sendable {
     var size: Int64?
     var isDir: Bool?
     var hasSize: Bool?
+    var data: String?
+    var modTime: String?
+    var sha256: String?
+    var writable: Bool?
+    var method: String?
+    var tempName: String?
 }
 
 struct EngineResponse: Codable, Sendable {

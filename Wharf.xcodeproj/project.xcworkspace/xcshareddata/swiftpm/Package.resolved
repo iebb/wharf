@@ -1,0 +1,22 @@
+{
+  "pins" : [
+    {
+      "identity" : "runestone",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/simonbs/Runestone",
+      "state" : {
+        "branch" : "main",
+        "revision" : "d8d4a27152bc6981fef5a5daf8947e01a56514d7"
+      }
+    },
+    {
+      "identity" : "treesitterlanguages",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/simonbs/TreeSitterLanguages",
+      "state" : {
+        "revision" : "0e7dc0e1791fdb3be615e1873f17446e7e0694dd"
+      }
+    }
+  ],
+  "version" : 2
+}

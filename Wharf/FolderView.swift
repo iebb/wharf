@@ -30,6 +30,7 @@ struct FolderView: View {
     @State private var deleting: EngineItem?
     @State private var editConnection: Connection?
     @State private var renameText = ""
+    @State private var editorFile: EditorFile?
 
     private var title: String { path.isEmpty ? model.title(for: location) : (path as NSString).lastPathComponent }
     private var visible: [EngineItem] {
@@ -186,6 +187,7 @@ struct FolderView: View {
             Text("This permanently deletes the selected items and any contained files from “\(model.title(for: location))”.")
         }
         .quickLookPreview($previewURL)
+        .editorCover($editorFile) { Task { await reload() } }
         .sheet(item: $infoItem) { item in
             NavigationStack {
                 Form {
@@ -208,6 +210,7 @@ struct FolderView: View {
     @ViewBuilder
     private func itemActions(_ item: EngineItem) -> some View {
         if !item.isDir {
+            if let file = EditorRoute.file(for: item, location: location, directory: path) { Button("Edit") { editorFile = file } }
             if local { Button("Open") { open(item) } }
             Button("Copy To…") { transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path) }
             Button("Move To…") { transferPlan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path) }
@@ -349,6 +352,7 @@ struct FolderView: View {
     }
 
     private func open(_ item: EngineItem) {
+        if let file = EditorRoute.file(for: item, location: location, directory: path) { editorFile = file; return }
         guard local else { infoItem = item; return }
         do { previewURL = try localDirectory().appendingPathComponent(item.name) }
         catch { operationError = "Access to this folder is needed. Add it again from Files." }
