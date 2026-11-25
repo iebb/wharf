@@ -6,6 +6,7 @@ import Foundation
 enum EditorFixtures {
     static func install(in root: URL) {
         let folder = root.appendingPathComponent("Editor samples", isDirectory: true)
+        defer { installLocked(in: folder) }
         guard !FileManager.default.fileExists(atPath: folder.path) else { return }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let files: [String: String] = [
@@ -72,6 +73,32 @@ enum EditorFixtures {
         ]
         for (name, text) in files {
             try? Data(text.utf8).write(to: folder.appendingPathComponent(name))
+        }
+    }
+
+    /// A file without write permission, so the read-only state is reachable.
+    private static func installLocked(in folder: URL) {
+        let url = folder.appendingPathComponent("Locked notes.txt")
+        guard !FileManager.default.fileExists(atPath: url.path) else { return }
+        try? Data("This file is read-only on this device.\n".utf8).write(to: url)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: url.path)
+    }
+
+    /// With WHARF_EDITOR_FAIL_SAVE=1, every editor save fails as a timeout
+    /// would, so the failed-save prompt is reachable in the simulator.
+    static func textIO(_ io: TextFileIO) -> TextFileIO {
+        ProcessInfo.processInfo.environment["WHARF_EDITOR_FAIL_SAVE"] == "1" ? FailingWrites(base: io) : io
+    }
+
+    @MainActor
+    private final class FailingWrites: TextFileIO {
+        let base: TextFileIO
+        init(base: TextFileIO) { self.base = base }
+        func read(_ id: EditorDocumentID, maxBytes: Int64) async throws -> RemoteText {
+            try await base.read(id, maxBytes: maxBytes)
+        }
+        func write(_ id: EditorDocumentID, data: Data, expected: FileVersion?, replace: Bool, createOnly: Bool) async throws -> SavedText {
+            throw EngineFailure(code: "timeout", message: "Simulated timeout", data: nil)
         }
     }
 

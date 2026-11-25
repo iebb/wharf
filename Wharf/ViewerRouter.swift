@@ -218,7 +218,11 @@ final class ViewerCenter: ObservableObject {
     func openEditor(_ file: FileRef) {
         let id = EditorDocumentID(location: file.location, path: file.path)
         if surface == .editor, editor?.id == id { return }
-        let session = EditorSession(id: id, io: EngineTextFileIO(model: model))
+        var io: TextFileIO = EngineTextFileIO(model: model)
+        #if DEBUG
+        io = EditorFixtures.textIO(io)
+        #endif
+        let session = EditorSession(id: id, io: io)
         editorSession = session
         editor = EditorFile(id: id)
         surface = .editor

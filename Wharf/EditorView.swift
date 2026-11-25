@@ -16,6 +16,7 @@ struct EditorViewerScreen: View {
     var body: some View {
         if let file = viewer.editor, let session = viewer.editorSession {
             EditorView(file: file, session: session, inColumn: inColumn).id(file.id)
+                .viewerActions(.editor)
         }
     }
 }
@@ -98,13 +99,13 @@ struct EditorView: View {
         }
         .alert("“\(name)” Has Changed", isPresented: $showChanged) {
             Button("Save a Copy…") { beginSaveCopy() }
-            Button("Replace Remote File", role: .destructive) { confirmReplace = true }
+            Button("Replace", role: .destructive) { confirmReplace = true }
             Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
-            Text("The version in “\(locationTitle)” changed after you opened it.")
+            Text("The version in “\(locationTitle)” changed after you opened it. Replace overwrites it with your edits.")
         }
         .alert("Replace “\(name)”?", isPresented: $confirmReplace) {
-            Button("Replace Remote File", role: .destructive) { Task { await save(replace: true) } }
+            Button("Replace", role: .destructive) { Task { await save(replace: true) } }
             Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             Text("The existing item will be overwritten.")
@@ -275,14 +276,26 @@ struct EditorView: View {
             Button("Go to Line", systemImage: "arrow.right.to.line") { goToLineText = ""; showGoToLine = true }
             Toggle("Line Numbers", systemImage: "list.number", isOn: $showLineNumbers)
             Toggle("Wrap Lines", systemImage: "text.justify.left", isOn: $wrapLines)
+            Divider()
+            // Shares the file as last saved, not the unsaved draft.
+            Button("Share", systemImage: "square.and.arrow.up") {
+                viewer.share(FileRef(location: documentID.location, directory: documentID.directory, name: documentID.name, size: nil))
+            }
         } label: {
             Label("More", systemImage: "ellipsis.circle")
         }
     }
 
+    /// Whether the status bar has anything to show. When it doesn't, the
+    /// bar and its background are left out and the editor takes the space.
+    private var hasStatus: Bool {
+        guard let session, session.phase == .ready else { return false }
+        return savedLocation != nil || session.readOnly || !dynamicTypeSize.isAccessibilitySize
+    }
+
     @ViewBuilder
     private var statusBar: some View {
-        if let session, session.phase == .ready {
+        if let session, hasStatus {
             VStack(alignment: .leading, spacing: 4) {
                 if let savedLocation {
                     Label("Saved to “\(savedLocation)”", systemImage: "checkmark.circle")

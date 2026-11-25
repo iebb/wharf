@@ -171,10 +171,7 @@
       "comment" : "Editor state when the file can't be changed."
     },
     "Replace" : {
-      "comment" : "Editor menu: shows find and replace."
-    },
-    "Replace Remote File" : {
-      "comment" : "Save conflict: overwrite the changed file with the edits."
+      "comment" : "Editor menu: shows find and replace. Save conflict: overwrites the changed file with the edits."
     },
     "Replace “%@”?" : {
       "comment" : "Confirms overwriting a changed file. %@ is the file name."
@@ -211,12 +208,12 @@
     },
     "Tap count: %lld" : {},
     "The existing item will be overwritten." : {
-      "comment" : "Message when confirming Replace Remote File."
+      "comment" : "Message when confirming Replace after a save conflict."
     },
     "The server didn't respond. Check that you can reach it from this network." : {
       "comment" : "Mapped timeout failure while reading media or an image; does not claim file corruption."
     },
-    "The version in “%@” changed after you opened it." : {
+    "The version in “%@” changed after you opened it. Replace overwrites it with your edits." : {
       "comment" : "Save conflict message. %@ is the location name, such as a connection."
     },
     "This file is too large to edit in Wharf. You can still view it." : {
