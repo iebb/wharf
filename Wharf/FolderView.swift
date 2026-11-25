@@ -48,14 +48,18 @@ struct FolderView: View {
             if selecting {
                 Button("Copy To…") { planSelection(action: "copy") }
                     .disabled(selectedFiles.isEmpty || deletingBatch)
+                    .padding(.horizontal, 16)
                     .frame(minHeight: 44)
+                    .glassEffect(.regular, in: .capsule)
                 Spacer()
                 Menu("More") {
                     Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
                     Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
                 }
                 .disabled(deletingBatch)
+                .padding(.horizontal, 16)
                 .frame(minHeight: 44)
+                .glassEffect(.regular, in: .capsule)
             } else {
                 Spacer()
             }
