@@ -86,6 +86,7 @@ enum EditorFixtures {
 
     /// With WHARF_EDITOR_FAIL_SAVE=1, every editor save fails as a timeout
     /// would, so the failed-save prompt is reachable in the simulator.
+    @MainActor
     static func textIO(_ io: TextFileIO) -> TextFileIO {
         ProcessInfo.processInfo.environment["WHARF_EDITOR_FAIL_SAVE"] == "1" ? FailingWrites(base: io) : io
     }
