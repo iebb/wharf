@@ -6,6 +6,15 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		E0D1A0000000000000000100 /* Runestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000200 /* Runestone */; };
+		E0D1A0000000000000000101 /* TreeSitterSwiftRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000201 /* TreeSitterSwiftRunestone */; };
+		E0D1A0000000000000000102 /* TreeSitterPythonRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000202 /* TreeSitterPythonRunestone */; };
+		E0D1A0000000000000000103 /* TreeSitterJSONRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000203 /* TreeSitterJSONRunestone */; };
+		E0D1A0000000000000000104 /* TreeSitterMarkdownRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000204 /* TreeSitterMarkdownRunestone */; };
+		E0D1A0000000000000000105 /* TreeSitterMarkdownInlineRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000205 /* TreeSitterMarkdownInlineRunestone */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		A1B2C3D40000000000000001 /* App proxy */ = {
 			isa = PBXContainerItemProxy;
@@ -37,6 +46,22 @@
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		E0D1A0000000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E0D1A0000000000000000100 /* Runestone in Frameworks */,
+				E0D1A0000000000000000101 /* TreeSitterSwiftRunestone in Frameworks */,
+				E0D1A0000000000000000102 /* TreeSitterPythonRunestone in Frameworks */,
+				E0D1A0000000000000000103 /* TreeSitterJSONRunestone in Frameworks */,
+				E0D1A0000000000000000104 /* TreeSitterMarkdownRunestone in Frameworks */,
+				E0D1A0000000000000000105 /* TreeSitterMarkdownInlineRunestone in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		4B2A5E79F7D5BFD1F7DCE292 = {
@@ -77,6 +102,7 @@
 			buildConfigurationList = 8C42E519CFA30563C7D495EB /* Build configuration list for PBXNativeTarget "Wharf" */;
 			buildPhases = (
 				485B7BB5562F3ABD154D4B35 /* Sources */,
+				E0D1A0000000000000000003 /* Frameworks */,
 				64723A455F920BBCE48BF909 /* Resources */,
 			);
 			buildRules = (
@@ -88,6 +114,12 @@
 			);
 			name = Wharf;
 			packageProductDependencies = (
+				E0D1A0000000000000000200 /* Runestone */,
+				E0D1A0000000000000000201 /* TreeSitterSwiftRunestone */,
+				E0D1A0000000000000000202 /* TreeSitterPythonRunestone */,
+				E0D1A0000000000000000203 /* TreeSitterJSONRunestone */,
+				E0D1A0000000000000000204 /* TreeSitterMarkdownRunestone */,
+				E0D1A0000000000000000205 /* TreeSitterMarkdownInlineRunestone */,
 			);
 			productName = Wharf;
 			productReference = E1D1C645818EB0816572F68E /* Wharf.app */;
@@ -119,6 +151,10 @@
 			);
 			mainGroup = 4B2A5E79F7D5BFD1F7DCE292;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */,
+				E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A0906AD77C76E090572F0E63 /* Products */;
 			projectDirPath = "";
@@ -219,7 +255,6 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CONFIGURATION_BUILD_DIR = "$(SRCROOT)/build/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -323,7 +358,6 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CONFIGURATION_BUILD_DIR = "$(SRCROOT)/build/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -417,6 +451,57 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+/* Begin XCRemoteSwiftPackageReference section */
+		E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/simonbs/Runestone";
+			requirement = {
+				branch = main;
+				kind = branch;
+			};
+		};
+		E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/simonbs/TreeSitterLanguages";
+			requirement = {
+				kind = revision;
+				revision = 0e7dc0e1791fdb3be615e1873f17446e7e0694dd;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		E0D1A0000000000000000200 /* Runestone */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */;
+			productName = Runestone;
+		};
+		E0D1A0000000000000000201 /* TreeSitterSwiftRunestone */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */;
+			productName = TreeSitterSwiftRunestone;
+		};
+		E0D1A0000000000000000202 /* TreeSitterPythonRunestone */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */;
+			productName = TreeSitterPythonRunestone;
+		};
+		E0D1A0000000000000000203 /* TreeSitterJSONRunestone */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */;
+			productName = TreeSitterJSONRunestone;
+		};
+		E0D1A0000000000000000204 /* TreeSitterMarkdownRunestone */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */;
+			productName = TreeSitterMarkdownRunestone;
+		};
+		E0D1A0000000000000000205 /* TreeSitterMarkdownInlineRunestone */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */;
+			productName = TreeSitterMarkdownInlineRunestone;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 8238217991C4C82D1BCE751B /* Project object */;
 }

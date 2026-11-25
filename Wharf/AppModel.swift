@@ -279,6 +279,7 @@ final class AppModel: ObservableObject {
                 try? Data("A second test document.\n".utf8).write(to: testFolder.appendingPathComponent("Other.txt"))
             }
             Task.detached(priority: .utility) { await DebugMediaFixtures.make(in: testFolder) }
+            EditorFixtures.install(in: localRoot)
         }
         #endif
         monitor.pathUpdateHandler = { [weak self] path in

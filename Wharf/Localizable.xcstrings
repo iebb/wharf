@@ -1,14 +1,133 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "Airbuild is ready" : {
-
+    "%@, %@, %@ line endings" : {
+      "comment" : "Accessibility label of the editor status line: language, text encoding, line ending (such as LF)."
+    },
+    "Airbuild is ready" : {},
+    "An item with that name already exists here." : {
+      "comment" : "Save a Copy: the chosen name is taken."
+    },
+    "Can't Open “%@”" : {
+      "comment" : "Unsupported file title. %@ is the file name."
+    },
+    "Cancel" : {
+      "comment" : "Dismisses a dialog without acting."
+    },
+    "Copy To…" : {
+      "comment" : "Copies the item to another location."
+    },
+    "Couldn't Read “%@”" : {
+      "comment" : "Read failure title. %@ is the file name."
+    },
+    "Couldn't Save “%@”" : {
+      "comment" : "Failed save title. %@ is the file name."
+    },
+    "Don't Save" : {
+      "comment" : "Unsaved-changes dialog: closes the editor and discards edits."
+    },
+    "Done" : {
+      "comment" : "Closes the editor or viewer."
+    },
+    "Edit" : {
+      "comment" : "Folder item action that opens a text or code file in the editor."
+    },
+    "Find" : {
+      "comment" : "Editor menu: shows the find bar."
+    },
+    "Go" : {
+      "comment" : "Go to Line: moves to the entered line."
+    },
+    "Go to Line" : {
+      "comment" : "Editor menu item and prompt title."
+    },
+    "Line" : {
+      "comment" : "Placeholder for the line number in Go to Line."
+    },
+    "Line Numbers" : {
+      "comment" : "Editor menu toggle for the line-number gutter."
     },
     "Made with AirBuild" : {
       "comment" : "Credit at the bottom of Settings. Keep the name AirBuild as is."
     },
-    "Tap count: %lld" : {
-
+    "More" : {
+      "comment" : "Editor menu of find and view options."
+    },
+    "Name" : {
+      "comment" : "Placeholder for the copy's file name."
+    },
+    "Opening “%@”…" : {
+      "comment" : "Editor loading state. %@ is the file name."
+    },
+    "Read Only" : {
+      "comment" : "Editor state when the file can't be changed."
+    },
+    "Replace" : {
+      "comment" : "Editor menu: shows find and replace."
+    },
+    "Replace Remote File" : {
+      "comment" : "Save conflict: overwrite the changed file with the edits."
+    },
+    "Replace “%@”?" : {
+      "comment" : "Confirms overwriting a changed file. %@ is the file name."
+    },
+    "Save" : {
+      "comment" : "Editor toolbar and unsaved-changes dialog: writes the edits to the file."
+    },
+    "Save Changes to “%@”?" : {
+      "comment" : "Unsaved-changes dialog title. %@ is the file name."
+    },
+    "Save a Copy" : {
+      "comment" : "Title of the prompt for the copy's file name."
+    },
+    "Save a Copy…" : {
+      "comment" : "Saves the edits to a new file next to the original."
+    },
+    "Saved to “%@”" : {
+      "comment" : "Confirmation after the write is verified. %@ is the location name."
+    },
+    "Tap count: %lld" : {},
+    "The existing item will be overwritten." : {
+      "comment" : "Message when confirming Replace Remote File."
+    },
+    "The version in “%@” changed after you opened it." : {
+      "comment" : "Save conflict message. %@ is the location name, such as a connection."
+    },
+    "This file is too large to edit in Wharf. You can still view it." : {
+      "comment" : "Editor read-only explanation for files above the edit limit."
+    },
+    "This file is too large to open in Wharf." : {
+      "comment" : "Shown when a file is above the view limit."
+    },
+    "Try Again" : {
+      "comment" : "Repeats the failed action."
+    },
+    "Unsaved Changes" : {
+      "comment" : "Accessibility value of the editor title when there are unsaved edits."
+    },
+    "Wharf can only edit text saved as UTF-8 or UTF-16." : {
+      "comment" : "Shown for text in other encodings, which the editor doesn't convert."
+    },
+    "Wharf can't open this file type." : {
+      "comment" : "Shown for binary files the editor can't show."
+    },
+    "Wrap Lines" : {
+      "comment" : "Editor menu toggle for soft wrapping."
+    },
+    "You don't have permission to change this file." : {
+      "comment" : "Editor read-only explanation."
+    },
+    "You don't have permission to open this file." : {
+      "comment" : "Read failure when access is refused."
+    },
+    "Your edits are still open. Check the connection and try again." : {
+      "comment" : "Failed save message."
+    },
+    "Your edits are still open. The new version was saved as “%@”, but it couldn't replace the original." : {
+      "comment" : "Save that wrote a temporary file but couldn't rename it. %@ is the temporary file name."
+    },
+    "“%@” Has Changed" : {
+      "comment" : "Save conflict title. %@ is the file name."
     }
   },
   "version" : "1.0"

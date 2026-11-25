@@ -213,6 +213,7 @@ struct FolderView: View {
     private func itemActions(_ item: EngineItem) -> some View {
         if !item.isDir {
             Button("Open") { open(item) }
+            if let file = EditorRoute.file(for: item, location: location, directory: path) { Button("Edit") { _ = file; open(item) } }
             if playback.isActive && ViewerRouter.isPlayable(item.name) {
                 Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { playback.playNext(FileRef(item, location: location, directory: path)) }
                 Button("Add to Queue", systemImage: "text.append") { playback.addToQueue(FileRef(item, location: location, directory: path)) }
