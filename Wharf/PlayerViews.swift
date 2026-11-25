@@ -194,6 +194,7 @@ struct NowPlayingView: View {
     @EnvironmentObject private var viewer: ViewerCenter
     @EnvironmentObject private var model: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var inColumn = false
     @State private var scrubbing: Double?
     @State private var showQueue = false
@@ -223,8 +224,12 @@ struct NowPlayingView: View {
                 VStack(spacing: 20) {
                     artworkView
                     VStack(spacing: 4) {
-                        Text(playback.title).font(.title.weight(.semibold)).multilineTextAlignment(.center)
-                        if let source = sourceLine { Text(source).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center) }
+                        Text(playback.title).font(.title.weight(.semibold))
+                            .multilineTextAlignment(.center).lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let source = sourceLine { Text(source).font(.footnote).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center).lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true) }
                     }
                     switch playback.phase {
                     case .failed(let failure): PlaybackFailureView(failure: failure)
@@ -233,7 +238,10 @@ struct NowPlayingView: View {
                     }
                     scrubber
                     transport
-                    secondaryControls
+                    if !dynamicTypeSize.isAccessibilitySize { secondaryControls }
+                    else if playback.multipleRoutes {
+                        RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay")
+                    }
                 }
                 .padding(20)
                 .frame(maxWidth: 560)
@@ -252,7 +260,8 @@ struct NowPlayingView: View {
     }
 
     private var artworkView: some View {
-        let side: CGFloat = sizeClass == .regular ? 320 : 235
+        let normalSide: CGFloat = sizeClass == .regular ? 320 : 235
+        let side = dynamicTypeSize.isAccessibilitySize ? max(120, normalSide * 0.5) : normalSide
         return Group {
             if let artwork = playback.artwork {
                 Image(uiImage: artwork).resizable().scaledToFill()
@@ -264,8 +273,7 @@ struct NowPlayingView: View {
                     .background(Color(.secondarySystemGroupedBackground))
             }
         }
-        .frame(maxWidth: side, maxHeight: side)
-        .aspectRatio(1, contentMode: .fit)
+        .frame(width: side, height: side)
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .accessibilityHidden(true)
     }
@@ -301,21 +309,60 @@ struct NowPlayingView: View {
         }
     }
 
+    @ViewBuilder
     private var transport: some View {
-        let name = playback.current?.name ?? ""
-        return HStack(spacing: 12) {
-            control("gobackward.15", label: "Back 15 Seconds", size: 44) { playback.skip(by: -15) }
-                .disabled(!playback.seekable)
-            control("backward.fill", label: "Previous", size: 44) { playback.previous() }
-            control(playback.isPlaying ? "pause.fill" : "play.fill", label: playback.isPlaying ? "Pause \(name)" : "Play \(name)", size: 64) {
-                playback.togglePlayPause()
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(spacing: 16) {
+                HStack(spacing: 24) {
+                    previousControl
+                    playControl
+                    nextControl
+                }
+                HStack(spacing: 24) {
+                    backControl
+                    speedControl
+                    forwardControl
+                }
             }
-            .disabled(playback.phase != .ready)
-            control("forward.fill", label: "Next", size: 44) { playback.next() }
-                .disabled(!playback.hasNext)
-            control("goforward.15", label: "Forward 15 Seconds", size: 44) { playback.skip(by: 15) }
-                .disabled(!playback.seekable)
+            // Limit only the control glyphs. Titles, source and times keep
+            // the user's full text size, and scroll rather than compress.
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        } else {
+            HStack(spacing: 12) {
+                backControl
+                previousControl
+                playControl
+                nextControl
+                forwardControl
+            }
         }
+    }
+
+    private var previousControl: some View {
+        control("backward.fill", label: "Previous", size: 44) { playback.previous() }
+    }
+
+    private var playControl: some View {
+        let name = playback.current?.name ?? ""
+        return control(playback.isPlaying ? "pause.fill" : "play.fill", label: playback.isPlaying ? "Pause \(name)" : "Play \(name)", size: 64) {
+            playback.togglePlayPause()
+        }
+        .disabled(playback.phase != .ready)
+    }
+
+    private var nextControl: some View {
+        control("forward.fill", label: "Next", size: 44) { playback.next() }
+            .disabled(!playback.hasNext)
+    }
+
+    private var backControl: some View {
+        control("gobackward.15", label: "Back 15 Seconds", size: 44) { playback.skip(by: -15) }
+            .disabled(!playback.seekable)
+    }
+
+    private var forwardControl: some View {
+        control("goforward.15", label: "Forward 15 Seconds", size: 44) { playback.skip(by: 15) }
+            .disabled(!playback.seekable)
     }
 
     private func control(_ symbol: String, label: LocalizedStringKey, size: CGFloat, action: @escaping () -> Void) -> some View {
@@ -329,20 +376,24 @@ struct NowPlayingView: View {
         .accessibilityLabel(label)
     }
 
+    private var speedControl: some View {
+        Menu {
+            Picker("Playback Speed", selection: Binding(get: { playback.rate }, set: { playback.setRate($0) })) {
+                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { speed in
+                    Text(speed.formatted(.number.precision(.fractionLength(0...2))) + "×").tag(speed)
+                }
+            }
+        } label: {
+            Label("Playback Speed", systemImage: "gauge.with.dots.needle.67percent")
+                .labelStyle(.iconOnly)
+                .frame(width: 44, height: 44)
+        }
+        .accessibilityLabel("Playback Speed")
+    }
+
     private var secondaryControls: some View {
         HStack(spacing: 20) {
-            Menu {
-                Picker("Playback Speed", selection: Binding(get: { playback.rate }, set: { playback.setRate($0) })) {
-                    ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { speed in
-                        Text(speed.formatted(.number.precision(.fractionLength(0...2))) + "×").tag(speed)
-                    }
-                }
-            } label: {
-                Label("Playback Speed", systemImage: "gauge.with.dots.needle.67percent")
-                    .labelStyle(.iconOnly)
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Playback Speed")
+            speedControl
             // Only when there is somewhere else to play; no dead AirPlay control.
             if playback.multipleRoutes {
                 RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay")

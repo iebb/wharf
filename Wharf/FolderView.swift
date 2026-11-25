@@ -42,6 +42,37 @@ struct FolderView: View {
     private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
     private var useGrid: Bool { model.layout == .grid && !dynamicTypeSize.isAccessibilitySize }
 
+    /// Both browser controls and mini-player reserve space in the list's
+    /// safe area, so its last row can always scroll above both of them.
+    private var browserBottomBar: some View {
+        HStack(spacing: 24) {
+            if selecting {
+                Button("Copy To…") { planSelection(action: "copy") }
+                    .disabled(selectedFiles.isEmpty || deletingBatch)
+                    .frame(minHeight: 44)
+                Spacer()
+                Menu("More") {
+                    Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
+                    Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
+                }
+                .disabled(deletingBatch)
+                .frame(minHeight: 44)
+            } else {
+                Spacer()
+                Button { showTransfers = true } label: {
+                    Label("Transfers (\(model.activeTransferCount))", systemImage: "arrow.up.arrow.down")
+                        .labelStyle(.iconOnly)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Transfers")
+                .accessibilityValue("\(model.activeTransferCount) active")
+                .glassEffect(.regular, in: .circle)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
         List {
@@ -103,6 +134,7 @@ struct FolderView: View {
         }
         .listStyle(.plain)
         .miniPlayerInset()
+        .safeAreaInset(edge: .bottom, spacing: 0) { browserBottomBar }
         .onChange(of: loading) { _, loading in
             if !loading, let highlightedName { proxy.scrollTo(highlightedName, anchor: .center) }
         }
@@ -117,23 +149,6 @@ struct FolderView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if selecting { Button("Done") { selecting = false; selectedNames = [] } }
-            }
-            ToolbarItem(placement: .bottomBar) {
-                if selecting {
-                    Button("Copy To…") { planSelection(action: "copy") }.disabled(selectedFiles.isEmpty || deletingBatch)
-                } else {
-                    Button { showTransfers = true } label: { Label("Transfers (\(model.activeTransferCount))", systemImage: "arrow.up.arrow.down") }
-                        .accessibilityLabel("Transfers")
-                        .accessibilityValue("\(model.activeTransferCount) active")
-                }
-            }
-            ToolbarItem(placement: .bottomBar) {
-                if selecting {
-                    Menu("More") {
-                        Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
-                        Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
-                    }.disabled(deletingBatch)
-                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
