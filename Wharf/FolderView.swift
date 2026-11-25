@@ -58,15 +58,15 @@ struct FolderView: View {
                 .frame(minHeight: 44)
             } else {
                 Spacer()
-                Button { showTransfers = true } label: {
-                    Label("Transfers (\(model.activeTransferCount))", systemImage: "arrow.up.arrow.down")
-                        .labelStyle(.iconOnly)
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Transfers")
-                .accessibilityValue("\(model.activeTransferCount) active")
-                .glassEffect(.regular, in: .circle)
             }
+            Button { showTransfers = true } label: {
+                Label("Transfers (\(model.activeTransferCount))", systemImage: "arrow.up.arrow.down")
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Transfers")
+            .accessibilityValue("\(model.activeTransferCount) active")
+            .glassEffect(.regular, in: .circle)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
