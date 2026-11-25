@@ -139,7 +139,9 @@ final class ViewerCenter: ObservableObject {
         if surface != wanted { surface = wanted }
     }
 
-    var columnMode: Bool { regularWidth && availableWidth >= 1100 }
+    // The inspector cannot keep the folder bar over its own column after a
+    // folder push. On iPad use the design fallback: replace the file list.
+    var columnMode: Bool { regularWidth }
 
     var frontHost: ViewerHost {
         guard !columnMode, let surface else { return .root }
@@ -445,37 +447,16 @@ struct ActivityView: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-/// The viewer shown in the iPad third column at 1100 pt or more.
-extension View {
-    /// At 1100 pt or more an opened file gets its own column beside the
-    /// folder. Apply it to the folder's navigation stack, not inside it: the
-    /// folder's toolbar and search then stay over the file list, and the
-    /// column has only its own bar.
-    func viewerColumn() -> some View { modifier(ViewerColumnHost()) }
-}
-
-private struct ViewerColumnHost: ViewModifier {
-    @EnvironmentObject private var viewer: ViewerCenter
-
-    func body(content: Content) -> some View {
-        content.inspector(isPresented: Binding(
-            get: { viewer.columnMode && viewer.surface != nil },
-            set: { if !$0 && viewer.columnMode { viewer.requestCloseColumn() } }
-        )) {
-            ViewerColumn().inspectorColumnWidth(min: 360, ideal: 410, max: 410)
-        }
-    }
-}
-
+/// A viewer replacing the iPad file list. Each owns its own navigation bar.
 struct ViewerColumn: View {
     @EnvironmentObject private var viewer: ViewerCenter
 
     var body: some View {
         switch viewer.surface {
         case .video: VideoViewerScreen(presented: false)
-        case .nowPlaying: NowPlayingView(inColumn: true)
-        case .images: ImageViewerScreen(inColumn: true)
-        case .editor: EditorViewerScreen(inColumn: true)
+        case .nowPlaying: NowPlayingView()
+        case .images: ImageViewerScreen()
+        case .editor: EditorViewerScreen()
         case nil: EmptyView()
         }
     }

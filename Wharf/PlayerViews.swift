@@ -30,7 +30,7 @@ struct VideoViewerScreen: View {
     @State private var showQueue = false
 
     var body: some View {
-        ViewerChrome(title: playback.current?.name ?? "", inColumn: !presented, barBackground: WharfColor.playerSurround) {
+        ViewerChrome(title: playback.current?.name ?? "", inColumn: false, barBackground: WharfColor.playerSurround) {
             viewer.closeSurface()
         } actions: {
             Button { showQueue = true } label: { Image(systemName: "list.bullet") }

@@ -47,6 +47,7 @@ struct RootView: View {
                     LocationsView(isSidebar: true, phonePath: $phonePath, padPath: $padPath, selected: $selected)
                         .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 360)
                 } detail: {
+                    ZStack {
                     NavigationStack(path: $padPath) {
                         if let selected {
                             FolderView(location: selected, path: "")
@@ -56,7 +57,14 @@ struct RootView: View {
                                 }
                         }
                     }
-                    .viewerColumn()
+                    // Keep the folder alive (selection and scroll included),
+                    // but remove its bars while a viewer owns this pane.
+                    .opacity(viewer.surface == nil ? 1 : 0)
+                    .allowsHitTesting(viewer.surface == nil)
+                    .accessibilityHidden(viewer.surface != nil)
+                    .toolbar(viewer.surface == nil ? .automatic : .hidden, for: .navigationBar, .bottomBar)
+                    if viewer.surface != nil { ViewerColumn() }
+                    }
                 }
                 .navigationSplitViewStyle(.balanced)
             }
