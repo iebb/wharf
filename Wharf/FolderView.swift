@@ -31,6 +31,7 @@ struct FolderView: View {
     @State private var deleting: EngineItem?
     @State private var editConnection: Connection?
     @State private var renameText = ""
+    @State private var bottomBarHeight: CGFloat = 0
 
     private var title: String { path.isEmpty ? model.title(for: location) : (path as NSString).lastPathComponent }
     private var visible: [EngineItem] {
@@ -42,8 +43,7 @@ struct FolderView: View {
     private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
     private var useGrid: Bool { model.layout == .grid && !dynamicTypeSize.isAccessibilitySize }
 
-    /// Both browser controls and mini-player reserve space in the list's
-    /// safe area, so its last row can always scroll above both of them.
+    /// Sits under the mini-player in the list's bottom inset.
     private var browserBottomBar: some View {
         HStack(spacing: 24) {
             if selecting {
@@ -133,8 +133,16 @@ struct FolderView: View {
             }
         }
         .listStyle(.plain)
-        .miniPlayerInset()
-        .safeAreaInset(edge: .bottom, spacing: 0) { browserBottomBar }
+        // The List draws under a safe-area inset without growing its content
+        // inset, so reserve the bar's measured height for the last row.
+        .contentMargins(.bottom, bottomBarHeight, for: .scrollContent)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                if playback.isActive && viewer.surface == nil { MiniPlayerBar() }
+                browserBottomBar
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bottomBarHeight = $0 }
+        }
         .onChange(of: loading) { _, loading in
             if !loading, let highlightedName { proxy.scrollTo(highlightedName, anchor: .center) }
         }
