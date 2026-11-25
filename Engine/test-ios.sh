@@ -29,4 +29,6 @@ import boto3
 client = boto3.client('s3', endpoint_url='http://127.0.0.1:15000', region_name='us-east-1', aws_access_key_id='fixture-access', aws_secret_access_key='fixture-secret')
 client.create_bucket(Bucket='wharf-native')
 PYSETUP
+# Engine save safety: injected backend failures, and modes on the SFTP fixture.
+(cd Engine/src/rclone && WHARF_SFTP_FIXTURE_ROOT="$PWD/../../out/native-fixtures/sftp" CGO_ENABLED=1 go test ./wharfbridge/engine/ -run 'Save' -count=1 -v) 2>&1 | tee Engine/out/go-save-tests.log
 airbuild-xcode test -project Wharf.xcodeproj -scheme Wharf -resultBundlePath .airbuild/artifacts/TestResults.xcresult "$@"

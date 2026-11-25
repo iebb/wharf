@@ -153,6 +153,38 @@ struct EditorSessionTests {
         #expect(await session.save(text: "let a = 3\n") == .saved)
     }
 
+    @Test func recreateAfterSaveUsesSavedTextAndVersion() async throws {
+        let io = FakeTextIO()
+        io.files = [a.path: Data("old".utf8)]
+        let session = EditorSession(id: a, io: io)
+        await session.open(a)
+        let revision = session.loaded?.revision
+        session.markEdited()
+        #expect(await session.save(text: "saved") == .saved)
+        let recreated = try #require(session.loaded)
+        #expect(recreated.text == "saved")
+        #expect(recreated.revision == revision)
+        #expect(session.version == FakeTextIO.version(of: Data(recreated.text.utf8)))
+        #expect(session.mayClose(after: .saved))
+    }
+
+    @Test func failedCopyRetryDoesNotWriteOriginal() async {
+        let io = FakeTextIO()
+        io.files = [a.path: Data("original".utf8)]
+        let session = EditorSession(id: a, io: io)
+        await session.open(a)
+        session.markEdited()
+        io.writeFailure = EngineFailure(code: "timeout", message: "", data: nil)
+        _ = await session.perform(.copy(name: "copy.swift"), text: "draft")
+        #expect(session.failedRequest == .copy(name: "copy.swift"))
+        io.writeFailure = nil
+        #expect(await session.retryFailed(text: "draft") == .saved)
+        #expect(io.files[a.path] == Data("original".utf8))
+        #expect(io.files["Sources/copy.swift"] == Data("draft".utf8))
+        #expect(session.loaded?.text == "draft")
+        #expect(session.loaded?.id == session.id)
+    }
+
     @Test func deletedFileIsAConflict() async {
         let io = FakeTextIO()
         io.files = [a.path: Data("x".utf8)]
@@ -214,6 +246,11 @@ struct EditorSessionTests {
         #expect(await save.value == .saved)
         #expect(session.isDirty)
         #expect(!session.saving)
+        // A close that waited on this save keeps the editor, and a rebuild
+        // shows the newer draft rather than what was saved.
+        #expect(!session.mayClose(after: .saved))
+        session.keepDraft("3")
+        #expect(session.loaded?.text == "3")
     }
 
     @Test func saveFinishingAfterAnotherOpenLeavesNewFileAlone() async {
@@ -259,7 +296,7 @@ struct EditorSessionTests {
         #expect(await session.save(text: "y") == .readOnly)
         #expect(session.permissionReadOnly)
         io.writeFailure = EngineFailure(code: "partial", message: "", data: EngineData(tempName: ".a.swift.wharf-1"))
-        #expect(await session.saveCopy(text: "y", name: "copy.swift") == .partial(tempName: ".a.swift.wharf-1"))
+        #expect(await session.saveCopy(text: "y", name: "copy.swift") == .partial(tempName: ".a.swift.wharf-1", backupName: nil))
     }
 
     @Test func keepsEncodingOnSave() async {
@@ -425,7 +462,7 @@ struct EditorEngineTests {
             #expect(await failureCode { _ = try await write(spec, name, "x", createOnly: true) } == "exists", "\(kind)")
 
             let saved = try await write(spec, name, "let a = 2\n", expected: opened)
-            #expect(saved.method == (kind == "s3" ? "direct" : "rename") || saved.method == "delete-rename", "\(kind): \(saved.method ?? "")")
+            #expect(saved.method == (kind == "s3" ? "direct" : "rename") || saved.method == "backup-rename", "\(kind): \(saved.method ?? "")")
             (bytes, opened) = try await read(spec, name)
             #expect(bytes == Data("let a = 2\n".utf8), "\(kind)")
 

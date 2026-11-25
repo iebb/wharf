@@ -5,7 +5,6 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -35,7 +34,6 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/obscure"
-	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"golang.org/x/crypto/ssh"
 )
@@ -480,7 +478,8 @@ func readText(req request) string {
 }
 
 // writeText saves an editor's text. With an expected version it refuses to
-// overwrite different content (code "changed") unless Replace is set.
+// overwrite different content (code "changed") unless Replace is set. See
+// save.go for how each backend replaces the file and what it can't promise.
 func writeText(req request) string {
 	mutationMu.Lock()
 	defer mutationMu.Unlock()
@@ -494,6 +493,24 @@ func writeText(req request) string {
 	if int64(len(data)) > maxTextBytes {
 		return failData("too-large", "", map[string]any{"size": len(data)})
 	}
+	remote, err := cleanRemote(req.Path)
+	if err != nil || remote == "" {
+		return fail("other", "Enter a name this location allows.", nil)
+	}
+	save := &textSave{data: data, createOnly: req.CreateOnly}
+	if req.Expected != nil && !req.Replace {
+		save.expected = req.Expected
+	}
+	if req.Spec.Kind == "local" {
+		if req.Spec.Root == "" {
+			return fail("other", "local folder is missing", nil)
+		}
+		result, err := saveLocal(filepath.Join(req.Spec.Root, filepath.FromSlash(remote)), save)
+		if err != nil {
+			return saveFailure(err, nil)
+		}
+		return okData(result)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	f, secrets, err := openFs(ctx, *req.Spec)
@@ -501,129 +518,25 @@ func writeText(req request) string {
 		code, msg := classify(err, secrets)
 		return fail(code, msg, nil)
 	}
-	remote, err := cleanRemote(req.Path)
-	if err != nil || remote == "" {
-		return fail("other", "Enter a name this location allows.", nil)
-	}
-	existing, err := f.NewObject(ctx, remote)
-	if err != nil {
-		existing = nil
-		exists, _, isDir, statErr := objectInfo(ctx, f, remote)
-		if statErr != nil {
-			code, msg := classify(statErr, secrets)
-			return fail(code, msg, nil)
-		}
-		if isDir {
-			return fail("other", "A folder with that name already exists here.", nil)
-		}
-		if exists {
+	var opt saveOptions
+	if req.Spec.Kind == "sftp" {
+		sftpOpt, closeFn, err := sftpSaveOptions(ctx, *req.Spec, remote)
+		if err != nil {
 			code, msg := classify(err, secrets)
 			return fail(code, msg, nil)
 		}
+		defer closeFn()
+		opt = sftpOpt
 	}
-	if existing != nil && req.CreateOnly {
-		return fail("exists", "An item with that name already exists here.", nil)
+	if req.Spec.Kind == "smb" {
+		// SMB refuses to rename onto an existing name.
+		opt.swap = true
 	}
-	if req.Expected != nil && !req.Replace {
-		if existing == nil {
-			return failData("changed", "", map[string]any{"exists": false})
-		}
-		current, readErr := readObject(ctx, existing, maxTextBytes)
-		if readErr != nil {
-			code, msg := classify(readErr, secrets)
-			return fail(code, msg, nil)
-		}
-		if int64(len(current)) != req.Expected.Size || digest(current) != req.Expected.SHA256 {
-			changed := map[string]any{"exists": true, "size": int64(len(current)), "sha256": digest(current)}
-			if mod := modTimeText(ctx, existing); mod != "" {
-				changed["modTime"] = mod
-			}
-			return failData("changed", "", changed)
-		}
-	}
-	method, err := putText(ctx, f, remote, existing, data)
+	result, err := saveRemote(ctx, f, remote, save, opt)
 	if err != nil {
-		var partial *partialSave
-		if errors.As(err, &partial) {
-			return failData("partial", "", map[string]any{"tempName": partial.temp})
-		}
-		code, msg := classify(err, secrets)
-		return fail(code, msg, nil)
-	}
-	// Confirm the write before the app reports it as saved.
-	saved, err := f.NewObject(ctx, remote)
-	if err != nil {
-		code, msg := classify(err, secrets)
-		return fail(code, msg, nil)
-	}
-	if saved.Size() >= 0 && saved.Size() != int64(len(data)) {
-		return fail("other", "The saved size could not be confirmed.", nil)
-	}
-	result := map[string]any{"size": int64(len(data)), "sha256": digest(data), "method": method}
-	if mod := modTimeText(ctx, saved); mod != "" {
-		result["modTime"] = mod
+		return saveFailure(err, secrets)
 	}
 	return okData(result)
-}
-
-type partialSave struct {
-	temp string
-	err  error
-}
-
-func (p *partialSave) Error() string { return p.err.Error() }
-
-// putText writes to a temporary name and renames it over the file where the
-// backend can rename. Otherwise (S3) it writes the object directly; a single
-// PUT replaces an object whole.
-func putText(ctx context.Context, f fs.Fs, remote string, existing fs.Object, data []byte) (string, error) {
-	now := time.Now()
-	move := f.Features().Move
-	if move == nil {
-		info := object.NewStaticObjectInfo(remote, now, int64(len(data)), true, nil, f)
-		if existing != nil {
-			return "direct", existing.Update(ctx, bytes.NewReader(data), info)
-		}
-		_, err := f.Put(ctx, bytes.NewReader(data), info)
-		return "direct", err
-	}
-	suffix := make([]byte, 4)
-	if _, err := rand.Read(suffix); err != nil {
-		return "", err
-	}
-	dir, base := path.Split(remote)
-	tempName := dir + "." + base + ".wharf-" + hex.EncodeToString(suffix)
-	temp, err := f.Put(ctx, bytes.NewReader(data), object.NewStaticObjectInfo(tempName, now, int64(len(data)), true, nil, f))
-	if err != nil {
-		if leftover, findErr := f.NewObject(ctx, tempName); findErr == nil {
-			_ = leftover.Remove(ctx)
-		}
-		return "", err
-	}
-	if temp.Size() >= 0 && temp.Size() != int64(len(data)) {
-		_ = temp.Remove(ctx)
-		return "", errors.New("The written size could not be confirmed.")
-	}
-	if _, err = move(ctx, temp, remote); err == nil {
-		return "rename", nil
-	}
-	if existing == nil {
-		_ = temp.Remove(ctx)
-		return "", err
-	}
-	// Some servers refuse to rename onto an existing name. rclone then
-	// deletes the original and renames; the temporary copy holds the new text.
-	if _, findErr := f.NewObject(ctx, tempName); findErr != nil {
-		return "", err
-	}
-	if _, err = operations.Move(ctx, f, existing, remote, temp); err == nil {
-		return "delete-rename", nil
-	}
-	if still, _, _, statErr := objectInfo(ctx, f, remote); statErr == nil && still {
-		_ = temp.Remove(ctx)
-		return "", err
-	}
-	return "", &partialSave{temp: path.Base(tempName), err: err}
 }
 
 func readObject(ctx context.Context, obj fs.Object, limit int64) ([]byte, error) {

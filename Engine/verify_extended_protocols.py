@@ -46,6 +46,22 @@ try:
     local = {'kind':'local', 'root':str(root)}
     payload = bytes(range(256)) * 4097 + b'\x00exact bytes\r\n'
     (root/'payload.bin').write_bytes(payload)
+    # Editor writes must retain private modes, refuse stale versions, and
+    # refuse a copy whose name is already taken through the JSON bridge.
+    import base64, hashlib, stat
+    editor_file = root/'private.txt'
+    editor_file.write_bytes(b'original')
+    editor_file.chmod(0o600)
+    def editor_write(text, **options):
+        return call(dict(op='writeText', spec=local, path='private.txt',
+                         data=base64.b64encode(text).decode(), **options))
+    saved = editor_write(b'saved')
+    check('editor save preserves private mode', saved.get('ok') and
+          editor_file.read_bytes() == b'saved' and stat.S_IMODE(editor_file.stat().st_mode) == 0o600)
+    stale = editor_write(b'draft', expected={'size':8, 'sha256':hashlib.sha256(b'original').hexdigest()})
+    check('editor save refuses stale content version', stale.get('code') == 'changed' and editor_file.read_bytes() == b'saved')
+    copy = editor_write(b'copy', createOnly=True)
+    check('editor copy refuses existing name', copy.get('code') == 'exists' and editor_file.read_bytes() == b'saved')
     import boto3
     client = boto3.client('s3', endpoint_url='http://127.0.0.1:15000',
         region_name='us-east-1', aws_access_key_id='fixture-access', aws_secret_access_key='fixture-secret')

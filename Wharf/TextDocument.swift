@@ -208,6 +208,8 @@ enum EditorPhase: Equatable {
 struct EngineFailureSummary: Equatable {
     var code: String
     var message: String
+    /// A temporary file holding the edits that the engine couldn't remove.
+    var retainedTemp: String? = nil
 }
 
 /// Text handed to the editor view. The revision changes only when a read for
@@ -228,9 +230,16 @@ enum SaveOutcome: Equatable {
     case changed
     case readOnly
     case exists
-    /// The new text is on the server under a temporary name, the original is gone.
-    case partial(tempName: String)
+    /// The new text is on the server under a temporary name and the
+    /// original name is empty. With a backup name, the original is there.
+    case partial(tempName: String, backupName: String?)
     case failed(EngineFailureSummary)
+}
+
+/// A save the person asked for, kept so Try Again repeats that same one.
+enum SaveRequest: Equatable {
+    case overwrite(replace: Bool)
+    case copy(name: String)
 }
 
 @MainActor
@@ -249,6 +258,8 @@ final class EditorSession {
     private(set) var sizeReadOnly = false
     private(set) var isDirty = false
     private(set) var saving = false
+    /// The save that last failed, for Try Again.
+    private(set) var failedRequest: SaveRequest?
 
     @ObservationIgnored private let io: TextFileIO
     @ObservationIgnored private var generation = 0
@@ -272,6 +283,7 @@ final class EditorSession {
         loaded = nil
         version = nil
         isDirty = false
+        failedRequest = nil
         permissionReadOnly = false
         sizeReadOnly = false
         language = EditorLanguage.detect(fileName: newID.name) ?? .plainText
@@ -336,6 +348,30 @@ final class EditorSession {
         return await write(text: text, to: id.sibling(named: name), expected: nil, replace: false, createOnly: true)
     }
 
+    /// Runs a save and remembers it if it fails.
+    func perform(_ request: SaveRequest, text: String) async -> SaveOutcome {
+        let outcome: SaveOutcome
+        switch request {
+        case .overwrite(let replace): outcome = await save(text: text, replace: replace)
+        case .copy(let name): outcome = await saveCopy(text: text, name: name)
+        }
+        if case .failed = outcome { failedRequest = request } else { failedRequest = nil }
+        return outcome
+    }
+
+    /// Repeats the save that failed, to the same target: a failed copy is
+    /// retried as that copy, never as a save over the original.
+    func retryFailed(text: String) async -> SaveOutcome? {
+        guard let failedRequest else { return nil }
+        return await perform(failedRequest, text: text)
+    }
+
+    /// Whether a close that waited on this save may go ahead: not if there
+    /// were edits while it was saving.
+    func mayClose(after outcome: SaveOutcome) -> Bool {
+        outcome == .saved && !isDirty
+    }
+
     private func write(text: String, to target: EditorDocumentID, expected: FileVersion?, replace: Bool, createOnly: Bool) async -> SaveOutcome {
         let data = TextDecoding.encode(text, as: encoding)
         guard Int64(data.count) <= EditorLimits.editableBytes else {
@@ -357,18 +393,31 @@ final class EditorSession {
                 // The copy was just written, so its location accepts writes.
                 permissionReadOnly = false
             }
+            // A clean editor that is rebuilt shows what was saved. The
+            // revision stays, so the live editor isn't reapplied; edits made
+            // while saving leave it dirty, and keepDraft carries them.
+            if let loaded {
+                self.loaded = LoadedText(revision: loaded.revision, id: id, text: text, language: language, highlighted: loaded.highlighted)
+            }
             isDirty = edits != editsAtStart
             return .saved
         } catch {
             let failure = error as? EngineFailure
+            // A retained temporary file needs to be reported whatever made
+            // the save fail (including a conflict or permission failure).
+            if failure?.data?.retained == true {
+                return .failed(EngineFailureSummary(code: failure?.code ?? "other", message: failure?.message ?? "", retainedTemp: failure?.data?.tempName))
+            }
             switch failure?.code {
             case "changed": return .changed
             case "exists": return .exists
             case "denied":
                 if token == generation, id == source, target == id { permissionReadOnly = true }
                 return .readOnly
-            case "partial": return .partial(tempName: failure?.data?.tempName ?? "")
-            default: return .failed(EngineFailureSummary(code: failure?.code ?? "other", message: failure?.message ?? ""))
+            case "partial": return .partial(tempName: failure?.data?.tempName ?? "", backupName: failure?.data?.backupName)
+            default:
+                let retained = failure?.data?.retained == true ? failure?.data?.tempName : nil
+                return .failed(EngineFailureSummary(code: failure?.code ?? "other", message: failure?.message ?? "", retainedTemp: retained))
             }
         }
     }

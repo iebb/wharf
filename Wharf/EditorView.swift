@@ -35,7 +35,9 @@ struct EditorView: View {
     @State private var showChanged = false
     @State private var confirmReplace = false
     @State private var showFailed = false
+    @State private var failure: EngineFailureSummary?
     @State private var partialTemp: String?
+    @State private var partialBackup: String?
     @State private var showReadOnly = false
     @State private var showGoToLine = false
     @State private var goToLineText = ""
@@ -50,6 +52,11 @@ struct EditorView: View {
     private var locationTitle: String { model.title(for: documentID.location) }
     private var dirty: Bool { session?.isDirty == true }
     private var isLocal: Bool { if case .connection = documentID.location { return false }; return true }
+    /// The file the failed save was writing: the copy's name for a copy.
+    private var failedName: String {
+        if case .copy(let copy) = session?.failedRequest { return copy }
+        return name
+    }
 
     var body: some View {
         Group {
@@ -99,18 +106,26 @@ struct EditorView: View {
         } message: {
             Text("The existing item will be overwritten.")
         }
-        .alert("Couldn't Save “\(name)”", isPresented: $showFailed) {
-            Button("Try Again") { Task { await save() } }
+        .alert("Couldn't Save “\(failedName)”", isPresented: $showFailed) {
+            Button("Try Again") { Task { await retry() } }
             Button("Save a Copy…") { beginSaveCopy() }
             Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
-            Text("Your edits are still open. Check the connection and try again.")
+            if let temp = failure?.retainedTemp {
+                Text("Your edits are still open. A temporary file with them, “\(temp)”, couldn't be removed from this folder. Check the connection and try again.")
+            } else {
+                Text("Your edits are still open. Check the connection and try again.")
+            }
         }
-        .alert("Couldn't Save “\(name)”", isPresented: Binding(get: { partialTemp != nil }, set: { if !$0 { partialTemp = nil } })) {
+        .alert("Couldn't Save “\(name)”", isPresented: Binding(get: { partialTemp != nil }, set: { if !$0 { partialTemp = nil; partialBackup = nil } })) {
             Button("Save a Copy…") { beginSaveCopy() }
             Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
-            Text("Your edits are still open. The new version was saved as “\(partialTemp ?? "")”, but it couldn't replace the original.")
+            if let partialBackup {
+                Text("Your edits are still open. The new version was saved as “\(partialTemp ?? "")” and the original was kept as “\(partialBackup)”, but neither could be put back under this name.")
+            } else {
+                Text("Your edits are still open. The new version was saved as “\(partialTemp ?? "")”, but it couldn't replace the original.")
+            }
         }
         .alert("Read Only", isPresented: $showReadOnly) {
             Button("Save a Copy…") { beginSaveCopy() }
@@ -283,7 +298,12 @@ struct EditorView: View {
 
     private func save(replace: Bool = false) async {
         guard let session else { return }
-        handle(await session.save(text: controller.text, replace: replace))
+        handle(await session.perform(.overwrite(replace: replace), text: controller.text))
+    }
+
+    private func retry() async {
+        guard let session, let outcome = await session.retryFailed(text: controller.text) else { return }
+        handle(outcome)
     }
 
     private func beginSaveCopy() {
@@ -299,7 +319,7 @@ struct EditorView: View {
             showSaveCopy = true
             return
         }
-        handle(await session.saveCopy(text: controller.text, name: copyName))
+        handle(await session.perform(.copy(name: copyName), text: controller.text))
     }
 
     private func handle(_ outcome: SaveOutcome) {
@@ -307,14 +327,22 @@ struct EditorView: View {
         case .saved:
             savedLocation = locationTitle
             AccessibilityNotification.Announcement(String(localized: "Saved to “\(locationTitle)”")).post()
-            if closeAfterSave { viewer.closeSurface() }
+            if closeAfterSave {
+                closeAfterSave = false
+                // Edits made while saving keep the editor open.
+                if session?.mayClose(after: outcome) == true { viewer.closeSurface() } else { viewer.keepEditorOpen() }
+            }
         case .changed: showChanged = true
         case .readOnly: showReadOnly = true
         case .exists:
             copyProblem = String(localized: "An item with that name already exists here.")
             showSaveCopy = true
-        case .partial(let temp): partialTemp = temp
-        case .failed: showFailed = true
+        case .partial(let temp, let backup):
+            partialBackup = backup
+            partialTemp = temp
+        case .failed(let summary):
+            failure = summary
+            showFailed = true
         }
     }
 }
