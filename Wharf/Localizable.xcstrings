@@ -194,6 +194,9 @@
     "Saved to “%@”" : {
       "comment" : "Confirmation after the write is verified. %@ is the location name."
     },
+    "Saved “%@”" : {
+      "comment" : "Title after a save that left a file behind. %@ is the file name."
+    },
     "Seeking isn't available for this file." : {
       "comment" : "Audio player explanation when the source does not support seeking."
     },
@@ -243,6 +246,9 @@
     "Wharf can't open this file type." : {
       "comment" : "Shown for binary files the editor can't show."
     },
+    "Wharf couldn't remove “%@” from this folder afterwards. It holds an earlier version or a temporary copy, and you can delete it." : {
+      "comment" : "Save succeeded but a file couldn't be removed. %@ is that file's name."
+    },
     "Wrap Lines" : {
       "comment" : "Editor menu toggle for soft wrapping."
     },
@@ -252,8 +258,14 @@
     "You don't have permission to open this file." : {
       "comment" : "Read failure when access is refused."
     },
+    "Your edits are still open. A temporary file with them, “%@”, couldn't be removed from this folder. Check the connection and try again." : {
+      "comment" : "Failed save that left a temporary file. %@ is the temporary file name."
+    },
     "Your edits are still open. Check the connection and try again." : {
       "comment" : "Failed save message."
+    },
+    "Your edits are still open. The new version was saved as “%@” and the original was kept as “%@”, but neither could be put back under this name." : {
+      "comment" : "Save that couldn't restore the original. The first %@ is the new version's temporary name, the second the original's."
     },
     "Your edits are still open. The new version was saved as “%@”, but it couldn't replace the original." : {
       "comment" : "Save that wrote a temporary file but couldn't rename it. %@ is the temporary file name."

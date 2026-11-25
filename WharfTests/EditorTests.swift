@@ -62,6 +62,8 @@ final class FakeTextIO: TextFileIO {
     var holdReads: Set<String> = []
     var holdWrites = false
     var writeFailure: EngineFailure?
+    /// A file a successful write reports it couldn't remove.
+    var leftover: String?
     private(set) var heldReads: [String: CheckedContinuation<Void, Never>] = [:]
     private(set) var heldWrite: CheckedContinuation<Void, Never>?
 
@@ -76,7 +78,7 @@ final class FakeTextIO: TextFileIO {
         return RemoteText(data: data, version: Self.version(of: data), writable: writable)
     }
 
-    func write(_ id: EditorDocumentID, data: Data, expected: FileVersion?, replace: Bool, createOnly: Bool) async throws -> FileVersion {
+    func write(_ id: EditorDocumentID, data: Data, expected: FileVersion?, replace: Bool, createOnly: Bool) async throws -> SavedText {
         if holdWrites { await withCheckedContinuation { heldWrite = $0 } }
         if let writeFailure { throw writeFailure }
         if createOnly, files[id.path] != nil { throw EngineFailure(code: "exists", message: "", data: nil) }
@@ -84,7 +86,7 @@ final class FakeTextIO: TextFileIO {
             throw EngineFailure(code: "changed", message: "", data: nil)
         }
         files[id.path] = data
-        return Self.version(of: data)
+        return SavedText(version: Self.version(of: data), leftover: leftover)
     }
 
     func releaseRead(_ path: String) { heldReads.removeValue(forKey: path)?.resume() }
@@ -166,6 +168,22 @@ struct EditorSessionTests {
         #expect(recreated.revision == revision)
         #expect(session.version == FakeTextIO.version(of: Data(recreated.text.utf8)))
         #expect(session.mayClose(after: .saved))
+    }
+
+    @Test func leftoverAfterSuccessfulSaveIsReported() async {
+        let io = FakeTextIO()
+        io.files = [a.path: Data("old".utf8)]
+        let session = EditorSession(id: a, io: io)
+        await session.open(a)
+        session.markEdited()
+        io.leftover = ".a.swift.wharf-original-1"
+        #expect(await session.save(text: "new") == .saved)
+        #expect(session.leftover == ".a.swift.wharf-original-1")
+        // The next clean save clears it.
+        io.leftover = nil
+        session.markEdited()
+        #expect(await session.save(text: "newer") == .saved)
+        #expect(session.leftover == nil)
     }
 
     @Test func failedCopyRetryDoesNotWriteOriginal() async {

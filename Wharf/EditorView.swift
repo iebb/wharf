@@ -38,6 +38,9 @@ struct EditorView: View {
     @State private var failure: EngineFailureSummary?
     @State private var partialTemp: String?
     @State private var partialBackup: String?
+    /// A file a successful save couldn't remove, shown once.
+    @State private var leftoverNotice: String?
+    @State private var closeAfterNotice = false
     @State private var showReadOnly = false
     @State private var showGoToLine = false
     @State private var goToLineText = ""
@@ -126,6 +129,16 @@ struct EditorView: View {
             } else {
                 Text("Your edits are still open. The new version was saved as “\(partialTemp ?? "")”, but it couldn't replace the original.")
             }
+        }
+        .alert("Saved “\(name)”", isPresented: Binding(get: { leftoverNotice != nil }, set: { if !$0 { leftoverNotice = nil } })) {
+            Button("OK") {
+                if closeAfterNotice {
+                    closeAfterNotice = false
+                    if session?.mayClose(after: .saved) == true { viewer.closeSurface() } else { viewer.keepEditorOpen() }
+                }
+            }
+        } message: {
+            Text("Wharf couldn't remove “\(leftoverNotice ?? "")” from this folder afterwards. It holds an earlier version or a temporary copy, and you can delete it.")
         }
         .alert("Read Only", isPresented: $showReadOnly) {
             Button("Save a Copy…") { beginSaveCopy() }
@@ -327,10 +340,18 @@ struct EditorView: View {
         case .saved:
             savedLocation = locationTitle
             AccessibilityNotification.Announcement(String(localized: "Saved to “\(locationTitle)”")).post()
+            let mayClose = closeAfterSave && session?.mayClose(after: outcome) == true
             if closeAfterSave {
                 closeAfterSave = false
                 // Edits made while saving keep the editor open.
-                if session?.mayClose(after: outcome) == true { viewer.closeSurface() } else { viewer.keepEditorOpen() }
+                if !mayClose { viewer.keepEditorOpen() }
+            }
+            if let leftover = session?.leftover {
+                // Close once the person has read where the file is.
+                closeAfterNotice = mayClose
+                leftoverNotice = leftover
+            } else if mayClose {
+                viewer.closeSurface()
             }
         case .changed: showChanged = true
         case .readOnly: showReadOnly = true

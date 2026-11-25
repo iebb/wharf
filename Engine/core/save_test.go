@@ -25,6 +25,7 @@ type faultFs struct {
 	move     func(ctx context.Context, src fs.Object, remote string) (fs.Object, error)
 	remove   func(ctx context.Context, obj fs.Object) error
 	moves    []string
+	updates  int
 }
 
 type faultObject struct {
@@ -37,6 +38,11 @@ func (o *faultObject) Remove(ctx context.Context) error {
 		return o.owner.remove(ctx, o.Object)
 	}
 	return o.Object.Remove(ctx)
+}
+
+func (o *faultObject) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
+	o.owner.updates++
+	return o.Object.Update(ctx, in, src, options...)
 }
 
 func unwrap(obj fs.Object) fs.Object {
@@ -55,10 +61,17 @@ func newFaultFs(t *testing.T, root string) *faultFs {
 	f := &faultFs{Fs: inner, inner: inner, features: *inner.Features()}
 	f.features.Move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
 		f.moves = append(f.moves, src.Remote()+" -> "+remote)
+		var obj fs.Object
+		var err error
 		if f.move != nil {
-			return f.move(ctx, unwrap(src), remote)
+			obj, err = f.move(ctx, unwrap(src), remote)
+		} else {
+			obj, err = f.innerMove(ctx, src, remote)
 		}
-		return f.innerMove(ctx, src, remote)
+		if obj != nil && f.remove != nil {
+			obj = &faultObject{Object: unwrap(obj), owner: f}
+		}
+		return obj, err
 	}
 	return f
 }
@@ -362,6 +375,134 @@ func TestSaveRemoteCopyRefusesNameTakenDuringUpload(t *testing.T) {
 	}
 	expectText(t, file, "someone else's")
 	expectClean(t, dir)
+}
+
+// Another client creates the name while the original is aside. Rolling
+// back must keep that file and report where the original and the new text
+// are, not rename the original over it.
+func TestSaveRemoteRollbackNeverReplacesANameTakenMeanwhile(t *testing.T) {
+	dir := t.TempDir()
+	f := newFaultFs(t, dir)
+	file := filepath.Join(dir, "a.txt")
+	writeFile(t, file, "original", 0o644)
+	f.move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+		if strings.Contains(src.Remote(), ".wharf-") && !strings.Contains(src.Remote(), "original") {
+			writeFile(t, file, "someone else's", 0o644)
+			return nil, errors.New("connection reset by peer")
+		}
+		return f.innerMove(ctx, src, remote)
+	}
+	_, err := saveRemote(context.Background(), f, "a.txt", &textSave{data: []byte("new")}, saveOptions{swap: true})
+	got := decode(t, saveFailure(err, nil))
+	temp, _ := got.Data["tempName"].(string)
+	backup, _ := got.Data["backupName"].(string)
+	if got.Code != "partial" || temp == "" || backup == "" {
+		t.Fatalf("%+v", got)
+	}
+	expectText(t, file, "someone else's")
+	expectText(t, filepath.Join(dir, backup), "original")
+	expectText(t, filepath.Join(dir, temp), "new")
+}
+
+// The save succeeds but the original moved aside can't be removed: the
+// result names it.
+func TestSaveRemoteReportsLeftoverAfterSuccess(t *testing.T) {
+	dir := t.TempDir()
+	f := newFaultFs(t, dir)
+	writeFile(t, filepath.Join(dir, "a.txt"), "original", 0o644)
+	f.remove = func(ctx context.Context, obj fs.Object) error {
+		if strings.Contains(obj.Remote(), "wharf-original") {
+			return errors.New("connection reset by peer")
+		}
+		return obj.Remove(ctx)
+	}
+	result, err := saveRemote(context.Background(), f, "a.txt", &textSave{data: []byte("new"), expected: versionOf([]byte("original"))}, saveOptions{swap: true})
+	leftover, _ := result["leftover"].(string)
+	if err != nil || leftover == "" || !strings.Contains(leftover, "wharf-original") {
+		t.Fatalf("%v %v", result, err)
+	}
+	expectText(t, filepath.Join(dir, "a.txt"), "new")
+	expectText(t, filepath.Join(dir, leftover), "original")
+}
+
+// A server that refuses chmod and creates files 0644.
+type noChmod struct{ dir string }
+
+func (m noChmod) create(name string) error {
+	p := filepath.Join(m.dir, name)
+	file, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	file.Close()
+	return os.Chmod(p, 0o644)
+}
+func (noChmod) chmod(string, os.FileMode) error          { return errors.New("operation unsupported") }
+func (m noChmod) lstat(name string) (os.FileInfo, error) { return os.Lstat(filepath.Join(m.dir, name)) }
+
+func TestSaveKeepModeRefusesTempMoreOpenThanOriginal(t *testing.T) {
+	dir := t.TempDir()
+	f := newFaultFs(t, dir)
+	file := filepath.Join(dir, "group.txt")
+	writeFile(t, file, "original", 0o640)
+	var opt saveOptions
+	opt.createTemp, opt.finishTemp = keepMode(noChmod{dir: dir}, 0o640)
+	// Wrap objects so writes into the temporary file are counted.
+	f.remove = func(ctx context.Context, obj fs.Object) error { return obj.Remove(ctx) }
+	f.put = func(context.Context, io.Reader, fs.ObjectInfo, ...fs.OpenOption) (fs.Object, error) {
+		t.Fatal("the draft was uploaded with Put")
+		return nil, nil
+	}
+	_, err := saveRemote(context.Background(), f, "group.txt", &textSave{data: []byte("draft"), expected: versionOf([]byte("original"))}, opt)
+	if err == nil || !strings.Contains(err.Error(), "permissions") {
+		t.Fatalf("saved into a 0644 temporary file: %v", err)
+	}
+	if f.updates != 0 {
+		t.Fatalf("the draft was written into the temporary file %d times", f.updates)
+	}
+	expectText(t, file, "original")
+	if info, _ := os.Stat(file); info.Mode().Perm() != 0o640 {
+		t.Fatalf("mode %o", info.Mode().Perm())
+	}
+	expectClean(t, dir)
+}
+
+func TestSaveKeepModeAcceptsTempNoMoreOpenThanOriginal(t *testing.T) {
+	dir := t.TempDir()
+	f := newFaultFs(t, dir)
+	f.remove = func(ctx context.Context, obj fs.Object) error { return obj.Remove(ctx) }
+	file := filepath.Join(dir, "group.txt")
+	writeFile(t, file, "original", 0o640)
+	privateServer := noChmodPrivate{noChmod{dir: dir}}
+	var opt saveOptions
+	opt.createTemp, opt.finishTemp = keepMode(privateServer, 0o640)
+	if _, err := saveRemote(context.Background(), f, "group.txt", &textSave{data: []byte("draft"), expected: versionOf([]byte("original"))}, opt); err != nil {
+		t.Fatal(err)
+	}
+	if f.updates != 1 {
+		t.Fatalf("writes into the temporary file: %d", f.updates)
+	}
+	expectText(t, file, "draft")
+	if info, _ := os.Stat(file); info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %o", info.Mode().Perm())
+	}
+	expectClean(t, dir)
+	// An executable original must keep its execute bits.
+	_, finishExec := keepMode(privateServer, 0o750)
+	if err := finishExec(context.Background(), "group.txt"); err == nil {
+		t.Fatal("accepted a replacement that drops the execute bits")
+	}
+}
+
+// Refuses chmod, creates files 0600.
+type noChmodPrivate struct{ noChmod }
+
+func (m noChmodPrivate) create(name string) error {
+	p := filepath.Join(m.dir, name)
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(p, 0o600)
 }
 
 // The upload runs out the save's deadline. Cleanup must not reuse it.

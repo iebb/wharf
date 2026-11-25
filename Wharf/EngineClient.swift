@@ -97,6 +97,7 @@ struct EngineData: Codable, Sendable {
     var tempName: String?
     var backupName: String?
     var retained: Bool?
+    var leftover: String?
 }
 
 struct EngineResponse: Codable, Sendable {

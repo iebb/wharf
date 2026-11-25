@@ -11,7 +11,13 @@ package engine
 //   - Where that is refused (SMB), or where rclone would delete the
 //     destination first (SFTP without posix-rename), the original is renamed
 //     aside, the copy renamed in, and the original removed only afterwards.
-//     Any failure renames the original back.
+//     Any failure renames the original back, never over a file another
+//     client created meanwhile: then both files stay and are named in the
+//     error. SFTP and SMB refuse that rename themselves; elsewhere the name
+//     is checked just before it.
+//
+// A leftover temporary or original that can't be removed after a
+// successful save is returned as "leftover" so the app can say so.
 //   - S3 has no rename; a single PUT replaces the object whole.
 //
 // The expected version (or, for a copy, the name being free) is checked
@@ -24,7 +30,9 @@ package engine
 // Limits: on WebDAV, FTP, SMB and S3 the replacement gets the server's
 // default permissions for a new file; rclone neither reads nor sets them
 // there. Locally and on SFTP the POSIX mode (and locally the owner) is kept;
-// ACLs and extended attributes are not copied anywhere.
+// an SFTP server that won't make the temporary file at least as private as
+// the original refuses the save before the text is uploaded. ACLs and
+// extended attributes are not copied anywhere.
 
 import (
 	"bytes"
@@ -80,7 +88,8 @@ func changedRefusal(data []byte, mod string) *saveRefused {
 }
 
 // partialSave: the new text is under the temporary name and the original
-// name no longer holds the file. With a backup, the original is there.
+// name no longer holds the file (or holds another client's). With a
+// backup, the original is there.
 type partialSave struct {
 	temp   string
 	backup string
@@ -233,7 +242,7 @@ func saveRemote(ctx context.Context, f fs.Fs, remote string, s *textSave, opt sa
 	}
 	if leftover != "" {
 		// Saved, but the replaced original could not be removed.
-		result["backupName"] = leftover
+		result["leftover"] = leftover
 	}
 	return result, nil
 }
@@ -300,7 +309,7 @@ func putText(ctx context.Context, f fs.Fs, remote string, s *textSave, opt saveO
 			return "", "", discard(f, tempName, err)
 		}
 	}
-	return swapIn(ctx, f, remote, existing, temp, tempName, s)
+	return swapIn(ctx, f, remote, existing, temp, tempName, s, opt)
 }
 
 func uploadTemp(ctx context.Context, f fs.Fs, tempName string, data []byte, opt saveOptions) (fs.Object, error) {
@@ -334,8 +343,27 @@ func uploadTemp(ctx context.Context, f fs.Fs, tempName string, data []byte, opt 
 
 // swapIn moves the original aside, checks it is still the expected version,
 // moves the new text in, and only then removes the original.
-func swapIn(ctx context.Context, f fs.Fs, remote string, existing, temp fs.Object, tempName string, s *textSave) (string, string, error) {
+func swapIn(ctx context.Context, f fs.Fs, remote string, existing, temp fs.Object, tempName string, s *textSave, opt saveOptions) (string, string, error) {
 	move := f.Features().Move
+	// place moves obj to an empty name and never replaces what is there:
+	// another client may have created the name since the original moved
+	// aside. createNew is a rename the server refuses onto a taken name;
+	// otherwise the name is checked first, which leaves a moment between
+	// the check and the rename (SMB itself refuses a taken name).
+	place := func(ctx context.Context, obj fs.Object, target string) error {
+		if opt.createNew != nil {
+			return opt.createNew(ctx, obj.Remote(), target)
+		}
+		taken, _, _, err := objectInfo(ctx, f, target)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return &saveRefused{code: "exists", message: "An item with that name already exists here."}
+		}
+		_, err = move(ctx, obj, target)
+		return err
+	}
 	backupName, err := tempSibling(remote, "wharf-original")
 	if err != nil {
 		return "", "", discard(f, tempName, err)
@@ -344,14 +372,14 @@ func swapIn(ctx context.Context, f fs.Fs, remote string, existing, temp fs.Objec
 	if err != nil {
 		cctx, cancel := cleanupContext()
 		defer cancel()
-		if still, _, _, statErr := objectInfo(cctx, f, remote); statErr == nil && still {
-			return "", "", discard(f, tempName, err)
-		}
 		if moved, findErr := f.NewObject(cctx, backupName); findErr == nil {
-			if _, restoreErr := move(cctx, moved, remote); restoreErr == nil {
+			if restoreErr := place(cctx, moved, remote); restoreErr == nil {
 				return "", "", discard(f, tempName, err)
 			}
 			return "", "", &partialSave{temp: path.Base(tempName), backup: path.Base(backupName), err: err}
+		}
+		if still, _, _, statErr := objectInfo(cctx, f, remote); statErr == nil && still {
+			return "", "", discard(f, tempName, err)
 		}
 		return "", "", &tempRetained{temp: path.Base(tempName), err: err}
 	}
@@ -361,16 +389,16 @@ func swapIn(ctx context.Context, f fs.Fs, remote string, existing, temp fs.Objec
 		if checkErr := matchesExpected(ctx, backup, s); checkErr != nil {
 			cctx, cancel := cleanupContext()
 			defer cancel()
-			if _, restoreErr := move(cctx, backup, remote); restoreErr != nil {
+			if restoreErr := place(cctx, backup, remote); restoreErr != nil {
 				return "", "", &partialSave{temp: path.Base(tempName), backup: path.Base(backupName), err: restoreErr}
 			}
 			return "", "", discard(f, tempName, checkErr)
 		}
 	}
-	if _, err = move(ctx, temp, remote); err != nil {
+	if err = place(ctx, temp, remote); err != nil {
 		cctx, cancel := cleanupContext()
 		defer cancel()
-		if _, restoreErr := move(cctx, backup, remote); restoreErr != nil {
+		if restoreErr := place(cctx, backup, remote); restoreErr != nil {
 			return "", "", &partialSave{temp: path.Base(tempName), backup: path.Base(backupName), err: err}
 		}
 		return "", "", discard(f, tempName, err)
@@ -444,37 +472,76 @@ func sftpSaveOptions(ctx context.Context, sp spec, remote string) (saveOptions, 
 		closeFn()
 		return saveOptions{}, nil, errors.New("Wharf can only save over a regular file.")
 	}
-	mode := info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
-	opt.createTemp = func(_ context.Context, name string) error {
-		file, err := client.OpenFile(full(name), os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	opt.createTemp, opt.finishTemp = keepMode(sftpModes{client: client, full: full}, info.Mode())
+	return opt, closeFn, nil
+}
+
+// modeFiles is what keepMode needs from a server: exclusive create,
+// chmod and stat by name.
+type modeFiles interface {
+	create(name string) error
+	chmod(name string, mode os.FileMode) error
+	lstat(name string) (os.FileInfo, error)
+}
+
+type sftpModes struct {
+	client *sftp.Client
+	full   func(string) string
+}
+
+func (m sftpModes) create(name string) error {
+	file, err := m.client.OpenFile(m.full(name), os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+func (m sftpModes) chmod(name string, mode os.FileMode) error {
+	return m.client.Chmod(m.full(name), mode)
+}
+
+func (m sftpModes) lstat(name string) (os.FileInfo, error) { return m.client.Lstat(m.full(name)) }
+
+const modeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+// keepMode gives a replacement the original's mode. The temporary file is
+// created empty and made private before any text is written; if the server
+// leaves it open to anyone the original doesn't allow, the save is refused
+// before the upload. Without chmod, the finished file is accepted only when
+// it is no more open than the original and keeps its execute bits.
+func keepMode(m modeFiles, original os.FileMode) (createTemp, finishTemp func(context.Context, string) error) {
+	mode := original & modeBits
+	refused := errors.New("Wharf couldn't keep this file's permissions.")
+	createTemp = func(_ context.Context, name string) error {
+		if err := m.create(name); err != nil {
+			return err
+		}
+		_ = m.chmod(name, 0o600)
+		info, err := m.lstat(name)
 		if err != nil {
 			return err
 		}
-		file.Close()
-		// A server without chmod keeps its default; that is refused only
-		// when the original is private, so its text never sits more open.
-		if err = client.Chmod(full(name), 0o600); err != nil && mode&0o077 == 0 {
-			return errors.New("Wharf couldn't keep this file's permissions.")
+		if info.Mode()&0o077&^mode != 0 {
+			return refused
 		}
 		return nil
 	}
-	opt.finishTemp = func(_ context.Context, name string) error {
-		err := client.Chmod(full(name), mode)
-		if err == nil {
+	finishTemp = func(_ context.Context, name string) error {
+		if err := m.chmod(name, mode); err == nil {
 			return nil
 		}
-		// Without chmod, accept only a mode that is no more open than the
-		// original and keeps its execute bits.
-		got, statErr := client.Lstat(full(name))
-		if statErr == nil {
-			have := got.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
-			if have&^mode == 0 && mode&0o111&^have == 0 {
-				return nil
-			}
+		info, err := m.lstat(name)
+		if err != nil {
+			return refused
 		}
-		return errors.New("Wharf couldn't keep this file's permissions.")
+		have := info.Mode() & modeBits
+		if have&0o077&^mode != 0 || mode&0o111&^have != 0 {
+			return refused
+		}
+		return nil
 	}
-	return opt, closeFn, nil
+	return createTemp, finishTemp
 }
 
 func dialSFTP(ctx context.Context, sp spec) (*sftp.Client, func(), error) {
@@ -683,7 +750,8 @@ func saveLocal(target string, s *textSave) (map[string]any, error) {
 		result["modTime"] = mod.UTC().Format(time.RFC3339Nano)
 	}
 	if leftover != "" {
-		result["tempName"] = leftover
+		// Saved, but the temporary name could not be removed.
+		result["leftover"] = leftover
 	}
 	return result, nil
 }

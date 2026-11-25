@@ -151,6 +151,13 @@ struct EditorDocumentID: Hashable, Sendable {
     }
 }
 
+/// A confirmed save. `leftover` names a temporary file or replaced
+/// original that the engine couldn't remove afterwards.
+struct SavedText: Sendable {
+    var version: FileVersion
+    var leftover: String?
+}
+
 struct RemoteText: Sendable {
     var data: Data
     var version: FileVersion
@@ -161,7 +168,7 @@ struct RemoteText: Sendable {
 @MainActor
 protocol TextFileIO: AnyObject {
     func read(_ id: EditorDocumentID, maxBytes: Int64) async throws -> RemoteText
-    func write(_ id: EditorDocumentID, data: Data, expected: FileVersion?, replace: Bool, createOnly: Bool) async throws -> FileVersion
+    func write(_ id: EditorDocumentID, data: Data, expected: FileVersion?, replace: Bool, createOnly: Bool) async throws -> SavedText
 }
 
 /// Reads and writes through the rclone engine.
@@ -183,7 +190,7 @@ final class EngineTextFileIO: TextFileIO {
         return RemoteText(data: bytes, version: FileVersion(size: result.size ?? Int64(bytes.count), modTime: result.modTime, sha256: hash), writable: result.writable)
     }
 
-    func write(_ id: EditorDocumentID, data: Data, expected: FileVersion?, replace: Bool, createOnly: Bool) async throws -> FileVersion {
+    func write(_ id: EditorDocumentID, data: Data, expected: FileVersion?, replace: Bool, createOnly: Bool) async throws -> SavedText {
         let spec = try model.spec(for: id.location, directory: id.directory)
         let response = try await EngineClient.call(EngineRequest(
             op: "writeText", spec: spec, path: id.name, replace: replace,
@@ -192,7 +199,7 @@ final class EngineTextFileIO: TextFileIO {
         guard let result = response.data, let hash = result.sha256 else {
             throw EngineFailure(code: "other", message: "The save couldn't be confirmed.", data: nil)
         }
-        return FileVersion(size: result.size ?? Int64(data.count), modTime: result.modTime, sha256: hash)
+        return SavedText(version: FileVersion(size: result.size ?? Int64(data.count), modTime: result.modTime, sha256: hash), leftover: result.leftover)
     }
 }
 
@@ -260,6 +267,8 @@ final class EditorSession {
     private(set) var saving = false
     /// The save that last failed, for Try Again.
     private(set) var failedRequest: SaveRequest?
+    /// After a save: a file the save left in the folder and couldn't remove.
+    private(set) var leftover: String?
 
     @ObservationIgnored private let io: TextFileIO
     @ObservationIgnored private var generation = 0
@@ -284,6 +293,7 @@ final class EditorSession {
         version = nil
         isDirty = false
         failedRequest = nil
+        leftover = nil
         permissionReadOnly = false
         sizeReadOnly = false
         language = EditorLanguage.detect(fileName: newID.name) ?? .plainText
@@ -381,12 +391,14 @@ final class EditorSession {
         let source = id
         let editsAtStart = edits
         saving = true
+        leftover = nil
         defer { saving = false }
         do {
             let saved = try await io.write(target, data: data, expected: expected, replace: replace, createOnly: createOnly)
             // The editor moved on to another file while this was saving.
             guard token == generation, id == source else { return .saved }
-            version = saved
+            version = saved.version
+            leftover = saved.leftover
             if target != id {
                 id = target
                 language = EditorLanguage.detect(fileName: target.name) ?? language
