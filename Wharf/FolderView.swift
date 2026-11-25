@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 
 struct FolderView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
+    @EnvironmentObject private var playback: PlaybackController
     let location: LocationRef
     let path: String
     var highlightedName: String? = nil
@@ -21,7 +23,6 @@ struct FolderView: View {
     @State private var showNewFolder = false
     @State private var newName = ""
     @State private var operationError: String?
-    @State private var previewURL: URL?
     @State private var infoItem: EngineItem?
     @State private var importing = false
     @State private var transferPlan: TransferPlan?
@@ -101,6 +102,7 @@ struct FolderView: View {
             }
         }
         .listStyle(.plain)
+        .miniPlayerInset()
         .onChange(of: loading) { _, loading in
             if !loading, let highlightedName { proxy.scrollTo(highlightedName, anchor: .center) }
         }
@@ -136,6 +138,9 @@ struct FolderView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     if !selecting { Button("Select Files", systemImage: "checkmark.circle") { selecting = true } }
+                    if visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
+                        Button("Play Folder", systemImage: "play.fill") { viewer.playFolder(visible, location: location, directory: path) }
+                    }
                     Picker("View", selection: $model.layout) {
                         Text("List").tag(BrowserLayout.list)
                         Text("Grid").tag(BrowserLayout.grid)
@@ -185,7 +190,6 @@ struct FolderView: View {
         } message: {
             Text("This permanently deletes the selected items and any contained files from “\(model.title(for: location))”.")
         }
-        .quickLookPreview($previewURL)
         .sheet(item: $infoItem) { item in
             NavigationStack {
                 Form {
@@ -208,7 +212,11 @@ struct FolderView: View {
     @ViewBuilder
     private func itemActions(_ item: EngineItem) -> some View {
         if !item.isDir {
-            if local { Button("Open") { open(item) } }
+            Button("Open") { open(item) }
+            if playback.isActive && ViewerRouter.isPlayable(item.name) {
+                Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { playback.playNext(FileRef(item, location: location, directory: path)) }
+                Button("Add to Queue", systemImage: "text.append") { playback.addToQueue(FileRef(item, location: location, directory: path)) }
+            }
             Button("Copy To…") { transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path) }
             Button("Move To…") { transferPlan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path) }
             if local, let url = try? localDirectory().appendingPathComponent(item.name) { ShareLink(item: url) }
@@ -349,9 +357,7 @@ struct FolderView: View {
     }
 
     private func open(_ item: EngineItem) {
-        guard local else { infoItem = item; return }
-        do { previewURL = try localDirectory().appendingPathComponent(item.name) }
-        catch { operationError = "Access to this folder is needed. Add it again from Files." }
+        viewer.open(item, location: location, directory: path, siblings: visible)
     }
 
     private func importFiles(_ result: Result<[URL], Error>) async {

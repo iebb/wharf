@@ -1,0 +1,425 @@
+import Combine
+import QuickLook
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Where an opened file goes. Routing is by file type only; whether a file
+/// actually plays is decided by AVFoundation when it loads.
+enum ViewerRoute: Equatable {
+    case video, audio, image, quickLook, editor, unsupported
+}
+
+enum ViewerRouter {
+    static let videoExtensions: Set<String> = ["mp4", "m4v", "mov", "qt", "3gp", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "m2ts", "mts"]
+    static let audioExtensions: Set<String> = ["mp3", "m4a", "m4b", "aac", "alac", "wav", "aif", "aiff", "aifc", "caf", "flac", "opus", "ogg", "oga", "wma", "ape"]
+    static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "gif", "tif", "tiff", "bmp", "webp"]
+    static let documentExtensions: Set<String> = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "key", "pages", "numbers", "rtf", "csv", "usdz"]
+    static let textExtensions: Set<String> = [
+        "txt", "text", "md", "markdown", "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf", "log", "env",
+        "swift", "c", "h", "m", "mm", "cpp", "hpp", "cc", "py", "js", "jsx", "ts", "tsx", "go", "rs", "java", "kt",
+        "rb", "php", "sh", "zsh", "bash", "css", "scss", "html", "htm", "sql",
+    ]
+
+    static func route(for name: String) -> ViewerRoute {
+        let ext = (name as NSString).pathExtension.lowercased()
+        if ext.isEmpty { return .unsupported }
+        if videoExtensions.contains(ext) { return .video }
+        if audioExtensions.contains(ext) { return .audio }
+        if imageExtensions.contains(ext) { return .image }
+        if documentExtensions.contains(ext) { return .quickLook }
+        if textExtensions.contains(ext) { return .editor }
+        guard let type = UTType(filenameExtension: ext) else { return .unsupported }
+        if type.conforms(to: .movie) { return .video }
+        if type.conforms(to: .audio) { return .audio }
+        if type.conforms(to: .image) { return .image }
+        if type.conforms(to: .pdf) || type.conforms(to: .presentation) || type.conforms(to: .spreadsheet) { return .quickLook }
+        if type.conforms(to: .sourceCode) || type.conforms(to: .plainText) { return .editor }
+        return .unsupported
+    }
+
+    static func isPlayable(_ name: String) -> Bool {
+        let route = route(for: name)
+        return route == .video || route == .audio
+    }
+}
+
+/// A file in a location. Each queue entry has its own identity, so the same
+/// file can be queued twice.
+struct FileRef: Identifiable, Hashable {
+    let id = UUID()
+    let location: LocationRef
+    let directory: String
+    let name: String
+    let size: Int64?
+
+    var path: String { directory.isEmpty ? name : directory + "/" + name }
+
+    init(location: LocationRef, directory: String, name: String, size: Int64?) {
+        self.location = location
+        self.directory = directory
+        self.name = name
+        self.size = size
+    }
+
+    init(_ item: EngineItem, location: LocationRef, directory: String) {
+        self.init(location: location, directory: directory, name: item.name, size: item.hasSize ? item.size : nil)
+    }
+}
+
+struct ImageGallery: Equatable {
+    var files: [FileRef]
+    var index: Int
+}
+
+struct ViewerProblem: Identifiable {
+    let id = UUID()
+    let file: FileRef
+}
+
+struct FetchState: Identifiable {
+    let id: String
+    let name: String
+    var bytes: Int64 = 0
+    var total: Int64?
+}
+
+struct ShareFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+enum ViewerHost {
+    case root, video, nowPlaying, images
+}
+
+/// Opens files from the browser and owns what the viewers present.
+@MainActor
+final class ViewerCenter: ObservableObject {
+    enum Surface: Equatable { case video, nowPlaying, images }
+
+    @Published var surface: Surface?
+    @Published var gallery: ImageGallery?
+    @Published var quickLookURL: URL?
+    @Published var fetching: FetchState?
+    @Published var problem: ViewerProblem?
+    @Published var copyPlan: TransferPlan?
+    @Published var shareFile: ShareFile?
+    @Published var infoFile: FileRef?
+    @Published var fetchError: String?
+    /// Window width; on iPad an opened file gets a third column at 1100 pt or more.
+    @Published var availableWidth: CGFloat = 0
+    @Published var regularWidth = false
+
+    let model: AppModel
+    let playback: PlaybackController
+    private let openedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("Opened", isDirectory: true)
+    private var queueChange: AnyCancellable?
+
+    init(model: AppModel, playback: PlaybackController) {
+        self.model = model
+        self.playback = playback
+        try? FileManager.default.removeItem(at: openedRoot)
+        // When the queue moves between a video and an audio file, show the
+        // matching player instead of keeping the previous one on screen.
+        queueChange = playback.$index.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.followQueue() }
+        }
+    }
+
+    private func followQueue() {
+        guard surface == .video || surface == .nowPlaying, let file = playback.current else { return }
+        let wanted: Surface = ViewerRouter.route(for: file.name) == .video ? .video : .nowPlaying
+        if surface != wanted { surface = wanted }
+    }
+
+    var columnMode: Bool { regularWidth && availableWidth >= 1100 }
+
+    var frontHost: ViewerHost {
+        guard !columnMode, let surface else { return .root }
+        switch surface {
+        case .video: return .video
+        case .nowPlaying: return .nowPlaying
+        case .images: return .images
+        }
+    }
+
+    func open(_ item: EngineItem, location: LocationRef, directory: String, siblings: [EngineItem]) {
+        let file = FileRef(item, location: location, directory: directory)
+        switch ViewerRouter.route(for: item.name) {
+        case .video, .audio:
+            let media = siblings.filter { !$0.isDir && ViewerRouter.isPlayable($0.name) }
+            let files = media.map { FileRef($0, location: location, directory: directory) }
+            let start = media.firstIndex { $0.name == item.name } ?? 0
+            playback.start(files.isEmpty ? [file] : files, at: files.isEmpty ? 0 : start)
+            surface = ViewerRouter.route(for: item.name) == .video ? .video : .nowPlaying
+        case .image:
+            let images = siblings.filter { !$0.isDir && ViewerRouter.route(for: $0.name) == .image }
+            gallery = ImageGallery(
+                files: images.map { FileRef($0, location: location, directory: directory) },
+                index: images.firstIndex { $0.name == item.name } ?? 0
+            )
+            surface = .images
+        case .quickLook:
+            openDocument(file)
+        case .editor:
+            openEditor(file)
+        case .unsupported:
+            problem = ViewerProblem(file: file)
+        }
+    }
+
+    /// Starts the folder's playable files from the first one.
+    func playFolder(_ items: [EngineItem], location: LocationRef, directory: String) {
+        let files = items.filter { !$0.isDir && ViewerRouter.isPlayable($0.name) }.map { FileRef($0, location: location, directory: directory) }
+        guard let first = files.first else { return }
+        playback.start(files, at: 0)
+        surface = ViewerRouter.route(for: first.name) == .video ? .video : .nowPlaying
+    }
+
+    /// Text and code files. The editor (branch phase2-editor) replaces this
+    /// hook; until then they open read-only in Quick Look.
+    func openEditor(_ file: FileRef) {
+        openDocument(file)
+    }
+
+    func openDocument(_ file: FileRef) {
+        Task {
+            guard let url = await localCopy(of: file) else { return }
+            if QLPreviewController.canPreview(url as NSURL) {
+                quickLookURL = url
+            } else {
+                problem = ViewerProblem(file: file)
+            }
+        }
+    }
+
+    func share(_ file: FileRef) {
+        Task {
+            if let url = await localCopy(of: file) { shareFile = ShareFile(url: url) }
+        }
+    }
+
+    func copy(_ file: FileRef) {
+        copyPlan = TransferPlan(action: "copy", name: file.name, source: file.location, sourceDirectory: file.directory)
+    }
+
+    func closeSurface() {
+        if surface == .video { playback.close() }
+        if surface == .images { gallery = nil }
+        surface = nil
+    }
+
+    func cancelFetch() {
+        guard let id = fetching?.id else { return }
+        Task { _ = try? await EngineClient.call(EngineRequest(op: "transferCancel", id: id)) }
+    }
+
+    /// A local URL for the file: the file itself when it's on this device,
+    /// otherwise a temporary copy fetched with progress.
+    func localCopy(of file: FileRef) async -> URL? {
+        do {
+            let spec = try model.spec(for: file.location, directory: file.directory)
+            if spec.kind == "local" {
+                return URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
+            }
+            let folder = openedRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let started = try await EngineClient.call(EngineRequest(
+                op: "transferStart", action: "copy", src: spec, dst: EngineSpec(kind: "local", root: folder.path),
+                srcPath: file.name, dstPath: file.name, replace: false
+            ))
+            guard let id = started.data?.id else { throw EngineFailure(code: "other", message: "", data: nil) }
+            fetching = FetchState(id: id, name: file.name, total: file.size)
+            defer { fetching = nil }
+            while true {
+                let data = try await EngineClient.call(EngineRequest(op: "transferStatus", id: id)).data
+                fetching?.bytes = data?.bytes ?? 0
+                if data?.hasTotal == true { fetching?.total = data?.total }
+                switch data?.state {
+                case "completed": return folder.appendingPathComponent(file.name)
+                case "canceled": return nil
+                case "failed": throw EngineFailure(code: data?.code ?? "other", message: "", data: nil)
+                default: try await Task.sleep(for: .milliseconds(150))
+                }
+            }
+        } catch {
+            fetchError = PlaybackText.readMessage(code: (error as? EngineFailure)?.code ?? "other")
+            fetchErrorName = file.name
+            return nil
+        }
+    }
+
+    @Published var fetchErrorName = ""
+}
+
+// MARK: - Presentation
+
+extension View {
+    /// Presents viewers over the browser. Apply once, at the root.
+    func viewerRoot() -> some View { modifier(ViewerRootModifier()) }
+
+    /// Share, Copy To…, Get Info and fetch progress for the frontmost viewer.
+    func viewerActions(_ host: ViewerHost) -> some View { modifier(ViewerActionsModifier(host: host)) }
+}
+
+private struct ViewerRootModifier: ViewModifier {
+    @EnvironmentObject private var viewer: ViewerCenter
+
+    private func cover(_ surface: ViewerCenter.Surface) -> Binding<Bool> {
+        Binding(
+            get: { !viewer.columnMode && viewer.surface == surface },
+            set: { if !$0 && viewer.surface == surface && !viewer.columnMode { viewer.closeSurface() } }
+        )
+    }
+
+    private var nowPlaying: Binding<Bool> {
+        Binding(
+            get: { !viewer.columnMode && viewer.surface == .nowPlaying },
+            // Swiping the sheet down minimizes to the mini-player.
+            set: { if !$0 && viewer.surface == .nowPlaying && !viewer.columnMode { viewer.surface = nil } }
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewer.availableWidth = $0 }
+            .fullScreenCover(isPresented: cover(.video)) { VideoViewerScreen(presented: true) }
+            .fullScreenCover(isPresented: cover(.images)) { ImageViewerScreen() }
+            .sheet(isPresented: nowPlaying) { NowPlayingView() }
+            .quickLookPreview($viewer.quickLookURL)
+            .alert(
+                Text("Can't Open “\(viewer.problem?.file.name ?? "")”"),
+                isPresented: Binding(get: { viewer.problem != nil }, set: { if !$0 { viewer.problem = nil } }),
+                presenting: viewer.problem
+            ) { problem in
+                Button("Share") { viewer.share(problem.file) }
+                Button("Copy To…") { viewer.copy(problem.file) }
+                Button("Cancel", role: .cancel) { }
+            } message: { _ in
+                Text("Wharf can't open this file type.")
+            }
+            .viewerActions(.root)
+    }
+}
+
+private struct ViewerActionsModifier: ViewModifier {
+    @EnvironmentObject private var viewer: ViewerCenter
+    @EnvironmentObject private var model: AppModel
+    let host: ViewerHost
+
+    private var active: Bool { viewer.frontHost == host }
+
+    private func binding<T>(_ keyPath: ReferenceWritableKeyPath<ViewerCenter, T?>) -> Binding<T?> {
+        Binding(
+            get: { active ? viewer[keyPath: keyPath] : nil },
+            set: { if active { viewer[keyPath: keyPath] = $0 } }
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: binding(\.copyPlan)) { plan in DestinationPicker(plan: plan) }
+            .sheet(item: binding(\.shareFile)) { file in ActivityView(items: [file.url]).ignoresSafeArea() }
+            .sheet(item: binding(\.infoFile)) { file in FileInfoView(file: file) }
+            .alert(
+                "Couldn't Read “\(viewer.fetchErrorName)”",
+                isPresented: Binding(get: { active && viewer.fetchError != nil }, set: { if !$0 { viewer.fetchError = nil } })
+            ) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(viewer.fetchError ?? "")
+            }
+            .overlay {
+                if active, let fetch = viewer.fetching {
+                    FetchProgressView(fetch: fetch) { viewer.cancelFetch() }
+                }
+            }
+    }
+}
+
+private struct FetchProgressView: View {
+    let fetch: FetchState
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("Opening “\(fetch.name)”…").font(.headline).multilineTextAlignment(.center)
+            if let total = fetch.total, total > 0 {
+                ProgressView(value: Double(min(fetch.bytes, total)), total: Double(total))
+                Text("\(FileText.bytes(fetch.bytes)) of \(FileText.bytes(total))").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ProgressView()
+            }
+            Button("Cancel", role: .cancel, action: cancel).frame(minHeight: 44)
+        }
+        .padding(20)
+        .frame(maxWidth: 320)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+struct FileInfoView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let file: FileRef
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                LabeledContent("Name", value: file.name)
+                LabeledContent("Kind", value: (file.name as NSString).pathExtension.uppercased())
+                if let size = file.size { LabeledContent("Size", value: FileText.bytes(size)) }
+                LabeledContent("Location", value: model.title(for: file.location))
+                LabeledContent("Path", value: file.path)
+            }
+            .navigationTitle("Get Info")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+/// The viewer shown in the iPad third column at 1100 pt or more.
+extension View {
+    /// At 1100 pt or more an opened file gets its own column beside the
+    /// folder. It's attached to the top folder inside the stack: once a folder
+    /// is pushed, the split view drops anything placed outside the stack.
+    func viewerColumn(isTop: Bool) -> some View { modifier(ViewerColumnHost(isTop: isTop)) }
+}
+
+private struct ViewerColumnHost: ViewModifier {
+    @EnvironmentObject private var viewer: ViewerCenter
+    let isTop: Bool
+
+    func body(content: Content) -> some View {
+        content.inspector(isPresented: Binding(
+            get: { isTop && viewer.columnMode && viewer.surface != nil },
+            set: { if !$0 && isTop && viewer.columnMode { viewer.closeSurface() } }
+        )) {
+            ViewerColumn().inspectorColumnWidth(min: 360, ideal: 410, max: 410)
+        }
+    }
+}
+
+struct ViewerColumn: View {
+    @EnvironmentObject private var viewer: ViewerCenter
+
+    var body: some View {
+        switch viewer.surface {
+        case .video: VideoViewerScreen(presented: false)
+        case .nowPlaying: NowPlayingView(inColumn: true)
+        case .images: ImageViewerScreen(inColumn: true)
+        case nil: EmptyView()
+        }
+    }
+}

@@ -73,6 +73,11 @@ struct EngineData: Codable, Sendable {
     var size: Int64?
     var isDir: Bool?
     var hasSize: Bool?
+    var url: String?
+    var seekable: Bool?
+    var contentType: String?
+    var requests: Int64?
+    var ranged: Int64?
 }
 
 struct EngineResponse: Codable, Sendable {
@@ -117,4 +122,36 @@ enum EngineClient {
         }
         return decoded
     }
+}
+
+/// One file opened for playback through the engine's loopback range bridge.
+/// The URL holds only 127.0.0.1, a random port, a per-file token and the file
+/// name; never a server address or credentials. Don't log it.
+struct StreamSession: Sendable {
+    let id: String
+    let url: URL
+    let size: Int64?
+    let seekable: Bool
+
+    static func open(spec: EngineSpec, path: String) async throws -> StreamSession {
+        let data = try await EngineClient.call(EngineRequest(op: "streamOpen", spec: spec, path: path)).data
+        guard let data, let id = data.id, let raw = data.url, let url = URL(string: raw) else {
+            throw EngineFailure(code: "other", message: "", data: nil)
+        }
+        return StreamSession(id: id, url: url, size: data.hasSize == true ? data.size : nil, seekable: data.seekable ?? false)
+    }
+
+    /// Bytes fetched from the remote so far, plus the last remote read error.
+    func stats() async -> EngineData? {
+        try? await EngineClient.call(EngineRequest(op: "streamStats", id: id)).data
+    }
+
+    func close() async {
+        _ = try? await EngineClient.call(EngineRequest(op: "streamClose", id: id))
+    }
+}
+
+enum MemoryProbe {
+    /// Physical memory footprint in bytes; used by the streaming measurements.
+    static func footprint() -> UInt64 { UInt64(WharfMemoryFootprint()) }
 }
