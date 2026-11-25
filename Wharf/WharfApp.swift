@@ -47,23 +47,21 @@ struct RootView: View {
                     LocationsView(isSidebar: true, phonePath: $phonePath, padPath: $padPath, selected: $selected)
                         .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 360)
                 } detail: {
-                    ZStack {
-                    NavigationStack(path: $padPath) {
-                        if let selected {
-                            FolderView(location: selected, path: "")
-                                .id(selected)
-                                .navigationDestination(for: FolderRoute.self) { child in
-                                    FolderView(location: child.location, path: child.path)
-                                }
+                    if viewer.surface != nil {
+                        ViewerColumn()
+                    } else {
+                        // Retain the navigation path in RootView while replacing
+                        // the list. Keeping a hidden NavigationStack here lets its
+                        // toolbar preferences suppress the viewer's own bar.
+                        NavigationStack(path: $padPath) {
+                            if let selected {
+                                FolderView(location: selected, path: "")
+                                    .id(selected)
+                                    .navigationDestination(for: FolderRoute.self) { child in
+                                        FolderView(location: child.location, path: child.path)
+                                    }
+                            }
                         }
-                    }
-                    // Keep the folder alive (selection and scroll included),
-                    // but remove its bars while a viewer owns this pane.
-                    .opacity(viewer.surface == nil ? 1 : 0)
-                    .allowsHitTesting(viewer.surface == nil)
-                    .accessibilityHidden(viewer.surface != nil)
-                    .toolbar(viewer.surface == nil ? .automatic : .hidden, for: .navigationBar, .bottomBar)
-                    if viewer.surface != nil { ViewerColumn() }
                     }
                 }
                 .navigationSplitViewStyle(.balanced)

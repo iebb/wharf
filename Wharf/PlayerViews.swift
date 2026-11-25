@@ -25,7 +25,7 @@ struct PlayerViewControllerView: UIViewControllerRepresentable {
 struct VideoViewerScreen: View {
     @EnvironmentObject private var playback: PlaybackController
     @EnvironmentObject private var viewer: ViewerCenter
-    /// Full screen on iPhone and narrow iPad; false in the iPad third column.
+    /// Full screen on iPhone; false when replacing the iPad file list.
     let presented: Bool
     @State private var showQueue = false
 
@@ -33,9 +33,11 @@ struct VideoViewerScreen: View {
         ViewerChrome(title: playback.current?.name ?? "", inColumn: false, barBackground: WharfColor.playerSurround) {
             viewer.closeSurface()
         } actions: {
-            Button { showQueue = true } label: { Image(systemName: "list.bullet") }
-                .accessibilityLabel("Up Next")
-            if let file = playback.current { FileActionsMenu(file: file) }
+            if let file = playback.current {
+                Button { viewer.share(file) } label: { Image(systemName: "square.and.arrow.up") }
+                    .accessibilityLabel("Share")
+                FileActionsMenu(file: file, showQueue: { showQueue = true }, showsShare: false)
+            }
         } content: {
             ZStack {
                 WharfColor.playerSurround.ignoresSafeArea()
@@ -111,6 +113,7 @@ struct ViewerChrome<Content: View, Actions: View>: View {
                 content
                     .navigationTitle(title)
                     .navigationBarTitleDisplayMode(.inline)
+                    .toolbar(.visible, for: .navigationBar)
                     .toolbarBackground(barBackground ?? Color.clear, for: .navigationBar)
                     .toolbarBackground(barBackground == nil ? .automatic : .visible, for: .navigationBar)
                     .toolbarColorScheme(barBackground == nil ? nil : .dark, for: .navigationBar)
@@ -126,10 +129,13 @@ struct ViewerChrome<Content: View, Actions: View>: View {
 struct FileActionsMenu: View {
     @EnvironmentObject private var viewer: ViewerCenter
     let file: FileRef
+    var showQueue: (() -> Void)? = nil
+    var showsShare = true
 
     var body: some View {
         Menu {
-            Button("Share", systemImage: "square.and.arrow.up") { viewer.share(file) }
+            if let showQueue { Button("Up Next", systemImage: "list.bullet", action: showQueue) }
+            if showsShare { Button("Share", systemImage: "square.and.arrow.up") { viewer.share(file) } }
             Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
             Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
         } label: {
@@ -196,11 +202,13 @@ struct NowPlayingView: View {
         ViewerChrome(title: String(localized: "Now Playing"), inColumn: inColumn) {
             viewer.surface = nil
         } actions: {
-            Button { showQueue = true } label: { Image(systemName: "list.bullet") }
-                .accessibilityLabel("Up Next")
+            if let file = playback.current {
+                Button { viewer.share(file) } label: { Image(systemName: "square.and.arrow.up") }
+                    .accessibilityLabel("Share")
+            }
             Menu {
+                Button("Up Next", systemImage: "list.bullet") { showQueue = true }
                 if let file = playback.current {
-                    Button("Share", systemImage: "square.and.arrow.up") { viewer.share(file) }
                     Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
                     Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
                 }
