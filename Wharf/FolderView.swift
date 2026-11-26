@@ -74,6 +74,9 @@ struct FolderView: View {
             .accessibilityLabel("Transfers")
             .accessibilityValue("\(model.activeTransferCount) active")
             .glassEffect(.regular, in: .circle)
+            // As the mini-player: the symbol stays inside its circle at the largest sizes.
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .accessibilityShowsLargeContentViewer()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
