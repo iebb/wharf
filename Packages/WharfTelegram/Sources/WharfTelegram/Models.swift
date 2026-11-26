@@ -44,11 +44,26 @@ public struct TelegramAccount: Sendable, Hashable, Codable {
 }
 
 public enum TelegramLoginStep: Sendable, Equatable {
-    /// A code was sent. `hint` describes where (app, SMS, call, email pattern).
-    case code(hint: String, length: Int?)
+    /// A code was sent. `hint` describes where (app, SMS, call, email pattern);
+    /// `resend` is set only when Telegram offers another way to send it.
+    case code(hint: String, length: Int?, resend: TelegramCodeResend? = nil)
     /// Two-step verification is on; ask for the cloud password.
     case password(hint: String)
     case signedIn(TelegramAccount)
+}
+
+/// How Telegram delivers a login code.
+public enum TelegramCodeDelivery: String, Sendable, Equatable {
+    case app, sms, call, flashCall, missedCall, fragmentSMS, email, other
+}
+
+/// The delivery `auth.resendCode` would use next, and Telegram's wait before
+/// it may be asked; nil `after` means no wait was given.
+public struct TelegramCodeResend: Sendable, Equatable {
+    public var next: TelegramCodeDelivery
+    public var after: Int?
+
+    public init(next: TelegramCodeDelivery, after: Int?) { self.next = next; self.after = after }
 }
 
 public enum TelegramAuthorizationState: Sendable, Equatable {
@@ -208,6 +223,7 @@ public enum TelegramError: LocalizedError, Sendable, Equatable {
     case invalidPhoneNumber
     case invalidCode
     case codeExpired
+    case resendUnavailable
     case invalidPassword
     case signUpRequired
     case floodWait(seconds: Int)
@@ -230,6 +246,7 @@ public enum TelegramError: LocalizedError, Sendable, Equatable {
         case .invalidPhoneNumber: String(localized: "Check your phone number and country code.")
         case .invalidCode: String(localized: "That code isn't correct. Try again.")
         case .codeExpired: String(localized: "That code has expired. Request a new one.")
+        case .resendUnavailable: String(localized: "Telegram can't send another code right now.")
         case .invalidPassword: String(localized: "That password isn't correct. Try again.")
         case .signUpRequired: String(localized: "Create this account in Telegram first.")
         case let .floodWait(seconds): String(localized: "Telegram is limiting requests. Try again in \(seconds) seconds.")

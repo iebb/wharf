@@ -144,3 +144,24 @@ extension TelegramService {
         #expect(TelegramUploadFailure.unconfirmed.wasDispatched)
     }
 }
+
+@Suite struct CodeResendTests {
+    @Test func resendFollowsNextTypeAndTimeout() throws {
+        let app = TL.Auth.SentCode(type: .sentCodeTypeApp(TL.Auth.SentCodeTypeApp(length: 5)), phoneCodeHash: "h",
+            nextType: .codeTypeSms(TL.Auth.CodeTypeSms()), timeout: 30)
+        #expect(try TelegramService.codeStep(app, maskedPhone: "…123")
+            == .code(hint: "Enter the code sent to your Telegram app.", length: 5, resend: TelegramCodeResend(next: .sms, after: 30)))
+        let sms = TL.Auth.SentCode(type: .sentCodeTypeSms(TL.Auth.SentCodeTypeSms(length: 5)), phoneCodeHash: "h")
+        #expect(try TelegramService.codeStep(sms, maskedPhone: "…123")
+            == .code(hint: "Enter the code sent by text message to …123.", length: 5, resend: nil))
+        let missed = TL.Auth.SentCode(type: .sentCodeTypeMissedCall(TL.Auth.SentCodeTypeMissedCall(prefix: "", length: 4)), phoneCodeHash: "h",
+            nextType: .codeTypeFragmentSms(TL.Auth.CodeTypeFragmentSms()))
+        #expect(try TelegramService.codeStep(missed, maskedPhone: "…123")
+            == .code(hint: "Enter your Telegram sign-in code.", length: nil, resend: TelegramCodeResend(next: .fragmentSMS, after: nil)))
+    }
+    @Test func resendErrorsMap() {
+        #expect(TelegramError.map(MTProtoRPCError(code: 400, message: "SEND_CODE_UNAVAILABLE")) as? TelegramError == .resendUnavailable)
+        #expect(TelegramError.map(MTProtoRPCError(code: 400, message: "PHONE_CODE_EXPIRED")) as? TelegramError == .codeExpired)
+        #expect(TelegramError.map(MTProtoRPCError(code: 420, message: "FLOOD_WAIT_45")) as? TelegramError == .floodWait(seconds: 45))
+    }
+}

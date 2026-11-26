@@ -9,7 +9,8 @@ extension TelegramError {
             switch rpc.message {
             case "PHONE_NUMBER_INVALID": return TelegramError.invalidPhoneNumber
             case "PHONE_CODE_INVALID", "PHONE_CODE_EMPTY": return TelegramError.invalidCode
-            case "PHONE_CODE_EXPIRED": return TelegramError.codeExpired
+            case "PHONE_CODE_EXPIRED", "PHONE_CODE_HASH_EMPTY": return TelegramError.codeExpired
+            case "SEND_CODE_UNAVAILABLE": return TelegramError.resendUnavailable
             case "PASSWORD_HASH_INVALID", "SRP_PASSWORD_CHANGED": return TelegramError.invalidPassword
             case "API_ID_INVALID", "API_ID_PUBLISHED_FLOOD": return TelegramError.invalidCredentials
             case "AUTH_KEY_UNREGISTERED", "AUTH_KEY_INVALID", "SESSION_REVOKED", "SESSION_EXPIRED", "USER_DEACTIVATED", "USER_DEACTIVATED_BAN": return TelegramError.notSignedIn

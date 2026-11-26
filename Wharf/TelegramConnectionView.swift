@@ -1,3 +1,4 @@
+import OSLog
 import SwiftUI
 import WharfTelegram
 
@@ -38,7 +39,13 @@ final class TelegramSignInFlow: ObservableObject {
     @Published var service: TelegramService?
     @Published var codeHint = ""
     @Published var codeLength: Int?
+    /// Telegram's offer to send the code another way, and when it may be asked.
+    @Published var resend: TelegramCodeResend?
+    @Published var resendAt: Date?
+    /// Shown on the phone step after the code screen closes because the code expired.
+    @Published var restartNotice: String?
     @Published var passwordHint = ""
+    private static let log = Logger(subsystem: "ad.neko.wharf", category: "telegram-sign-in")
     @Published var showCode = false
     @Published var showPassword = false
     @Published var notConfigured = false
@@ -74,8 +81,11 @@ final class TelegramSignInFlow: ObservableObject {
 
     func apply(_ step: TelegramLoginStep) -> TelegramAccount? {
         switch step {
-        case .code(let hint, let length):
+        case .code(let hint, let length, let resend):
             codeHint = hint; codeLength = length; showCode = true
+            self.resend = resend
+            resendAt = resend?.after.map { Date().addingTimeInterval(TimeInterval($0)) }
+            Self.log.info("Code sent; next delivery \(resend?.next.rawValue ?? "none", privacy: .public), wait \(resend?.after ?? 0, privacy: .public) s")
         case .password(let hint):
             passwordHint = hint; showPassword = true
         case .signedIn(let account):
@@ -93,6 +103,7 @@ enum TelegramSignInText {
             case .invalidPhoneNumber: return String(localized: "Check your phone number and country code.")
             case .invalidCode: return String(localized: "That code isn't correct. Try again.")
             case .codeExpired: return String(localized: "That code has expired. Request a new one.")
+            case .resendUnavailable: return String(localized: "Telegram can't send another code right now.")
             case .invalidPassword: return String(localized: "That password isn't correct. Try again.")
             case .signUpRequired: return String(localized: "Create this account in Telegram first.")
             case .unsupportedLoginMethod: return String(localized: "Complete sign-in in Telegram, then try again.")
@@ -207,7 +218,7 @@ struct TelegramPhoneStep: View {
                     .textContentType(.telephoneNumber)
                     .accessibilityIdentifier("telegram.phone")
                     .onChange(of: phone) { _, value in pasted(value) }
-                if let errorText { TelegramInlineError(text: errorText) }
+                if let errorText = errorText ?? flow.restartNotice { TelegramInlineError(text: errorText) }
                 #if DEBUG
                 if flow.notConfigured { Button("Development Setup") { showSetup = true } }
                 #endif
@@ -262,7 +273,7 @@ struct TelegramPhoneStep: View {
     private func send() async {
         guard let service = flow.service, !busy else { return }
         guard !national.isEmpty else { errorText = String(localized: "Enter your phone number."); return }
-        busy = true; errorText = nil
+        busy = true; errorText = nil; flow.restartNotice = nil
         defer { busy = false }
         do {
             let step = try await service.sendCode(phoneNumber: fullNumber)
@@ -316,6 +327,7 @@ struct TelegramCodeStep: View {
                         if let length = flow.codeLength, value.filter(\.isNumber).count == length, !busy { Task { await submit() } }
                     }
                 if let errorText { TelegramInlineError(text: errorText) }
+                if flow.resend != nil { resendButton }
                 Button("Change Phone Number") { dismiss() }
             }
         }
@@ -335,6 +347,19 @@ struct TelegramCodeStep: View {
         .onDisappear { if !flow.showPassword { code = "" } }
     }
 
+    /// Disabled with a countdown until Telegram's timeout, or a flood wait, ends.
+    private var resendButton: some View {
+        let until = [flow.resendAt, waitUntil].compactMap { $0 }.max()
+        return TimelineView(.periodic(from: .now, by: 1)) { context in
+            let remaining = until.map { $0.timeIntervalSince(context.date) } ?? 0
+            Button(remaining > 0 ? String(localized: "Resend Code in \(TelegramText.countdown(remaining))") : String(localized: "Resend Code")) {
+                Task { await resend() }
+            }
+            .disabled(busy || remaining > 0)
+            .accessibilityIdentifier("telegram.resend")
+        }
+    }
+
     private func submit() async {
         guard let service = flow.service, !busy else { return }
         busy = true; errorText = nil
@@ -347,6 +372,28 @@ struct TelegramCodeStep: View {
             waitUntil = TelegramProblem.from(error).waitUntil
             errorText = TelegramSignInText.message(error, step: .code)
             focused = true
+        }
+    }
+
+    /// One resend per tap; an expired code goes back to the phone step to start over.
+    private func resend() async {
+        guard let service = flow.service, !busy else { return }
+        busy = true; errorText = nil
+        defer { busy = false }
+        do {
+            let step = try await service.resendCode()
+            code = ""
+            if let account = flow.apply(step) { finish(account) }
+        } catch TelegramError.codeExpired {
+            flow.resend = nil
+            flow.restartNotice = TelegramSignInText.message(TelegramError.codeExpired, step: .code)
+            dismiss()
+        } catch TelegramError.resendUnavailable {
+            flow.resend = nil
+            errorText = TelegramSignInText.message(TelegramError.resendUnavailable, step: .code)
+        } catch {
+            waitUntil = TelegramProblem.from(error).waitUntil
+            errorText = TelegramSignInText.message(error, step: .code)
         }
     }
 }

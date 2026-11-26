@@ -49,6 +49,19 @@ extension TelegramService {
         }
     }
 
+    /// Asks Telegram for the code again with the current phone_code_hash; it
+    /// answers with the next delivery. Once the hash is gone, start over.
+    public func resendCode() async throws -> TelegramLoginStep {
+        try await perform {
+            let epoch = self.generation
+            guard !self.phoneNumber.isEmpty, !self.phoneCodeHash.isEmpty else { throw TelegramError.codeExpired }
+            let api = try await self.connection(self.state.primaryDC).api
+            let response = try await api.auth.resendCode(phoneNumber: self.phoneNumber, phoneCodeHash: self.phoneCodeHash)
+            try self.check(epoch)
+            return try self.handleCode(response, epoch: epoch)
+        }
+    }
+
     public func submitPassword(_ password: String) async throws -> TelegramLoginStep {
         try await perform {
             let epoch = self.generation
@@ -74,20 +87,34 @@ extension TelegramService {
         switch response {
         case let .sentCode(value):
             phoneCodeHash = value.phoneCodeHash
-            emailCode = false
-            let masked = "…" + phoneNumber.suffix(3)
-            switch value.type {
-            case let .sentCodeTypeApp(c): return .code(hint: "Enter the code sent to your Telegram app.", length: Int(c.length))
-            case let .sentCodeTypeSms(c): return .code(hint: "Enter the code sent by text message to \(masked).", length: Int(c.length))
-            case let .sentCodeTypeCall(c): return .code(hint: "Enter the code from the call to \(masked).", length: Int(c.length))
-            case let .sentCodeTypeEmailCode(c):
-                emailCode = true
-                return .code(hint: "Enter the code sent to \(c.emailPattern).", length: Int(c.length))
-            case .sentCodeTypeSetUpEmailRequired, .sentCodeTypeFirebaseSms: throw TelegramError.unsupportedLoginMethod
-            default: return .code(hint: "Enter your Telegram sign-in code.", length: nil)
-            }
+            if case .sentCodeTypeEmailCode = value.type { emailCode = true } else { emailCode = false }
+            return try Self.codeStep(value, maskedPhone: "…" + phoneNumber.suffix(3))
         case let .sentCodeSuccess(value): return .signedIn(try accept(value.authorization, epoch: epoch))
         case .sentCodePaymentRequired: throw TelegramError.unsupportedLoginMethod
+        }
+    }
+
+    /// The code screen for one `auth.sentCode`: where it went, its length, and
+    /// whether Telegram offers a resend (only with a next_type).
+    static func codeStep(_ value: TL.Auth.SentCode, maskedPhone masked: String) throws -> TelegramLoginStep {
+        let resend = value.nextType.map { TelegramCodeResend(next: delivery($0), after: value.timeout.map(Int.init)) }
+        switch value.type {
+        case let .sentCodeTypeApp(c): return .code(hint: "Enter the code sent to your Telegram app.", length: Int(c.length), resend: resend)
+        case let .sentCodeTypeSms(c): return .code(hint: "Enter the code sent by text message to \(masked).", length: Int(c.length), resend: resend)
+        case let .sentCodeTypeCall(c): return .code(hint: "Enter the code from the call to \(masked).", length: Int(c.length), resend: resend)
+        case let .sentCodeTypeEmailCode(c): return .code(hint: "Enter the code sent to \(c.emailPattern).", length: Int(c.length), resend: resend)
+        case .sentCodeTypeSetUpEmailRequired, .sentCodeTypeFirebaseSms: throw TelegramError.unsupportedLoginMethod
+        default: return .code(hint: "Enter your Telegram sign-in code.", length: nil, resend: resend)
+        }
+    }
+
+    static func delivery(_ type: TL.Auth.CodeTypeType) -> TelegramCodeDelivery {
+        switch type {
+        case .codeTypeSms: .sms
+        case .codeTypeCall: .call
+        case .codeTypeFlashCall: .flashCall
+        case .codeTypeMissedCall: .missedCall
+        case .codeTypeFragmentSms: .fragmentSMS
         }
     }
 
