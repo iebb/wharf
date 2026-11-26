@@ -285,7 +285,11 @@ final class AppModel: ObservableObject {
                 try? Data("Wharf local transfer verification.\n".utf8).write(to: testFolder.appendingPathComponent("Sample.txt"))
                 try? Data("A second test document.\n".utf8).write(to: testFolder.appendingPathComponent("Other.txt"))
             }
-            Task.detached(priority: .utility) { await DebugMediaFixtures.make(in: testFolder) }
+            let root = localRoot
+            Task.detached(priority: .utility) {
+                await DebugMediaFixtures.make(in: testFolder)
+                await DebugMediaFixtures.makeMediaFolders(in: root)
+            }
             EditorFixtures.install(in: localRoot)
         }
         #endif
