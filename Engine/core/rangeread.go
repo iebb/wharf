@@ -72,7 +72,7 @@ func rangeFs(s spec, timeout time.Duration) (fs.Fs, []string, error) {
 	}
 	done := make(chan opened, 1)
 	go func() {
-		f, secrets, err := openFs(context.Background(), s)
+		f, secrets, err := openFsFor(context.Background(), s, true)
 		done <- opened{f, secrets, err}
 	}()
 	var result opened

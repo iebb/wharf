@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -132,5 +133,17 @@ func TestReadRangeReusesTheOpenedLocation(t *testing.T) {
 	rangeFsMu.Unlock()
 	if count > rangeFsEntries {
 		t.Fatalf("kept %d opened locations, cap is %d", count, rangeFsEntries)
+	}
+}
+
+func TestOpenFsForBoundedReadsStillOpens(t *testing.T) {
+	dir, payload := rangeFixture(t, 1_000)
+	f, _, err := openFsFor(context.Background(), spec{Kind: "local", Root: dir}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := f.NewObject(context.Background(), "photo one.jpg")
+	if err != nil || obj.Size() != int64(len(payload)) {
+		t.Fatalf("unexpected object: %v", err)
 	}
 }

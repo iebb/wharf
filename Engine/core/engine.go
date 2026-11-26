@@ -908,6 +908,14 @@ func transferCancel(id string) string {
 }
 
 func openFs(ctx context.Context, spec spec) (fs.Fs, []string, error) {
+	return openFsFor(ctx, spec, false)
+}
+
+// openFsFor opens a location. bounded is for header reads: the SFTP backend
+// pumps a whole file through WriteTo with up to 64 requests in flight, which
+// ignores the span a caller wants and sends the server's entire file. Bounded
+// opens use one request at a time, so at most one packet passes the span.
+func openFsFor(ctx context.Context, spec spec, bounded bool) (fs.Fs, []string, error) {
 	ctx, _ = fs.AddConfig(ctx)
 	secrets := secretValues(spec)
 	switch spec.Kind {
@@ -958,6 +966,10 @@ func openFs(ctx context.Context, spec spec) (fs.Fs, []string, error) {
 		// Explicit pin. Never enable pin_host_key (that would trust on first use).
 		m.Set("host_keys", spec.HostKey)
 		m.Set("key_use_agent", "false")
+		if bounded {
+			m.Set("disable_concurrent_reads", "true")
+			m.Set("concurrency", "1")
+		}
 		info, err := fs.Find("sftp")
 		if err != nil {
 			return nil, secrets, err

@@ -1,0 +1,217 @@
+import Foundation
+import Testing
+import UIKit
+@testable import Wharf
+
+/// What the Photos and Music views cost on a remote folder: generated folders
+/// of 500 photos and 200 songs on the Builder-local SFTP fixture
+/// (Engine/test-ios.sh, Engine/fixtures/make-media-cost-fixtures.py).
+/// Skipped unless WHARF_MEDIA_COST_FIXTURES names the generated folders.
+/// Figures are iOS Simulator figures over loopback, where the fixture adds
+/// 10 ms per SFTP read; they are not real-network latency.
+@Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["WHARF_MEDIA_COST_FIXTURES"] != nil))
+@MainActor
+struct MediaRemoteCostTests {
+    /// Cells on the first screen: about eight rows of four photos, or the
+    /// first track rows plus what the list prepares beyond the fold.
+    static let firstScreen = 30
+
+    struct Phase: Codable {
+        var milliseconds: Double
+        var loads: Int
+        var bytes: Int64
+        var requests: Int
+        var serverBytes: Int64
+        var serverReads: Int
+    }
+
+    struct FolderReport: Codable {
+        var environment = "iOS Simulator on an AirBuild Builder Mac; SFTP fixture on the same Mac's loopback with 10 ms per read. Not real-network latency."
+        var folder: String
+        var files: Int
+        var folderBytes: Int64
+        var smallestFile: Int64
+        var perFileBudget: Int
+        var listMilliseconds: Double
+        var meterListedMilliseconds: Double?
+        var meterFirstScreenMilliseconds: Double?
+        /// List, classify, then the first screen's thumbnails and tags.
+        var firstScreen: Phase
+        /// Everything from the list on, every file loaded.
+        var wholeFolder: Phase
+        var largestFileBytes: Int
+        var largestFileRequests: Int
+        var largestServerFileBytes: Int64
+        var withThumbnail: Int
+        var withDetails: Int
+    }
+
+    struct Loaded: Sendable {
+        var item: EngineItem
+        var result: MediaLoadResult?
+    }
+
+    let reads = URL(fileURLWithPath: ProcessInfo.processInfo.environment["WHARF_SFTP_READ_LOG"] ?? "/nonexistent")
+    let location = LocationRef.connection(UUID())
+
+    private func sftpSpec(root: String) async throws -> EngineSpec {
+        var key = ""
+        do {
+            _ = try await EngineClient.call(EngineRequest(op: "probe", host: "127.0.0.1", port: "2222"))
+        } catch let failure as EngineFailure {
+            key = failure.data?.hostKey ?? ""
+        }
+        return EngineSpec(kind: "sftp", root: root, host: "127.0.0.1", port: "2222", user: "fixture", pass: "fixture", hostKey: key)
+    }
+
+    /// Bytes and reads the SFTP server sent for each file of the folder,
+    /// read-ahead included, once the log has stopped growing.
+    private func serverReads(_ folder: String) async -> [String: (bytes: Int64, reads: Int)] {
+        var size = -1
+        while true {
+            let now = (try? FileManager.default.attributesOfItem(atPath: reads.path)[.size] as? Int) ?? 0
+            if now == size { break }
+            size = now
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        guard let text = try? String(contentsOf: reads, encoding: .utf8) else { return [:] }
+        var result: [String: (bytes: Int64, reads: Int)] = [:]
+        let marker = "/MediaCost/\(folder)/"
+        for line in text.split(separator: "\n") {
+            let fields = line.split(separator: "\t")
+            guard fields.count == 3, let range = fields[0].range(of: marker), let bytes = Int64(fields[2]) else { continue }
+            let name = String(fields[0][range.upperBound...])
+            result[name, default: (0, 0)].bytes += bytes
+            result[name, default: (0, 0)].reads += 1
+        }
+        return result
+    }
+
+    /// What a cell's `.task` does in MediaFolderStore.load: one MediaLoader
+    /// load through the shared remote slots, then the thumbnail decoded for
+    /// display. Every cell starts at once, as a screen of cells does.
+    nonisolated private static func load(_ items: [EngineItem], kind: MediaKind, spec: EngineSpec, location: LocationRef,
+                                         cache: MediaDetailsCache, meter: MediaReadMeter) async -> [Loaded] {
+        await withTaskGroup(of: Loaded.self) { group in
+            for item in items {
+                group.addTask {
+                    meter.loadStarted()
+                    let key = MediaDetailsCache.key(location: location, path: item.path.isEmpty ? item.name : item.path,
+                                                    size: item.hasSize ? item.size : nil, modTime: item.modTime)
+                    let result = await MediaLoader.load(kind: kind, source: .remote(spec, name: item.name), key: key, cache: cache)
+                    if let thumbnail = result?.record.thumbnail { _ = UIImage(data: thumbnail)?.preparingForDisplay() }
+                    meter.loadFinished(bytes: result?.bytes ?? 0, requests: result?.requests ?? 0, cacheHit: result?.cacheHit ?? false)
+                    return Loaded(item: item, result: result)
+                }
+            }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+    }
+
+    private static func ms(_ duration: Duration?) -> Double? {
+        guard let duration else { return nil }
+        return Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+    }
+
+    private func measure(folder: String, kind: MediaKind, expectedFiles: Int) async throws -> FolderReport {
+        let spec = try await sftpSpec(root: "MediaCost/" + folder)
+        let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("MediaRemoteCost-\(UUID().uuidString)")
+        let cache = MediaDetailsCache(directory: cacheDirectory, capacity: 200 << 20)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+        let meter = MediaReadMeter()
+        let before = await serverReads(folder)
+        #expect(before.isEmpty, "\(folder) was read before the measurement")
+
+        let clock = ContinuousClock()
+        let started = clock.now
+        meter.begin(label: folder)
+        // FolderView.reload: AppModel.list's request, then FolderMediaState.listed.
+        let items = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: "")).data?.items ?? []
+        let listedAt = clock.now
+        meter.listed(items: items.count)
+        let presentation = MediaClassifier.presentation(choice: .automatic, items: items, fallback: .list)
+        #expect(presentation == .media(kind), "\(folder) classified as \(presentation)")
+        let media = items.filter { MediaKind.of($0) == kind }
+        #expect(media.count == expectedFiles)
+        // The order the view draws before any details are known.
+        let ordered = kind == .photos
+            ? MediaOrdering.photos(media, sort: MediaSortState(), known: [:]).flatMap(\.items)
+            : MediaOrdering.tracks(media, sort: MediaSortState(), known: [:])
+        let screen = Array(ordered.prefix(Self.firstScreen))
+        let first = await Self.load(screen, kind: kind, spec: spec, location: location, cache: cache, meter: meter)
+        let firstAt = clock.now
+        let afterFirst = meter.snapshot
+        let serverFirst = await serverReads(folder)
+
+        // The rest of the folder, as MediaFolderStore.fill or scrolling to the
+        // end would read it; the first screen's files are cache hits.
+        let all = await Self.load(ordered, kind: kind, spec: spec, location: location, cache: cache, meter: meter)
+        let allAt = clock.now
+        let afterAll = meter.snapshot
+        let serverAll = await serverReads(folder)
+
+        let budget = MediaLimits.perFileBudget
+        var fresh: [String: Loaded] = [:]
+        for loaded in first + all where loaded.result?.cacheHit == false { fresh[loaded.item.name] = loaded }
+        #expect(fresh.count == media.count, "\(folder): \(media.count - fresh.count) files never loaded")
+        for item in media {
+            let loaded = fresh[item.name]?.result
+            let server = serverAll[item.name] ?? (0, 0)
+            #expect((loaded?.bytes ?? 0) <= budget, "\(item.name): \(loaded?.bytes ?? 0) bytes over the \(budget) budget")
+            #expect(Int64(loaded?.bytes ?? 0) < item.size, "\(item.name): whole file read (\(loaded?.bytes ?? 0) of \(item.size))")
+            #expect(server.bytes <= Int64(budget), "\(item.name): server sent \(server.bytes) bytes, over the \(budget) budget")
+            #expect(server.bytes < item.size, "\(item.name): server sent the whole file (\(server.bytes) of \(item.size))")
+        }
+        let records = fresh.values.compactMap { $0.result?.record }
+        let withThumbnail = records.filter { $0.thumbnail != nil }.count
+        let withDetails = records.filter { kind == .photos ? $0.details.date != nil : ($0.details.title != nil && $0.details.duration != nil) }.count
+        #expect(withThumbnail == media.count, "\(folder): \(withThumbnail) of \(media.count) thumbnails")
+        #expect(withDetails == media.count, "\(folder): \(withDetails) of \(media.count) with details")
+
+        func total(_ server: [String: (bytes: Int64, reads: Int)]) -> (Int64, Int) {
+            server.values.reduce((Int64(0), 0)) { ($0.0 + $1.bytes, $0.1 + $1.reads) }
+        }
+        let (firstServerBytes, firstServerReads) = total(serverFirst)
+        let (allServerBytes, allServerReads) = total(serverAll)
+        let folderBytes = media.reduce(Int64(0)) { $0 + $1.size }
+        return FolderReport(
+            folder: folder,
+            files: media.count,
+            folderBytes: folderBytes,
+            smallestFile: media.map(\.size).min() ?? 0,
+            perFileBudget: budget,
+            listMilliseconds: Self.ms(listedAt - started) ?? 0,
+            meterListedMilliseconds: Self.ms(afterFirst.listedAfter),
+            meterFirstScreenMilliseconds: Self.ms(afterFirst.firstScreenAfter),
+            firstScreen: Phase(milliseconds: Self.ms(firstAt - started) ?? 0, loads: screen.count, bytes: afterFirst.bytes,
+                               requests: afterFirst.requests, serverBytes: firstServerBytes, serverReads: firstServerReads),
+            wholeFolder: Phase(milliseconds: Self.ms(allAt - started) ?? 0, loads: media.count, bytes: afterAll.bytes,
+                               requests: afterAll.requests, serverBytes: allServerBytes, serverReads: allServerReads),
+            largestFileBytes: fresh.values.map { $0.result?.bytes ?? 0 }.max() ?? 0,
+            largestFileRequests: fresh.values.map { $0.result?.requests ?? 0 }.max() ?? 0,
+            largestServerFileBytes: serverAll.values.map(\.bytes).max() ?? 0,
+            withThumbnail: withThumbnail,
+            withDetails: withDetails
+        )
+    }
+
+    private func publish(_ report: FolderReport) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let json = String(decoding: try encoder.encode(report), as: UTF8.self)
+        print("WHARF-MEDIA-COST " + json)
+        Attachment.record(json, named: "media-cost-\(report.folder).json")
+    }
+
+    @Test func photoFolderReadsHeadersOnly() async throws {
+        let report = try await measure(folder: "Photos", kind: .photos, expectedFiles: 500)
+        try publish(report)
+        #expect(report.wholeFolder.bytes < report.folderBytes)
+    }
+
+    @Test func songFolderReadsHeadersOnly() async throws {
+        let report = try await measure(folder: "Songs", kind: .music, expectedFiles: 200)
+        try publish(report)
+        #expect(report.wholeFolder.bytes < report.folderBytes)
+    }
+}
