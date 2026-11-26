@@ -4,17 +4,35 @@ import WharfTelegram
 
 /// The app's Telegram identity is separate from each user's MTProto session.
 /// No identity or session value is stored in preferences or logged.
+///
+/// Every build uses the identity embedded by
+/// `Engine/generate-telegram-identity.sh` when it has one. DEBUG builds let an
+/// identity provisioned into the Keychain override it, for testing.
 enum TelegramCredentialProvider {
     private static let idAccount = "telegram.application.id"
     private static let hashAccount = "telegram.application.hash"
 
     static func credentials() throws -> TelegramAPICredentials {
-        guard let rawID = KeychainStore.get(account: idAccount),
-              let apiID = Int32(rawID), apiID > 0,
-              let apiHash = KeychainStore.get(account: hashAccount),
-              validHash(apiHash) else {
+        #if DEBUG
+        if let provisioned = validated(id: KeychainStore.get(account: idAccount),
+                                       hash: KeychainStore.get(account: hashAccount)) {
+            return provisioned
+        }
+        #endif
+        guard let embedded = embeddedCredentials() else {
             throw TelegramError.notConfigured
         }
+        return embedded
+    }
+
+    static func embeddedCredentials() -> TelegramAPICredentials? {
+        let identity = TelegramAppIdentity.unsealed()
+        return validated(id: identity?.id, hash: identity?.hash)
+    }
+
+    private static func validated(id rawID: String?, hash apiHash: String?) -> TelegramAPICredentials? {
+        guard let rawID, let apiID = Int32(rawID), apiID > 0,
+              let apiHash, validHash(apiHash) else { return nil }
         return TelegramAPICredentials(apiID: apiID, apiHash: apiHash)
     }
 
