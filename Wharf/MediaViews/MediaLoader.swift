@@ -311,6 +311,10 @@ final class MediaFolderStore {
         meter.loadFinished(bytes: result?.bytes ?? 0, requests: result?.requests ?? 0, cacheHit: result?.cacheHit ?? false)
         guard let result else { return }
         known[item.path] = result.record.details
+        // A cell's own read can land after the folder fill has redrawn; if its
+        // capture date replaces the file date, redraw so the photo moves month.
+        if kind == .photos, fillTask == nil, result.record.details.date != nil,
+           result.record.details.date != MediaText.modified(item) { revision += 1 }
         let thumbnail = result.record.thumbnail
         let image = thumbnail == nil ? nil : await Task.detached(priority: .userInitiated) { () -> UIImage? in
             guard let thumbnail else { return nil }

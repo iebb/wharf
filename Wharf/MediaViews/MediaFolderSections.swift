@@ -211,6 +211,11 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
             // Tag order needs every track's details; read them in the background.
             if needs && kind == .music && !keepsIncomingOrder { store.fill(media, kind: kind) }
         }
+        .onChange(of: sort.photoKey, initial: true) { _, key in
+            // Month headers need every photo's capture date, not only the ones
+            // scrolled into view, or a photo's month depends on what was read.
+            if key == .date && kind == .photos && !keepsIncomingOrder { store.fill(media, kind: kind) }
+        }
         .onChange(of: galleryName) { _, name in
             if let name { lastViewed = name }
         }
