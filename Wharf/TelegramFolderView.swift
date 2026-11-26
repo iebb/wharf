@@ -14,6 +14,14 @@ struct TelegramFolderView: View {
     let path: String
     var highlightedName: String?
 
+    init(location: LocationRef, path: String, highlightedName: String? = nil) {
+        self.location = location
+        self.path = path
+        self.highlightedName = highlightedName
+        let isChat = (try? TelegramScope(path: path))?.isChat ?? false
+        _media = State(initialValue: isChat ? FolderMediaState() : FolderMediaState(directory: location, path: path))
+    }
+
     @State private var rows: [TelegramRow] = []
     @State private var next: TelegramCursor?
     @State private var loading = true
@@ -26,7 +34,8 @@ struct TelegramFolderView: View {
     @State private var filter: TelegramFilter = .all
     @State private var sortKey: SortKey = .date
     @State private var sortDirection: SortDirection = .descending
-    @State private var layout = BrowserLayout.grid
+    /// Telegram folders' Automatic fallback; folders open in Grid (rev. 1.2.1 §1).
+    private let layout = BrowserLayout.grid
     @State private var selecting = false
     @State private var selection: Set<String> = []
     @State private var transferPlan: TransferPlan?
@@ -39,9 +48,10 @@ struct TelegramFolderView: View {
     @State private var sendProblem: TelegramProblem?
     @State private var sending = false
     @State private var readOnly = false
-    @State private var media = FolderMediaState()
+    @State private var media: FolderMediaState
     @State private var listWidth: CGFloat = 0
     @State private var visible = VisibleChats()
+    @State private var viewportHeight: CGFloat = 0
 
     private var scope: TelegramScope { (try? TelegramScope(path: path)) ?? .root }
     private var title: String { model.telegramTitle(location: location, path: path) }
@@ -51,10 +61,6 @@ struct TelegramFolderView: View {
     /// Chat directories: the saved List or Grid, List at accessibility sizes.
     private var directoryGrid: Bool {
         !isChat && media.isDirectory && DirectoryView.effective(saved: media.choice, accessibilitySize: dynamicTypeSize.isAccessibilitySize) == .grid
-    }
-    private var layoutKey: String {
-        guard let id = model.telegramConnectionID(location) else { return "telegram.layout" }
-        return "telegram.layout." + id.uuidString
     }
     private var filterKey: String {
         model.telegramConnectionID(location).map(TelegramFilter.key) ?? "telegram.filter"
@@ -89,14 +95,19 @@ struct TelegramFolderView: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            Group {
-                if directoryGrid { chatGrid } else { list }
+        // At most a 200 ms cross-fade; instant with Reduce Motion. Each
+        // layout has its own reader, so the anchor never targets the outgoing one.
+        ZStack {
+            if directoryGrid {
+                ScrollViewReader { proxy in chatGrid.onAppear { keepFirstVisibleChat(proxy, grid: true) } }
+                    .transition(.opacity)
+            } else {
+                ScrollViewReader { proxy in list.onAppear { keepFirstVisibleChat(proxy, grid: false) } }
+                    .transition(.opacity)
             }
-            // At most a 200 ms cross-fade; instant with Reduce Motion.
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: directoryGrid)
-            .onChange(of: directoryGrid) { wasGrid, _ in keepFirstVisibleChat(proxy, from: wasGrid) }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: directoryGrid)
         .background(Color(.systemBackground))
         .safeAreaInset(edge: .top, spacing: 0) {
             if scope == .root { TelegramFilterBar(selection: $filter) }
@@ -106,7 +117,6 @@ struct TelegramFolderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await reload() }
         .task(id: FolderRoute(location: location, path: path)) {
-            layout = UserDefaults.standard.string(forKey: layoutKey).flatMap(BrowserLayout.init(rawValue:)) ?? .grid
             filter = UserDefaults.standard.string(forKey: filterKey).flatMap(TelegramFilter.init(rawValue:)) ?? .all
             media.begin(model: model, location: location, path: path, initial: isChat ? .grid : .list, directory: !isChat)
             await reload()
@@ -124,7 +134,6 @@ struct TelegramFolderView: View {
             // query is active, so it isn't limited to the first loaded page.
             if !isChat, !query.isEmpty { Task { await loadMore() } }
         }
-        .onChange(of: layout) { _, value in UserDefaults.standard.set(value.rawValue, forKey: layoutKey) }
         .onChange(of: filter) { _, value in UserDefaults.standard.set(value.rawValue, forKey: filterKey) }
         .onChange(of: model.connections) { _, _ in
             if model.telegramConnectionID(location) == nil { clear() }
@@ -142,7 +151,7 @@ struct TelegramFolderView: View {
                     if isChat {
                         ViewOptionsButton(state: media, items: items, fallback: layout, listSort: { sortPickers }, ownsSort: false)
                     } else {
-                        ViewOptionsButton(state: media, items: [], fallback: .list, listSort: { EmptyView() })
+                        ViewOptionsButton(state: media, items: [], fallback: .list, listSort: { EmptyView() }, allowedChoices: DirectoryView.choices)
                     }
                 }
             }
@@ -213,6 +222,7 @@ struct TelegramFolderView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .coordinateSpace(name: "telegram-directory")
     }
 
     /// Chat directories in Grid: unboxed tiles, adaptive 160 pt columns.
@@ -236,8 +246,11 @@ struct TelegramFolderView: View {
                             .buttonStyle(.plain)
                             .contextMenu { chatActions(row) }
                             .id(row.id)
-                            .onAppear { visible.appeared(row.id, grid: true) }
-                            .onDisappear { visible.disappeared(row.id, grid: true) }
+                            .onGeometryChange(for: Bool.self) { geometry in
+                                let bounds = geometry.frame(in: .named("telegram-directory"))
+                                return bounds.maxY > 0 && bounds.minY < viewportHeight
+                            } action: { visible.report(row.id, grid: true, visible: $0) }
+                            .onDisappear { visible.report(row.id, grid: true, visible: false) }
                             .task { await prefetchIfNeeded(row) }
                         }
                     }
@@ -248,6 +261,7 @@ struct TelegramFolderView: View {
             // The last tile ends clear of the dock.
             .padding(.bottom, 8)
         }
+        .coordinateSpace(name: "telegram-directory")
     }
 
     /// Read-only note, loading and empty states, shared by every layout.
@@ -297,8 +311,11 @@ struct TelegramFolderView: View {
             .listRowBackground(Color(.systemBackground))
             .contextMenu { chatActions(row) }
             .id(row.id)
-            .onAppear { visible.appeared(row.id, grid: false) }
-            .onDisappear { visible.disappeared(row.id, grid: false) }
+            .onGeometryChange(for: Bool.self) { geometry in
+                let bounds = geometry.frame(in: .named("telegram-directory"))
+                return bounds.maxY > 0 && bounds.minY < viewportHeight
+            } action: { visible.report(row.id, grid: false, visible: $0) }
+            .onDisappear { visible.report(row.id, grid: false, visible: false) }
             .task { await prefetchIfNeeded(row) }
         }
     }
@@ -309,19 +326,13 @@ struct TelegramFolderView: View {
         Button("Get Info") { info = row }
     }
 
-    /// Keeps the first chat that was on screen in view after List ↔ Grid,
+    /// The incoming layout keeps the first chat the other layout showed,
     /// from the same loaded rows; nothing reloads.
-    private func keepFirstVisibleChat(_ proxy: ScrollViewProxy, from wasGrid: Bool) {
-        guard !isChat else { return }
-        let before = displayed.map(\.id)
-        let shown = visible.ids(grid: wasGrid)
-        // At the top already: the new layout starts there too.
-        guard let first = before.first(where: shown.contains), first != before.first else { return }
+    private func keepFirstVisibleChat(_ proxy: ScrollViewProxy, grid: Bool) {
+        guard !isChat, let id = visible.takeAnchor(entering: grid, order: displayed.map(\.id)) else { return }
         Task { @MainActor in
             await Task.yield()
-            if let id = DirectoryView.anchor(first, before: before, after: displayed.map(\.id)) {
-                proxy.scrollTo(id, anchor: .top)
-            }
+            proxy.scrollTo(id, anchor: .top)
         }
     }
 
@@ -389,7 +400,7 @@ struct TelegramFolderView: View {
                     Text("Name").tag(true)
                 }
             }
-        } label: { Image(systemName: "ellipsis") }
+        } label: { Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44) }
         .accessibilityLabel("Folder Options")
     }
 
@@ -571,13 +582,27 @@ struct TelegramFolderView: View {
 }
 
 /// Chats on screen in each directory layout. Not observed, so scrolling
-/// doesn't redraw the screen.
+/// doesn't redraw the screen. Once a layout appears, reports from the one
+/// fading out are ignored, so its disappearing rows can't lose the anchor.
 final class VisibleChats {
     private var shown: [Bool: Set<String>] = [:]
+    private var current: Bool?
 
-    func appeared(_ id: String, grid: Bool) { shown[grid, default: []].insert(id) }
-    func disappeared(_ id: String, grid: Bool) { shown[grid]?.remove(id) }
-    func ids(grid: Bool) -> Set<String> { shown[grid] ?? [] }
+    func report(_ id: String, grid: Bool, visible: Bool) {
+        guard current == nil || current == grid else { return }
+        if visible { shown[grid, default: []].insert(id) } else { shown[grid]?.remove(id) }
+    }
+
+    /// The layout `grid` appeared. Returns the other layout's first visible
+    /// chat in `order`; nil at the top or the first time. The other
+    /// layout's record is cleared, so returning from a chat doesn't scroll again.
+    func takeAnchor(entering grid: Bool, order: [String]) -> String? {
+        current = grid
+        let previous = shown[!grid] ?? []
+        shown[!grid] = nil
+        guard let first = order.first(where: previous.contains), first != order.first else { return nil }
+        return first
+    }
 }
 
 private struct TelegramMonthSection: Identifiable {

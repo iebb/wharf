@@ -47,6 +47,7 @@ struct DestinationPicker: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let plan: TransferPlan
     @State private var location: LocationRef?
     @State private var directory = ""
@@ -72,6 +73,8 @@ struct DestinationPicker: View {
     @State private var telegramStack: [String] = []
     /// A Telegram chat directory's List or Grid, shared with the browser.
     @State private var directoryView = FolderMediaState()
+    @State private var visible = VisibleChats()
+    @State private var viewportHeight: CGFloat = 0
     private var telegram: Bool { location.map(model.isTelegram) ?? false }
     private var destinationTitle: String {
         guard let location else { return "" }
@@ -124,59 +127,16 @@ struct DestinationPicker: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if let location {
-                    Section {
-                        Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }
-                        if !telegram && !primary.showsReadOnlyLine { Button("New Folder", systemImage: "folder.badge.plus") { newFolderName = ""; showNewFolder = true } }
-                        Text(model.title(for: location)).font(.headline)
-                        if telegram {
-                            if !directory.isEmpty {
-                                Text(verbatim: destinationTitle).font(.footnote).foregroundStyle(.secondary)
-                                Button("Go Up") { directory = telegramStack.popLast() ?? ""; Task { await load() } }
-                            }
-                        } else if !directory.isEmpty {
-                            Text(directory).font(.footnote).foregroundStyle(.secondary)
-                            Button("Go Up") { directory = parent(directory); Task { await load() } }
-                        }
-                    }
-                    if loading { ProgressView("Loading Files…") }
-                    if let message {
-                        Text(message).foregroundStyle(.red)
-                        Button("Try Again") { Task { await load() } }
-                    }
-                    if telegram {
-                        telegramDestinations
-                    } else {
-                        ForEach(items.filter(\.isDir)) { item in
-                            Button { directory = joined(directory, item.name); Task { await load() } } label: {
-                                Label(item.name, systemImage: "folder")
-                            }
-                        }
-                        if loaded && items.filter(\.isDir).isEmpty { Text("No Folders").foregroundStyle(.secondary) }
-                    }
-                    if sameParent {
-                        Text(plan.action == "move" ? "Choose a different folder. Moving files to their current folder makes no change." : "Keep Both creates a second copy here. Replacing the source file with itself isn't available.").font(.footnote)
-                    }
-                } else {
-                    Section("Locations") {
-                        Button(model.deviceName) { choose(.local) }
-                        ForEach(model.pickedFolders) { folder in Button(folder.name) { choose(.folder(folder.id)) } }
-                    }
-                    Section("Connections") {
-                        ForEach(model.connections.filter { plan.action != "move" || $0.service != .telegram }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
-                    }
-                }
-            }
+            pickerContents
             .navigationTitle(pickerTitle)
             .disabled(starting || loading)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(starting) }
                 // Changing the layout never chooses, sends or dismisses.
-                if telegramDirectory {
+                if telegramDirectory && directoryView.isDirectory {
                     ToolbarItem(placement: .topBarTrailing) {
-                        ViewOptionsButton(state: directoryView, items: [], fallback: .list, listSort: { EmptyView() })
+                        ViewOptionsButton(state: directoryView, items: [], fallback: .list, listSort: { EmptyView() }, allowedChoices: DirectoryView.choices)
                     }
                 }
             }
@@ -256,6 +216,89 @@ struct DestinationPicker: View {
         }
     }
 
+    /// Both representations share the loaded destinations and pending files.
+    /// Grid is an unboxed ScrollView on the system background; List keeps the
+    /// picker's own style. Each has its own reader for the anchor.
+    private var pickerContents: some View {
+        ZStack {
+            if telegramGrid {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) { pickerRows }
+                            .padding(.horizontal, 20).padding(.bottom, 8)
+                    }
+                    .coordinateSpace(name: "telegram-picker")
+                    .background(Color(.systemBackground))
+                    .onAppear { keepFirstVisibleChat(proxy, grid: true) }
+                }
+                .transition(.opacity)
+            } else {
+                ScrollViewReader { proxy in
+                    List { pickerRows }
+                        .coordinateSpace(name: "telegram-picker")
+                        .onAppear { keepFirstVisibleChat(proxy, grid: false) }
+                }
+                .transition(.opacity)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: telegramGrid)
+    }
+
+    private func keepFirstVisibleChat(_ proxy: ScrollViewProxy, grid: Bool) {
+        guard telegramDirectory, let id = visible.takeAnchor(entering: grid, order: telegramRows.map(\.id)) else { return }
+        Task { @MainActor in
+            await Task.yield()
+            proxy.scrollTo(id, anchor: .top)
+        }
+    }
+
+    @ViewBuilder
+    private var pickerRows: some View {
+                if let location {
+                    Section {
+                        Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }
+                        if !telegram && !primary.showsReadOnlyLine { Button("New Folder", systemImage: "folder.badge.plus") { newFolderName = ""; showNewFolder = true } }
+                        Text(model.title(for: location)).font(.headline)
+                        if telegram {
+                            if !directory.isEmpty {
+                                Text(verbatim: destinationTitle).font(.footnote).foregroundStyle(.secondary)
+                                Button("Go Up") { directory = telegramStack.popLast() ?? ""; Task { await load() } }
+                            }
+                        } else if !directory.isEmpty {
+                            Text(directory).font(.footnote).foregroundStyle(.secondary)
+                            Button("Go Up") { directory = parent(directory); Task { await load() } }
+                        }
+                    }
+                    if loading { ProgressView("Loading Files…") }
+                    if let message {
+                        Text(message).foregroundStyle(.red)
+                        Button("Try Again") { Task { await load() } }
+                    }
+                    if telegram {
+                        telegramDestinations
+                    } else {
+                        ForEach(items.filter(\.isDir)) { item in
+                            Button { directory = joined(directory, item.name); Task { await load() } } label: {
+                                Label(item.name, systemImage: "folder")
+                            }
+                        }
+                        if loaded && items.filter(\.isDir).isEmpty { Text("No Folders").foregroundStyle(.secondary) }
+                    }
+                    if sameParent {
+                        Text(plan.action == "move" ? "Choose a different folder. Moving files to their current folder makes no change." : "Keep Both creates a second copy here. Replacing the source file with itself isn't available.").font(.footnote)
+                    }
+                } else {
+                    Section("Locations") {
+                        Button(model.deviceName) { choose(.local) }
+                        ForEach(model.pickedFolders) { folder in Button(folder.name) { choose(.folder(folder.id)) } }
+                    }
+                    Section("Connections") {
+                        ForEach(model.connections.filter { plan.action != "move" || $0.service != .telegram }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
+                    }
+                }
+    }
+
     private func choose(_ target: LocationRef) {
         location = target; directory = ""; telegramStack = []
         Task {
@@ -275,23 +318,33 @@ struct DestinationPicker: View {
         if telegramGrid {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: .infinity), spacing: 16, alignment: .top)], spacing: 16) {
                 ForEach(folders) { row in
-                    Button { openTelegram(row) } label: { TelegramChatLabel(row: row, location: location, tile: true) }
-                        .buttonStyle(.plain)
+                    destinationButton(row, grid: true)
                 }
             }
             .padding(.vertical, 12)
-            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-            .listRowSeparator(.hidden)
         } else {
             ForEach(folders) { row in
-                Button { openTelegram(row) } label: { TelegramChatLabel(row: row, location: location) }
-                    .buttonStyle(.plain)
+                destinationButton(row, grid: false)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 16))
             }
         }
         if telegramNext != nil {
             Button("Loading More…") { Task { await loadMoreTelegram() } }
                 .task(id: telegramNext) { await loadMoreTelegram() }
         }
+    }
+
+    /// Buttons use the same stable IDs in List and Grid. The geometry test
+    /// tracks the first visible chat rather than LazyVGrid's preloaded cells.
+    private func destinationButton(_ row: TelegramRow, grid: Bool) -> some View {
+        Button { openTelegram(row) } label: { TelegramChatLabel(row: row, location: location, tile: grid) }
+            .buttonStyle(.plain)
+            .id(row.id)
+            .onGeometryChange(for: Bool.self) { geometry in
+                let bounds = geometry.frame(in: .named("telegram-picker"))
+                return bounds.maxY > 0 && bounds.minY < viewportHeight
+            } action: { visible.report(row.id, grid: grid, visible: $0) }
+            .onDisappear { visible.report(row.id, grid: grid, visible: false) }
     }
 
     private func openTelegram(_ row: TelegramRow) {

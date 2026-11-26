@@ -129,14 +129,23 @@ struct FolderViewStore {
 
     /// `initial` is the view with nothing saved: Automatic, or Grid for Telegram folders.
     func choice(_ location: LocationRef, path: String, initial: FolderViewChoice = .automatic) -> FolderViewChoice {
-        defaults.string(forKey: choiceKey(location, path)).flatMap(FolderViewChoice.init(rawValue:)) ?? initial
+        if let explicit = defaults.string(forKey: choiceKey(location, path)).flatMap(FolderViewChoice.init(rawValue:)) { return explicit }
+        return defaults.bool(forKey: automaticKey(location, path)) ? .automatic : initial
     }
+
+    private func automaticKey(_ location: LocationRef, _ path: String) -> String { "folderView.automaticReset." + Self.folderKey(location, path: path) }
 
     /// Where the initial view isn't Automatic, choosing Automatic is kept as
     /// a reset so the initial view doesn't return on the next visit.
     func setChoice(_ choice: FolderViewChoice, _ location: LocationRef, path: String, initial: FolderViewChoice = .automatic) {
-        if choice == .automatic && initial == .automatic { defaults.removeObject(forKey: choiceKey(location, path)) }
-        else { defaults.set(choice.rawValue, forKey: choiceKey(location, path)) }
+        if choice == .automatic {
+            defaults.removeObject(forKey: choiceKey(location, path))
+            if initial != .automatic { defaults.set(true, forKey: automaticKey(location, path)) }
+            else { defaults.removeObject(forKey: automaticKey(location, path)) }
+        } else {
+            defaults.removeObject(forKey: automaticKey(location, path))
+            defaults.set(choice.rawValue, forKey: choiceKey(location, path))
+        }
     }
 
     /// A chat directory's List or Grid, separate from any folder's choice.
@@ -174,17 +183,6 @@ enum DirectoryView {
     /// "Using List at this text size." only when the view shown isn't the one saved.
     static func forcedListNote(saved: FolderViewChoice, accessibilitySize: Bool) -> String? {
         effective(saved: saved, accessibilitySize: accessibilitySize) != allowed(saved) ? String(localized: "Using List at this text size.") : nil
-    }
-
-    /// The item to keep in view after a layout change: the anchor if it's
-    /// still listed, else the nearest survivor in the earlier order, after it first.
-    static func anchor(_ anchor: String?, before: [String], after: [String]) -> String? {
-        guard let anchor else { return nil }
-        let present = Set(after)
-        if present.contains(anchor) { return anchor }
-        guard let index = before.firstIndex(of: anchor) else { return after.first }
-        if let next = before[index...].first(where: present.contains) { return next }
-        return before[..<index].last(where: present.contains)
     }
 }
 

@@ -23,6 +23,19 @@ final class FolderMediaState {
     /// A Telegram chat directory: List or Grid only, saved apart from folders.
     private(set) var isDirectory = false
 
+    init() {}
+
+    /// A Telegram chat directory with its saved List or Grid, ready before
+    /// the screen first draws, so it never shows the folder choices.
+    init(directory location: LocationRef, path: String) {
+        self.location = location
+        self.path = path
+        started = true
+        isDirectory = true
+        choice = folders.directoryChoice(location, path: path)
+        presentation = FolderPresentation(choice, fallback: .list)
+    }
+
     var mediaKind: MediaKind? { presentation?.mediaKind }
 
     /// Call when the folder screen appears or its route changes. `initial`
@@ -78,6 +91,7 @@ struct ViewOptionsMenu<ListSort: View>: View {
     @ViewBuilder let listSort: () -> ListSort
     /// Telegram sorts by its own keys in every view.
     var ownsSort = true
+    var allowedChoices: [FolderViewChoice] = FolderViewChoice.allCases
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private func showing(_ presentation: FolderPresentation) -> LocalizedStringKey {
@@ -101,7 +115,7 @@ struct ViewOptionsMenu<ListSort: View>: View {
         let large = dynamicTypeSize.isAccessibilitySize
         Picker(selection: Binding(get: { DirectoryView.effective(saved: state.choice, accessibilitySize: large) },
                                   set: { state.choose($0, items: items, fallback: fallback) })) {
-            ForEach(DirectoryView.choices) { choice in Label(choice.label, systemImage: choice.symbol).tag(choice) }
+            ForEach(allowedChoices) { choice in Label(choice.label, systemImage: choice.symbol).tag(choice) }
         } label: { Text("View Options") }
         .pickerStyle(.inline)
         if let note = DirectoryView.forcedListNote(saved: state.choice, accessibilitySize: large) {
@@ -116,7 +130,7 @@ struct ViewOptionsMenu<ListSort: View>: View {
         // Toggles, not an inline Picker: a menu Picker row drops the second
         // Text, so Automatic would lose its "Showing …" subtitle.
         Section {
-            ForEach(FolderViewChoice.allCases) { choice in
+            ForEach(allowedChoices) { choice in
                 Toggle(isOn: Binding(get: { state.choice == choice }, set: { if $0 { state.choose(choice, items: items, fallback: fallback) } })) {
                     if choice == .automatic {
                         Text(choice.label)
@@ -170,6 +184,7 @@ struct ViewOptionsButton<ListSort: View>: View {
     let fallback: BrowserLayout
     @ViewBuilder let listSort: () -> ListSort
     var ownsSort = true
+    var allowedChoices: [FolderViewChoice] = FolderViewChoice.allCases
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
@@ -177,7 +192,7 @@ struct ViewOptionsButton<ListSort: View>: View {
         let shown = state.isDirectory ? DirectoryView.effective(saved: state.choice, accessibilitySize: large) : state.current(fallback: fallback).choice
         let note = state.isDirectory ? DirectoryView.forcedListNote(saved: state.choice, accessibilitySize: large) : nil
         Menu {
-            ViewOptionsMenu(state: state, items: items, fallback: fallback, listSort: listSort, ownsSort: ownsSort)
+            ViewOptionsMenu(state: state, items: items, fallback: fallback, listSort: listSort, ownsSort: ownsSort, allowedChoices: allowedChoices)
         } label: {
             Image(systemName: shown.symbol).frame(minWidth: 44, minHeight: 44)
         }

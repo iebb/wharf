@@ -74,12 +74,43 @@ struct ChatDirectoryViewTests {
         #expect(DirectoryView.forcedListNote(saved: .list, accessibilitySize: false) == nil)
     }
 
-    @Test func switchingKeepsTheFirstVisibleChatOrItsNearestSurvivor() {
-        let before = ["saved", "a", "b", "c", "archived"]
-        #expect(DirectoryView.anchor("b", before: before, after: before) == "b")
-        #expect(DirectoryView.anchor("b", before: before, after: ["saved", "a", "c", "archived"]) == "c")
-        #expect(DirectoryView.anchor("c", before: before, after: ["saved", "a", "b"]) == "b")
-        #expect(DirectoryView.anchor(nil, before: before, after: before) == nil)
-        #expect(DirectoryView.anchor("b", before: before, after: []) == nil)
+    @Test func switchingKeepsTheFirstChatTheOtherLayoutShowed() {
+        let order = ["saved", "a", "b", "c", "archived"]
+        let visible = VisibleChats()
+        // First appearance: nothing to restore.
+        #expect(visible.takeAnchor(entering: false, order: order) == nil)
+        visible.report("b", grid: false, visible: true)
+        visible.report("c", grid: false, visible: true)
+        #expect(visible.takeAnchor(entering: true, order: order) == "b")
+        // The outgoing List's rows disappearing during the fade are ignored.
+        visible.report("b", grid: false, visible: false)
+        visible.report("c", grid: true, visible: true)
+        #expect(visible.takeAnchor(entering: false, order: order) == "c")
+        // Coming back from a chat doesn't scroll again.
+        #expect(visible.takeAnchor(entering: false, order: order) == nil)
+    }
+
+    @Test func noScrollAtTheTopOrWhenTheChatsAreGone() {
+        let visible = VisibleChats()
+        _ = visible.takeAnchor(entering: false, order: [])
+        visible.report("saved", grid: false, visible: true)
+        visible.report("a", grid: false, visible: true)
+        #expect(visible.takeAnchor(entering: true, order: ["saved", "a", "b"]) == nil)
+        visible.report("x", grid: true, visible: true)
+        visible.report("b", grid: true, visible: true)
+        // "x" left the listing; the nearest one still listed is kept.
+        #expect(visible.takeAnchor(entering: false, order: ["saved", "a", "b"]) == "b")
+    }
+
+    @MainActor @Test func directoriesStartWithTheirSavedChoiceBeforeTheFirstDraw() {
+        let location = LocationRef.connection(UUID())
+        #expect(FolderMediaState(directory: location, path: "").choice == .list)
+        #expect(FolderMediaState(directory: location, path: "").isDirectory)
+        FolderViewStore().setDirectoryChoice(.grid, location, path: "")
+        defer { UserDefaults.standard.removeObject(forKey: "folderView.directory." + FolderViewStore.folderKey(location, path: "")) }
+        let state = FolderMediaState(directory: location, path: "")
+        #expect(state.choice == .grid)
+        #expect(state.presentation == .grid)
+        #expect(!FolderMediaState().isDirectory)
     }
 }
