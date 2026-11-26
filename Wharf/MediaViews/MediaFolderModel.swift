@@ -125,13 +125,28 @@ struct FolderViewStore {
     private func choiceKey(_ location: LocationRef, _ path: String) -> String { "folderView.choice." + Self.folderKey(location, path: path) }
     private func levelKey(_ location: LocationRef, _ path: String) -> String { "folderView.photoLevel." + Self.folderKey(location, path: path) }
 
-    func choice(_ location: LocationRef, path: String) -> FolderViewChoice {
-        defaults.string(forKey: choiceKey(location, path)).flatMap(FolderViewChoice.init(rawValue:)) ?? .automatic
+    private func directoryKey(_ location: LocationRef, _ path: String) -> String { "folderView.directory." + Self.folderKey(location, path: path) }
+
+    /// `initial` is the view with nothing saved: Automatic, or Grid for Telegram folders.
+    func choice(_ location: LocationRef, path: String, initial: FolderViewChoice = .automatic) -> FolderViewChoice {
+        defaults.string(forKey: choiceKey(location, path)).flatMap(FolderViewChoice.init(rawValue:)) ?? initial
     }
 
-    func setChoice(_ choice: FolderViewChoice, _ location: LocationRef, path: String) {
-        if choice == .automatic { defaults.removeObject(forKey: choiceKey(location, path)) }
+    /// Where the initial view isn't Automatic, choosing Automatic is kept as
+    /// a reset so the initial view doesn't return on the next visit.
+    func setChoice(_ choice: FolderViewChoice, _ location: LocationRef, path: String, initial: FolderViewChoice = .automatic) {
+        if choice == .automatic && initial == .automatic { defaults.removeObject(forKey: choiceKey(location, path)) }
         else { defaults.set(choice.rawValue, forKey: choiceKey(location, path)) }
+    }
+
+    /// A chat directory's List or Grid, separate from any folder's choice.
+    func directoryChoice(_ location: LocationRef, path: String) -> FolderViewChoice {
+        let stored = defaults.string(forKey: directoryKey(location, path)).flatMap(FolderViewChoice.init(rawValue:))
+        return stored.map(DirectoryView.allowed) ?? .list
+    }
+
+    func setDirectoryChoice(_ choice: FolderViewChoice, _ location: LocationRef, path: String) {
+        defaults.set(DirectoryView.allowed(choice).rawValue, forKey: directoryKey(location, path))
     }
 
     func photoLevel(_ location: LocationRef, path: String) -> Int {
@@ -141,6 +156,35 @@ struct FolderViewStore {
 
     func setPhotoLevel(_ level: Int, _ location: LocationRef, path: String) {
         defaults.set(PhotoDensity.clamp(level), forKey: levelKey(location, path))
+    }
+}
+
+/// Telegram chat directories (root, Archived, topics) show chats, not a
+/// media collection: only List and Grid (chat folders rev. 1.2.1 §§1–3).
+enum DirectoryView {
+    static let choices: [FolderViewChoice] = [.list, .grid]
+
+    static func allowed(_ choice: FolderViewChoice) -> FolderViewChoice { choice == .grid ? .grid : .list }
+
+    /// List at accessibility text sizes; the saved choice is kept.
+    static func effective(saved: FolderViewChoice, accessibilitySize: Bool) -> FolderViewChoice {
+        accessibilitySize ? .list : allowed(saved)
+    }
+
+    /// "Using List at this text size." only when the view shown isn't the one saved.
+    static func forcedListNote(saved: FolderViewChoice, accessibilitySize: Bool) -> String? {
+        effective(saved: saved, accessibilitySize: accessibilitySize) != allowed(saved) ? String(localized: "Using List at this text size.") : nil
+    }
+
+    /// The item to keep in view after a layout change: the anchor if it's
+    /// still listed, else the nearest survivor in the earlier order, after it first.
+    static func anchor(_ anchor: String?, before: [String], after: [String]) -> String? {
+        guard let anchor else { return nil }
+        let present = Set(after)
+        if present.contains(anchor) { return anchor }
+        guard let index = before.firstIndex(of: anchor) else { return after.first }
+        if let next = before[index...].first(where: present.contains) { return next }
+        return before[..<index].last(where: present.contains)
     }
 }
 

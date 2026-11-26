@@ -46,6 +46,7 @@ enum TransferText {
 struct DestinationPicker: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let plan: TransferPlan
     @State private var location: LocationRef?
     @State private var directory = ""
@@ -69,6 +70,8 @@ struct DestinationPicker: View {
     @State private var telegramRows: [TelegramRow] = []
     @State private var telegramNext: TelegramCursor?
     @State private var telegramStack: [String] = []
+    /// A Telegram chat directory's List or Grid, shared with the browser.
+    @State private var directoryView = FolderMediaState()
     private var telegram: Bool { location.map(model.isTelegram) ?? false }
     private var destinationTitle: String {
         guard let location else { return "" }
@@ -76,6 +79,11 @@ struct DestinationPicker: View {
     }
     private var destinationChat: TelegramChat? { location.flatMap { model.telegramCachedChat($0, path: directory) } }
     private var telegramScope: TelegramScope { (try? TelegramScope(path: directory)) ?? .root }
+    private var telegramDirectory: Bool { telegram && !telegramScope.isChat }
+    private var telegramGrid: Bool {
+        telegramDirectory && directoryView.isDirectory
+            && DirectoryView.effective(saved: directoryView.choice, accessibilitySize: dynamicTypeSize.isAccessibilitySize) == .grid
+    }
     private var writability: DestinationWritability {
         guard let location, loaded, !loading else { return .unknown }
         if telegram {
@@ -163,7 +171,15 @@ struct DestinationPicker: View {
             .navigationTitle(pickerTitle)
             .disabled(starting || loading)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(starting) } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(starting) }
+                // Changing the layout never chooses, sends or dismisses.
+                if telegramDirectory {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ViewOptionsButton(state: directoryView, items: [], fallback: .list, listSort: { EmptyView() })
+                    }
+                }
+            }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 8) {
                     if primary.showsReadOnlyLine {
@@ -255,10 +271,22 @@ struct DestinationPicker: View {
     @ViewBuilder
     private var telegramDestinations: some View {
         let folders = telegramRows.filter(\.item.isDir)
-        ForEach(folders) { row in
-            // Read-only chats stay browsable; Send Here says why inside them.
-            Button { openTelegram(row) } label: { TelegramChatLabel(row: row, location: location) }
-                .buttonStyle(.plain)
+        // Read-only chats stay browsable; Send Here says why inside them.
+        if telegramGrid {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: .infinity), spacing: 16, alignment: .top)], spacing: 16) {
+                ForEach(folders) { row in
+                    Button { openTelegram(row) } label: { TelegramChatLabel(row: row, location: location, tile: true) }
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 12)
+            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+            .listRowSeparator(.hidden)
+        } else {
+            ForEach(folders) { row in
+                Button { openTelegram(row) } label: { TelegramChatLabel(row: row, location: location) }
+                    .buttonStyle(.plain)
+            }
         }
         if telegramNext != nil {
             Button("Loading More…") { Task { await loadMoreTelegram() } }
@@ -298,6 +326,9 @@ struct DestinationPicker: View {
         defer { if loadID == requestID { loading = false } }
         do {
             if model.isTelegram(location) {
+                if !((try? TelegramScope(path: requestedDirectory))?.isChat ?? false) {
+                    directoryView.begin(model: model, location: location, path: requestedDirectory, directory: true)
+                }
                 let page = try await model.telegramPage(location: location, path: requestedDirectory, query: "", cursor: nil)
                 guard loadID == requestID else { return }
                 telegramRows = page.rows; telegramNext = page.next

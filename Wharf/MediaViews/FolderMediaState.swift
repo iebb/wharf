@@ -19,19 +19,25 @@ final class FolderMediaState {
     @ObservationIgnored private var location: LocationRef = .local
     @ObservationIgnored private var path = ""
     @ObservationIgnored private var started = false
+    @ObservationIgnored private var initial: FolderViewChoice = .automatic
+    /// A Telegram chat directory: List or Grid only, saved apart from folders.
+    private(set) var isDirectory = false
 
     var mediaKind: MediaKind? { presentation?.mediaKind }
 
-    /// Call when the folder screen appears or its route changes.
-    func begin(model: AppModel, location: LocationRef, path: String) {
-        let changed = !started || self.location != location || self.path != path
+    /// Call when the folder screen appears or its route changes. `initial`
+    /// is the view with nothing saved (Telegram folders open in Grid).
+    func begin(model: AppModel, location: LocationRef, path: String, initial: FolderViewChoice = .automatic, directory: Bool = false) {
+        let changed = !started || self.location != location || self.path != path || isDirectory != directory
         started = true
         self.location = location
         self.path = path
-        store.begin(model: model, location: location, path: path)
+        self.initial = initial
+        isDirectory = directory
+        if !directory { store.begin(model: model, location: location, path: path) }
         guard changed else { return }
-        choice = folders.choice(location, path: path)
-        presentation = nil
+        choice = directory ? folders.directoryChoice(location, path: path) : folders.choice(location, path: path, initial: initial)
+        presentation = directory ? FolderPresentation(choice, fallback: .list) : nil
         sort = MediaSortState(photoLevel: folders.photoLevel(location, path: path))
     }
 
@@ -46,7 +52,14 @@ final class FolderMediaState {
     }
 
     func choose(_ choice: FolderViewChoice, items: [EngineItem], fallback: BrowserLayout) {
-        folders.setChoice(choice, location, path: path)
+        if isDirectory {
+            let allowed = DirectoryView.allowed(choice)
+            folders.setDirectoryChoice(allowed, location, path: path)
+            self.choice = allowed
+            presentation = FolderPresentation(allowed, fallback: .list)
+            return
+        }
+        folders.setChoice(choice, location, path: path, initial: initial)
         self.choice = choice
         automatic = MediaClassifier.presentation(choice: .automatic, items: items, fallback: fallback)
         presentation = MediaClassifier.presentation(choice: choice, items: items, fallback: fallback)
@@ -65,6 +78,7 @@ struct ViewOptionsMenu<ListSort: View>: View {
     @ViewBuilder let listSort: () -> ListSort
     /// Telegram sorts by its own keys in every view.
     var ownsSort = true
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private func showing(_ presentation: FolderPresentation) -> LocalizedStringKey {
         switch presentation {
@@ -77,6 +91,26 @@ struct ViewOptionsMenu<ListSort: View>: View {
     }
 
     var body: some View {
+        if state.isDirectory { directoryBody } else { folderBody }
+    }
+
+    /// Chat directories: List and Grid with one checkmark on the view shown.
+    /// Sort By stays in More.
+    @ViewBuilder
+    private var directoryBody: some View {
+        let large = dynamicTypeSize.isAccessibilitySize
+        Picker(selection: Binding(get: { DirectoryView.effective(saved: state.choice, accessibilitySize: large) },
+                                  set: { state.choose($0, items: items, fallback: fallback) })) {
+            ForEach(DirectoryView.choices) { choice in Label(choice.label, systemImage: choice.symbol).tag(choice) }
+        } label: { Text("View Options") }
+        .pickerStyle(.inline)
+        if let note = DirectoryView.forcedListNote(saved: state.choice, accessibilitySize: large) {
+            Section { Text(note) }
+        }
+    }
+
+    @ViewBuilder
+    private var folderBody: some View {
         @Bindable var state = state
         let kind = state.mediaKind
         // Toggles, not an inline Picker: a menu Picker row drops the second
@@ -136,9 +170,12 @@ struct ViewOptionsButton<ListSort: View>: View {
     let fallback: BrowserLayout
     @ViewBuilder let listSort: () -> ListSort
     var ownsSort = true
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        let shown = state.current(fallback: fallback).choice
+        let large = dynamicTypeSize.isAccessibilitySize
+        let shown = state.isDirectory ? DirectoryView.effective(saved: state.choice, accessibilitySize: large) : state.current(fallback: fallback).choice
+        let note = state.isDirectory ? DirectoryView.forcedListNote(saved: state.choice, accessibilitySize: large) : nil
         Menu {
             ViewOptionsMenu(state: state, items: items, fallback: fallback, listSort: listSort, ownsSort: ownsSort)
         } label: {
@@ -147,5 +184,7 @@ struct ViewOptionsButton<ListSort: View>: View {
         .accessibilityLabel("View Options")
         // The view in use, e.g. "Photos, Automatic".
         .accessibilityValue(state.choice == .automatic ? Text("\(Text(shown.label)), Automatic") : Text(shown.label))
+        .accessibilityHint(note.map { Text(verbatim: $0) } ?? Text(verbatim: ""))
+        .accessibilityShowsLargeContentViewer { Label("View Options", systemImage: shown.symbol) }
     }
 }

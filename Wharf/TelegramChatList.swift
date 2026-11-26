@@ -204,12 +204,14 @@ extension TelegramRowKind {
 
 // MARK: - Views
 
-/// Chat row: 44 pt photo or initials, name, and the file details line.
+/// A chat as a List row (44 pt folder, name, file details line) or a Grid
+/// tile (72 pt folder, up to two lines of name, up to three of details).
 struct TelegramChatLabel: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let row: TelegramRow
     var location: LocationRef?
+    var tile = false
 
     private var detail: TelegramRowDetail? {
         guard row.kind != .archived else { return nil }
@@ -221,12 +223,46 @@ struct TelegramChatLabel: View {
             guard let location, let count = model.telegramArchivedTotal(location) else { return nil }
             return count == 1 ? String(localized: "1 chat") : String(localized: "\(count) chats")
         }
-        return detail?.text(stacked: dynamicTypeSize.isAccessibilitySize)
+        return detail?.text(stacked: !tile && dynamicTypeSize.isAccessibilitySize)
     }
 
     var body: some View {
+        content
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: spokenLabel))
+            .accessibilityValue(Text(verbatim: row.kind == .archived ? (secondLine ?? "") : (detail?.spoken() ?? "")))
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if tile {
+            // Unboxed: no fill, outline or shadow. Text grows the tile.
+            VStack(spacing: 0) {
+                TelegramChatFolder(row: row, location: location, size: .grid)
+                Text(verbatim: row.item.name)
+                    .font(.body.weight(.semibold)).foregroundStyle(.primary)
+                    .multilineTextAlignment(.center).lineLimit(2).truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
+                if let secondLine {
+                    Text(verbatim: secondLine)
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).lineLimit(3).truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 4)
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 168, alignment: .top)
+        } else {
+            rowContent
+        }
+    }
+
+    private var rowContent: some View {
         HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 12) {
-            TelegramChatAvatar(row: row, location: location)
+            TelegramChatFolder(row: row, location: location)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: row.item.name)
                     .font(.body.weight(.semibold)).foregroundStyle(.primary)
@@ -241,10 +277,6 @@ struct TelegramChatLabel: View {
             Spacer(minLength: 0)
         }
         .frame(minHeight: 60)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: spokenLabel))
-        .accessibilityValue(Text(verbatim: row.kind == .archived ? (secondLine ?? "") : (detail?.spoken() ?? "")))
     }
 
     private var spokenLabel: String {
@@ -255,33 +287,21 @@ struct TelegramChatLabel: View {
     }
 }
 
-/// Small chat photo, initials, or the Saved Messages / Archived symbol, with
-/// the kind badge. All decorative: the row's label says the kind.
-struct TelegramChatAvatar: View {
+/// A chat's folder icon with its cached photo loaded. Decorative: the row's
+/// label says the kind.
+struct TelegramChatFolder: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
     let row: TelegramRow
     var location: LocationRef?
+    var size: ChatFolderIcon.Size = .list
     @State private var photo: UIImage?
 
     private var chat: TelegramChat? { location.flatMap { model.telegramCachedChat($0, path: row.item.path) } }
 
     var body: some View {
-        circle
-            .frame(width: 44, height: 44)
-            .overlay(alignment: .bottomTrailing) {
-                if let symbol = row.kind.badgeSymbol {
-                    ZStack {
-                        Circle().fill(Color(.systemBackground))
-                        Circle().fill(Color(red: 0x8E / 255, green: 0x8E / 255, blue: 0x93 / 255)).padding(2)
-                        Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
-                    }
-                    .frame(width: 19, height: 19)
-                    .offset(x: 3, y: 3)
-                }
-            }
-            .accessibilityHidden(true)
+        ChatFolderIcon(kind: row.kind, photo: photo, size: size,
+                       initials: TelegramAvatar.initials(row.item.name), color: TelegramAvatar.color(chat?.peer.id ?? 0))
             .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramImagesCleared)) { _ in photo = nil }
             .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { _ in photo = nil }
             .task(id: chat?.photo) {
@@ -291,31 +311,113 @@ struct TelegramChatAvatar: View {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { photo = image }
             }
     }
+}
 
-    @ViewBuilder
-    private var circle: some View {
-        switch row.kind {
-        case .saved:
-            ZStack {
-                Circle().fill(WharfColor.primaryAction)
-                Image(systemName: "bookmark.fill").font(.system(size: 20)).foregroundStyle(.white)
-            }
-        case .archived, .topic:
-            ZStack {
-                Circle().fill(Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12))
-                Image(systemName: row.kind == .archived ? "archivebox" : "number").font(.system(size: 20)).foregroundStyle(Color.accentColor)
-            }
-        default:
-            ZStack {
-                Circle().fill(TelegramAvatar.color(chat?.peer.id ?? 0))
-                Text(verbatim: TelegramAvatar.initials(row.item.name))
-                    .font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
-                    .minimumScaleFactor(0.6).lineLimit(1).padding(4)
-                if let photo {
-                    Image(uiImage: photo).resizable().scaledToFill().clipShape(Circle()).transition(.opacity)
+/// Every chat-directory item as a two-tone folder with the chat photo (or
+/// initials, or the Saved / Archived / topic symbol) on the front, and the
+/// kind badge (chat folders rev. 1.2.1 §4). Geometry is in a 44-unit box
+/// scaled to the slot.
+struct ChatFolderIcon: View {
+    enum Size { case list, grid }
+
+    @Environment(\.colorScheme) private var colorScheme
+    let kind: TelegramRowKind
+    var photo: UIImage?
+    var size: Size = .list
+    var initials = ""
+    var color: Color = .gray
+
+    private var slot: CGFloat { size == .list ? 44 : 72 }
+    private var ring: CGFloat { size == .list ? 1.5 : 2.5 }
+
+    private static func rgb(_ value: UInt32) -> Color {
+        Color(red: Double(value >> 16 & 0xFF) / 255, green: Double(value >> 8 & 0xFF) / 255, blue: Double(value & 0xFF) / 255)
+    }
+
+    /// Back and front panel colours; no text is drawn on them.
+    private var colors: (back: Color, front: Color) {
+        switch kind {
+        case .saved: (Self.rgb(0x00489A), Self.rgb(0x005AC1))
+        case .archived: (Self.rgb(0x76767C), Self.rgb(0x8E8E93))
+        default: colorScheme == .dark ? (Self.rgb(0x2F74BF), Self.rgb(0x4A93E0)) : (Self.rgb(0x3E8EE0), Self.rgb(0x5AA7F5))
+        }
+    }
+
+    private var symbol: String? {
+        switch kind {
+        case .saved: "bookmark.fill"
+        case .archived: "archivebox.fill"
+        case .topic: "number"
+        default: nil
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            ChatFolderBack().fill(colors.back)
+            ChatFolderFront().fill(colors.front)
+            front.position(x: slot / 2, y: slot * 0.58)
+            if let badge = kind.badgeSymbol {
+                let diameter: CGFloat = size == .list ? 16 : 22
+                ZStack {
+                    Circle().fill(Color(.systemBackground)).frame(width: diameter + 4, height: diameter + 4)
+                    Circle().fill(Self.rgb(0x8E8E93)).frame(width: diameter, height: diameter)
+                    Image(systemName: badge).font(.system(size: size == .list ? 8 : 11, weight: .semibold)).foregroundStyle(.white)
                 }
+                .position(x: size == .list ? 44 : 66, y: size == .list ? 35 : 58)
             }
         }
+        .frame(width: slot, height: slot)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var front: some View {
+        if let symbol {
+            Image(systemName: symbol).resizable().scaledToFit()
+                .fontWeight(.semibold).foregroundStyle(.white)
+                .frame(height: slot * 0.36)
+        } else {
+            let diameter = slot * 0.5
+            ZStack {
+                Circle().fill(color)
+                Text(verbatim: initials)
+                    .font(.system(size: size == .list ? 10 : 16, weight: .semibold)).foregroundStyle(.white)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                if let photo {
+                    Image(uiImage: photo).resizable().scaledToFill()
+                        .frame(width: diameter, height: diameter).clipShape(Circle()).transition(.opacity)
+                }
+            }
+            .frame(width: diameter, height: diameter)
+            .background(Circle().fill(Color.white).frame(width: diameter + 2 * ring, height: diameter + 2 * ring))
+        }
+    }
+}
+
+/// `M3 10a3 3 0 0 1 3-3h10.2l4 4H38a3 3 0 0 1 3 3v20a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z`
+private struct ChatFolderBack: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = rect.width / 44
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * s, y: rect.minY + y * s) }
+        var path = Path()
+        path.move(to: p(3, 10))
+        path.addArc(tangent1End: p(3, 7), tangent2End: p(6, 7), radius: 3 * s)
+        path.addLine(to: p(16.2, 7))
+        path.addLine(to: p(20.2, 11))
+        path.addArc(tangent1End: p(41, 11), tangent2End: p(41, 14), radius: 3 * s)
+        path.addArc(tangent1End: p(41, 37), tangent2End: p(38, 37), radius: 3 * s)
+        path.addArc(tangent1End: p(3, 37), tangent2End: p(3, 34), radius: 3 * s)
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Front panel: x 3, y 14, 38 × 23, corner 3.
+private struct ChatFolderFront: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = rect.width / 44
+        return Path(roundedRect: CGRect(x: rect.minX + 3 * s, y: rect.minY + 14 * s, width: 38 * s, height: 23 * s), cornerRadius: 3 * s)
     }
 }
 
