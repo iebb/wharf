@@ -1,0 +1,563 @@
+import SwiftUI
+import WharfTelegram
+
+/// Add Connection → Telegram, and Edit Connection for a Telegram account.
+/// A signed-in connection shows its settings; otherwise the sign-in steps.
+struct TelegramConnectionView: View {
+    @EnvironmentObject private var model: AppModel
+    var existing: Connection?
+    @State private var checked = false
+    @State private var signedIn: TelegramAccount?
+
+    var body: some View {
+        Group {
+            if let existing, checked, let signedIn {
+                TelegramSettingsView(connection: existing, account: signedIn)
+            } else if existing == nil || checked {
+                TelegramPhoneStep(existing: existing)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task {
+            guard let existing, !checked else { return }
+            signedIn = await model.telegramAccount(existing)
+            checked = true
+        }
+    }
+}
+
+// MARK: - Sign-in flow
+
+/// One sign-in attempt. A new connection's UUID owns the session Keychain
+/// items from the first request; an abandoned attempt removes them.
+@MainActor
+final class TelegramSignInFlow: ObservableObject {
+    let connectionID: UUID
+    let isNew: Bool
+    @Published var service: TelegramService?
+    @Published var codeHint = ""
+    @Published var codeLength: Int?
+    @Published var passwordHint = ""
+    @Published var showCode = false
+    @Published var showPassword = false
+    @Published var notConfigured = false
+    nonisolated(unsafe) var succeeded = false
+
+    init(existing: Connection?) {
+        connectionID = existing?.id ?? UUID()
+        isNew = existing == nil
+    }
+
+    deinit {
+        guard isNew, !succeeded else { return }
+        let id = connectionID.uuidString
+        Task {
+            let registry = TelegramProviderRegistry.shared
+            let service = await registry.service(connectionID: id)
+            await registry.remove(connectionID: id)
+            try? await service.logOut()
+        }
+    }
+
+    func prepare() async -> TelegramProblem? {
+        do {
+            service = try await TelegramProviderRegistry.shared.service(for: connectionID)
+            notConfigured = false
+            return nil
+        } catch {
+            let problem = TelegramProblem.from(error)
+            notConfigured = problem.kind == .notConfigured
+            return problem
+        }
+    }
+
+    func apply(_ step: TelegramLoginStep) -> TelegramAccount? {
+        switch step {
+        case .code(let hint, let length):
+            codeHint = hint; codeLength = length; showCode = true
+        case .password(let hint):
+            passwordHint = hint; showPassword = true
+        case .signedIn(let account):
+            return account
+        }
+        return nil
+    }
+}
+
+/// Inline sign-in error text: cause from the mapped problem, never service text.
+enum TelegramSignInText {
+    static func message(_ error: Error, step: Step) -> String {
+        if let telegram = error as? TelegramError {
+            switch telegram {
+            case .invalidPhoneNumber: return String(localized: "Check your phone number and country code.")
+            case .invalidCode: return String(localized: "That code isn't correct. Try again.")
+            case .codeExpired: return String(localized: "That code has expired. Request a new one.")
+            case .invalidPassword: return String(localized: "That password isn't correct. Try again.")
+            case .signUpRequired: return String(localized: "Create this account in Telegram first.")
+            case .unsupportedLoginMethod: return String(localized: "Complete sign-in in Telegram, then try again.")
+            case .sessionPersistenceFailed: return String(localized: "The Telegram session couldn't be saved in Keychain.")
+            default: break
+            }
+        }
+        let problem = TelegramProblem.from(error)
+        if problem.kind == .other {
+            return step == .phone ? String(localized: "Couldn't connect to Telegram. Try again.") : problem.message()
+        }
+        return problem.message()
+    }
+
+    enum Step { case phone, code, password }
+}
+
+private struct TelegramPrimaryButton: View {
+    let title: String
+    var disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 17, weight: .semibold))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 50)
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.roundedRectangle(radius: 12))
+        .tint(WharfColor.primaryAction)
+        .disabled(disabled)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+}
+
+private struct TelegramInlineError: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "exclamationmark.circle")
+            .font(.footnote)
+            .foregroundStyle(colorScheme == .dark ? Color(red: 1, green: 0x85 / 255, blue: 0x7F / 255) : Color(red: 0xB4 / 255, green: 0x23 / 255, blue: 0x20 / 255))
+            .accessibilityAddTraits(.updatesFrequently)
+    }
+}
+
+/// Counts down a service wait; announces only at start and at zero.
+private struct WaitCountdown<Content: View>: View {
+    let until: Date?
+    @ViewBuilder let content: (_ remaining: TimeInterval?) -> Content
+
+    var body: some View {
+        if let until {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let remaining = until.timeIntervalSince(context.date)
+                content(remaining > 0 ? remaining : nil)
+            }
+            .onAppear { UIAccessibility.post(notification: .announcement, argument: String(localized: "Telegram is limiting requests. Try again in \(TelegramText.countdown(until.timeIntervalSinceNow)).")) }
+            .task(id: until) {
+                let delay = until.timeIntervalSinceNow
+                guard delay > 0 else { return }
+                try? await Task.sleep(for: .seconds(delay))
+                if !Task.isCancelled { UIAccessibility.post(notification: .announcement, argument: String(localized: "You can try again now.")) }
+            }
+        } else {
+            content(nil)
+        }
+    }
+}
+
+struct TelegramPhoneStep: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    var existing: Connection?
+    @StateObject private var flow: TelegramSignInFlow
+    @State private var country = CountryCodes.defaultCountry()
+    @State private var phone = ""
+    @State private var busy = false
+    @State private var errorText: String?
+    @State private var waitUntil: Date?
+    @State private var showSetup = false
+
+    init(existing: Connection?) {
+        self.existing = existing
+        _flow = StateObject(wrappedValue: TelegramSignInFlow(existing: existing))
+    }
+
+    private var national: String { phone.filter(\.isNumber) }
+    private var fullNumber: String { "+" + country.dialCode + national }
+    private var plausible: Bool { national.count >= 4 && (8...15).contains(country.dialCode.count + national.count) }
+
+    var body: some View {
+        Form {
+            Section {
+            } footer: {
+                Text("Wharf is an independent app that uses the Telegram API. It is not affiliated with Telegram.")
+            }
+            Section {
+                Text("Use your Telegram account to browse photos and files in your chats.")
+                NavigationLink {
+                    CountryPicker(selection: $country)
+                } label: {
+                    LabeledContent("Country or Region", value: country.title)
+                }
+                TextField("Phone Number", text: $phone)
+                    .keyboardType(.phonePad)
+                    .textContentType(.telephoneNumber)
+                    .accessibilityIdentifier("telegram.phone")
+                    .onChange(of: phone) { _, value in pasted(value) }
+                if let errorText { TelegramInlineError(text: errorText) }
+                #if DEBUG
+                if flow.notConfigured { Button("Development Setup") { showSetup = true } }
+                #endif
+            }
+        }
+        .disabled(busy)
+        .navigationTitle("Sign In to Telegram")
+        .navigationBarTitleDisplayMode(.inline)
+        .frame(idealWidth: 540)
+        .safeAreaInset(edge: .bottom) {
+            WaitCountdown(until: waitUntil) { remaining in
+                TelegramPrimaryButton(title: busy ? String(localized: "Connecting…") : (remaining.map { String(localized: "Try Again in \(TelegramText.countdown($0))") } ?? String(localized: "Continue")),
+                                      disabled: busy || remaining != nil || !plausible || flow.service == nil) {
+                    Task { await send() }
+                }
+            }
+        }
+        .toolbar {
+            if existing != nil {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) }
+            }
+        }
+        .interactiveDismissDisabled(busy)
+        .task { await prepare() }
+        .navigationDestination(isPresented: $flow.showCode) {
+            TelegramCodeStep(flow: flow, phone: fullNumber, finish: finish)
+        }
+        .navigationDestination(isPresented: Binding(get: { flow.showPassword && !flow.showCode }, set: { if !$0 { flow.showPassword = false } })) {
+            TelegramPasswordStep(flow: flow, finish: finish)
+        }
+        #if DEBUG
+        .sheet(isPresented: $showSetup) { TelegramDevelopmentSetupView(onConfigured: { Task { await prepare() } }) }
+        #endif
+    }
+
+    private func prepare() async {
+        if let problem = await flow.prepare() {
+            errorText = problem.kind == .notConfigured ? problem.message() : TelegramSignInText.message(TelegramError.network, step: .phone)
+        } else {
+            errorText = nil
+        }
+    }
+
+    /// A pasted full international number sets the country.
+    private func pasted(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("+"), let match = CountryCodes.match(trimmed.filter(\.isNumber), preferring: country) else { return }
+        country = match
+        phone = String(trimmed.filter(\.isNumber).dropFirst(match.dialCode.count))
+    }
+
+    private func send() async {
+        guard let service = flow.service, !busy else { return }
+        guard !national.isEmpty else { errorText = String(localized: "Enter your phone number."); return }
+        busy = true; errorText = nil
+        defer { busy = false }
+        do {
+            let step = try await service.sendCode(phoneNumber: fullNumber)
+            if let account = flow.apply(step) { finish(account) }
+        } catch {
+            waitUntil = TelegramProblem.from(error).waitUntil
+            errorText = TelegramSignInText.message(error, step: .phone)
+        }
+    }
+
+    private func finish(_ account: TelegramAccount) {
+        do {
+            try model.saveTelegramConnection(id: flow.connectionID, account: account, name: existing?.name ?? "Telegram")
+            flow.succeeded = true
+            // A new connection: Add Connection closes and opens the location.
+            if existing != nil { dismiss() }
+        } catch {
+            errorText = String(localized: "The Telegram session couldn't be saved in Keychain.")
+        }
+    }
+}
+
+struct TelegramCodeStep: View {
+    @ObservedObject var flow: TelegramSignInFlow
+    let phone: String
+    let finish: (TelegramAccount) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var code = ""
+    @State private var busy = false
+    @State private var errorText: String?
+    @State private var waitUntil: Date?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Form {
+            Section {
+                Text(flow.codeHint.isEmpty ? String(localized: "Enter your Telegram sign-in code.") : flow.codeHint)
+                    .font(.subheadline).foregroundStyle(.secondary)
+                TextField("Code", text: $code)
+                    .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
+                    .font(.system(size: 28, design: .monospaced))
+                    .kerning(8)
+                    .multilineTextAlignment(.center)
+                    .frame(minHeight: 56)
+                    .background(colorScheme == .dark ? Color(red: 0x1C / 255, green: 0x1C / 255, blue: 0x1E / 255) : Color(red: 0xF2 / 255, green: 0xF2 / 255, blue: 0xF7 / 255), in: RoundedRectangle(cornerRadius: 12))
+                    .focused($focused)
+                    .accessibilityLabel("Code")
+                    .onChange(of: code) { _, value in
+                        if let length = flow.codeLength, value.filter(\.isNumber).count == length, !busy { Task { await submit() } }
+                    }
+                if let errorText { TelegramInlineError(text: errorText) }
+                Button("Change Phone Number") { dismiss() }
+            }
+        }
+        .disabled(busy)
+        .navigationTitle("Enter Code")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) {
+            WaitCountdown(until: waitUntil) { remaining in
+                TelegramPrimaryButton(title: busy ? String(localized: "Checking Code…") : (remaining.map { String(localized: "Try Again in \(TelegramText.countdown($0))") } ?? String(localized: "Continue")),
+                                      disabled: busy || remaining != nil || code.trimmingCharacters(in: .whitespaces).isEmpty) {
+                    Task { await submit() }
+                }
+            }
+        }
+        .navigationDestination(isPresented: $flow.showPassword) { TelegramPasswordStep(flow: flow, finish: finish) }
+        .onAppear { focused = true }
+        .onDisappear { if !flow.showPassword { code = "" } }
+    }
+
+    private func submit() async {
+        guard let service = flow.service, !busy else { return }
+        busy = true; errorText = nil
+        defer { busy = false }
+        do {
+            let step = try await service.submitCode(code)
+            if let account = flow.apply(step) { code = ""; finish(account) }
+        } catch {
+            // Keep the typed code so it can be corrected.
+            waitUntil = TelegramProblem.from(error).waitUntil
+            errorText = TelegramSignInText.message(error, step: .code)
+            focused = true
+        }
+    }
+}
+
+struct TelegramPasswordStep: View {
+    @ObservedObject var flow: TelegramSignInFlow
+    let finish: (TelegramAccount) -> Void
+    @State private var password = ""
+    @State private var reveal = false
+    @State private var busy = false
+    @State private var errorText: String?
+    @State private var waitUntil: Date?
+
+    var body: some View {
+        Form {
+            Section {
+                Text("Enter your Telegram two-step verification password.").font(.subheadline).foregroundStyle(.secondary)
+                Group {
+                    if reveal {
+                        TextField("Two-Step Verification Password", text: $password)
+                    } else {
+                        SecureField("Two-Step Verification Password", text: $password)
+                    }
+                }
+                .textContentType(.password)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                Button(reveal ? "Hide Password" : "Show Password") { reveal.toggle() }
+                if !flow.passwordHint.isEmpty {
+                    LabeledContent("Password Hint") { Text(verbatim: flow.passwordHint) }
+                }
+                if let errorText { TelegramInlineError(text: errorText) }
+            }
+        }
+        .disabled(busy)
+        .navigationTitle("Enter Password")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) {
+            WaitCountdown(until: waitUntil) { remaining in
+                TelegramPrimaryButton(title: busy ? String(localized: "Signing In…") : (remaining.map { String(localized: "Try Again in \(TelegramText.countdown($0))") } ?? String(localized: "Sign In")),
+                                      disabled: busy || remaining != nil || password.isEmpty) {
+                    Task { await submit() }
+                }
+            }
+        }
+        .onDisappear { password = "" }
+    }
+
+    private func submit() async {
+        guard let service = flow.service, !busy else { return }
+        busy = true; errorText = nil
+        defer { busy = false }
+        do {
+            let step = try await service.submitPassword(password)
+            password = ""
+            if let account = flow.apply(step) { finish(account) }
+        } catch {
+            waitUntil = TelegramProblem.from(error).waitUntil
+            errorText = TelegramSignInText.message(error, step: .password)
+        }
+    }
+}
+
+// MARK: - Settings
+
+struct TelegramSettingsView: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
+    @Environment(\.dismiss) private var dismiss
+    let connection: Connection
+    let account: TelegramAccount
+    @State private var confirmSignOut = false
+    @State private var confirmRemove = false
+    @State private var working = false
+    @State private var failed = false
+
+    private var phoneSuffix: String {
+        let digits: String = (account.phoneNumber ?? "").filter { $0.isNumber }
+        return String(digits.suffix(2))
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Name") { Text(verbatim: account.displayName) }
+                if let username = account.username, !username.isEmpty { LabeledContent("Username") { Text(verbatim: "@" + username) } }
+                if let masked = TelegramText.maskedPhone(account.phoneNumber) {
+                    LabeledContent("Phone Number") { Text(verbatim: masked) }
+                        .accessibilityValue(Text("Ends in \(phoneSuffix)"))
+                }
+            } header: {
+                Text("Account")
+            } footer: {
+                Text("Wharf is an independent app that uses the Telegram API. It is not affiliated with Telegram.")
+            }
+            Section {
+                Button("Sign Out", role: .destructive) { confirmSignOut = true }
+            }
+            Section {
+                Button("Remove Connection", role: .destructive) { confirmRemove = true }
+            }
+        }
+        .disabled(working)
+        .navigationTitle(connection.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        .confirmationDialog("Sign Out of Telegram?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            Button("Sign Out", role: .destructive) { Task { await signOut(removing: false) } }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
+        }
+        .confirmationDialog("Remove “\(connection.name)”?", isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button("Remove Connection", role: .destructive) { Task { await signOut(removing: true) } }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
+        }
+        .alert("Couldn't Sign Out", isPresented: $failed) {
+            Button("OK", role: .cancel) { }
+        } message: { Text("Couldn't sign out of Telegram. Try again.") }
+    }
+
+    private func signOut(removing: Bool) async {
+        working = true
+        defer { working = false }
+        viewer.forget(.connection(connection.id))
+        do {
+            try await model.signOutTelegram(connection, removing: removing)
+            dismiss()
+        } catch { failed = true }
+    }
+}
+
+// MARK: - Country or region
+
+struct Country: Hashable, Identifiable {
+    let region: String
+    let dialCode: String
+    var id: String { region }
+    var name: String { Locale.current.localizedString(forRegionCode: region) ?? region }
+    var flag: String {
+        region.unicodeScalars.compactMap { Unicode.Scalar(127397 + $0.value) }.map { String(Character($0)) }.joined()
+    }
+    var title: String { "\(flag) \(name) +\(dialCode)" }
+}
+
+enum CountryCodes {
+    // ITU-T E.164 country calling codes. Shared codes list the region whose
+    // numbering plan owns it first, so a pasted +1 or +7 picks it.
+    private static let table = """
+    US1 CA1 AG1 AI1 BB1 BM1 BS1 DM1 DO1 GD1 JM1 KN1 KY1 LC1 PR1 TT1 VC1 RU7 KZ7 \
+    AD376 AE971 AF93 AL355 AM374 AO244 AR54 AT43 AU61 AW297 AZ994 BA387 BD880 BE32 BF226 BG359 BH973 BI257 BJ229 \
+    BN673 BO591 BR55 BT975 BW267 BY375 BZ501 CD243 CF236 CG242 CH41 CI225 CL56 CM237 CN86 CO57 CR506 CU53 CV238 \
+    CY357 CZ420 DE49 DJ253 DK45 DZ213 EC593 EE372 EG20 ER291 ES34 ET251 FI358 FJ679 FO298 FR33 GA241 GB44 GE995 \
+    GH233 GI350 GL299 GM220 GN224 GQ240 GR30 GT502 GW245 GY592 HK852 HN504 HR385 HT509 HU36 ID62 IE353 IL972 IN91 \
+    IQ964 IR98 IS354 IT39 JO962 JP81 KE254 KG996 KH855 KM269 KP850 KR82 KW965 LA856 LB961 LI423 LK94 LR231 LS266 \
+    LT370 LU352 LV371 LY218 MA212 MC377 MD373 ME382 MG261 MK389 ML223 MM95 MN976 MO853 MR222 MT356 MU230 MV960 \
+    MW265 MX52 MY60 MZ258 NA264 NE227 NG234 NI505 NL31 NO47 NP977 NZ64 OM968 PA507 PE51 PG675 PH63 PK92 PL48 PS970 \
+    PT351 PY595 QA974 RE262 RO40 RS381 RW250 SA966 SB677 SC248 SD249 SE46 SG65 SI386 SK421 SL232 SM378 SN221 SO252 \
+    SR597 SS211 SV503 SY963 SZ268 TD235 TG228 TH66 TJ992 TL670 TM993 TN216 TO676 TR90 TW886 TZ255 UA380 UG256 \
+    UY598 UZ998 VE58 VN84 VU678 YE967 ZA27 ZM260 ZW263
+    """
+
+    static let all: [Country] = table.split(separator: " ").map { entry in
+        Country(region: String(entry.prefix(2)), dialCode: String(entry.dropFirst(2)))
+    }
+
+    static func defaultCountry(region: String? = Locale.current.region?.identifier) -> Country {
+        all.first { $0.region == region } ?? all[0]
+    }
+
+    /// Longest matching calling code for international digits; keeps the
+    /// current choice when it shares the code (e.g. Canada for +1).
+    static func match(_ digits: String, preferring current: Country? = nil) -> Country? {
+        if let current, digits.hasPrefix(current.dialCode) {
+            let longer = all.contains { $0.dialCode.count > current.dialCode.count && digits.hasPrefix($0.dialCode) }
+            if !longer { return current }
+        }
+        return all.filter { digits.hasPrefix($0.dialCode) }.max { $0.dialCode.count < $1.dialCode.count }
+    }
+}
+
+private struct CountryPicker: View {
+    @Binding var selection: Country
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private var countries: [Country] {
+        CountryCodes.all
+            .filter { query.isEmpty || $0.name.localizedStandardContains(query) || ("+" + $0.dialCode).contains(query) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        List(countries) { country in
+            Button {
+                selection = country
+                dismiss()
+            } label: {
+                HStack {
+                    Text(verbatim: "\(country.flag) \(country.name)").foregroundStyle(.primary)
+                    Spacer()
+                    Text(verbatim: "+\(country.dialCode)").foregroundStyle(.secondary)
+                    if country == selection { Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityHidden(true) }
+                }
+            }
+            .accessibilityAddTraits(country == selection ? [.isSelected] : [])
+        }
+        .navigationTitle("Country or Region")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query)
+    }
+}

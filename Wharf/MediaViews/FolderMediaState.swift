@@ -1,0 +1,147 @@
+import SwiftUI
+
+/// The view a folder is shown with, its media sort and its thumbnails.
+/// One per folder screen; the view is decided once the first page lists.
+@MainActor @Observable
+final class FolderMediaState {
+    private(set) var choice: FolderViewChoice = .automatic
+    /// Nil until the first page has listed.
+    private(set) var presentation: FolderPresentation?
+    /// What Automatic picked, for its "Showing …" subtitle.
+    private(set) var automatic: FolderPresentation = .list
+    var sort = MediaSortState() {
+        didSet {
+            if sort.photoLevel != oldValue.photoLevel { folders.setPhotoLevel(sort.photoLevel, location, path: path) }
+        }
+    }
+    @ObservationIgnored let store = MediaFolderStore()
+    @ObservationIgnored private var folders = FolderViewStore()
+    @ObservationIgnored private var location: LocationRef = .local
+    @ObservationIgnored private var path = ""
+    @ObservationIgnored private var started = false
+
+    var mediaKind: MediaKind? { presentation?.mediaKind }
+
+    /// Call when the folder screen appears or its route changes.
+    func begin(model: AppModel, location: LocationRef, path: String) {
+        let changed = !started || self.location != location || self.path != path
+        started = true
+        self.location = location
+        self.path = path
+        store.begin(model: model, location: location, path: path)
+        guard changed else { return }
+        choice = folders.choice(location, path: path)
+        presentation = nil
+        sort = MediaSortState(photoLevel: folders.photoLevel(location, path: path))
+    }
+
+    /// The first page has listed. Reads details already cached on this device
+    /// first, so the photo order and month headers are right when drawn.
+    func listed(_ items: [EngineItem], fallback: BrowserLayout) async {
+        store.meter.listed(items: items.count)
+        automatic = MediaClassifier.presentation(choice: .automatic, items: items, fallback: fallback)
+        let next = MediaClassifier.presentation(choice: choice, items: items, fallback: fallback)
+        if let kind = next.mediaKind, presentation == nil { await store.prepare(items, kind: kind) }
+        if presentation == nil || choice != .automatic { presentation = next }
+    }
+
+    func choose(_ choice: FolderViewChoice, items: [EngineItem], fallback: BrowserLayout) {
+        folders.setChoice(choice, location, path: path)
+        self.choice = choice
+        automatic = MediaClassifier.presentation(choice: .automatic, items: items, fallback: fallback)
+        presentation = MediaClassifier.presentation(choice: choice, items: items, fallback: fallback)
+    }
+
+    /// The view on screen; until it's decided, the hand-picked or default layout.
+    func current(fallback: BrowserLayout) -> FolderPresentation { presentation ?? FolderPresentation(choice, fallback: fallback) }
+}
+
+/// The View Options menu content: views, Sort By, and per-view options.
+struct ViewOptionsMenu<ListSort: View>: View {
+    let state: FolderMediaState
+    let items: [EngineItem]
+    let fallback: BrowserLayout
+    /// Today's Sort By for List, Grid and Videos (Telegram's for every view).
+    @ViewBuilder let listSort: () -> ListSort
+    /// Telegram sorts by its own keys in every view.
+    var ownsSort = true
+
+    private func showing(_ presentation: FolderPresentation) -> LocalizedStringKey {
+        switch presentation {
+        case .list: "Showing List"
+        case .grid: "Showing Grid"
+        case .media(.photos): "Showing Photos"
+        case .media(.videos): "Showing Videos"
+        case .media(.music): "Showing Music"
+        }
+    }
+
+    var body: some View {
+        @Bindable var state = state
+        let kind = state.mediaKind
+        Picker(selection: Binding(get: { state.choice }, set: { state.choose($0, items: items, fallback: fallback) })) {
+            ForEach(FolderViewChoice.allCases) { choice in
+                if choice == .automatic {
+                    Label {
+                        Text(choice.label)
+                        Text(showing(state.automatic))
+                    } icon: { Image(systemName: choice.symbol) }
+                    .tag(choice)
+                } else {
+                    Label(choice.label, systemImage: choice.symbol).tag(choice)
+                }
+            }
+        } label: { Text("View Options") }
+        .pickerStyle(.inline)
+
+        Menu {
+            if ownsSort && kind == .photos {
+                Picker("Sort By", selection: $state.sort.photoKey) {
+                    ForEach(MediaSortKey.options(for: .photos)) { key in Text(key.label).tag(key) }
+                }
+                Picker("Order", selection: $state.sort.photoDirection) {
+                    ForEach(SortDirection.allCases) { direction in Text(direction.label).tag(direction) }
+                }
+            } else if ownsSort && kind == .music {
+                Picker("Sort By", selection: $state.sort.musicKey) {
+                    ForEach(MediaSortKey.options(for: .music)) { key in Text(key.label).tag(key) }
+                }
+                Picker("Order", selection: $state.sort.musicDirection) {
+                    ForEach(SortDirection.allCases) { direction in Text(direction.label).tag(direction) }
+                }
+            } else {
+                listSort()
+            }
+        } label: { Label("Sort By", systemImage: "arrow.up.arrow.down") }
+
+        if kind == .photos {
+            Section {
+                Button("Larger Thumbnails", systemImage: "plus.magnifyingglass") { state.sort.photoLevel = PhotoDensity.clamp(state.sort.photoLevel - 1) }
+                    .disabled(state.sort.photoLevel == 0)
+                Button("Smaller Thumbnails", systemImage: "minus.magnifyingglass") { state.sort.photoLevel = PhotoDensity.clamp(state.sort.photoLevel + 1) }
+                    .disabled(state.sort.photoLevel == PhotoDensity.targets.count - 1)
+            }
+        }
+        if kind == .music && ownsSort {
+            Toggle("Group by Album", isOn: $state.sort.groupByAlbum)
+        }
+    }
+}
+
+/// The icon-only bar button for View Options.
+struct ViewOptionsButton<ListSort: View>: View {
+    let state: FolderMediaState
+    let items: [EngineItem]
+    let fallback: BrowserLayout
+    @ViewBuilder let listSort: () -> ListSort
+    var ownsSort = true
+
+    var body: some View {
+        Menu {
+            ViewOptionsMenu(state: state, items: items, fallback: fallback, listSort: listSort, ownsSort: ownsSort)
+        } label: {
+            Image(systemName: state.current(fallback: fallback).choice.symbol).frame(minWidth: 44, minHeight: 44)
+        }
+        .accessibilityLabel("View Options")
+    }
+}

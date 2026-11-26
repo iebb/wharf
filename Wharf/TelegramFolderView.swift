@@ -1,0 +1,659 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import WharfTelegram
+
+/// Telegram's folders are a thin native file browser. Row identity and every
+/// operation use the adapter's opaque peer/message route, never a display name.
+struct TelegramFolderView: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
+    @EnvironmentObject private var playback: PlaybackController
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let location: LocationRef
+    let path: String
+    var highlightedName: String?
+
+    @State private var rows: [TelegramRow] = []
+    @State private var next: TelegramCursor?
+    @State private var loading = true
+    @State private var paging = false
+    @State private var problem: TelegramProblem?
+    @State private var pageProblem: TelegramProblem?
+    @State private var requestID = UUID()
+    @State private var query = ""
+    @State private var rootByName = false
+    @State private var sortKey: SortKey = .date
+    @State private var sortDirection: SortDirection = .descending
+    @State private var layout = BrowserLayout.grid
+    @State private var selecting = false
+    @State private var selection: Set<String> = []
+    @State private var transferPlan: TransferPlan?
+    @State private var info: TelegramRow?
+    @State private var showTransfers = false
+    @State private var reconnect: Connection?
+    @State private var showingImporter = false
+    @State private var pickedURLs: [URL] = []
+    @State private var confirmSend = false
+    @State private var sendProblem: TelegramProblem?
+    @State private var sending = false
+    @State private var readOnly = false
+    @State private var media = FolderMediaState()
+    @State private var listWidth: CGFloat = 0
+
+    private var scope: TelegramScope { (try? TelegramScope(path: path)) ?? .root }
+    private var title: String { model.telegramTitle(location: location, path: path) }
+    private var isChat: Bool { scope.isChat }
+    private var isSaved: Bool { model.telegramCachedChat(location, path: path)?.kind == .savedMessages }
+    private var grid: Bool { isChat && media.current(fallback: layout) == .grid && !dynamicTypeSize.isAccessibilitySize }
+    private var layoutKey: String {
+        guard let id = model.telegramConnectionID(location) else { return "telegram.layout" }
+        return "telegram.layout." + id.uuidString
+    }
+    private var displayed: [TelegramRow] {
+        if isChat {
+            let sorted = FileSort.apply(rows.map(\.item), key: sortKey, direction: sortDirection)
+            let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            return sorted.compactMap { byID[$0.path] }
+        }
+        let filtered = rows.filter { query.isEmpty || $0.item.name.localizedStandardContains(query) }
+        switch scope {
+        case .root: return TelegramOrdering.root(filtered, byName: rootByName)
+        case .archived: return rootByName ? TelegramOrdering.root(filtered, byName: true) : filtered
+        default: return filtered
+        }
+    }
+    private var selectedRows: [TelegramRow] { displayed.filter { selection.contains($0.id) } }
+    private var canCopySelection: Bool { !selectedRows.isEmpty && selectedRows.allSatisfy { !$0.protected && !$0.item.isDir } }
+    private var items: [EngineItem] { displayed.map(\.item) }
+    private var searchPrompt: String {
+        if !isChat { return String(localized: "Search Chats") }
+        return scope.isTopic ? String(localized: "Search This Topic") : String(localized: "Search This Chat")
+    }
+
+    var body: some View {
+        List {
+            if let problem {
+                TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
+                    .listRowSeparator(.hidden)
+            } else {
+                if readOnly && isChat {
+                    Label("Read Only · You don't have permission to send files to this chat.", systemImage: "lock")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .listRowSeparator(.hidden)
+                }
+                if loading && rows.isEmpty {
+                    ProgressView(isChat ? "Loading Files…" : "Loading Chats…")
+                        .frame(maxWidth: .infinity, minHeight: 100)
+                        .listRowSeparator(.hidden)
+                } else if !loading && displayed.isEmpty && next == nil {
+                    emptyState.listRowSeparator(.hidden)
+                }
+                if isChat, let kind = media.mediaKind, !displayed.isEmpty {
+                    mediaSections(kind)
+                } else if isChat {
+                    mediaContent
+                } else {
+                    if case .topics = scope {
+                        Section("Topics") { chatRows }
+                    } else {
+                        chatRows
+                    }
+                }
+                if let pageProblem {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Couldn't Load More").font(.subheadline)
+                        Text(pageProblem.message()).font(.footnote).foregroundStyle(.secondary)
+                        TelegramRetryButton(problem: pageProblem) { Task { await loadMore() } }
+                    }
+                    .frame(minHeight: 44)
+                } else if next != nil {
+                    ProgressView("Loading More…")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .task(id: next) { await loadMore() }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, prompt: Text(searchPrompt))
+        .refreshable { await reload() }
+        .task(id: FolderRoute(location: location, path: path)) {
+            layout = UserDefaults.standard.string(forKey: layoutKey).flatMap(BrowserLayout.init(rawValue:)) ?? .grid
+            media.begin(model: model, location: location, path: path)
+            await reload()
+        }
+        .task(id: query) {
+            guard isChat else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+                try Task.checkCancellation()
+                await reload()
+            } catch { }
+        }
+        .onChange(of: query) { _, _ in
+            // Root search remains a name filter; request more chats while a
+            // query is active, so it isn't limited to the first loaded page.
+            if !isChat, !query.isEmpty { Task { await loadMore() } }
+        }
+        .onChange(of: layout) { _, value in UserDefaults.standard.set(value.rawValue, forKey: layoutKey) }
+        .onChange(of: model.connections) { _, _ in
+            if model.telegramConnectionID(location) == nil { clear() }
+        }
+        .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { Task { await reload() } }
+        .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { notification in
+            if let id = notification.object as? UUID, model.telegramConnectionID(location) == id {
+                clear(); problem = .init(kind: .signIn)
+            }
+        }
+        .toolbar {
+            if isChat && problem == nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
+                }
+            }
+            if isChat && problem == nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ViewOptionsButton(state: media, items: items, fallback: layout, listSort: { sortPickers }, ownsSort: false)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) { options }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                if playback.isActive && viewer.surface == nil { MiniPlayerBar() }
+                HStack(spacing: 16) {
+                    if selecting {
+                        Button("Copy To…") { transferPlan = makePlan(selectedRows) }
+                            .disabled(!canCopySelection)
+                            .frame(minHeight: 44)
+                        Text("\(selection.count) Selected").font(.footnote).foregroundStyle(.secondary)
+                        Spacer()
+                        Button(selection.count == displayed.count ? "Deselect All" : "Select All") {
+                            selection = selection.count == displayed.count ? [] : Set(displayed.filter { !$0.item.isDir }.map(\.id))
+                        }.frame(minHeight: 44)
+                    } else {
+                        Spacer()
+                        Button { showTransfers = true } label: {
+                            Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("Transfers")
+                        .accessibilityValue("\(model.activeTransferCount) active")
+                    }
+                }
+                .padding(.horizontal, 20).padding(.vertical, 4).background(.bar)
+            }
+        }
+        .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
+        .sheet(item: $info) { row in TelegramInfoView(row: row, chat: title, connectionName: model.title(for: location)) }
+        .sheet(isPresented: $showTransfers) { TransfersView() }
+        .sheet(item: $reconnect, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
+        .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result, !urls.isEmpty { pickedURLs = urls; confirmSend = true }
+        }
+        .confirmationDialog(sendTitle, isPresented: $confirmSend, titleVisibility: .visible) {
+            Button(pickedURLs.count == 1 ? "Send File" : "Send \(pickedURLs.count) Files") { Task { await sendPickedFiles() } }
+            Button("Cancel", role: .cancel) { pickedURLs = [] }
+        } message: {
+            Text(isSaved ? "This sends the selected files to Saved Messages in your Telegram account." : "This sends the selected files as documents in “\(model.telegramDestinationSummary(location: location, path: path))”. People who can read this chat can access them.")
+            if !isSaved { Text("From your Telegram account.") }
+        }
+        .alert(sendProblem?.title ?? "Couldn't Send", isPresented: Binding(get: { sendProblem != nil }, set: { if !$0 { sendProblem = nil } })) {
+            Button("Cancel", role: .cancel) { sendProblem = nil }
+        } message: { Text(sendProblem?.message() ?? "") }
+        .disabled(sending)
+    }
+
+    @ViewBuilder
+    private var chatRows: some View {
+        ForEach(displayed) { row in
+            NavigationLink(value: FolderRoute(location: location, path: row.item.path)) {
+                TelegramChatLabel(row: row)
+            }
+            .contextMenu {
+                NavigationLink("Open", value: FolderRoute(location: location, path: row.item.path))
+                Button("Get Info") { info = row }
+            }
+            .task { await prefetchIfNeeded(row) }
+        }
+    }
+
+    @ViewBuilder
+    private var mediaContent: some View {
+        if sortKey == .date {
+            let months = TelegramMonthSection.group(displayed)
+            ForEach(months) { section in
+                Section {
+                    mediaRows(section.rows)
+                } header: {
+                    Text(section.title).font(.subheadline.weight(.semibold)).textCase(nil)
+                }
+            }
+        } else {
+            mediaRows(displayed)
+        }
+    }
+
+    @ViewBuilder
+    private func mediaRows(_ media: [TelegramRow]) -> some View {
+        if grid {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
+                ForEach(media) { row in
+                    mediaControl(row, grid: true)
+                        .task { await prefetchIfNeeded(row) }
+                }
+            }
+            .padding(.vertical, 12)
+            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+            .listRowSeparator(.hidden)
+        } else {
+            ForEach(media) { row in
+                mediaControl(row, grid: false)
+                    .task { await prefetchIfNeeded(row) }
+            }
+        }
+    }
+
+    private func mediaControl(_ row: TelegramRow, grid: Bool) -> some View {
+        Button {
+            if selecting { toggle(row) } else { viewer.open(row.item, location: location, directory: path, siblings: items) }
+        } label: {
+            TelegramMediaLabel(row: row, location: location, directory: path, grid: grid,
+                               selecting: selecting, selected: selection.contains(row.id))
+        }
+        .buttonStyle(.plain)
+        .contextMenu { rowActions(row) }
+        .id(row.id)
+        .listRowBackground(highlightedName == row.item.name ? Color.accentColor.opacity(0.09) : Color.clear)
+        .accessibilityAddTraits(selection.contains(row.id) ? [.isSelected] : [])
+        .accessibilityHint(selecting ? Text("Double-tap to toggle selection") : Text("Open"))
+    }
+
+    private var options: some View {
+        Menu {
+            if isChat {
+                if !readOnly { Button("Send File from Files…", systemImage: "square.and.arrow.up") { showingImporter = true } }
+                if !selecting { Button("Select Files", systemImage: "checkmark.circle") { selecting = true } }
+                if media.mediaKind != .music, items.contains(where: { ViewerRouter.isPlayable($0.name) }) {
+                    Button("Play Folder", systemImage: "play.fill") { viewer.playFolder(items, location: location, directory: path) }
+                }
+            } else {
+                Picker("Sort By", selection: $rootByName) {
+                    Text("Recent").tag(false)
+                    Text("Name").tag(true)
+                }
+            }
+        } label: { Image(systemName: "ellipsis.circle") }
+        .accessibilityLabel("Folder Options")
+    }
+
+    @ViewBuilder
+    private var sortPickers: some View {
+        Picker("Sort By", selection: $sortKey) {
+            ForEach(SortKey.allCases) { key in Text(key == .date ? "Date Sent" : key.label).tag(key) }
+        }
+        Picker("Order", selection: $sortDirection) {
+            ForEach(SortDirection.allCases) { direction in Text(direction.label).tag(direction) }
+        }
+    }
+
+    /// Photos, Videos or Music in Telegram's own order and thumbnails.
+    private func mediaSections(_ kind: MediaKind) -> some View {
+        let byID = Dictionary(displayed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let sort = Binding<MediaSortState>(get: {
+            var sort = media.sort
+            sort.photoKey = sortKey == .date ? .date : .name
+            sort.photoDirection = sortDirection
+            return sort
+        }, set: { media.sort = $0 })
+        return MediaFolderSections(
+            kind: kind, items: items, location: location, directory: path,
+            handPicked: media.choice != .automatic, countKnown: next == nil, keepsIncomingOrder: true,
+            store: media.store, width: listWidth, sort: sort, proxy: nil, selecting: selecting,
+            isSelected: { selection.contains($0.path) },
+            toggle: { item in if let row = byID[item.path] { toggle(row) } },
+            open: { item, queue in viewer.open(item, location: location, directory: path, siblings: queue) },
+            play: { viewer.playFolder($0, location: location, directory: path) },
+            actions: { item in if let row = byID[item.path] { rowActions(row) } },
+            otherRow: { item in if let row = byID[item.path] { mediaControl(row, grid: false) } },
+            options: { ViewOptionsMenu(state: media, items: items, fallback: layout, listSort: { sortPickers }, ownsSort: false) }
+        )
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label(emptyTitle, systemImage: !query.isEmpty ? "magnifyingglass" : (isChat ? "photo.on.rectangle" : "bubble.left.and.bubble.right"))
+        } description: {
+            if !query.isEmpty {
+                Text(scope.isTopic ? "No files in this topic match “\(query)”." : (isChat ? "No files in this chat match “\(query)”." : ""))
+            } else if isSaved {
+                Text("Copy a file here to send it to Saved Messages.")
+            } else if isChat {
+                Text("Photos, videos, audio and documents appear here. Text messages and stickers aren't shown.")
+            } else if path.isEmpty {
+                Text("Your chats will appear here when Telegram returns them.")
+            }
+        } actions: {
+            if isChat && !readOnly && query.isEmpty { Button("Send File from Files…") { showingImporter = true }.buttonStyle(.bordered) }
+        }
+    }
+
+    private var emptyTitle: String {
+        if !query.isEmpty { return String(localized: "No Results") }
+        if isSaved { return String(localized: "No Files in Saved Messages") }
+        if scope.isTopic { return String(localized: "No Files in This Topic") }
+        if isChat { return String(localized: "No Files in This Chat") }
+        if scope == .archived { return String(localized: "No Archived Chats") }
+        return String(localized: "No Chats")
+    }
+
+    private var sendTitle: String {
+        let chat = model.telegramDestinationSummary(location: location, path: path)
+        if pickedURLs.count == 1 { return String(localized: "Send “\(pickedURLs.first?.lastPathComponent ?? "")” to “\(chat)“?") }
+        return String(localized: "Send \(pickedURLs.count) Files to “\(chat)“?")
+    }
+
+    @ViewBuilder
+    private func rowActions(_ row: TelegramRow) -> some View {
+        Button("Open") { viewer.open(row.item, location: location, directory: path, siblings: items) }
+        Button("Copy To…") { transferPlan = makePlan([row]) }.disabled(row.protected)
+        Button("Share") { viewer.share(FileRef(row.item, location: location, directory: path)) }.disabled(row.protected)
+        Button("Get Info") { info = row }
+        if row.protected { Text("Telegram doesn't allow this file to be copied from this chat.") }
+    }
+
+    private func toggle(_ row: TelegramRow) {
+        if selection.contains(row.id) { selection.remove(row.id) } else { selection.insert(row.id) }
+    }
+
+    private func makePlan(_ targets: [TelegramRow]) -> TransferPlan? {
+        guard !targets.isEmpty, targets.allSatisfy({ !$0.protected }) else { return nil }
+        var reserved: Set<String> = []
+        var names: [String] = []
+        var sourcePaths: [String: String] = [:]
+        for row in targets {
+            let name = reserved.contains(row.item.name) ? NameRules.keepBothName(original: row.item.name, existing: reserved) : row.item.name
+            reserved.insert(name); names.append(name); sourcePaths[name] = row.item.path
+        }
+        return TransferPlan(action: "copy", name: names[0], source: location, sourceDirectory: path,
+                            additionalNames: Array(names.dropFirst()), sourcePaths: sourcePaths)
+    }
+
+    private func openSignIn() {
+        guard let id = model.telegramConnectionID(location), let connection = model.connections.first(where: { $0.id == id }) else { return }
+        reconnect = connection
+    }
+
+    private func clear() {
+        rows = []; next = nil; pageProblem = nil; selection = []; loading = false
+        requestID = UUID()
+    }
+
+    private func reload() async {
+        let token = UUID()
+        requestID = token
+        let search = query
+        loading = true; problem = nil; pageProblem = nil; next = nil
+        defer { if requestID == token { loading = false } }
+        do {
+            let page = try await model.telegramPage(location: location, path: path, query: isChat ? search : "", cursor: nil)
+            try Task.checkCancellation()
+            guard requestID == token, query == search else { return }
+            rows = page.rows; next = page.next
+            if isChat { await media.listed(rows.map(\.item), fallback: layout) }
+            if let chat = model.telegramCachedChat(location, path: path) { readOnly = !chat.canSendMedia }
+            if isChat { readOnly = readOnly || false }
+        } catch is CancellationError { }
+        catch {
+            guard requestID == token, query == search else { return }
+            let mapped = TelegramProblem.from(error)
+            rows = []; next = nil; problem = mapped
+        }
+    }
+
+    private func loadMore() async {
+        guard let cursor = next, !paging, !loading else { return }
+        let token = requestID
+        let search = query
+        paging = true; pageProblem = nil
+        defer { paging = false }
+        do {
+            let page = try await model.telegramPage(location: location, path: path, query: isChat ? search : "", cursor: cursor)
+            try Task.checkCancellation()
+            guard requestID == token, query == search else { return }
+            var existing = Set(rows.map(\.id))
+            rows.append(contentsOf: page.rows.filter { existing.insert($0.id).inserted })
+            next = page.next
+        } catch is CancellationError { }
+        catch {
+            guard requestID == token else { return }
+            let mapped = TelegramProblem.from(error)
+            if mapped.kind == .signIn { clear(); problem = mapped } else { pageProblem = mapped }
+        }
+    }
+
+    /// ~two screens before the end for a three-column grid or list.
+    private func prefetchIfNeeded(_ row: TelegramRow) async {
+        guard next != nil, pageProblem == nil, let index = displayed.firstIndex(where: { $0.id == row.id }),
+              displayed.count - index <= (grid ? 42 : 24) else { return }
+        await loadMore()
+    }
+
+    private func sendPickedFiles() async {
+        guard !pickedURLs.isEmpty else { return }
+        sending = true
+        defer { sending = false; pickedURLs = [] }
+        do {
+            try await model.sendToTelegram(pickedURLs, location: location, path: path)
+            showTransfers = true
+        } catch { sendProblem = TelegramProblem.from(error) }
+    }
+}
+
+/// Common root and destination row, including a textual Read Only suffix.
+struct TelegramChatLabel: View {
+    let row: TelegramRow
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: row.kind.symbol)
+                .font(.title2).frame(width: 32)
+                .foregroundStyle(row.kind == .archived ? Color.blue : Color.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: row.item.name).font(.body).foregroundStyle(.primary)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                Text(row.readOnly ? "\(row.kind.label) · Read Only" : row.kind.label)
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 76 : 64)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(verbatim: row.item.name))
+        .accessibilityValue(Text(row.readOnly ? "\(row.kind.label), Read Only" : row.kind.label))
+    }
+}
+
+private struct TelegramMonthSection: Identifiable {
+    var id: String
+    var title: String
+    var rows: [TelegramRow]
+
+    static func group(_ rows: [TelegramRow], calendar: Calendar = .current) -> [Self] {
+        var result: [Self] = []
+        for row in rows {
+            let date = TelegramText.date(row.item)
+            let parts = date.map { calendar.dateComponents([.year, .month], from: $0) }
+            let key = parts.map { "\($0.year ?? 0)-\($0.month ?? 0)" } ?? "unknown"
+            if result.last?.id == key { result[result.count - 1].rows.append(row) }
+            else {
+                result.append(Self(id: key, title: date?.formatted(.dateTime.month(.wide).year()) ?? "", rows: [row]))
+            }
+        }
+        return result
+    }
+}
+
+private struct TelegramMediaLabel: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
+    let row: TelegramRow
+    let location: LocationRef
+    let directory: String
+    var grid: Bool
+    var selecting: Bool
+    var selected: Bool
+    @State private var thumbnail: UIImage?
+
+    private var mediaKind: TelegramMediaKind { TelegramMediaKind.infer(row.item.name) }
+    private var date: Date? { TelegramText.date(row.item) }
+
+    var body: some View {
+        Group {
+            if grid {
+                VStack(alignment: .leading, spacing: 6) {
+                    tile
+                        .aspectRatio(1, contentMode: .fit)
+                        .overlay(alignment: .topTrailing) { if selecting { selectionMark.padding(2) } }
+                        .overlay {
+                            if selected { RoundedRectangle(cornerRadius: 10).strokeBorder(colorScheme == .dark ? Color(red: 100 / 255, green: 169 / 255, blue: 1) : WharfColor.primaryAction, lineWidth: 3) }
+                        }
+                    Text(verbatim: row.item.name).font(.footnote).lineLimit(2).truncationMode(.middle).foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let date { Text(TelegramText.shortDate(date)).font(.system(size: 11)).foregroundStyle(.secondary) }
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            } else {
+                HStack(spacing: 12) {
+                    if selecting { selectionMark }
+                    tile.frame(width: 32, height: 32)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: row.item.name).font(.body).foregroundStyle(.primary)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
+                        Text(FileText.metadata(for: row.item)).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 76 : 64)
+            }
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: row.item.name))
+        .accessibilityValue(Text([mediaKind.label, date?.formatted(date: .abbreviated, time: .shortened), row.item.hasSize ? FileText.bytes(row.item.size) : nil].compactMap { $0 }.joined(separator: ", ")))
+        .task(id: row.id) {
+            guard mediaKind.hasThumbnail else { return }
+            let image = await model.telegramThumbnail(location: location, directory: directory, item: row.item)
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { thumbnail = image }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { notification in
+            if let id = notification.object as? UUID, model.telegramConnectionID(location) == id { thumbnail = nil }
+        }
+    }
+
+    private var tile: some View {
+        GeometryReader { geometry in
+            ZStack {
+                Color(.secondarySystemBackground)
+                if let thumbnail {
+                    Image(uiImage: thumbnail).resizable().scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                        .clipShape(mediaKind == .videoMessage ? AnyShape(Circle()) : AnyShape(Rectangle()))
+                        .transition(.opacity)
+                } else {
+                    VStack(spacing: 4) {
+                        Image(systemName: mediaKind.symbol).font(.system(size: grid ? 34 : 24))
+                        if grid && mediaKind == .document {
+                            Text((row.item.name as NSString).pathExtension.uppercased()).font(.system(size: 11, weight: .semibold))
+                        }
+                    }.foregroundStyle(.secondary)
+                }
+                if mediaKind == .animation {
+                    VStack { Spacer(); HStack { Spacer(); Text("GIF").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+                        .padding(.vertical, 4).padding(.horizontal, 6).background(.black.opacity(0.6), in: .capsule) }.padding(6) }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: grid ? 10 : 6, style: .continuous))
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var selectionMark: some View {
+        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 24)).foregroundStyle(selected ? Color.accentColor : Color.white)
+            .shadow(color: .black.opacity(0.35), radius: 1)
+            .frame(width: 44, height: 44).accessibilityHidden(true)
+    }
+}
+
+struct TelegramInfoView: View {
+    @Environment(\.dismiss) private var dismiss
+    let row: TelegramRow
+    let chat: String
+    let connectionName: String
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                LabeledContent("Name") { Text(verbatim: row.item.name) }
+                LabeledContent("Kind", value: row.kind == .file ? TelegramMediaKind.infer(row.item.name).label : row.kind.label)
+                if row.item.hasSize { LabeledContent("Size", value: FileText.bytes(row.item.size)) }
+                LabeledContent("Location", value: connectionName)
+                if !row.item.isDir { LabeledContent("Chat") { Text(verbatim: chat) } }
+                if let date = TelegramText.date(row.item), !row.item.isDir {
+                    LabeledContent("Date Sent", value: date.formatted(date: .abbreviated, time: .shortened))
+                }
+                if row.readOnly { Label("Read Only", systemImage: "lock") }
+                if row.protected { Text("Telegram doesn't allow this file to be copied from this chat.") }
+            }
+            .navigationTitle("Get Info")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
+struct TelegramProblemPane: View {
+    let problem: TelegramProblem
+    let retry: () -> Void
+    let signIn: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(problem.title, systemImage: problem.symbol)
+        } description: {
+            Text(problem.message())
+        } actions: {
+            if problem.kind == .signIn {
+                Button("Sign In", action: signIn).buttonStyle(.borderedProminent).tint(WharfColor.primaryAction)
+            } else if problem.kind != .unavailable && problem.kind != .notConfigured {
+                TelegramRetryButton(problem: problem, retry: retry)
+            }
+        }
+    }
+}
+
+struct TelegramRetryButton: View {
+    let problem: TelegramProblem
+    let retry: () -> Void
+
+    var body: some View {
+        if let until = problem.waitUntil {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Button("Try Again", action: retry).disabled(context.date < until)
+            }
+        } else {
+            Button("Try Again", action: retry)
+        }
+    }
+}
+
+extension Notification.Name {
+    static let wharfTelegramSignedOut = Notification.Name("WharfTelegramSignedOut")
+}

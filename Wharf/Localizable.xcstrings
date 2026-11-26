@@ -272,6 +272,132 @@
     },
     "“%@” Has Changed" : {
       "comment" : "Save conflict title. %@ is the file name."
+    },
+    "Automatic" : {
+      "comment" : "View Options: Wharf picks the view from the folder's files."
+    },
+    "List" : {
+      "comment" : "View Options: show the folder as a list."
+    },
+    "Grid" : {
+      "comment" : "View Options: show the folder as a grid of icons."
+    },
+    "Photos" : {
+      "comment" : "View Options: square photo grid view."
+    },
+    "Videos" : {
+      "comment" : "View Options: video thumbnail grid view."
+    },
+    "Music" : {
+      "comment" : "View Options: track list view."
+    },
+    "Showing List" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Showing Grid" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Showing Photos" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Showing Videos" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Showing Music" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "View Options" : {
+      "comment" : "Accessibility label of the view button in a folder's top bar, and the button in a view's empty state that opens the same menu."
+    },
+    "Date" : {
+      "comment" : "Photos view sort option: date taken when Wharf has read it, otherwise date modified."
+    },
+    "File Name" : {
+      "comment" : "Music view sort option: the file's name."
+    },
+    "Title" : {
+      "comment" : "Music view sort option and column heading: the track's title tag."
+    },
+    "Artist" : {
+      "comment" : "Music view sort option and column heading: the track's artist tag."
+    },
+    "Album" : {
+      "comment" : "Music view sort option and column heading: the track's album tag."
+    },
+    "Group by Album" : {
+      "comment" : "Music view toggle in View Options: group tracks under album headers."
+    },
+    "Larger Thumbnails" : {
+      "comment" : "Photos view: fewer, bigger photos per row (menu item and accessibility action)."
+    },
+    "Smaller Thumbnails" : {
+      "comment" : "Photos view: more, smaller photos per row (menu item and accessibility action)."
+    },
+    "No Date" : {
+      "comment" : "Photos view section header for photos without a usable date."
+    },
+    "Other Items" : {
+      "comment" : "Header of the section with folders and files that don't fit the current view."
+    },
+    "%lld items" : {
+      "comment" : "Other Items section detail: number of folders and files in it."
+    },
+    "No Photos" : {
+      "comment" : "Empty state when Photos was chosen by hand and the folder has no photos."
+    },
+    "No Videos" : {
+      "comment" : "Empty state when Videos was chosen by hand and the folder has no videos."
+    },
+    "No Music" : {
+      "comment" : "Empty state when Music was chosen by hand and the folder has no audio files."
+    },
+    "Other items in this folder are below." : {
+      "comment" : "Empty state body under No Photos / No Videos / No Music."
+    },
+    "%@, photo" : {
+      "comment" : "Accessibility label of a photo cell: file name."
+    },
+    "%@, video" : {
+      "comment" : "Accessibility label of a video cell when its duration isn't known: file name."
+    },
+    "%@, video, %@" : {
+      "comment" : "Accessibility label of a video cell: file name, spoken duration (such as 3 minutes, 12 seconds)."
+    },
+    "Play All" : {
+      "comment" : "Music view header button: play the tracks in view order."
+    },
+    "Shuffle" : {
+      "comment" : "Music view header button: play the tracks in random order."
+    },
+    "1 track" : {
+      "comment" : "Music view header detail: one track in the folder."
+    },
+    "%lld tracks" : {
+      "comment" : "Music view header detail: number of tracks in the folder."
+    },
+    "Unknown Album" : {
+      "comment" : "Group by Album header for tracks without an album tag."
+    },
+    "Storage" : {
+      "comment" : "Settings section header for data Wharf keeps on this device."
+    },
+    "Thumbnails and Track Details" : {
+      "comment" : "Settings row; the value is the size of the on-device thumbnails and track details."
+    },
+    "Clear Thumbnails" : {
+      "comment" : "Settings button: deletes the on-device thumbnails, artwork and track details. Files aren't touched."
+    },
+    "Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files." : {
+      "comment" : "Settings footer under Clear Thumbnails."
+    },
+    "Sort By" : {
+      "comment" : "Folder menu: submenu of sort options."
+    },
+    "Order" : {
+      "comment" : "Folder menu: ascending or descending sort order."
+    },
+    "1 item" : {
+      "comment" : "Folder or section detail: one item."
     }
   },
   "version" : "1.0"

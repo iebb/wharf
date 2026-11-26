@@ -105,6 +105,9 @@ type request struct {
 	MaxBytes   int64        `json:"maxBytes"`
 	Expected   *fileVersion `json:"expected"`
 	CreateOnly bool         `json:"createOnly"`
+
+	// Header reads for thumbnails and track details (rangeread.go).
+	Offset int64 `json:"offset"`
 }
 
 // fileVersion identifies the content an editor opened. SHA-256 is computed
@@ -203,6 +206,8 @@ func Call(raw string) string {
 		return streamStats(req.ID)
 	case "streamClose":
 		return streamClose(req.ID)
+	case "readRange":
+		return readRange(req)
 	default:
 		return fail("other", "unknown operation", nil)
 	}

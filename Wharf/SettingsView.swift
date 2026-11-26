@@ -4,6 +4,9 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("appearance") private var appearance = "system"
     @State private var showLicences = false
+    @ObservedObject private var lyricsPreferences = LyricsPreferences.shared
+    @State private var lyricsServerDraft = ""
+    @State private var lyricsServerError: String?
 
     var body: some View {
         NavigationStack {
@@ -17,6 +20,35 @@ struct SettingsView: View {
                     .pickerStyle(.inline)
                     .labelsHidden()
                 }
+                Section {
+                    Toggle("Look Up Lyrics Online", isOn: $lyricsPreferences.lookUpOnline)
+                } header: {
+                    Text("Lyrics")
+                } footer: {
+                    Text("If lyrics aren’t in the song file or a matching lyrics file in the same folder, Wharf sends the song’s title, artist, album and duration to your selected lyrics server (LRCLIB by default). Turn this off to use only lyrics from your files.")
+                }
+                Section("Lyrics Server") {
+                    TextField("https://lrclib.net", text: $lyricsServerDraft)
+                        .textContentType(.URL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel("Lyrics Server")
+                        .onSubmit { applyLyricsServer() }
+                    Button("Apply Server") { applyLyricsServer() }
+                        .disabled(lyricsServerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Use LRCLIB Default") {
+                        lyricsServerDraft = LyricsServerConfiguration.defaultAddress
+                        applyLyricsServer()
+                    }
+                    .disabled(lyricsPreferences.serverURL == LyricsServerConfiguration.defaultURL)
+                    if let lyricsServerError {
+                        Text(lyricsServerError).font(.caption).foregroundStyle(.red)
+                    }
+                    Text("Use an HTTPS LRCLIB-compatible server.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                MediaStorageSection()
                 Section("About") {
                     LabeledContent("Version", value: version)
                     Button("Open Source Licences") { showLicences = true }
@@ -35,6 +67,17 @@ struct SettingsView: View {
             .sheet(isPresented: $showLicences) { LicencesView() }
         }
         .presentationDetents([.large])
+        .onAppear { lyricsServerDraft = lyricsPreferences.serverURL.absoluteString }
+    }
+
+    private func applyLyricsServer() {
+        guard let url = LyricsServerConfiguration.normalizedURL(from: lyricsServerDraft) else {
+            lyricsServerError = "Enter a valid HTTPS server URL without a username or password."
+            return
+        }
+        lyricsServerError = nil
+        lyricsPreferences.setServer(url)
+        lyricsServerDraft = url.absoluteString
     }
 
     private var version: String {

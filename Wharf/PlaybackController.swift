@@ -65,6 +65,8 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var rate: Float = 1
 
     let player = AVPlayer()
+    /// Lyrics for the current audio track; cancelled whenever the track changes.
+    let lyrics = LyricsCoordinator()
     private let model: AppModel
     private(set) var session: StreamSession?
     private var loadID = UUID()
@@ -217,6 +219,7 @@ final class PlaybackController: ObservableObject {
 
     func close() {
         loadID = UUID()
+        lyrics.cancel()
         teardownItem()
         queue = []
         index = nil
@@ -235,6 +238,7 @@ final class PlaybackController: ObservableObject {
         guard queue.indices.contains(position) else { return }
         let id = UUID()
         loadID = id
+        lyrics.cancel()
         teardownItem()
         index = position
         let file = queue[position]
@@ -271,7 +275,7 @@ final class PlaybackController: ObservableObject {
                 guard id == loadID else { return }
                 guard playable else { phase = .failed(.unsupported); publishNowPlaying(); return }
                 let visual = (try? await asset.loadTracks(withMediaCharacteristic: .visual)) ?? []
-                let metadata = await Self.metadata(of: asset)
+                let metadata = await SongMetadata.load(from: asset)
                 guard id == loadID else { return }
                 hasVideo = !visual.isEmpty
                 if time.isNumeric, time.seconds > 0 { duration = time.seconds }
@@ -291,6 +295,13 @@ final class PlaybackController: ObservableObject {
                 play()
                 updateCommands()
                 publishNowPlaying()
+                // Audio only, for the track that is playing: never for video
+                // or for files that were merely listed. Reads the open asset
+                // and never touches the player item or AirPlay route.
+                if !hasVideo {
+                    lyrics.start(asset: asset, spec: spec, name: file.name,
+                                 metadata: metadata.lyricsMetadata(duration: duration), offline: model.offline)
+                }
             } catch {
                 await fail(error, id: id)
             }
@@ -311,6 +322,7 @@ final class PlaybackController: ObservableObject {
             failure = .read(code: "other")
         }
         guard id == loadID else { return }
+        lyrics.cancel()
         player.pause()
         phase = .failed(failure)
         publishNowPlaying()
@@ -345,25 +357,6 @@ final class PlaybackController: ObservableObject {
             self.session = nil
             Task { await session.close() }
         }
-    }
-
-    private struct Metadata: Sendable {
-        var title: String?
-        var artist: String?
-        var artwork: Data?
-    }
-
-    private nonisolated static func metadata(of asset: AVURLAsset) async -> Metadata {
-        guard let items = try? await asset.load(.commonMetadata) else { return Metadata() }
-        func first(_ identifier: AVMetadataIdentifier) -> AVMetadataItem? {
-            AVMetadataItem.metadataItems(from: items, filteredByIdentifier: identifier).first
-        }
-        var result = Metadata()
-        if let item = first(.commonIdentifierTitle) { result.title = try? await item.load(.stringValue) }
-        if let item = first(.commonIdentifierArtist) { result.artist = try? await item.load(.stringValue) }
-        if let item = first(.commonIdentifierArtwork) { result.artwork = try? await item.load(.dataValue) }
-        if result.title?.trimmingCharacters(in: .whitespaces).isEmpty == true { result.title = nil }
-        return result
     }
 
     private func activateSession() {

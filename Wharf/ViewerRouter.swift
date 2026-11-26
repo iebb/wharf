@@ -307,6 +307,29 @@ final class ViewerCenter: ObservableObject {
         }
     }
 
+    /// The location is going away (Telegram sign-out): stop playback queued
+    /// from it and drop any viewer state that would read from it again.
+    func forget(_ location: LocationRef) {
+        if playback.queue.contains(where: { $0.location == location }) {
+            playback.close()
+            if surface == .video || surface == .nowPlaying { surface = nil }
+        }
+        if gallery?.files.contains(where: { $0.location == location }) == true {
+            gallery = nil
+            if surface == .images { surface = nil }
+        }
+        if editor?.id.location == location {
+            editor = nil
+            editorSession = nil
+            afterEditorClose = nil
+            editorClosures += 1
+            if surface == .editor { surface = nil }
+        }
+        if problem?.file.location == location { problem = nil }
+        if infoFile?.location == location { infoFile = nil }
+        if copyPlan?.source == location { copyPlan = nil }
+    }
+
     func cancelFetch() {
         guard let id = fetching?.id else { return }
         Task { _ = try? await EngineClient.call(EngineRequest(op: "transferCancel", id: id)) }

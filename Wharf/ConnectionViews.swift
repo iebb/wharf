@@ -9,26 +9,15 @@ struct AddConnectionView: View {
 
     var body: some View {
         NavigationStack {
-            List(services) { item in
-                Button { service = item } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: item.symbol)
-                            .frame(width: 32, height: 32)
-                            .foregroundStyle(.primary)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.title).font(.body).foregroundStyle(.primary)
-                            Text(item.detail).font(.footnote).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.footnote)
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                    }
-                    .frame(minHeight: 64)
+            List {
+                let storage = services.filter { $0 != .telegram }
+                let messaging = services.filter { $0 == .telegram }
+                if !storage.isEmpty {
+                    Section("Servers & Storage") { ForEach(storage) { item in row(item) } }
                 }
-                .accessibilityIdentifier("service-\(item.rawValue)")
+                if !messaging.isEmpty {
+                    Section("Messaging") { ForEach(messaging) { item in row(item) } }
+                }
             }
             .navigationTitle("Add Connection")
             .navigationBarTitleDisplayMode(.inline)
@@ -48,6 +37,29 @@ struct AddConnectionView: View {
             }
         }
         .onChange(of: model.savedConnectionID) { _, id in if id != nil { dismiss() } }
+    }
+
+
+    private func row(_ item: Service) -> some View {
+            Button { service = item } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: item.symbol)
+                        .frame(width: 32, height: 32)
+                        .foregroundStyle(.primary)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title).font(.body).foregroundStyle(.primary)
+                        Text(item.detail).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 64)
+            }
+            .accessibilityIdentifier("service-\(item.rawValue)")
     }
 
     private var services: [Service] {
@@ -70,7 +82,9 @@ struct ConnectionEditor: View {
     let service: Service
     let existing: Connection?
     var body: some View {
-        if service == .smb || service == .sftp {
+        if service == .telegram {
+            TelegramConnectionView(existing: existing)
+        } else if service == .smb || service == .sftp {
             ConnectionFormView(service: service, existing: existing)
         } else {
             StorageConnectionForm(service: service, existing: existing)

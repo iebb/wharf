@@ -3,6 +3,8 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct LocationsView: View {
+    @State private var telegramSignOut: Connection?
+    @State private var telegramError: String?
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     var isSidebar = false
@@ -21,7 +23,12 @@ struct LocationsView: View {
     @State private var folderError = false
     @State private var showTransfers = false
 
+    // Split so each modifier chain type-checks in reasonable time.
     var body: some View {
+        withSheets(withTelegramDialogs(withChrome(locationsList)))
+    }
+
+    private var locationsList: some View {
         List {
             Section("Locations") {
                 if matches(model.deviceName) {
@@ -30,6 +37,8 @@ struct LocationsView: View {
                 }
                 ForEach(model.pickedFolders.filter { matches($0.name) }) { folder in
                     let needsAccess = model.resolvedFolder(folder) == nil
+                    let isSelected: Bool = selected == LocationRef.folder(folder.id)
+                    let rowBackground: Color = isSidebar && isSelected ? Color.accentColor.opacity(0.12) : Color.clear
                     Button {
                         if needsAccess { reauthorizeFolder = folder; importFolder = true }
                         else { open(.folder(folder.id)) }
@@ -43,8 +52,8 @@ struct LocationsView: View {
                         }.frame(minHeight: 64)
                     }
                     .tag(LocationRef.folder(folder.id))
-                    .listRowBackground(isSidebar && selected == .folder(folder.id) ? Color.accentColor.opacity(0.12) : Color.clear)
-                    .accessibilityAddTraits(selected == .folder(folder.id) ? [.isSelected] : [])
+                    .listRowBackground(rowBackground)
+                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                     .contextMenu {
                         Button("Choose Folder Again") { reauthorizeFolder = folder; importFolder = true }
                         Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
@@ -77,6 +86,10 @@ struct LocationsView: View {
                 }
             }
         }
+    }
+
+    private func withChrome(_ content: some View) -> some View {
+        content
         .navigationTitle("Wharf")
         .modifier(MiniPlayerUnlessSidebar(isSidebar: isSidebar))
         .searchable(text: $query, prompt: "Find a Location")
@@ -96,6 +109,30 @@ struct LocationsView: View {
                 .accessibilityIdentifier("settings")
             }
         }
+    }
+
+    private func withTelegramDialogs(_ content: some View) -> some View {
+        content
+        .confirmationDialog("Sign Out of Telegram?", isPresented: Binding(get: { telegramSignOut != nil }, set: { if !$0 { telegramSignOut = nil } }), titleVisibility: .visible) {
+            Button("Sign Out", role: .destructive) {
+                guard let connection = telegramSignOut else { return }
+                telegramSignOut = nil
+                Task {
+                    do { viewer.forget(.connection(connection.id)); try await model.signOutTelegram(connection, removing: false) }
+                    catch { telegramError = "Couldn't sign out of Telegram. Try again." }
+                }
+            }
+            Button("Cancel", role: .cancel) { telegramSignOut = nil }
+        } message: {
+            Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
+        }
+        .alert("Couldn't Sign Out", isPresented: Binding(get: { telegramError != nil }, set: { if !$0 { telegramError = nil } })) {
+            Button("OK", role: .cancel) { telegramError = nil }
+        } message: { Text(telegramError ?? "") }
+    }
+
+    private func withSheets(_ content: some View) -> some View {
+        content
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(isPresented: $showAdd, onDismiss: openSavedConnection) { AddConnectionView() }
         .sheet(item: $editing) { connection in EditConnectionView(connection: connection) }
@@ -183,17 +220,25 @@ struct LocationsView: View {
         .accessibilityAddTraits(selected == location ? [.isSelected] : [])
     }
 
+    private func connectionDetail(_ connection: Connection) -> String {
+        if connection.service.isS3 { return "\(connection.bucket ?? "") · \(connection.region ?? "")" }
+        if connection.service == .telegram && !connection.share.isEmpty { return "\(connection.address) · @\(connection.share)" }
+        return connection.address
+    }
+
     private func connectionRow(_ connection: Connection) -> some View {
-        Button { open(.connection(connection.id)) } label: {
+        let isSelected: Bool = selected == LocationRef.connection(connection.id)
+        let rowBackground: Color = isSidebar && isSelected ? Color.accentColor.opacity(0.12) : Color.clear
+        return Button { open(.connection(connection.id)) } label: {
             HStack(spacing: 12) {
-                Image(systemName: "server.rack")
+                Image(systemName: connection.service.symbol)
                     .frame(width: 32, height: 32)
                     .foregroundStyle(.blue)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(connection.name)
                         .foregroundStyle(.primary)
-                    Text(connection.service.isS3 ? "\(connection.bucket ?? "") · \(connection.region ?? "")" : connection.address)
+                    Text(connectionDetail(connection))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if model.failedConnections.contains(connection.id) {
@@ -211,13 +256,18 @@ struct LocationsView: View {
             .frame(minHeight: 64)
         }
         .tag(LocationRef.connection(connection.id))
-        .listRowBackground(isSidebar && selected == .connection(connection.id) ? Color.accentColor.opacity(0.12) : Color.clear)
-        .accessibilityAddTraits(selected == .connection(connection.id) ? [.isSelected] : [])
+        .listRowBackground(rowBackground)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         .accessibilityLabel(connection.name)
         .accessibilityIdentifier("connection-\(connection.name)")
         .contextMenu {
-            Button("Edit Connection") { editing = connection }
-            Button("Remove Connection", role: .destructive) { pendingRemoval = connection }
+            if connection.service == .telegram {
+                Button("Edit Connection") { editing = connection }
+                Button("Sign Out", role: .destructive) { telegramSignOut = connection }
+            } else {
+                Button("Edit Connection") { editing = connection }
+                Button("Remove Connection", role: .destructive) { pendingRemoval = connection }
+            }
         }
     }
 }

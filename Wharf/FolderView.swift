@@ -31,6 +31,9 @@ struct FolderView: View {
     @State private var deleting: EngineItem?
     @State private var editConnection: Connection?
     @State private var renameText = ""
+    @State private var media = FolderMediaState()
+    @State private var listWidth: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var title: String { path.isEmpty ? model.title(for: location) : (path as NSString).lastPathComponent }
     private var visible: [EngineItem] {
@@ -40,7 +43,7 @@ struct FolderView: View {
 
     private var selectedItems: [EngineItem] { items.filter { selectedNames.contains($0.name) } }
     private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
-    private var useGrid: Bool { model.layout == .grid && !dynamicTypeSize.isAccessibilitySize }
+    private var useGrid: Bool { media.current(fallback: model.layout) == .grid && !dynamicTypeSize.isAccessibilitySize }
 
     /// Sits under the mini-player in the list's bottom inset.
     private var browserBottomBar: some View {
@@ -77,6 +80,14 @@ struct FolderView: View {
     }
 
     var body: some View {
+        if model.isTelegram(location) {
+            TelegramFolderView(location: location, path: path, highlightedName: highlightedName)
+        } else {
+            ordinaryBody
+        }
+    }
+
+    private var ordinaryBody: some View {
         ScrollViewReader { proxy in
         List {
             if let failure {
@@ -124,7 +135,9 @@ struct FolderView: View {
                 }
             }
             if let operationStatus { Text(operationStatus).font(.footnote).accessibilityAddTraits(.updatesFrequently) }
-            if useGrid {
+            if let kind = media.mediaKind, !visible.isEmpty {
+                mediaSections(kind, proxy: proxy)
+            } else if useGrid {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
                     ForEach(visible) { item in itemControl(item, grid: true).id(item.name) }
                 }
@@ -136,6 +149,8 @@ struct FolderView: View {
             }
         }
         .listStyle(.plain)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: media.presentation)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 if playback.isActive && viewer.surface == nil { MiniPlayerBar() }
@@ -151,27 +166,24 @@ struct FolderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "Search This Folder")
         .refreshable { await reload() }
-        .task(id: FolderRoute(location: location, path: path)) { await reload() }
+        .task(id: FolderRoute(location: location, path: path)) {
+            media.begin(model: model, location: location, path: path)
+            await reload()
+        }
         .onChange(of: location) { _, _ in selecting = false; selectedNames = [] }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if selecting { Button("Done") { selecting = false; selectedNames = [] } }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                ViewOptionsButton(state: media, items: items, fallback: model.layout) { listSortPickers }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     if !selecting { Button("Select Files", systemImage: "checkmark.circle") { selecting = true } }
-                    if visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
+                    // Music view's Play All replaces Play Folder.
+                    if media.mediaKind != .music, visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
                         Button("Play Folder", systemImage: "play.fill") { viewer.playFolder(visible, location: location, directory: path) }
-                    }
-                    Picker("View", selection: $model.layout) {
-                        Text("List").tag(BrowserLayout.list)
-                        Text("Grid").tag(BrowserLayout.grid)
-                    }
-                    Picker("Sort By", selection: $model.sortKey) {
-                        ForEach(SortKey.allCases) { key in Text(key.label).tag(key) }
-                    }
-                    Picker("Order", selection: $model.sortDirection) {
-                        ForEach(SortDirection.allCases) { direction in Text(direction.label).tag(direction) }
                     }
                     Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true }
                     if local {
@@ -231,6 +243,30 @@ struct FolderView: View {
         }
     }
 
+
+    @ViewBuilder
+    private var listSortPickers: some View {
+        Picker("Sort By", selection: $model.sortKey) {
+            ForEach(SortKey.allCases) { key in Text(key.label).tag(key) }
+        }
+        Picker("Order", selection: $model.sortDirection) {
+            ForEach(SortDirection.allCases) { direction in Text(direction.label).tag(direction) }
+        }
+    }
+
+    private func mediaSections(_ kind: MediaKind, proxy: ScrollViewProxy) -> some View {
+        MediaFolderSections(
+            kind: kind, items: visible, location: location, directory: path,
+            handPicked: media.choice != .automatic, store: media.store, width: listWidth,
+            sort: $media.sort, proxy: proxy, selecting: selecting,
+            isSelected: { selectedNames.contains($0.name) }, toggle: toggle,
+            open: { item, queue in viewer.open(item, location: location, directory: path, siblings: queue) },
+            play: { viewer.playFolder($0, location: location, directory: path) },
+            actions: { itemActions($0) },
+            otherRow: { itemControl($0, grid: false).id($0.name) },
+            options: { ViewOptionsMenu(state: media, items: items, fallback: model.layout) { listSortPickers } }
+        )
+    }
 
     @ViewBuilder
     private func itemActions(_ item: EngineItem) -> some View {
@@ -361,8 +397,10 @@ struct FolderView: View {
         loading = true
         failure = nil
         defer { loading = false }
-        do { items = try await model.list(location: location, path: path) }
-        catch { failure = FileText.listing(error, name: model.title(for: location), isConnection: !local) }
+        do {
+            items = try await model.list(location: location, path: path)
+            await media.listed(items, fallback: model.layout)
+        } catch { failure = FileText.listing(error, name: model.title(for: location), isConnection: !local) }
     }
 
     private func createFolder() async {

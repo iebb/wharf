@@ -202,6 +202,7 @@ struct NowPlayingView: View {
     var inColumn = false
     @State private var scrubbing: Double?
     @State private var showQueue = false
+    @State private var showLyrics = false
 
     var body: some View {
         ViewerChrome(title: String(localized: "Now Playing"), inColumn: inColumn) {
@@ -213,6 +214,10 @@ struct NowPlayingView: View {
             }
             Menu {
                 Button("Up Next", systemImage: "list.bullet") { showQueue = true }
+                // Audio that is ready to play only; video never gets a lyrics lookup.
+                if playback.phase == .ready && !playback.hasVideo {
+                    Button("Lyrics", systemImage: "quote.bubble") { showLyrics = true }
+                }
                 if let file = playback.current {
                     Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
                     Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
@@ -253,6 +258,7 @@ struct NowPlayingView: View {
             }
         }
         .sheet(isPresented: $showQueue) { NavigationStack { UpNextView() } }
+        .sheet(isPresented: $showLyrics) { LyricsSheet(lyrics: playback.lyrics) }
         .presentationDetents([.large])
         .viewerActions(.nowPlaying)
     }

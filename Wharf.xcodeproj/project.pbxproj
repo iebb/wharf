@@ -13,6 +13,7 @@
 		E0D1A0000000000000000103 /* TreeSitterJSONRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000203 /* TreeSitterJSONRunestone */; };
 		E0D1A0000000000000000104 /* TreeSitterMarkdownRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000204 /* TreeSitterMarkdownRunestone */; };
 		E0D1A0000000000000000105 /* TreeSitterMarkdownInlineRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000205 /* TreeSitterMarkdownInlineRunestone */; };
+		E0D1A0000000000000000106 /* WharfTelegram in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000206 /* WharfTelegram */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -52,6 +53,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E0D1A0000000000000000106 /* WharfTelegram in Frameworks */,
 				E0D1A0000000000000000100 /* Runestone in Frameworks */,
 				E0D1A0000000000000000101 /* TreeSitterSwiftRunestone in Frameworks */,
 				E0D1A0000000000000000102 /* TreeSitterPythonRunestone in Frameworks */,
@@ -114,6 +116,7 @@
 			);
 			name = Wharf;
 			packageProductDependencies = (
+				E0D1A0000000000000000206 /* WharfTelegram */,
 				E0D1A0000000000000000200 /* Runestone */,
 				E0D1A0000000000000000201 /* TreeSitterSwiftRunestone */,
 				E0D1A0000000000000000202 /* TreeSitterPythonRunestone */,
@@ -152,6 +155,7 @@
 			mainGroup = 4B2A5E79F7D5BFD1F7DCE292;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				E0D1A0000000000000000004 /* XCLocalSwiftPackageReference "Packages/WharfTelegram" */,
 				E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */,
 				E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */,
 			);
@@ -451,6 +455,12 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+/* Begin XCLocalSwiftPackageReference section */
+        E0D1A0000000000000000004 /* XCLocalSwiftPackageReference "Packages/WharfTelegram" */ = {
+            isa = XCLocalSwiftPackageReference;
+            relativePath = Packages/WharfTelegram;
+        };
+/* End XCLocalSwiftPackageReference section */
 /* Begin XCRemoteSwiftPackageReference section */
 		E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -471,6 +481,10 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+        E0D1A0000000000000000206 /* WharfTelegram */ = {
+            isa = XCSwiftPackageProductDependency;
+            productName = WharfTelegram;
+        };
 		E0D1A0000000000000000200 /* Runestone */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */;

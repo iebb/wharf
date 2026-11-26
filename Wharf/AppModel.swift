@@ -2,12 +2,13 @@ import Foundation
 import Network
 import SwiftUI
 import UIKit
+import WharfTelegram
 
 enum Service: String, Codable, CaseIterable, Identifiable {
-    case smb, sftp, webdav, s3, s3Compatible, ftp
+    case smb, sftp, webdav, s3, s3Compatible, ftp, telegram
 
     // Add services here only after their protocol checks pass.
-    static let verified: [Service] = [.smb, .sftp, .webdav, .s3, .s3Compatible, .ftp]
+    static let verified: [Service] = [.smb, .sftp, .webdav, .s3, .s3Compatible, .ftp, .telegram]
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -17,9 +18,10 @@ enum Service: String, Codable, CaseIterable, Identifiable {
         case .s3: "Amazon S3"
         case .s3Compatible: "S3-Compatible"
         case .ftp: "FTP"
+        case .telegram: "Telegram"
         }
     }
-    var symbol: String { self == .sftp ? "terminal" : (isS3 ? "externaldrive.connected.to.line.below" : "server.rack") }
+    var symbol: String { if self == .telegram { return "bubble.left.and.bubble.right" }; return self == .sftp ? "terminal" : (isS3 ? "externaldrive.connected.to.line.below" : "server.rack") }
     var isS3: Bool { self == .s3 || self == .s3Compatible }
     var detail: String {
         switch self {
@@ -29,6 +31,7 @@ enum Service: String, Codable, CaseIterable, Identifiable {
         case .s3: "Files in an Amazon S3 bucket."
         case .s3Compatible: "Files in an S3-compatible store."
         case .ftp: "Files on an FTP server."
+        case .telegram: "Files and media from your chats."
         }
     }
 }
@@ -117,6 +120,8 @@ struct TransferJob: Identifiable, Codable {
     var sampleDate = Date()
     var speed: Double?
     var eta: TimeInterval?
+    /// Telegram chat (and topic) the file was sent to, for "To {chat}".
+    var destinationChat: String?
 }
 
 struct ListingPresentation: Identifiable {
@@ -261,6 +266,8 @@ final class AppModel: ObservableObject {
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "ad.neko.wharf.network")
     private var grantedFolders: [UUID: URL] = [:]
+    /// Telegram titles, chats and thumbnails; dropped on sign-out.
+    let telegramCache = TelegramCache()
 
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -402,6 +409,7 @@ final class AppModel: ObservableObject {
     }
 
     func mutate(op: String, location: LocationRef, path: String, newPath: String? = nil, isDir: Bool = false) async throws {
+        guard !isTelegram(location) else { throw EngineFailure(code: "denied", message: "Read Only", data: nil) }
         let directory = (path as NSString).deletingLastPathComponent
         let spec = try spec(for: location, directory: directory == "." ? "" : directory)
         let name = (path as NSString).lastPathComponent
@@ -415,15 +423,19 @@ final class AppModel: ObservableObject {
         saveConnections()
     }
 
-    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil) async throws {
-        let src = try spec(for: source, directory: sourceDirectory)
+    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil) async throws {
+        guard !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
+            throw EngineFailure(code: "denied", message: "Read Only", data: nil)
+        }
+        let actualDirectory = sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory
+        let src = try spec(for: source, directory: actualDirectory == "." ? "" : actualDirectory)
         let dst = try spec(for: destination, directory: destinationDirectory)
         let response = try await EngineClient.call(EngineRequest(
             op: "transferStart",
             action: action,
             src: src,
             dst: dst,
-            srcPath: name,
+            srcPath: sourcePath.map { ($0 as NSString).lastPathComponent } ?? name,
             dstPath: destinationName ?? name,
             replace: replace
         ))
@@ -433,7 +445,7 @@ final class AppModel: ObservableObject {
             action: action,
             name: name,
             source: source,
-            sourcePath: joined(sourceDirectory, name),
+            sourcePath: sourcePath ?? joined(sourceDirectory, name),
             sourceLabel: title(for: source),
             destination: destination,
             destinationDirectory: destinationDirectory,
@@ -447,7 +459,8 @@ final class AppModel: ObservableObject {
             sourcePresent: nil,
             destinationExists: nil,
             newNames: [],
-            replace: replace
+            replace: replace,
+            destinationChat: destinationChat
         ), at: 0)
         write(transfers, name: "transfers.json")
     }
@@ -508,6 +521,8 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func saveTransfers() { write(transfers, name: "transfers.json") }
+
     func clearFinished() {
         transfers.removeAll { !["waiting", "copying", "moving"].contains($0.state) }
         write(transfers, name: "transfers.json")
@@ -532,6 +547,10 @@ final class AppModel: ObservableObject {
             }
             let relative = joined(connection.startFolder, directory)
             switch connection.service {
+            case .telegram:
+                // New operations stop as soon as sign-out begins.
+                guard !telegramCache.closing.contains(id) else { throw EngineFailure(code: "auth", message: "", data: nil) }
+                return EngineSpec(kind: "telegram", root: directory, user: id.uuidString)
             case .sftp:
                 return EngineSpec(
                     kind: "sftp",

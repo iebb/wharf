@@ -1,0 +1,234 @@
+// Ranged transport adapted from Telisten (BSD-3-Clause). See LICENSE-Telisten.
+import Foundation
+import CryptoKit
+import TelegramAPI
+import MTProtoClientKit
+
+extension TelegramService {
+    /// Reads only requested bytes. Arbitrary byte ranges are aligned internally
+    /// to 512 KiB upload.getFile blocks; no plaintext full-file cache is made.
+    public func read(_ id: TelegramMediaID, offset: Int64, length: Int, purpose: TelegramReadPurpose) async throws -> Data {
+        try await perform {
+            guard offset >= 0, length >= 0, length <= 64 * 1024 * 1024 else { throw TelegramError.mediaUnavailable }
+            var reference: MediaReference
+            if purpose == .export {
+                // Recheck current chat/message restrictions before an export.
+                _ = try await self.refreshChat(id.folder.peer)
+                reference = try await self.refreshReference(id)
+            } else { reference = try await self.cachedReference(id) }
+            guard purpose != .export || !reference.item.isProtected else { throw TelegramError.protectedContent }
+            guard offset < reference.item.size, length > 0 else { return Data() }
+            let end = offset + min(Int64(length), reference.item.size - offset)
+            var position = offset
+            var output = Data()
+            output.reserveCapacity(Int(end - offset))
+            let epoch = self.generation
+            var refreshed = false
+            while position < end {
+                try self.check(epoch)
+                let aligned = position / 524_288 * 524_288
+                let bytes: Data
+                do { bytes = try await self.fileChunk(reference.location, dc: reference.dc, offset: aligned) }
+                catch let error as MTProtoRPCError where Self.expiredReference(error.message) && !refreshed {
+                    reference = try await self.refreshReference(id)
+                    guard purpose != .export || !reference.item.isProtected else { throw TelegramError.protectedContent }
+                    refreshed = true
+                    continue
+                }
+                try self.check(epoch)
+                let start = Int(position - aligned)
+                guard bytes.count > start else { throw TelegramError.mediaUnavailable }
+                let amount = min(bytes.count - start, Int(end - position))
+                output.append(bytes.subdata(in: start..<(start + amount)))
+                position += Int64(amount)
+            }
+            return output
+        }
+    }
+
+    func cachedReference(_ id: TelegramMediaID) async throws -> MediaReference {
+        if let cached = mediaCache[id] { return cached }
+        return try await refreshReference(id)
+    }
+
+    static func expiredReference(_ value: String) -> Bool {
+        value.hasPrefix("FILE_REFERENCE_") || (value.hasPrefix("FILE_REFERENCE") && value.hasSuffix("_EXPIRED"))
+    }
+
+    func fileChunk(_ location: TL.InputFileLocationType, dc: Int32, offset: Int64) async throws -> Data {
+        var activeDC = dc
+        var migrations = 0
+        for attempt in 0..<4 {
+            try Task.checkCancellation()
+            do {
+                let api = try await fileConnection(activeDC)
+                let result = try await api.upload.getFile(precise: false, cdnSupported: false, location: location, offset: offset, limit: 524_288)
+                switch result {
+                case let .file(file): return file.bytes
+                case .fileCdnRedirect: throw TelegramError.telegram("Unexpected CDN redirect")
+                }
+            } catch let e as MTProtoRPCError {
+                if let migration = Self.migration(e.message), migrations < 2 { activeDC = migration; migrations += 1; continue }
+                throw e // No retry on flood, permission, or reference errors.
+            } catch let e as MTProtoClientError {
+                guard attempt < 3, e == .connectionClosed || e == .notConnected || e == .timeout else { throw e }
+                await invalidateConnection(activeDC)
+                try await Task.sleep(for: .milliseconds(150 * (attempt + 1)))
+            }
+        }
+        throw TelegramError.network
+    }
+
+    public func thumbnail(_ id: TelegramMediaID) async throws -> Data? {
+        try await perform {
+            var reference = try await self.cachedReference(id)
+            if let bytes = reference.thumbnailBytes { return bytes }
+            guard var location = reference.thumbnailLocation else { return nil }
+            for attempt in 0..<2 {
+                do {
+                    let epoch = self.generation
+                    let size = reference.thumbnailSize ?? 524_288
+                    guard size > 0, size <= 32 * 1024 * 1024 else { return nil }
+                    var output = Data()
+                    while output.count < size {
+                        let bytes = try await self.fileChunk(location, dc: reference.dc, offset: Int64(output.count))
+                        try self.check(epoch)
+                        guard !bytes.isEmpty else { throw TelegramError.mediaUnavailable }
+                        output.append(bytes.prefix(Int(min(Int64(bytes.count), size - Int64(output.count)))))
+                    }
+                    return output
+                }
+                catch let e as MTProtoRPCError where Self.expiredReference(e.message) && attempt == 0 {
+                    reference = try await self.refreshReference(id)
+                    if let bytes = reference.thumbnailBytes { return bytes }
+                    guard let refreshed = reference.thumbnailLocation else { return nil }
+                    location = refreshed
+                }
+            }
+            return nil
+        }
+    }
+
+    /// Multipart upload is sequential and bounded to one 512 KiB part in memory.
+    /// Cancellation before sendMedia never posts a message. Once sendMedia is
+    /// in flight its outcome may be unknown, and no automatic resend is made.
+    public func upload(_ fileURL: URL, fileName: String, mimeType: String, to folder: TelegramFolder,
+                       progress: @Sendable (TelegramUploadProgress) -> Void) async throws -> TelegramMediaItem {
+        var dispatched = false
+        var rejected = false
+        do {
+        return try await perform(checkAfter: false) {
+            let epoch = self.generation
+            let chat = try await self.refreshChat(folder.peer)
+            guard chat.canSendMedia else { throw TelegramError.sendMediaForbidden }
+            if let topic = folder.topicID {
+                let api = try await self.primary()
+                let result = try await api.messages.getForumTopicsByID(peer: self.input(folder.peer), topics: [topic])
+                try self.check(epoch)
+                guard result.topics.contains(where: { if case let .forumTopic(t) = $0 { return t.id == topic && !t.closed && !t.hidden }; return false }) else { throw TelegramError.sendMediaForbidden }
+            }
+            let file = try FileHandle(forReadingFrom: fileURL)
+            defer { try? file.close() }
+            let total = Int64(try file.seekToEnd())
+            try file.seek(toOffset: 0)
+            guard total > 0 else { throw TelegramError.telegram("FILE_EMPTY") }
+            let partSize: Int64 = 524_288
+            let partCount64 = (total + partSize - 1) / partSize
+            guard partCount64 <= Int64(Int32.max) else { throw TelegramError.fileTooLarge }
+            let partCount = Int32(partCount64)
+            let big = total > 10 * 1024 * 1024
+            let fileID = Int64.random(in: Int64.min...Int64.max)
+            let randomID = Int64.random(in: Int64.min...Int64.max)
+            let name = fileName.isEmpty ? fileURL.lastPathComponent : fileName
+            var checksum = Insecure.MD5()
+            var sent: Int64 = 0
+            progress(TelegramUploadProgress(sentBytes: 0, totalBytes: total))
+            var api = try await self.primary()
+            for part in 0..<partCount {
+                try self.check(epoch)
+                let amount = Int(min(partSize, total - sent))
+                guard let bytes = try file.read(upToCount: amount), bytes.count == amount else { throw TelegramError.mediaUnavailable }
+                if !big { checksum.update(data: bytes) }
+                var saved = false
+                for attempt in 0..<3 {
+                    do {
+                        saved = big ? try await api.upload.saveBigFilePart(fileId: fileID, filePart: part, fileTotalParts: partCount, bytes: bytes)
+                            : try await api.upload.saveFilePart(fileId: fileID, filePart: part, bytes: bytes)
+                        break
+                    } catch let e as MTProtoClientError where attempt < 2 && (e == .timeout || e == .connectionClosed || e == .notConnected) {
+                        // Parts are idempotent by file ID + part number.
+                        await self.invalidateConnection(self.state.primaryDC)
+                        api = try await self.primary()
+                    }
+                }
+                try self.check(epoch)
+                guard saved else { throw TelegramError.network }
+                sent += Int64(amount)
+                progress(TelegramUploadProgress(sentBytes: sent, totalBytes: total))
+            }
+            try self.check(epoch)
+            let inputFile: TL.InputFileType
+            if big { inputFile = .inputFileBig(TL.InputFileBig(id: fileID, parts: partCount, name: name)) }
+            else { inputFile = .inputFile(TL.InputFile(id: fileID, parts: partCount, name: name, md5Checksum: checksum.finalize().map { String(format: "%02x", $0) }.joined())) }
+            let media = TL.InputMediaType.inputMediaUploadedDocument(TL.InputMediaUploadedDocument(forceFile: true, file: inputFile,
+                mimeType: mimeType.isEmpty ? "application/octet-stream" : mimeType,
+                attributes: [.documentAttributeFilename(TL.DocumentAttributeFilename(fileName: name))]))
+            let reply: TL.InputReplyToType? = folder.topicID.map { .inputReplyToMessage(TL.InputReplyToMessage(replyToMsgId: $0, topMsgId: $0)) }
+            let updates: TL.UpdatesType
+            dispatched = true
+            do { updates = try await api.messages.sendMedia(peer: self.input(folder.peer), replyTo: reply, media: media, message: "", randomId: randomID) }
+            catch {
+                // RPC refusals are definite. A transport failure, cancellation
+                // or server timeout after dispatch has an unknown outcome.
+                if let rpc = error as? MTProtoRPCError, rpc.code < 500, rpc.message != "TIMEOUT" {
+                    rejected = true
+                    throw error
+                }
+                throw TelegramError.sendUnconfirmed
+            }
+            // Telegram may return the new message directly or its mapped ID.
+            func confirmed(_ messageID: Int32, date: Int32) -> TelegramMediaItem {
+                TelegramMediaItem(id: TelegramMediaID(folder: folder, messageID: messageID), kind: .document,
+                    fileName: name, originalName: name, size: total, mimeType: mimeType.isEmpty ? "application/octet-stream" : mimeType,
+                    date: Date(timeIntervalSince1970: TimeInterval(date)), hasThumbnail: false, isProtected: chat.isProtected)
+            }
+            let raws: [TL.UpdateType]
+            var confirmationDate = Int32(Date().timeIntervalSince1970)
+            switch updates {
+            case let .updates(v):
+                raws = v.updates; confirmationDate = v.date
+                if self.generation == epoch { self.cachePeers(chats: v.chats, users: v.users) }
+            case let .updatesCombined(v):
+                raws = v.updates; confirmationDate = v.date
+                if self.generation == epoch { self.cachePeers(chats: v.chats, users: v.users) }
+            case let .updateShort(v): raws = [v.update]
+            case let .updateShortSentMessage(v): return confirmed(v.id, date: v.date)
+            default: throw TelegramError.sendUnconfirmed
+            }
+            for update in raws {
+                let raw: TL.MessageType?
+                switch update {
+                case let .updateNewMessage(v): raw = v.message
+                case let .updateNewChannelMessage(v): raw = v.message
+                default: raw = nil
+                }
+                if let raw, case let .message(message) = raw, folder.peer.matches(message.peerId),
+                   let reference = Self.mapMedia(message, folder: folder, protected: chat.isProtected) { return self.generation == epoch ? self.remember(reference) : reference.item }
+            }
+            for update in raws {
+                if case let .updateMessageID(v) = update, v.randomId == randomID {
+                    return confirmed(v.id, date: confirmationDate)
+                }
+            }
+            throw TelegramError.sendUnconfirmed
+        }
+        } catch {
+            if !dispatched {
+                if error is CancellationError { throw TelegramUploadFailure.cancelledBeforeDispatch }
+                throw TelegramUploadFailure.notDispatched(TelegramError.map(error) as? TelegramError ?? .network)
+            }
+            if rejected { throw TelegramUploadFailure.rejected(TelegramError.map(error) as? TelegramError ?? .network) }
+            throw TelegramUploadFailure.unconfirmed
+        }
+    }
+}

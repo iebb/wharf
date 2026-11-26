@@ -40,6 +40,12 @@ struct EngineRequest: Codable, Sendable {
     var maxBytes: Int64?
     var expected: FileVersion?
     var createOnly: Bool?
+    var cursor: String?
+    var search: String?
+    var filter: String?
+    var limit: Int?
+    /// readRange: first byte of the header span; maxBytes bounds its length.
+    var offset: Int64?
 }
 
 /// The content an editor opened, as measured by the engine.
@@ -98,6 +104,7 @@ struct EngineData: Codable, Sendable {
     var backupName: String?
     var retained: Bool?
     var leftover: String?
+    var nextCursor: String?
 }
 
 struct EngineResponse: Codable, Sendable {
@@ -115,10 +122,20 @@ struct EngineFailure: Error {
 
 enum EngineClient {
     private static let queue = DispatchQueue(label: "ad.neko.wharf.engine")
+    /// Thumbnail and track-detail header reads run beside other operations, so
+    /// a screenful of them never holds up a listing. MediaLoader bounds how many.
+    private static let readQueue = DispatchQueue(label: "ad.neko.wharf.engine.read", attributes: .concurrent)
 
     static func call(_ request: EngineRequest) async throws -> EngineResponse {
+        if TelegramEngineAdapter.handles(request) {
+            return try await TelegramEngineAdapter.shared.call(request)
+        }
+        return try await callGo(request)
+    }
+
+    static func callGo(_ request: EngineRequest) async throws -> EngineResponse {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            (request.op == "readRange" ? readQueue : queue).async {
                 do {
                     continuation.resume(returning: try callSync(request))
                 } catch {

@@ -1,0 +1,220 @@
+// Generalized from Telisten's TelegramMapping (BSD-3-Clause). See LICENSE-Telisten.
+import Foundation
+import TelegramAPI
+import UniformTypeIdentifiers
+
+extension TelegramPeer {
+    var key: String { "\(kind.rawValue):\(id)" }
+    var input: TL.InputPeerType {
+        switch kind {
+        case .user: .inputPeerUser(TL.InputPeerUser(userId: id, accessHash: accessHash))
+        case .basicGroup: .inputPeerChat(TL.InputPeerChat(chatId: id))
+        case .channel: .inputPeerChannel(TL.InputPeerChannel(channelId: id, accessHash: accessHash))
+        }
+    }
+    var channel: TL.InputChannelType { .inputChannel(TL.InputChannel(channelId: id, accessHash: accessHash)) }
+    func matches(_ peer: TL.PeerType) -> Bool {
+        switch peer {
+        case let .peerUser(p): kind == .user && id == p.userId
+        case let .peerChat(p): kind == .basicGroup && id == p.chatId
+        case let .peerChannel(p): kind == .channel && id == p.channelId
+        }
+    }
+}
+
+
+struct MediaReference: Sendable {
+    var item: TelegramMediaItem
+    var dc: Int32
+    var location: TL.InputFileLocationType
+    var thumbnailLocation: TL.InputFileLocationType?
+    var thumbnailBytes: Data?
+    var thumbnailSize: Int64?
+}
+
+struct PhotoRepresentation {
+    var type: String
+    var size: Int64
+    var area: Int64
+    var bytes: Data?
+    static func parse(_ size: TL.PhotoSizeType) -> Self? {
+        switch size {
+        case let .photoSize(p): Self(type: p.type, size: Int64(p.size), area: Int64(p.w) * Int64(p.h))
+        case let .photoSizeProgressive(p): Self(type: p.type, size: Int64(p.sizes.max() ?? 0), area: Int64(p.w) * Int64(p.h))
+        case let .photoCachedSize(p): Self(type: p.type, size: Int64(p.bytes.count), area: Int64(p.w) * Int64(p.h), bytes: p.bytes)
+        default: nil // stripped/path thumbnails are not standalone images
+        }
+    }
+}
+
+enum MediaNaming {
+    static func name(original: String?, kind: TelegramMediaItem.Kind, date: Int32, messageID: Int32, mime: String, attachment: String = "media") -> String {
+        if let original, !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return original }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let label: String
+        switch kind {
+        case .photo: label = "Photo"
+        case .video: label = "Video"
+        case .audio: label = "Audio"
+        case .voice: label = "Voice Message"
+        case .roundVideo: label = "Video Message"
+        case .gif: label = "Animation"
+        case .document: label = "File"
+        }
+        let ext = extensionForMIME(mime)
+        let suffix = attachment == "media" ? "" : " - \(attachment)"
+        return "\(ext == nil ? "File" : label) \(formatter.string(from: Date(timeIntervalSince1970: TimeInterval(date))))Z - \(messageID)\(suffix)" + (ext.map { ".\($0)" } ?? "")
+    }
+    static func extensionForMIME(_ mime: String) -> String? {
+        switch mime.lowercased() {
+        case "image/jpeg": return "jpg"
+        case "audio/ogg", "application/ogg": return "ogg"
+        case "video/mp4": return "mp4"
+        case "audio/mpeg": return "mp3"
+        case "audio/mp4", "audio/x-m4a": return "m4a"
+        case "audio/flac", "audio/x-flac": return "flac"
+        case "application/octet-stream", "": return nil
+        default:
+            guard let type = UTType(mimeType: mime), !type.isDynamic else { return nil }
+            return type.preferredFilenameExtension
+        }
+    }
+    static func disambiguate(_ name: String, messageID: Int32) -> String {
+        let url = URL(fileURLWithPath: name)
+        let ext = url.pathExtension
+        let stem = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
+        return "\(stem) - \(messageID)" + (ext.isEmpty ? "" : ".\(ext)")
+    }
+}
+
+extension TelegramMediaFilter {
+    var input: TL.MessagesFilterType {
+        switch self {
+        case .all: .inputMessagesFilterEmpty(TL.InputMessagesFilterEmpty())
+        case .photosAndVideos: .inputMessagesFilterPhotoVideo(TL.InputMessagesFilterPhotoVideo())
+        case .audio: .inputMessagesFilterMusic(TL.InputMessagesFilterMusic())
+        case .voiceAndRound: .inputMessagesFilterRoundVoice(TL.InputMessagesFilterRoundVoice())
+        case .documents: .inputMessagesFilterDocument(TL.InputMessagesFilterDocument())
+        case .gifs: .inputMessagesFilterGif(TL.InputMessagesFilterGif())
+        }
+    }
+    func accepts(_ kind: TelegramMediaItem.Kind) -> Bool {
+        switch self {
+        case .all: true
+        case .photosAndVideos: kind == .photo || kind == .video
+        case .audio: kind == .audio
+        case .voiceAndRound: kind == .voice || kind == .roundVideo
+        case .documents: kind == .document
+        case .gifs: kind == .gif
+        }
+    }
+}
+
+extension TelegramService {
+    static func mapMedia(_ message: TL.Message, folder: TelegramFolder, protected: Bool) -> MediaReference? {
+        // A TTL on either the message or media excludes it even before expiry.
+        guard message.ttlPeriod == nil, let media = message.media else { return nil }
+        var kind: TelegramMediaItem.Kind
+        var original: String?
+        var duration: TimeInterval?
+        var mime: String
+        var size: Int64
+        var dc: Int32
+        var location: TL.InputFileLocationType
+        var thumbnailLocation: TL.InputFileLocationType?
+        var thumbnailBytes: Data?
+        var thumbnailSize: Int64?
+        switch media {
+        case let .messageMediaPhoto(value):
+            guard value.ttlSeconds == nil, case let .photo(photo)? = value.photo,
+                  let largest = photo.sizes.compactMap(PhotoRepresentation.parse).max(by: { $0.area < $1.area }), largest.size > 0 else { return nil }
+            kind = .photo; mime = "image/jpeg"; dc = photo.dcId; size = largest.size
+            func photoLocation(_ type: String) -> TL.InputFileLocationType {
+                .inputPhotoFileLocation(TL.InputPhotoFileLocation(id: photo.id, accessHash: photo.accessHash, fileReference: photo.fileReference, thumbSize: type))
+            }
+            location = photoLocation(largest.type)
+            // Photos are served as JPEG by Telegram. Prefer its smaller preview;
+            // opening/exports always use the largest representation above.
+            if let thumb = photo.sizes.compactMap(PhotoRepresentation.parse).filter({ $0.area <= 1280 * 1280 }).max(by: { $0.area < $1.area }) {
+                thumbnailSize = thumb.size
+                thumbnailBytes = thumb.bytes
+                if thumb.bytes == nil { thumbnailLocation = photoLocation(thumb.type) }
+            }
+        case let .messageMediaDocument(value):
+            guard value.ttlSeconds == nil, case let .document(doc)? = value.document else { return nil }
+            kind = .document; mime = doc.mimeType; dc = doc.dcId; size = doc.size
+            var audio: TL.DocumentAttributeAudio?
+            var video: TL.DocumentAttributeVideo?
+            var animated = false
+            for attribute in doc.attributes {
+                switch attribute {
+                case .documentAttributeSticker, .documentAttributeCustomEmoji: return nil
+                case let .documentAttributeAudio(a): audio = a
+                case let .documentAttributeVideo(v): video = v
+                case .documentAttributeAnimated: animated = true
+                case let .documentAttributeFilename(n): original = n.fileName.isEmpty ? nil : n.fileName
+                default: break
+                }
+            }
+            if animated { kind = .gif }
+            else if let audio { kind = audio.voice ? .voice : .audio; duration = TimeInterval(audio.duration) }
+            else if let video { kind = video.roundMessage ? .roundVideo : .video; duration = video.duration }
+            location = .inputDocumentFileLocation(TL.InputDocumentFileLocation(id: doc.id, accessHash: doc.accessHash, fileReference: doc.fileReference, thumbSize: ""))
+            if let thumb = doc.thumbs?.compactMap(PhotoRepresentation.parse).max(by: { $0.area < $1.area }) {
+                thumbnailSize = thumb.size
+                thumbnailBytes = thumb.bytes
+                if thumb.bytes == nil { thumbnailLocation = .inputDocumentFileLocation(TL.InputDocumentFileLocation(id: doc.id, accessHash: doc.accessHash, fileReference: doc.fileReference, thumbSize: thumb.type)) }
+            }
+        default: return nil
+        }
+        let id = TelegramMediaID(folder: folder, messageID: message.id)
+        return MediaReference(item: TelegramMediaItem(id: id, kind: kind,
+            fileName: MediaNaming.name(original: original, kind: kind, date: message.date, messageID: message.id, mime: mime),
+            originalName: original, size: size, mimeType: mime, date: Date(timeIntervalSince1970: TimeInterval(message.date)),
+            duration: duration, hasThumbnail: thumbnailBytes != nil || thumbnailLocation != nil,
+            isProtected: protected || message.noforwards), dc: dc, location: location,
+            thumbnailLocation: thumbnailLocation, thumbnailBytes: thumbnailBytes, thumbnailSize: thumbnailSize)
+    }
+
+    func remember(_ reference: MediaReference) -> TelegramMediaItem {
+        var reference = reference
+        let item = reference.item
+        if item.originalName != nil {
+            if let existing = namedItems[item.id.folder]?[item.fileName], existing != item.id {
+                reference.item.fileName = MediaNaming.disambiguate(item.fileName, messageID: item.id.messageID)
+            } else { namedItems[item.id.folder, default: [:]][item.fileName] = item.id }
+        }
+        mediaCache[item.id] = reference
+        // Bound raw file-reference memory for large chats; IDs remain stable.
+        if mediaCache.count > 2000, let key = mediaCache.keys.first(where: { $0 != item.id }) { mediaCache[key] = nil }
+        return reference.item
+    }
+
+    static func messages(_ result: TL.Messages.MessagesType) -> (messages: [TL.MessageType], chats: [TL.ChatType], users: [TL.UserType]) {
+        switch result {
+        case let .messages(v): (v.messages, v.chats, v.users)
+        case let .messagesSlice(v): (v.messages, v.chats, v.users)
+        case let .channelMessages(v): (v.messages, v.chats, v.users)
+        case .messagesNotModified: ([], [], [])
+        }
+    }
+
+    static func messageID(_ value: TL.MessageType) -> Int32 {
+        switch value { case let .message(m): m.id; case let .messageEmpty(m): m.id; case let .messageService(m): m.id }
+    }
+    static func messageDate(_ value: TL.MessageType) -> Int32 {
+        switch value { case let .message(m): m.date; case let .messageService(m): m.date; default: 0 }
+    }
+    static func matches(_ message: TL.MessageType, peer: TelegramPeer, id: Int32) -> Bool {
+        guard messageID(message) == id else { return false }
+        switch message {
+        case let .message(m): return peer.matches(m.peerId)
+        case let .messageService(m): return peer.matches(m.peerId)
+        case let .messageEmpty(m): return m.peerId.map(peer.matches) ?? false
+        }
+    }
+}
