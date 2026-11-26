@@ -137,11 +137,14 @@ struct ViewOptionsButton<ListSort: View>: View {
     var ownsSort = true
 
     var body: some View {
+        let shown = state.current(fallback: fallback).choice
         Menu {
             ViewOptionsMenu(state: state, items: items, fallback: fallback, listSort: listSort, ownsSort: ownsSort)
         } label: {
-            Image(systemName: state.current(fallback: fallback).choice.symbol).frame(minWidth: 44, minHeight: 44)
+            Image(systemName: shown.symbol).frame(minWidth: 44, minHeight: 44)
         }
         .accessibilityLabel("View Options")
+        // The view in use, e.g. "Photos, Automatic".
+        .accessibilityValue(state.choice == .automatic ? Text("\(Text(shown.label)), Automatic") : Text(shown.label))
     }
 }
