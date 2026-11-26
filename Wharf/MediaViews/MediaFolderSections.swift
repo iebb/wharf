@@ -687,10 +687,11 @@ struct TrackRow: View {
             }
             if columns {
                 titleText.frame(maxWidth: .infinity, alignment: .leading)
+                // Leading, as the column headings: the default centres the text in its column.
                 Text(verbatim: details?.artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                    .containerRelativeFrame(.horizontal) { length, _ in length * 0.22 }
+                    .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.22 }
                 Text(verbatim: details?.album ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                    .containerRelativeFrame(.horizontal) { length, _ in length * 0.26 }
+                    .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.26 }
                 trailing.frame(width: 64, alignment: .trailing)
             } else if large {
                 VStack(alignment: .leading, spacing: 4) {
