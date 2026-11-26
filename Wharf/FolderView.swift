@@ -295,13 +295,13 @@ struct FolderView: View {
             try await model.mutate(op: "rename", location: location, path: joined(item.name), newPath: renameText, isDir: item.isDir)
             await reload()
         } catch {
-            operationError = (error as? EngineFailure)?.code == "exists" ? "An item with that name already exists here." : "The item couldn't be renamed. Check the name and your access to this location."
+            operationError = FileText.change(error, fallback: "The item couldn't be renamed. Check the name and your access to this location.")
         }
     }
 
     private func delete(_ item: EngineItem) async {
         do { try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir); await reload() }
-        catch { operationError = "The item couldn't be deleted. Check your access to this location." }
+        catch { operationError = FileText.change(error, fallback: "The item couldn't be deleted. Check your access to this location.") }
     }
 
     @ViewBuilder
@@ -383,17 +383,24 @@ struct FolderView: View {
         deletingBatch = true
         defer { deletingBatch = false }
         var failed: [String] = []
+        var denied = false
         var count = 0
         for item in targets {
             do {
                 try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir)
                 selectedNames.remove(item.name)
                 count += 1
-            } catch { failed.append(item.name) }
+            } catch {
+                failed.append(item.name)
+                if (error as? EngineFailure)?.code == "denied" { denied = true }
+            }
         }
         await reload()
         operationStatus = "\(count) items deleted."
-        if !failed.isEmpty { operationError = "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. Check your access and try again." }
+        if !failed.isEmpty {
+            let reason = denied ? FileText.readOnlyLocation : "Check your access and try again."
+            operationError = "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. \(reason)"
+        }
     }
 
     private func reload() async {
@@ -411,7 +418,7 @@ struct FolderView: View {
         do {
             try await model.mutate(op: "mkdir", location: location, path: joined(newName), isDir: true)
             await reload()
-        } catch { operationError = "The folder couldn't be created. Check the name and your access to this location." }
+        } catch { operationError = FileText.change(error, fallback: "The folder couldn't be created. Check the name and your access to this location.") }
     }
 
     private func joined(_ name: String) -> String { path.isEmpty ? name : path + "/" + name }

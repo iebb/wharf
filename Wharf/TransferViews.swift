@@ -341,7 +341,7 @@ struct DestinationPicker: View {
             await load()
         } catch {
             loading = false
-            creationError = (error as? EngineFailure)?.code == "exists" ? "An item with that name already exists here." : "The folder couldn't be created. Check the name and your access to this location."
+            creationError = FileText.change(error, fallback: "The folder couldn't be created. Check the name and your access to this location.")
         }
     }
 
@@ -393,6 +393,8 @@ struct TransfersView: View {
                         }
                         if job.code == "source-delete" {
                             Text("Copied to “\(job.destinationLabel)”, but the original couldn't be deleted.").font(.footnote)
+                        } else if job.code == "denied" {
+                            Text(FileText.readOnlyLocation).font(.footnote)
                         } else if !job.message.isEmpty { Text(job.message).font(.footnote) }
                         if job.state == "canceled" {
                             if job.sourcePresent == true { Text("The original is still in its source folder.").font(.footnote) }

@@ -226,6 +226,20 @@ enum FileText {
         ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
 
+    /// A change the server refused for lack of permission, such as a read-only
+    /// WebDAV share answering 403.
+    static let readOnlyLocation = "This location is read-only."
+
+    /// The message for a failed new folder, rename or delete: a name clash or a
+    /// refusal says so, anything else gets `fallback`.
+    static func change(_ error: Error, fallback: String) -> String {
+        switch (error as? EngineFailure)?.code {
+        case "exists": "An item with that name already exists here."
+        case "denied": readOnlyLocation
+        default: fallback
+        }
+    }
+
     static func listing(_ error: Error, name: String, isConnection: Bool) -> ListingPresentation {
         let failure = error as? EngineFailure
         let code = failure?.code ?? "other"
