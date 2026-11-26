@@ -22,7 +22,7 @@ struct FolderView: View {
     @State private var query = ""
     @State private var showNewFolder = false
     @State private var newName = ""
-    @State private var operationError: String?
+    @State private var operationError: OperationProblem?
     @State private var infoItem: EngineItem?
     @State private var importing = false
     @State private var transferPlan: TransferPlan?
@@ -201,9 +201,9 @@ struct FolderView: View {
             Button("Create") { Task { await createFolder() } }
             Button("Cancel", role: .cancel) { }
         }
-        .alert("Couldn't Complete the Operation", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
+        .alert(operationError?.title ?? "", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
             Button("OK") { operationError = nil }
-        } message: { Text(operationError ?? "") }
+        } message: { Text(operationError?.message ?? "") }
         .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
@@ -290,18 +290,19 @@ struct FolderView: View {
     }
 
     private func rename(_ item: EngineItem) async {
-        if let problem = NameRules.problem(for: renameText) { operationError = problem; return }
+        let change = FileText.Change.rename(item.name)
+        if let problem = NameRules.problem(for: renameText) { operationError = OperationProblem(change, problem); return }
         do {
             try await model.mutate(op: "rename", location: location, path: joined(item.name), newPath: renameText, isDir: item.isDir)
             await reload()
         } catch {
-            operationError = FileText.change(error, fallback: "The item couldn't be renamed. Check the name and your access to this location.")
+            operationError = OperationProblem(change, FileText.change(error, fallback: "The item couldn't be renamed. Check the name and your access to this location."))
         }
     }
 
     private func delete(_ item: EngineItem) async {
         do { try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir); await reload() }
-        catch { operationError = FileText.change(error, fallback: "The item couldn't be deleted. Check your access to this location.") }
+        catch { operationError = OperationProblem(.delete(item.name), FileText.change(error, fallback: "The item couldn't be deleted. Check your access to this location.")) }
     }
 
     @ViewBuilder
@@ -392,14 +393,15 @@ struct FolderView: View {
                 count += 1
             } catch {
                 failed.append(item.name)
-                if (error as? EngineFailure)?.code == "denied" { denied = true }
+                if FileText.isRefused(error) { denied = true }
             }
         }
         await reload()
         operationStatus = "\(count) items deleted."
         if !failed.isEmpty {
             let reason = denied ? FileText.readOnlyLocation : "Check your access and try again."
-            operationError = "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. \(reason)"
+            let change: FileText.Change = failed.count == 1 ? .delete(failed[0]) : .deleteItems(failed.count)
+            operationError = OperationProblem(change, "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. \(reason)")
         }
     }
 
@@ -414,11 +416,11 @@ struct FolderView: View {
     }
 
     private func createFolder() async {
-        if let problem = NameRules.problem(for: newName) { operationError = problem; return }
+        if let problem = NameRules.problem(for: newName) { operationError = OperationProblem(.createFolder, problem); return }
         do {
             try await model.mutate(op: "mkdir", location: location, path: joined(newName), isDir: true)
             await reload()
-        } catch { operationError = FileText.change(error, fallback: "The folder couldn't be created. Check the name and your access to this location.") }
+        } catch { operationError = OperationProblem(.createFolder, FileText.change(error, fallback: "The folder couldn't be created. Check the name and your access to this location.")) }
     }
 
     private func joined(_ name: String) -> String { path.isEmpty ? name : path + "/" + name }
@@ -433,20 +435,34 @@ struct FolderView: View {
     }
 
     private func importFiles(_ result: Result<[URL], Error>) async {
+        // A picker failure has no file to name; the system picker already said why.
+        guard let urls = try? result.get(), let first = urls.first else { return }
+        var current = first.lastPathComponent
         do {
-            let urls = try result.get()
             let directory = try localDirectory()
             for url in urls {
+                current = url.lastPathComponent
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
                 let destination = directory.appendingPathComponent(url.lastPathComponent)
                 guard !FileManager.default.fileExists(atPath: destination.path) else {
-                    operationError = "“\(url.lastPathComponent)” already exists. Rename it before importing."
+                    operationError = OperationProblem(.copy(current), "“\(current)” already exists. Rename it before importing.")
                     continue
                 }
                 try FileManager.default.copyItem(at: url, to: destination)
             }
             await reload()
-        } catch { operationError = "The file couldn't be imported. Check your access to both locations." }
+        } catch { operationError = OperationProblem(.copy(current), "The file couldn't be imported. Check your access to both locations.") }
+    }
+}
+
+/// A failed change: an action title and the reason.
+private struct OperationProblem {
+    let title: String
+    let message: String
+
+    init(_ change: FileText.Change, _ message: String) {
+        title = change.failureTitle
+        self.message = message
     }
 }

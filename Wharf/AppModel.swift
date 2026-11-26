@@ -230,13 +230,43 @@ enum FileText {
     /// WebDAV share answering 403.
     static let readOnlyLocation = "This location is read-only."
 
+    /// A picked folder whose access lapsed; a permission problem on this
+    /// device, not a server refusing the change.
+    static let accessNeeded = "Access Needed"
+
+    /// Whether a failed write was refused for permission, not a timeout or
+    /// other failure.
+    static func isRefused(_ error: Error) -> Bool {
+        guard let failure = error as? EngineFailure else { return false }
+        return failure.code == "denied" && failure.message != accessNeeded
+    }
+
     /// The message for a failed new folder, rename or delete: a name clash or a
     /// refusal says so, anything else gets `fallback`.
     static func change(_ error: Error, fallback: String) -> String {
-        switch (error as? EngineFailure)?.code {
-        case "exists": "An item with that name already exists here."
-        case "denied": readOnlyLocation
-        default: fallback
+        if isRefused(error) { return readOnlyLocation }
+        return (error as? EngineFailure)?.code == "exists" ? "An item with that name already exists here." : fallback
+    }
+
+    /// A failed transfer's reason. The engine reports "denied" only when the
+    /// write was refused; a Telegram chat keeps its own reason.
+    static func transferFailure(code: String, message: String, toTelegram: Bool) -> String? {
+        if code == "denied" && !toTelegram { return readOnlyLocation }
+        return message.isEmpty ? nil : message
+    }
+
+    enum Change {
+        case createFolder, rename(String), delete(String), deleteItems(Int), copy(String)
+
+        /// The alert title for a failed change; its only button is OK.
+        var failureTitle: String {
+            switch self {
+            case .createFolder: "Couldn't Create Folder"
+            case .rename(let name): "Couldn't Rename “\(name)”"
+            case .delete(let name): "Couldn't Delete “\(name)”"
+            case .deleteItems(let count): "Couldn't Delete \(count) Items"
+            case .copy(let name): "Couldn't Copy “\(name)”"
+            }
         }
     }
 
@@ -552,10 +582,10 @@ final class AppModel: ObservableObject {
             return EngineSpec(kind: "local", root: appending(localRoot, directory).path)
         case .folder(let id):
             guard let folder = pickedFolders.first(where: { $0.id == id }), let url = resolvedFolder(folder) else {
-                throw EngineFailure(code: "denied", message: "Access Needed", data: nil)
+                throw EngineFailure(code: "denied", message: FileText.accessNeeded, data: nil)
             }
             if grantedFolders[id] == nil {
-                guard url.startAccessingSecurityScopedResource() else { throw EngineFailure(code: "denied", message: "Access Needed", data: nil) }
+                guard url.startAccessingSecurityScopedResource() else { throw EngineFailure(code: "denied", message: FileText.accessNeeded, data: nil) }
                 grantedFolders[id] = url
             }
             return EngineSpec(kind: "local", root: appending(url, directory).path)

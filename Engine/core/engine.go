@@ -657,6 +657,16 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		tr.mu.Unlock()
 	}
 	setState("copying")
+	// Only the copy itself writes. A permission failure anywhere else is about
+	// access to either side, not a refused change, so it is not "denied".
+	finishWithoutWrite := func(secrets []string, err error) {
+		finishErr(tr, secrets, err)
+		tr.mu.Lock()
+		if tr.code == "denied" {
+			tr.code = "access-denied"
+		}
+		tr.mu.Unlock()
+	}
 	ctx, ci := fs.AddConfig(tr.ctx)
 	ci.LowLevelRetries = 2
 	ci.Timeout = 0
@@ -670,13 +680,13 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 
 	srcFs, secrets, err := openFs(ctx, srcSpec)
 	if err != nil {
-		finishErr(tr, secrets, err)
+		finishWithoutWrite(secrets, err)
 		return
 	}
 	dstFs, dstSecrets, err := openFs(ctx, dstSpec)
 	secrets = append(secrets, dstSecrets...)
 	if err != nil {
-		finishErr(tr, secrets, err)
+		finishWithoutWrite(secrets, err)
 		return
 	}
 	parent := path.Dir(dstPath)
@@ -691,7 +701,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	}
 	existed, _, destinationIsDir, statErr := objectInfo(ctx, dstFs, dstPath)
 	if statErr != nil {
-		finishErr(tr, secrets, statErr)
+		finishWithoutWrite(secrets, statErr)
 		return
 	}
 	if existed && destinationIsDir {
@@ -708,7 +718,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	}
 	srcObj, err := srcFs.NewObject(ctx, srcPath)
 	if err != nil {
-		finishErr(tr, secrets, err)
+		finishWithoutWrite(secrets, err)
 		return
 	}
 	total := srcObj.Size()
@@ -771,7 +781,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		// Check the written destination before deleting any source.
 		destination, verifyErr := dstFs.NewObject(ctx, dstPath)
 		if verifyErr != nil {
-			finishErr(tr, secrets, verifyErr)
+			finishWithoutWrite(secrets, verifyErr)
 			return
 		}
 		if total >= 0 && destination.Size() != total {

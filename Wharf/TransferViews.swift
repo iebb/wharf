@@ -393,9 +393,9 @@ struct TransfersView: View {
                         }
                         if job.code == "source-delete" {
                             Text("Copied to “\(job.destinationLabel)”, but the original couldn't be deleted.").font(.footnote)
-                        } else if job.code == "denied" {
-                            Text(FileText.readOnlyLocation).font(.footnote)
-                        } else if !job.message.isEmpty { Text(job.message).font(.footnote) }
+                        } else if let reason = FileText.transferFailure(code: job.code, message: job.message, toTelegram: model.isTelegram(job.destination)) {
+                            Text(reason).font(.footnote)
+                        }
                         if job.state == "canceled" {
                             if job.sourcePresent == true { Text("The original is still in its source folder.").font(.footnote) }
                             if job.destinationExists == true { Text("A file remains at the destination. Check it before retrying.").font(.footnote) }
