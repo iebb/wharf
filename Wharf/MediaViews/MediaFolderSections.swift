@@ -285,6 +285,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 if let title = section.title {
                     Text(verbatim: title).font(.headline).foregroundStyle(Color.primary).textCase(nil)
                         .frame(minHeight: 44, alignment: .leading)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                         .accessibilityAddTraits(.isHeader)
                 }
             }
@@ -433,6 +434,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 }
                 .textCase(nil)
                 .padding(.top, media.isEmpty ? 0 : 32)
+                .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
             }
