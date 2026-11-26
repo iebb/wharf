@@ -266,8 +266,9 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 ForEach(chunks(section.items, size: columns), id: \.first?.path) { row in
                     HStack(spacing: PhotoDensity.gap) {
                         ForEach(row) { item in photoCell(item, side: side, ordered: ordered) }
-                        Spacer(minLength: 0)
                     }
+                    // A trailing Spacer would add one more gap and push the row off-centre.
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: side)
                     .id("photos:" + (row.first?.path ?? ""))
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: PhotoDensity.gap, trailing: 0))
@@ -277,7 +278,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 }
             } header: {
                 if let title = section.title {
-                    Text(verbatim: title).font(.headline).foregroundStyle(.primary).textCase(nil)
+                    Text(verbatim: title).font(.headline).foregroundStyle(Color.primary).textCase(nil)
                         .frame(minHeight: 44, alignment: .leading)
                         .accessibilityAddTraits(.isHeader)
                 }
@@ -359,8 +360,8 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                     .accessibilityAddTraits(isSelected(item) ? [.isSelected] : [])
                     .task(id: item.path) { await store.load(item, kind: .videos) }
                 }
-                Spacer(minLength: 0)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 24, trailing: 20))
             .listRowSeparator(.hidden)
         }
@@ -421,9 +422,9 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 ForEach(others) { item in otherRow(item) }
             } header: {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Other Items").font(.title3.weight(.semibold)).foregroundStyle(.primary)
+                    Text("Other Items").font(.title3.weight(.semibold)).foregroundStyle(Color.primary)
                     Spacer()
-                    Text(others.count == 1 ? LocalizedStringKey("1 item") : "\(others.count) items").font(.subheadline).foregroundStyle(.secondary)
+                    Text(others.count == 1 ? LocalizedStringKey("1 item") : "\(others.count) items").font(.subheadline).foregroundStyle(Color.secondary)
                 }
                 .textCase(nil)
                 .padding(.top, media.isEmpty ? 0 : 32)
@@ -716,9 +717,9 @@ private struct AlbumHeader: View {
         HStack(spacing: 12) {
             ArtworkTile(slot: artworkSlot, size: 64, radius: 8)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: group.album ?? String(localized: "Unknown Album")).font(.system(size: 17, weight: .semibold)).foregroundStyle(.primary)
+                Text(verbatim: group.album ?? String(localized: "Unknown Album")).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.primary)
                 let artist = [group.artist, group.year.map(String.init)].compactMap { $0 }.joined(separator: " · ")
-                if !artist.isEmpty { Text(verbatim: artist).font(.system(size: 15)).foregroundStyle(.secondary) }
+                if !artist.isEmpty { Text(verbatim: artist).font(.system(size: 15)).foregroundStyle(Color.secondary) }
             }
             Spacer(minLength: 0)
         }
