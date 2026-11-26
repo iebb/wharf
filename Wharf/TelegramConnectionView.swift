@@ -39,6 +39,7 @@ final class TelegramSignInFlow: ObservableObject {
     @Published var service: TelegramService?
     @Published var codeHint = ""
     @Published var codeLength: Int?
+    @Published var codeDelivery = TelegramCodeDelivery.other
     /// Telegram's offer to send the code another way, and when it may be asked.
     @Published var resend: TelegramCodeResend?
     @Published var resendAt: Date?
@@ -81,8 +82,8 @@ final class TelegramSignInFlow: ObservableObject {
 
     func apply(_ step: TelegramLoginStep) -> TelegramAccount? {
         switch step {
-        case .code(let hint, let length, let resend):
-            codeHint = hint; codeLength = length; showCode = true
+        case .code(let hint, let length, let delivery, let resend):
+            codeHint = hint; codeLength = length; codeDelivery = delivery; showCode = true
             self.resend = resend
             resendAt = resend?.after.map { Date().addingTimeInterval(TimeInterval($0)) }
             Self.log.info("Code sent; next delivery \(resend?.next.rawValue ?? "none", privacy: .public), wait \(resend?.after ?? 0, privacy: .public) s")
@@ -103,7 +104,7 @@ enum TelegramSignInText {
             case .invalidPhoneNumber: return String(localized: "Check your phone number and country code.")
             case .invalidCode: return String(localized: "That code isn't correct. Try again.")
             case .codeExpired: return String(localized: "That code has expired. Request a new one.")
-            case .resendUnavailable: return String(localized: "Telegram can't send another code right now.")
+            case .resendUnavailable: return String(localized: "Telegram can't send this code another way.")
             case .invalidPassword: return String(localized: "That password isn't correct. Try again.")
             case .signUpRequired: return String(localized: "Create this account in Telegram first.")
             case .unsupportedLoginMethod: return String(localized: "Complete sign-in in Telegram, then try again.")
@@ -119,6 +120,13 @@ enum TelegramSignInText {
     }
 
     enum Step { case phone, code, password }
+
+    /// Shown in place of Resend Code when Telegram offers no other delivery.
+    static func noResendNote(delivery: TelegramCodeDelivery) -> [String] {
+        var lines = [String(localized: "Telegram can't send this code another way.")]
+        if delivery == .app { lines.append(String(localized: "Open Telegram on a device where you're signed in to find it.")) }
+        return lines
+    }
 }
 
 private struct TelegramPrimaryButton: View {
@@ -327,7 +335,16 @@ struct TelegramCodeStep: View {
                         if let length = flow.codeLength, value.filter(\.isNumber).count == length, !busy { Task { await submit() } }
                     }
                 if let errorText { TelegramInlineError(text: errorText) }
-                if flow.resend != nil { resendButton }
+                if flow.resend != nil {
+                    resendButton
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(TelegramSignInText.noResendNote(delivery: flow.codeDelivery), id: \.self) { Text($0) }
+                    }
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("telegram.no-resend")
+                }
                 Button("Change Phone Number") { dismiss() }
             }
         }
@@ -389,8 +406,8 @@ struct TelegramCodeStep: View {
             flow.restartNotice = TelegramSignInText.message(TelegramError.codeExpired, step: .code)
             dismiss()
         } catch TelegramError.resendUnavailable {
+            // The note replaces the button; no separate error.
             flow.resend = nil
-            errorText = TelegramSignInText.message(TelegramError.resendUnavailable, step: .code)
         } catch {
             waitUntil = TelegramProblem.from(error).waitUntil
             errorText = TelegramSignInText.message(error, step: .code)

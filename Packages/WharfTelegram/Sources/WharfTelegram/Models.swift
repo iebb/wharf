@@ -44,9 +44,10 @@ public struct TelegramAccount: Sendable, Hashable, Codable {
 }
 
 public enum TelegramLoginStep: Sendable, Equatable {
-    /// A code was sent. `hint` describes where (app, SMS, call, email pattern);
-    /// `resend` is set only when Telegram offers another way to send it.
-    case code(hint: String, length: Int?, resend: TelegramCodeResend? = nil)
+    /// A code was sent. `hint` describes where (app, SMS, call, email pattern)
+    /// and `delivery` says which; `resend` is set only when Telegram offers
+    /// another way to send it.
+    case code(hint: String, length: Int?, delivery: TelegramCodeDelivery = .other, resend: TelegramCodeResend? = nil)
     /// Two-step verification is on; ask for the cloud password.
     case password(hint: String)
     case signedIn(TelegramAccount)
@@ -246,7 +247,7 @@ public enum TelegramError: LocalizedError, Sendable, Equatable {
         case .invalidPhoneNumber: String(localized: "Check your phone number and country code.")
         case .invalidCode: String(localized: "That code isn't correct. Try again.")
         case .codeExpired: String(localized: "That code has expired. Request a new one.")
-        case .resendUnavailable: String(localized: "Telegram can't send another code right now.")
+        case .resendUnavailable: String(localized: "Telegram can't send this code another way.")
         case .invalidPassword: String(localized: "That password isn't correct. Try again.")
         case .signUpRequired: String(localized: "Create this account in Telegram first.")
         case let .floodWait(seconds): String(localized: "Telegram is limiting requests. Try again in \(seconds) seconds.")

@@ -96,4 +96,9 @@ struct TelegramAdapterTests {
         #expect(await !registry.isClosing(id.uuidString))
         await registry.remove(for: id)
     }
+    @Test func noResendNotePointsToTheAppOnlyForAppCodes() {
+        #expect(TelegramSignInText.noResendNote(delivery: .app)
+            == ["Telegram can't send this code another way.", "Open Telegram on a device where you're signed in to find it."])
+        #expect(TelegramSignInText.noResendNote(delivery: .sms) == ["Telegram can't send this code another way."])
+    }
 }

@@ -99,10 +99,10 @@ extension TelegramService {
     static func codeStep(_ value: TL.Auth.SentCode, maskedPhone masked: String) throws -> TelegramLoginStep {
         let resend = value.nextType.map { TelegramCodeResend(next: delivery($0), after: value.timeout.map(Int.init)) }
         switch value.type {
-        case let .sentCodeTypeApp(c): return .code(hint: "Enter the code sent to your Telegram app.", length: Int(c.length), resend: resend)
-        case let .sentCodeTypeSms(c): return .code(hint: "Enter the code sent by text message to \(masked).", length: Int(c.length), resend: resend)
-        case let .sentCodeTypeCall(c): return .code(hint: "Enter the code from the call to \(masked).", length: Int(c.length), resend: resend)
-        case let .sentCodeTypeEmailCode(c): return .code(hint: "Enter the code sent to \(c.emailPattern).", length: Int(c.length), resend: resend)
+        case let .sentCodeTypeApp(c): return .code(hint: "Enter the code sent to your Telegram app.", length: Int(c.length), delivery: .app, resend: resend)
+        case let .sentCodeTypeSms(c): return .code(hint: "Enter the code sent by text message to \(masked).", length: Int(c.length), delivery: .sms, resend: resend)
+        case let .sentCodeTypeCall(c): return .code(hint: "Enter the code from the call to \(masked).", length: Int(c.length), delivery: .call, resend: resend)
+        case let .sentCodeTypeEmailCode(c): return .code(hint: "Enter the code sent to \(c.emailPattern).", length: Int(c.length), delivery: .email, resend: resend)
         case .sentCodeTypeSetUpEmailRequired, .sentCodeTypeFirebaseSms: throw TelegramError.unsupportedLoginMethod
         default: return .code(hint: "Enter your Telegram sign-in code.", length: nil, resend: resend)
         }
