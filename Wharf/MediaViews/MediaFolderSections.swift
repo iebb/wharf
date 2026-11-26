@@ -547,10 +547,10 @@ struct VideoCell: View {
                 }
             }
             .overlay(alignment: .bottomLeading) { if selected { SelectionBadge().padding(5) } }
-            Text(verbatim: item.name).font(.system(size: 15)).foregroundStyle(.primary)
+            Text(verbatim: item.name).font(.subheadline).foregroundStyle(.primary)
                 .lineLimit(2).truncationMode(.middle)
             if !detail.isEmpty {
-                Text(verbatim: detail).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: detail).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
             }
         }
         .frame(width: width, alignment: .leading)
@@ -573,13 +573,14 @@ struct MusicHeader: View {
         let accent = MediaColor.accent(colorScheme)
         let buttons = Group {
             Button(action: playAll) {
-                Label("Play All", systemImage: "play.fill").font(.system(size: 17, weight: .semibold))
+                Label("Play All", systemImage: "play.fill").font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .foregroundStyle(.white)
-                    .background(accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    // The same fill in Dark Mode: the lighter accent fails contrast under white.
+                    .background(WharfColor.primaryAction, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             Button(action: shuffle) {
-                Label("Shuffle", systemImage: "shuffle").font(.system(size: 17, weight: .semibold))
+                Label("Shuffle", systemImage: "shuffle").font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .foregroundStyle(accent)
                     .background(accent.opacity(colorScheme == .dark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -588,7 +589,7 @@ struct MusicHeader: View {
         .buttonStyle(.plain)
         VStack(alignment: .leading, spacing: 16) {
             if countKnown {
-                Text(count == 1 ? LocalizedStringKey("1 track") : "\(count) tracks").font(.system(size: 15)).foregroundStyle(.secondary)
+                Text(count == 1 ? LocalizedStringKey("1 track") : "\(count) tracks").font(.subheadline).foregroundStyle(.secondary)
             }
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(spacing: 12) { buttons }
@@ -633,6 +634,7 @@ struct TrackRow: View {
     let playing: Bool
     let selecting: Bool
     let selected: Bool
+    @ScaledMetric(relativeTo: .body) private var artworkSide: CGFloat = 48
 
     private var details: MediaDetails? { slot.details }
     private var title: String { details?.title ?? item.name }
@@ -654,12 +656,12 @@ struct TrackRow: View {
             }
             .foregroundStyle(MediaColor.accent(colorScheme))
         } else if let text = MediaText.duration(details?.duration) {
-            Text(verbatim: text).font(.system(size: 15)).monospacedDigit().foregroundStyle(.secondary)
+            Text(verbatim: text).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
         }
     }
 
     private var titleText: some View {
-        Text(verbatim: title).font(.system(size: 17))
+        Text(verbatim: title).font(.body)
             .foregroundStyle(nowPlaying ? MediaColor.accent(colorScheme) : Color.primary)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
     }
@@ -673,29 +675,29 @@ struct TrackRow: View {
                     .font(.title3).accessibilityHidden(true)
             }
             if grouped {
-                Text(verbatim: details?.track.map(String.init) ?? "").font(.system(size: 15)).monospacedDigit()
+                Text(verbatim: details?.track.map(String.init) ?? "").font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
             } else {
-                ArtworkTile(slot: slot, size: columns ? 40 : (large ? 56 : 48), radius: 6)
+                ArtworkTile(slot: slot, size: columns ? 40 : (large ? 56 : artworkSide), radius: 6)
             }
             if columns {
                 titleText.frame(maxWidth: .infinity, alignment: .leading)
-                Text(verbatim: details?.artist ?? "").font(.system(size: 15)).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: details?.artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     .containerRelativeFrame(.horizontal) { length, _ in length * 0.22 }
-                Text(verbatim: details?.album ?? "").font(.system(size: 15)).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: details?.album ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     .containerRelativeFrame(.horizontal) { length, _ in length * 0.26 }
                 trailing.frame(width: 64, alignment: .trailing)
             } else if large {
                 VStack(alignment: .leading, spacing: 4) {
                     titleText
-                    if let subtitle { Text(verbatim: subtitle).font(.system(size: 13)).foregroundStyle(.secondary) }
+                    if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary) }
                     trailing
                 }
                 Spacer(minLength: 0)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     titleText
-                    if let subtitle { Text(verbatim: subtitle).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1) }
+                    if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
                 }
                 Spacer(minLength: 8)
                 trailing
@@ -717,9 +719,9 @@ private struct AlbumHeader: View {
         HStack(spacing: 12) {
             ArtworkTile(slot: artworkSlot, size: 64, radius: 8)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: group.album ?? String(localized: "Unknown Album")).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.primary)
+                Text(verbatim: group.album ?? String(localized: "Unknown Album")).font(.headline).foregroundStyle(Color.primary)
                 let artist = [group.artist, group.year.map(String.init)].compactMap { $0 }.joined(separator: " · ")
-                if !artist.isEmpty { Text(verbatim: artist).font(.system(size: 15)).foregroundStyle(Color.secondary) }
+                if !artist.isEmpty { Text(verbatim: artist).font(.subheadline).foregroundStyle(Color.secondary) }
             }
             Spacer(minLength: 0)
         }
