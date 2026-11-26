@@ -79,20 +79,21 @@ struct ViewOptionsMenu<ListSort: View>: View {
     var body: some View {
         @Bindable var state = state
         let kind = state.mediaKind
-        Picker(selection: Binding(get: { state.choice }, set: { state.choose($0, items: items, fallback: fallback) })) {
+        // Toggles, not an inline Picker: a menu Picker row drops the second
+        // Text, so Automatic would lose its "Showing …" subtitle.
+        Section {
             ForEach(FolderViewChoice.allCases) { choice in
-                if choice == .automatic {
-                    Label {
+                Toggle(isOn: Binding(get: { state.choice == choice }, set: { if $0 { state.choose(choice, items: items, fallback: fallback) } })) {
+                    if choice == .automatic {
                         Text(choice.label)
                         Text(showing(state.automatic))
-                    } icon: { Image(systemName: choice.symbol) }
-                    .tag(choice)
-                } else {
-                    Label(choice.label, systemImage: choice.symbol).tag(choice)
+                        Image(systemName: choice.symbol)
+                    } else {
+                        Label(choice.label, systemImage: choice.symbol)
+                    }
                 }
             }
-        } label: { Text("View Options") }
-        .pickerStyle(.inline)
+        }
 
         Menu {
             if ownsSort && kind == .photos {
