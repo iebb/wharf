@@ -468,6 +468,9 @@ struct MiniPlayerBar: View {
         .padding(.trailing, 4)
         .padding(.vertical, 4)
         .glassEffect(.regular, in: .capsule)
+        // Like system bars: capped text size, long-press shows the large content viewer.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .accessibilityShowsLargeContentViewer()
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
         .sheet(isPresented: $showQueue) { NavigationStack { UpNextView() } }
