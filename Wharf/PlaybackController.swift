@@ -391,10 +391,14 @@ final class PlaybackController: ObservableObject {
         if let index { info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = index }
         if let artist { info[MPMediaItemPropertyArtist] = artist }
         if let duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        if let artwork {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
-        }
+        if let artwork { info[MPMediaItemPropertyArtwork] = Self.nowPlayingArtwork(artwork) }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    /// MediaPlayer asks for the image off the main thread; a handler made in
+    /// this main-actor class would trap there, so it's made outside it.
+    nonisolated private static func nowPlayingArtwork(_ image: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in image }
     }
 
     private func installCommands() {
