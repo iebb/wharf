@@ -500,10 +500,15 @@ actor TelegramEngineAdapter {
         jobs[id]?.goID = nil
     }
 
-    private func uploadProgress(_ progress: TelegramUploadProgress, id: String) {
-        guard jobs[id]?.data.state == "copying" else { return }
-        jobs[id]?.data.bytes = max(jobs[id]?.data.bytes ?? 0, progress.sentBytes)
+    func uploadProgress(_ progress: TelegramUploadProgress, id: String) {
+        // Read the job before writing: an optional-chained write whose right
+        // side reads `jobs` again is a fatal exclusivity conflict.
+        guard let job = jobs[id], job.data.state == "copying" else { return }
+        jobs[id]?.data.bytes = max(job.data.bytes ?? 0, progress.sentBytes)
     }
+
+    /// Tests only: registers a transfer without starting it.
+    func addJob(_ data: EngineData, id: String) { jobs[id] = Job(connectionIDs: [], data: data) }
 
     private func goStage(_ request: EngineRequest, id: String, isStaging: Bool = false) async throws {
         try checkJob(id)
