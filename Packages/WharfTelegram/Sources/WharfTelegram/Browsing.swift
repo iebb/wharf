@@ -20,6 +20,16 @@ extension TelegramService {
         return r.viewMessages || r.sendMessages || r.sendMedia || r.sendDocs
     }
 
+    static func photo(_ raw: TL.UserProfilePhotoType?) -> TelegramChatPhoto? {
+        guard case let .userProfilePhoto(p)? = raw else { return nil }
+        return TelegramChatPhoto(id: p.photoId, dc: p.dcId)
+    }
+
+    static func photo(_ raw: TL.ChatPhotoType) -> TelegramChatPhoto? {
+        guard case let .chatPhoto(p) = raw else { return nil }
+        return TelegramChatPhoto(id: p.photoId, dc: p.dcId)
+    }
+
     func cachePeers(chats: [TL.ChatType], users: [TL.UserType]) {
         for raw in users {
             guard case let .user(u) = raw, !u.min || chatCache["user:\(u.id)"] == nil else { continue }
@@ -29,7 +39,8 @@ extension TelegramService {
             chatCache[p.key] = TelegramChat(peer: p, kind: isSelf ? .savedMessages : (u.bot ? .bot : .user),
                 title: isSelf ? "Saved Messages" : (name.isEmpty ? (u.username ?? "Chat") : name),
                 isArchived: chatCache[p.key]?.isArchived ?? false, isForum: u.botForumView,
-                isProtected: false, canSendMedia: !u.deleted, lastMessageDate: chatCache[p.key]?.lastMessageDate)
+                isProtected: false, canSendMedia: !u.deleted, lastMessageDate: chatCache[p.key]?.lastMessageDate,
+                photo: isSelf ? nil : Self.photo(u.photo))
         }
         for raw in chats {
             switch raw {
@@ -38,7 +49,7 @@ extension TelegramService {
                 chatCache[p.key] = TelegramChat(peer: p, kind: .group, title: c.title.isEmpty ? "Group" : c.title,
                     isArchived: chatCache[p.key]?.isArchived ?? false, isForum: false, isProtected: c.noforwards,
                     canSendMedia: !c.left && !c.deactivated && c.migratedTo == nil && (c.creator || c.adminRights != nil || !Self.documentsBanned(c.defaultBannedRights)),
-                    lastMessageDate: chatCache[p.key]?.lastMessageDate)
+                    lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo))
             case let .channel(c):
                 let p = TelegramPeer(kind: .channel, id: c.id, accessHash: c.accessHash ?? 0)
                 if c.min && chatCache[p.key] != nil { continue }
@@ -46,7 +57,7 @@ extension TelegramService {
                 let allowed = c.broadcast ? admin : (admin || (!Self.documentsBanned(c.bannedRights) && !Self.documentsBanned(c.defaultBannedRights)))
                 chatCache[p.key] = TelegramChat(peer: p, kind: c.broadcast ? .channel : .supergroup, title: c.title.isEmpty ? (c.broadcast ? "Channel" : "Group") : c.title,
                     isArchived: chatCache[p.key]?.isArchived ?? false, isForum: c.forum, isProtected: c.noforwards,
-                    canSendMedia: !c.left && allowed, lastMessageDate: chatCache[p.key]?.lastMessageDate)
+                    canSendMedia: !c.left && allowed, lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo))
             case let .chatForbidden(c):
                 let p = TelegramPeer(kind: .basicGroup, id: c.id)
                 chatCache[p.key] = TelegramChat(peer: p, kind: .group, title: c.title, isArchived: false, isForum: false, isProtected: true, canSendMedia: false, lastMessageDate: nil)
@@ -84,10 +95,15 @@ extension TelegramService {
             folderId: section, offsetDate: after?.offsetDate ?? 0, offsetId: after?.offsetID ?? 0,
             offsetPeer: after?.offsetPeer.map(input) ?? .inputPeerEmpty(TL.InputPeerEmpty()), limit: 100, hash: 0)
         try check(epoch)
-        let dialogs: [TL.DialogType], messages: [TL.MessageType], complete: Bool
+        let dialogs: [TL.DialogType], messages: [TL.MessageType], complete: Bool, total: Int?
         switch raw {
-        case let .dialogs(v): dialogs = v.dialogs; messages = v.messages; complete = true; cachePeers(chats: v.chats, users: v.users)
-        case let .dialogsSlice(v): dialogs = v.dialogs; messages = v.messages; complete = v.dialogs.isEmpty; cachePeers(chats: v.chats, users: v.users)
+        case let .dialogs(v):
+            dialogs = v.dialogs; messages = v.messages; complete = true; cachePeers(chats: v.chats, users: v.users)
+            // The whole list in one answer only when this was its first page.
+            total = after == nil || after?.offsetID == 0 ? v.dialogs.count : nil
+        case let .dialogsSlice(v):
+            dialogs = v.dialogs; messages = v.messages; complete = v.dialogs.isEmpty; cachePeers(chats: v.chats, users: v.users)
+            total = Int(v.count)
         case .dialogsNotModified: throw TelegramError.telegram("Unexpected unchanged dialogs")
         }
         var items: [TelegramChat] = []
@@ -108,7 +124,7 @@ extension TelegramService {
         if next == after { next = nil } // No loops on a malformed or stationary server cursor.
         if next == nil && section == 0 { next = TelegramPageCursor(offsetID: 0, offsetDate: 0, offsetPeer: nil, section: 1) }
         items.sort { ($0.lastMessageDate ?? .distantPast) > ($1.lastMessageDate ?? .distantPast) }
-        return TelegramPage(items: items, next: next)
+        return TelegramPage(items: items, next: next, total: total)
     }
 
     public func chat(_ peer: TelegramPeer) async throws -> TelegramChat {

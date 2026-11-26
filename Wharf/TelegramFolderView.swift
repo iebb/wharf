@@ -22,6 +22,7 @@ struct TelegramFolderView: View {
     @State private var requestID = UUID()
     @State private var query = ""
     @State private var rootByName = false
+    @State private var filter: TelegramFilter = .all
     @State private var sortKey: SortKey = .date
     @State private var sortDirection: SortDirection = .descending
     @State private var layout = BrowserLayout.grid
@@ -49,6 +50,13 @@ struct TelegramFolderView: View {
         guard let id = model.telegramConnectionID(location) else { return "telegram.layout" }
         return "telegram.layout." + id.uuidString
     }
+    private var filterKey: String {
+        model.telegramConnectionID(location).map(TelegramFilter.key) ?? "telegram.filter"
+    }
+    private var rootEmpty: TelegramEmptyRoot? {
+        guard scope == .root, query.isEmpty else { return nil }
+        return TelegramEmptyRoot.select(filter: filter, loaded: rows, finished: !loading && next == nil, failed: problem != nil || pageProblem != nil)
+    }
     private var displayed: [TelegramRow] {
         if isChat {
             let sorted = FileSort.apply(rows.map(\.item), key: sortKey, direction: sortDirection)
@@ -57,7 +65,11 @@ struct TelegramFolderView: View {
         }
         let filtered = rows.filter { query.isEmpty || $0.item.name.localizedStandardContains(query) }
         switch scope {
-        case .root: return TelegramOrdering.root(filtered, byName: rootByName)
+        case .root:
+            let matches = filter.apply(filtered)
+            // An archive container alone isn't evidence of a chat.
+            let root = rootEmpty == .noChats ? matches.filter { $0.kind != .archived } : matches
+            return TelegramOrdering.root(root, byName: rootByName)
         case .archived: return rootByName ? TelegramOrdering.root(filtered, byName: true) : filtered
         default: return filtered
         }
@@ -85,8 +97,12 @@ struct TelegramFolderView: View {
                     ProgressView(isChat ? "Loading Files…" : "Loading Chats…")
                         .frame(maxWidth: .infinity, minHeight: 100)
                         .listRowSeparator(.hidden)
+                } else if let empty = rootEmpty {
+                    rootEmptyState(empty).listRowSeparator(.hidden)
                 } else if !loading && displayed.isEmpty && next == nil {
-                    emptyState.listRowSeparator(.hidden)
+                    // Saved Messages that didn't resolve gets no invented state;
+                    // a failed listing already shows its own problem.
+                    if !(scope == .root && filter == .saved && query.isEmpty) { emptyState.listRowSeparator(.hidden) }
                 }
                 if isChat, let kind = media.mediaKind, !displayed.isEmpty {
                     mediaSections(kind)
@@ -114,13 +130,18 @@ struct TelegramFolderView: View {
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color(.systemBackground))
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if scope == .root { TelegramFilterBar(selection: $filter) }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: Text(searchPrompt))
         .refreshable { await reload() }
         .task(id: FolderRoute(location: location, path: path)) {
             layout = UserDefaults.standard.string(forKey: layoutKey).flatMap(BrowserLayout.init(rawValue:)) ?? .grid
+            filter = UserDefaults.standard.string(forKey: filterKey).flatMap(TelegramFilter.init(rawValue:)) ?? .all
             media.begin(model: model, location: location, path: path)
             await reload()
         }
@@ -138,6 +159,7 @@ struct TelegramFolderView: View {
             if !isChat, !query.isEmpty { Task { await loadMore() } }
         }
         .onChange(of: layout) { _, value in UserDefaults.standard.set(value.rawValue, forKey: layoutKey) }
+        .onChange(of: filter) { _, value in UserDefaults.standard.set(value.rawValue, forKey: filterKey) }
         .onChange(of: model.connections) { _, _ in
             if model.telegramConnectionID(location) == nil { clear() }
         }
@@ -148,9 +170,9 @@ struct TelegramFolderView: View {
             }
         }
         .toolbar {
-            if isChat && problem == nil {
+            if isChat && problem == nil && selecting {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
+                    Button("Done") { selecting = false; selection = [] }
                 }
             }
             if isChat && problem == nil {
@@ -161,28 +183,17 @@ struct TelegramFolderView: View {
             ToolbarItem(placement: .topBarTrailing) { options }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if playback.isActive && viewer.surface == nil { MiniPlayerBar() }
-                HStack(spacing: 16) {
-                    if selecting {
-                        Button("Copy To…") { transferPlan = makePlan(selectedRows) }
-                            .disabled(!canCopySelection)
-                            .frame(minHeight: 44)
+            BrowserDock(query: $query, prompt: searchPrompt, showTransfers: $showTransfers) {
+                if selecting {
+                    HStack {
+                        Button("Copy To…") { transferPlan = makePlan(selectedRows) }.disabled(!canCopySelection)
                         Text("\(selection.count) Selected").font(.footnote).foregroundStyle(.secondary)
                         Spacer()
                         Button(selection.count == displayed.count ? "Deselect All" : "Select All") {
                             selection = selection.count == displayed.count ? [] : Set(displayed.filter { !$0.item.isDir }.map(\.id))
-                        }.frame(minHeight: 44)
-                    } else {
-                        Spacer()
-                        Button { showTransfers = true } label: {
-                            Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
                         }
-                        .accessibilityLabel("Transfers")
-                        .accessibilityValue("\(model.activeTransferCount) active")
-                    }
+                    }.frame(minHeight: 44)
                 }
-                .padding(.horizontal, 20).padding(.vertical, 4).background(.bar)
             }
         }
         .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
@@ -209,8 +220,10 @@ struct TelegramFolderView: View {
     private var chatRows: some View {
         ForEach(displayed) { row in
             NavigationLink(value: FolderRoute(location: location, path: row.item.path)) {
-                TelegramChatLabel(row: row)
+                TelegramChatLabel(row: row, location: location)
             }
+            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 16))
+            .listRowBackground(Color(.systemBackground))
             .contextMenu {
                 NavigationLink("Open", value: FolderRoute(location: location, path: row.item.path))
                 Button("Get Info") { info = row }
@@ -284,7 +297,7 @@ struct TelegramFolderView: View {
                     Text("Name").tag(true)
                 }
             }
-        } label: { Image(systemName: "ellipsis.circle") }
+        } label: { Image(systemName: "ellipsis") }
         .accessibilityLabel("Folder Options")
     }
 
@@ -319,6 +332,18 @@ struct TelegramFolderView: View {
             otherRow: { item in if let row = byID[item.path] { mediaControl(row, grid: false) } },
             options: { ViewOptionsMenu(state: media, items: items, fallback: layout, listSort: { sortPickers }, ownsSort: false) }
         )
+    }
+
+    private func rootEmptyState(_ empty: TelegramEmptyRoot) -> some View {
+        ContentUnavailableView {
+            Label(empty.title, systemImage: empty.symbol)
+        } description: {
+            Text(empty.message)
+        } actions: {
+            if case .filter = empty {
+                Button("Show All") { filter = .all }.buttonStyle(.bordered)
+            }
+        }
     }
 
     private var emptyState: some View {
@@ -401,14 +426,15 @@ struct TelegramFolderView: View {
             try Task.checkCancellation()
             guard requestID == token, query == search else { return }
             rows = page.rows; next = page.next
+            if isChat && search.isEmpty { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
             if isChat { await media.listed(rows.map(\.item), fallback: layout) }
-            if let chat = model.telegramCachedChat(location, path: path) { readOnly = !chat.canSendMedia }
-            if isChat { readOnly = readOnly || false }
+            readOnly = model.telegramCanSendMedia(location, path: path) == false
         } catch is CancellationError { }
         catch {
             guard requestID == token, query == search else { return }
             let mapped = TelegramProblem.from(error)
             rows = []; next = nil; problem = mapped
+            model.forgetTelegramFiles(location, path: path)
         }
     }
 
@@ -425,6 +451,7 @@ struct TelegramFolderView: View {
             var existing = Set(rows.map(\.id))
             rows.append(contentsOf: page.rows.filter { existing.insert($0.id).inserted })
             next = page.next
+            if isChat && search.isEmpty { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
         } catch is CancellationError { }
         catch {
             guard requestID == token else { return }
@@ -448,32 +475,6 @@ struct TelegramFolderView: View {
             try await model.sendToTelegram(pickedURLs, location: location, path: path)
             showTransfers = true
         } catch { sendProblem = TelegramProblem.from(error) }
-    }
-}
-
-/// Common root and destination row, including a textual Read Only suffix.
-struct TelegramChatLabel: View {
-    let row: TelegramRow
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: row.kind.symbol)
-                .font(.title2).frame(width: 32)
-                .foregroundStyle(row.kind == .archived ? Color.blue : Color.secondary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: row.item.name).font(.body).foregroundStyle(.primary)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                Text(row.readOnly ? "\(row.kind.label) · Read Only" : row.kind.label)
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-        }
-        .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 76 : 64)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text(verbatim: row.item.name))
-        .accessibilityValue(Text(row.readOnly ? "\(row.kind.label), Read Only" : row.kind.label))
     }
 }
 
@@ -556,6 +557,7 @@ private struct TelegramMediaLabel: View {
         .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { notification in
             if let id = notification.object as? UUID, model.telegramConnectionID(location) == id { thumbnail = nil }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramImagesCleared)) { _ in thumbnail = nil }
     }
 
     private var tile: some View {
@@ -656,4 +658,5 @@ struct TelegramRetryButton: View {
 
 extension Notification.Name {
     static let wharfTelegramSignedOut = Notification.Name("WharfTelegramSignedOut")
+    static let wharfTelegramImagesCleared = Notification.Name("WharfTelegramImagesCleared")
 }

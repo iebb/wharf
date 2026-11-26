@@ -274,15 +274,37 @@ final class TelegramCache {
     var titles: [String: String] = [:]
     var chats: [String: TelegramChat] = [:]
     var thumbnails: [UUID: [String: UIImage]] = [:]
+    /// Small chat photos by connection, then peer and photo ID.
+    var photos: [UUID: [String: UIImage]] = [:]
+    var imageGeneration = UUID()
+    /// What listings showed of each chat's files, keyed like `chats`.
+    var observations: [String: TelegramFileObservation] = [:]
+    /// Whether topics accept files, as their listings reported.
+    var topicWritable: [String: Bool] = [:]
+    /// The archive's chat count, when Telegram reported it.
+    var archivedTotals: [UUID: Int] = [:]
 
     static func key(_ id: UUID, _ value: String) -> String { id.uuidString + "|" + value }
     static func peerKey(_ peer: TelegramPeer) -> String { "\(peer.kind.rawValue):\(peer.id)" }
 
     func forget(_ id: UUID) {
+        imageGeneration = UUID()
         let prefix = id.uuidString + "|"
         titles = titles.filter { !$0.key.hasPrefix(prefix) }
         chats = chats.filter { !$0.key.hasPrefix(prefix) }
+        observations = observations.filter { !$0.key.hasPrefix(prefix) }
+        topicWritable = topicWritable.filter { !$0.key.hasPrefix(prefix) }
         thumbnails[id] = nil
+        photos[id] = nil
+        archivedTotals[id] = nil
+    }
+
+    /// Settings → Clear Thumbnails: Telegram thumbnails and chat photos too.
+    func clearImages() {
+        imageGeneration = UUID()
+        thumbnails = [:]
+        photos = [:]
+        NotificationCenter.default.post(name: .wharfTelegramImagesCleared, object: nil)
     }
 }
 
@@ -316,6 +338,9 @@ extension AppModel {
             // The service continues into the archive after the main list; stop
             // there and offer Archived as the last folder instead.
             let reachedArchive = page.items.contains(where: \.isArchived) || page.next == nil
+            if page.items.contains(where: \.isArchived) || (page.items.isEmpty && page.next == nil), let total = page.total {
+                telegramCache.archivedTotals[id] = total
+            }
             if reachedArchive {
                 rows.append(TelegramRow(item: EngineItem(name: String(localized: "Archived"), path: TelegramScope.archivedPath, isDir: true, size: 0, hasSize: false), kind: .archived))
             }
@@ -324,6 +349,7 @@ extension AppModel {
             var after: TelegramPageCursor?
             if case .archived(let value) = cursor { after = value }
             let page = try await service.archivedChats(after: after)
+            if let total = page.total { telegramCache.archivedTotals[id] = total }
             return TelegramPageResult(rows: try page.items.map { try chatRow($0, connection: id) }, next: page.next.map(TelegramCursor.archived))
         case .topics(let folder):
             let chat = try await telegramChat(id, folder: folder)
@@ -333,6 +359,7 @@ extension AppModel {
             let rows = try page.items.map { topic in
                 let path = try TelegramRoute.folder(topic.folder).appending(to: "")
                 telegramCache.titles[TelegramCache.key(id, path)] = topic.title
+                telegramCache.topicWritable[TelegramCache.key(id, path)] = chat.canSendMedia && !topic.isClosed
                 return TelegramRow(item: EngineItem(name: topic.title, path: path, isDir: true, size: 0, hasSize: false),
                                    kind: .topic, readOnly: !chat.canSendMedia || topic.isClosed, protected: chat.isProtected)
             }
@@ -369,7 +396,16 @@ extension AppModel {
             }
         }
         telegramCache.titles[TelegramCache.key(id, path)] = title
-        telegramCache.chats[TelegramCache.key(id, TelegramCache.peerKey(chat.peer))] = chat
+        let key = TelegramCache.key(id, TelegramCache.peerKey(chat.peer))
+        let previous = telegramCache.chats[key]
+        telegramCache.chats[key] = chat
+        if previous?.canSendMedia != chat.canSendMedia || previous?.isProtected != chat.isProtected {
+            telegramCache.observations[key] = nil
+        }
+        // New messages since the observation may hold newer or more files.
+        if let seen = telegramCache.observations[key], seen.stamp != chat.lastMessageDate {
+            telegramCache.observations[key] = nil
+        }
         return TelegramRow(
             item: EngineItem(name: title, path: path, isDir: true, size: 0, hasSize: false,
                              modTime: chat.lastMessageDate.map { ISO8601DateFormatter().string(from: $0) }),
@@ -381,14 +417,32 @@ extension AppModel {
     func telegramChat(_ id: UUID, folder: TelegramFolder, refresh: Bool = true) async throws -> TelegramChat {
         let key = TelegramCache.key(id, TelegramCache.peerKey(folder.peer))
         if !refresh, let cached = telegramCache.chats[key] { return cached }
-        let chat = try await telegramService(id).chat(folder.peer)
-        telegramCache.chats[key] = chat
-        return chat
+        do {
+            let chat = try await telegramService(id).chat(folder.peer)
+            let previous = telegramCache.chats[key]
+            if previous?.canSendMedia != chat.canSendMedia || previous?.isProtected != chat.isProtected || previous?.lastMessageDate != chat.lastMessageDate {
+                telegramCache.observations[key] = nil
+            }
+            telegramCache.chats[key] = chat
+            return chat
+        } catch {
+            objectWillChange.send()
+            telegramCache.observations[key] = nil
+            throw error
+        }
     }
 
     func telegramCachedChat(_ location: LocationRef, path: String) -> TelegramChat? {
         guard let id = telegramConnectionID(location), let folder = (try? TelegramScope(path: path))?.folder else { return nil }
         return telegramCache.chats[TelegramCache.key(id, TelegramCache.peerKey(folder.peer))]
+    }
+
+    /// Current posting permission when a chat or topic listing reported it.
+    /// A topic's Closed flag can forbid sending even when its group allows it.
+    func telegramCanSendMedia(_ location: LocationRef, path: String) -> Bool? {
+        guard let id = telegramConnectionID(location), let folder = (try? TelegramScope(path: path))?.folder else { return nil }
+        if folder.topicID != nil { return telegramCache.topicWritable[TelegramCache.key(id, path)] }
+        return telegramCachedChat(location, path: path)?.canSendMedia
     }
 
     func telegramTitle(location: LocationRef, path: String) -> String {
@@ -408,16 +462,71 @@ extension AppModel {
         return "\(chat.title) › \(title)"
     }
 
+    /// A chat row's verified file count and newest-file date. Topics and the
+    /// whole forum aren't observed; only a plain chat's own listing is.
+    func telegramObservation(_ location: LocationRef, path: String) -> TelegramFileObservation? {
+        guard let id = telegramConnectionID(location), let scope = try? TelegramScope(path: path),
+              case .chat(let folder) = scope, folder.topicID == nil else { return nil }
+        return telegramCache.observations[TelegramCache.key(id, TelegramCache.peerKey(folder.peer))]
+    }
+
+    /// Records what an unsearched chat listing has shown, newest first.
+    func recordTelegramFiles(_ location: LocationRef, path: String, files: [EngineItem], complete: Bool) {
+        guard let id = telegramConnectionID(location), let scope = try? TelegramScope(path: path),
+              case .chat(let folder) = scope, folder.topicID == nil else { return }
+        let key = TelegramCache.key(id, TelegramCache.peerKey(folder.peer))
+        let stamp = telegramCache.chats[key]?.lastMessageDate
+        let observation = TelegramFileObservation.from(files, complete: complete, stamp: stamp)
+        if telegramCache.observations[key] != observation {
+            objectWillChange.send()
+            telegramCache.observations[key] = observation
+        }
+    }
+
+    /// Forgets a chat's observation, as after sending files to it.
+    func forgetTelegramFiles(_ location: LocationRef, path: String) {
+        guard let id = telegramConnectionID(location) else { return }
+        objectWillChange.send()
+        if path.isEmpty {
+            let prefix = id.uuidString + "|"
+            telegramCache.observations = telegramCache.observations.filter { !$0.key.hasPrefix(prefix) }
+        } else if let folder = (try? TelegramScope(path: path))?.folder {
+            telegramCache.observations[TelegramCache.key(id, TelegramCache.peerKey(folder.peer))] = nil
+        }
+    }
+
+    func telegramArchivedTotal(_ location: LocationRef) -> Int? {
+        telegramConnectionID(location).flatMap { telegramCache.archivedTotals[$0] }
+    }
+
+    /// Telegram's small chat photo, kept with the thumbnails in memory.
+    func telegramChatPhoto(_ location: LocationRef, chat: TelegramChat) async -> UIImage? {
+        guard let id = telegramConnectionID(location), let photo = chat.photo, !telegramCache.closing.contains(id) else { return nil }
+        let epoch = telegramCache.imageGeneration
+        let key = TelegramCache.peerKey(chat.peer) + "#\(photo.id)"
+        if let cached = telegramCache.photos[id]?[key] { return cached }
+        guard let service = try? await telegramService(id),
+              let data = try? await service.chatPhoto(chat.peer, photo: photo) else { return nil }
+        let image = await Task.detached(operation: { ImageDecoding.downsample(data, maxPixel: 160) }).value
+        guard let image, telegramCache.imageGeneration == epoch, !telegramCache.closing.contains(id), connections.contains(where: { $0.id == id }) else { return nil }
+        var cache = telegramCache.photos[id] ?? [:]
+        if cache.count >= 400, let evicted = cache.keys.first { cache[evicted] = nil }
+        cache[key] = image
+        telegramCache.photos[id] = cache
+        return image
+    }
+
     /// Telegram's own thumbnail through the adapter; never the full file.
     func telegramThumbnail(location: LocationRef, directory: String, item: EngineItem) async -> UIImage? {
         guard let id = telegramConnectionID(location), !telegramCache.closing.contains(id) else { return nil }
+        let epoch = telegramCache.imageGeneration
         if let cached = telegramCache.thumbnails[id]?[item.path] { return cached }
         guard let spec = try? spec(for: location, directory: directory),
               let response = try? await EngineClient.call(EngineRequest(op: "telegramThumbnail", spec: spec, path: item.path)),
               let encoded = response.data?.data, let data = Data(base64Encoded: encoded) else { return nil }
         let image = await Task.detached(operation: { ImageDecoding.downsample(data, maxPixel: 320) }).value
         // A sign-out during the fetch must not repopulate the cache.
-        guard let image, !telegramCache.closing.contains(id), connections.contains(where: { $0.id == id }) else { return nil }
+        guard let image, telegramCache.imageGeneration == epoch, !telegramCache.closing.contains(id), connections.contains(where: { $0.id == id }) else { return nil }
         var cache = telegramCache.thumbnails[id] ?? [:]
         if cache.count >= 400, let evicted = cache.keys.first { cache[evicted] = nil }
         cache[item.path] = image

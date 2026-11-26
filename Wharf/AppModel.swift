@@ -258,6 +258,16 @@ enum FileText {
     enum Change {
         case createFolder, rename(String), delete(String), deleteItems(Int), copy(String)
 
+        /// A batch delete's failure names only what failed: the item when
+        /// exactly one did, otherwise the failed count (Camo msg3156).
+        static func deleteFailure(_ failed: [String]) -> Change? {
+            switch failed.count {
+            case 0: nil
+            case 1: .delete(failed[0])
+            default: .deleteItems(failed.count)
+            }
+        }
+
         /// The alert title for a failed change; its only button is OK.
         var failureTitle: String {
             switch self {
@@ -310,6 +320,9 @@ final class AppModel: ObservableObject {
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "ad.neko.wharf.network")
     private var grantedFolders: [UUID: URL] = [:]
+    /// Folders that refused a write this session (FolderViewStore keys). The
+    /// only way Wharf knows a remote folder is unwritable before copying.
+    @Published private(set) var refusedFolders: Set<String> = []
     /// Telegram titles, chats and thumbnails; dropped on sign-out.
     let telegramCache = TelegramCache()
 
@@ -461,7 +474,26 @@ final class AppModel: ObservableObject {
         let directory = (path as NSString).deletingLastPathComponent
         let spec = try spec(for: location, directory: directory == "." ? "" : directory)
         let name = (path as NSString).lastPathComponent
-        _ = try await EngineClient.call(EngineRequest(op: op, spec: spec, path: name, newPath: newPath, isDir: isDir))
+        let folder = directory == "." ? "" : directory
+        do {
+            _ = try await EngineClient.call(EngineRequest(op: op, spec: spec, path: name, newPath: newPath, isDir: isDir))
+            noteWrite(location, path: folder, refused: false)
+        } catch {
+            if FileText.isRefused(error) { noteWrite(location, path: folder, refused: true) }
+            throw error
+        }
+    }
+
+    /// Records whether a folder accepted or refused a write.
+    func noteWrite(_ location: LocationRef, path: String, refused: Bool) {
+        let key = FolderViewStore.folderKey(location, path: path)
+        if refused { refusedFolders.insert(key) } else { refusedFolders.remove(key) }
+    }
+
+    /// Known unwritable: a write there was refused this session. Unknown
+    /// otherwise; the picker keeps its primary enabled then.
+    func isKnownUnwritable(_ location: LocationRef, path: String) -> Bool {
+        refusedFolders.contains(FolderViewStore.folderKey(location, path: path))
     }
 
     func trust(_ connectionID: UUID, hostKey: String, fingerprint: String) {
@@ -527,6 +559,14 @@ final class AppModel: ObservableObject {
             transfers[index].total = (data.hasTotal == true) ? data.total : nil
             transfers[index].message = data.error ?? ""
             transfers[index].code = data.code ?? ""
+            if isTelegram(transfers[index].destination), transfers[index].state == "completed" {
+                forgetTelegramFiles(transfers[index].destination, path: transfers[index].destinationDirectory)
+            }
+            if !isTelegram(transfers[index].destination) {
+                // The engine reports "denied" only for a refused write to the destination.
+                if transfers[index].state == "completed" { noteWrite(transfers[index].destination, path: transfers[index].destinationDirectory, refused: false) }
+                else if transfers[index].code == "denied" { noteWrite(transfers[index].destination, path: transfers[index].destinationDirectory, refused: true) }
+            }
             transfers[index].sourcePresent = data.sourcePresent
             transfers[index].destinationExists = data.destinationExists
             transfers[index].newNames = data.newNames ?? []

@@ -45,41 +45,20 @@ struct FolderView: View {
     private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
     private var useGrid: Bool { media.current(fallback: model.layout) == .grid && !dynamicTypeSize.isAccessibilitySize }
 
-    /// Sits under the mini-player in the list's bottom inset.
-    private var browserBottomBar: some View {
-        HStack(spacing: 24) {
-            if selecting {
+    /// Selection actions sit above the same search and Transfers row.
+    @ViewBuilder
+    private var selectionActions: some View {
+        if selecting {
+            HStack {
                 Button("Copy To…") { planSelection(action: "copy") }
                     .disabled(selectedFiles.isEmpty || deletingBatch)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
-                    .glassEffect(.regular, in: .capsule)
                 Spacer()
                 Menu("More") {
                     Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
                     Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
-                }
-                .disabled(deletingBatch)
-                .padding(.horizontal, 16)
-                .frame(minHeight: 44)
-                .glassEffect(.regular, in: .capsule)
-            } else {
-                Spacer()
-            }
-            Button { showTransfers = true } label: {
-                Label("Transfers (\(model.activeTransferCount))", systemImage: "arrow.up.arrow.down")
-                    .labelStyle(.iconOnly)
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Transfers")
-            .accessibilityValue("\(model.activeTransferCount) active")
-            .glassEffect(.regular, in: .circle)
-            // As the mini-player: the symbol stays inside its circle at the largest sizes.
-            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-            .accessibilityShowsLargeContentViewer()
+                }.disabled(deletingBatch)
+            }.frame(minHeight: 44)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
     }
 
     var body: some View {
@@ -152,12 +131,13 @@ struct FolderView: View {
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color(.systemBackground))
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: media.presentation)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if playback.isActive && viewer.surface == nil { MiniPlayerBar() }
-                browserBottomBar
+            BrowserDock(query: $query, prompt: String(localized: "Search This Folder"), showTransfers: $showTransfers) {
+                selectionActions
             }
         }
         .onChange(of: loading) { _, loading in
@@ -167,7 +147,6 @@ struct FolderView: View {
 
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "Search This Folder")
         .refreshable { await reload() }
         .task(id: FolderRoute(location: location, path: path)) {
             media.begin(model: model, location: location, path: path)
@@ -400,7 +379,7 @@ struct FolderView: View {
         operationStatus = "\(count) items deleted."
         if !failed.isEmpty {
             let reason = denied ? FileText.readOnlyLocation : "Check your access and try again."
-            let change: FileText.Change = failed.count == 1 ? .delete(failed[0]) : .deleteItems(failed.count)
+            let change = FileText.Change.deleteFailure(failed) ?? .deleteItems(failed.count)
             operationError = OperationProblem(change, "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. \(reason)")
         }
     }

@@ -110,8 +110,10 @@ public struct TelegramChat: Sendable, Hashable, Identifiable {
     /// Whether the account may post media here (rights, bans, default rights).
     public var canSendMedia: Bool
     public var lastMessageDate: Date?
+    /// The chat's profile photo, when it has one. Fetch it with `chatPhoto`.
+    public var photo: TelegramChatPhoto?
 
-    public init(peer: TelegramPeer, kind: Kind, title: String, isArchived: Bool, isForum: Bool, isProtected: Bool, canSendMedia: Bool, lastMessageDate: Date? = nil) {
+    public init(peer: TelegramPeer, kind: Kind, title: String, isArchived: Bool, isForum: Bool, isProtected: Bool, canSendMedia: Bool, lastMessageDate: Date? = nil, photo: TelegramChatPhoto? = nil) {
         self.peer = peer
         self.kind = kind
         self.title = title
@@ -120,7 +122,16 @@ public struct TelegramChat: Sendable, Hashable, Identifiable {
         self.isProtected = isProtected
         self.canSendMedia = canSendMedia
         self.lastMessageDate = lastMessageDate
+        self.photo = photo
     }
+}
+
+/// Identifies a chat's current profile photo; a new photo gets a new ID.
+public struct TelegramChatPhoto: Sendable, Hashable {
+    public var id: Int64
+    public var dc: Int32
+
+    public init(id: Int64, dc: Int32) { self.id = id; self.dc = dc }
 }
 
 public struct TelegramTopic: Sendable, Hashable, Identifiable {
@@ -153,8 +164,10 @@ public struct TelegramPage<Item: Sendable>: Sendable {
     public var items: [Item]
     /// `nil` when there are no more pages.
     public var next: TelegramPageCursor?
+    /// How many entries the whole list has, when Telegram says.
+    public var total: Int?
 
-    public init(items: [Item], next: TelegramPageCursor? = nil) { self.items = items; self.next = next }
+    public init(items: [Item], next: TelegramPageCursor? = nil, total: Int? = nil) { self.items = items; self.next = next; self.total = total }
 }
 
 // MARK: - Media

@@ -466,13 +466,11 @@ struct MiniPlayerBar: View {
         }
         .padding(.leading, 12)
         .padding(.trailing, 4)
-        .padding(.vertical, 4)
+        .frame(height: 48)
         .glassEffect(.regular, in: .capsule)
         // Like system bars: capped text size, long-press shows the large content viewer.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .accessibilityShowsLargeContentViewer()
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
         .sheet(isPresented: $showQueue) { NavigationStack { UpNextView() } }
     }
 }
@@ -492,7 +490,7 @@ private struct MiniPlayerInset: ViewModifier {
             // Closing the video player stops playback, so video is only active
             // here when the queue moved on to it from audio.
             if playback.isActive && viewer.surface == nil {
-                MiniPlayerBar()
+                MiniPlayerBar().padding(.horizontal, 20).padding(.bottom, 8)
             }
         }
     }

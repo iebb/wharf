@@ -109,6 +109,28 @@ extension TelegramService {
         }
     }
 
+    /// The chat's small profile photo (Telegram's smallest size, never the
+    /// full photo), or nil when the chat has none or it changed meanwhile.
+    public func chatPhoto(_ peer: TelegramPeer, photo: TelegramChatPhoto) async throws -> Data? {
+        try await perform {
+            let epoch = self.generation
+            let location = Self.chatPhotoLocation(self.input(peer), photo: photo)
+            var output = Data()
+            // A small chat photo is one 160 px JPEG; bound the read regardless.
+            while output.count < 1 << 20 {
+                let bytes = try await self.fileChunk(location, dc: photo.dc, offset: Int64(output.count))
+                try self.check(epoch)
+                output.append(bytes)
+                if bytes.count < 524_288 { break }
+            }
+            return output.isEmpty ? nil : output
+        }
+    }
+
+    static func chatPhotoLocation(_ peer: TL.InputPeerType, photo: TelegramChatPhoto) -> TL.InputFileLocationType {
+        .inputPeerPhotoFileLocation(TL.InputPeerPhotoFileLocation(big: false, peer: peer, photoId: photo.id))
+    }
+
     /// Multipart upload is sequential and bounded to one 512 KiB part in memory.
     /// Cancellation before sendMedia never posts a message. Once sendMedia is
     /// in flight its outcome may be unknown, and no automatic resend is made.

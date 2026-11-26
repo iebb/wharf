@@ -12,6 +12,37 @@ struct TransferPlan: Identifiable {
     var names: [String] { [name] + additionalNames }
 }
 
+/// Whether a destination folder accepts new files, as far as Wharf knows.
+enum DestinationWritability: Equatable { case writable, unwritable, unknown }
+
+/// The picker's primary (Copy Here, Move Here, Send Here, Uncompress Here).
+/// Only a folder known to be unwritable disables it and shows the line;
+/// unknown or loading permission keeps it enabled (Camo msg3156).
+struct DestinationPrimaryState: Equatable {
+    var enabled: Bool
+    var showsReadOnlyLine: Bool
+
+    static func resolve(valid: Bool, writability: DestinationWritability) -> Self {
+        Self(enabled: valid && writability != .unwritable, showsReadOnlyLine: writability == .unwritable)
+    }
+
+    static let readOnlyLine = String(localized: "You can't add files to this folder.")
+}
+
+/// Transfers' From and To lines. A Telegram folder is named by its chat,
+/// never by its routing path.
+enum TransferText {
+    static func source(label: String, directory: String, chat: String?) -> String {
+        if let chat { return String(localized: "From \(chat)") }
+        return String(localized: "From: \(label) / \(directory.isEmpty ? String(localized: "Root") : directory)")
+    }
+
+    static func destination(label: String, directory: String, name: String, chat: String?) -> String {
+        if let chat { return String(localized: "To \(chat)") }
+        return String(localized: "To: \(label) / \(directory.isEmpty ? String(localized: "Root") : directory) / \(name)")
+    }
+}
+
 struct DestinationPicker: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -45,8 +76,19 @@ struct DestinationPicker: View {
     }
     private var destinationChat: TelegramChat? { location.flatMap { model.telegramCachedChat($0, path: directory) } }
     private var telegramScope: TelegramScope { (try? TelegramScope(path: directory)) ?? .root }
-    /// Send Here only inside a chat or topic the account may post to.
-    private var telegramWritable: Bool { telegramScope.isChat && destinationChat?.canSendMedia == true }
+    private var writability: DestinationWritability {
+        guard let location, loaded, !loading else { return .unknown }
+        if telegram {
+            guard telegramScope.isChat, let canSend = model.telegramCanSendMedia(location, path: directory) else { return .unknown }
+            return canSend ? .writable : .unwritable
+        }
+        return model.isKnownUnwritable(location, path: directory) ? .unwritable : .unknown
+    }
+    private var primary: DestinationPrimaryState {
+        // Send Here only inside a chat or topic.
+        let valid = location != nil && loaded && !loading && !starting && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        return .resolve(valid: valid, writability: writability)
+    }
     private var sendTitle: String {
         pendingNames.count == 1 ? String(localized: "Send “\(pendingNames.first ?? plan.name)” to “\(destinationTitle)”?") : String(localized: "Send \(pendingNames.count) Files to “\(destinationTitle)”?")
     }
@@ -78,7 +120,7 @@ struct DestinationPicker: View {
                 if let location {
                     Section {
                         Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }
-                        if !telegram { Button("New Folder", systemImage: "folder.badge.plus") { newFolderName = ""; showNewFolder = true } }
+                        if !telegram && !primary.showsReadOnlyLine { Button("New Folder", systemImage: "folder.badge.plus") { newFolderName = ""; showNewFolder = true } }
                         Text(model.title(for: location)).font(.headline)
                         if telegram {
                             if !directory.isEmpty {
@@ -123,11 +165,28 @@ struct DestinationPicker: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(starting) } }
             .safeAreaInset(edge: .bottom) {
-                Button(telegram ? "Send Here" : (plan.action == "move" ? "Move Here" : "Copy Here")) {
-                    if telegram { confirmSend = true } else { prepareDecisions() }
+                VStack(spacing: 8) {
+                    if primary.showsReadOnlyLine {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Image(systemName: "lock.fill").font(.system(size: 12))
+                            Text(DestinationPrimaryState.readOnlyLine).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        // Read once, as the primary's hint.
+                        .accessibilityHidden(true)
+                    }
+                    Button {
+                        if telegram { confirmSend = true } else { prepareDecisions() }
+                    } label: {
+                        Text(telegram ? "Send Here" : (plan.action == "move" ? "Move Here" : "Copy Here"))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!primary.enabled)
+                    .accessibilityHint(primary.showsReadOnlyLine ? Text(DestinationPrimaryState.readOnlyLine) : Text(verbatim: ""))
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(location == nil || !loaded || loading || starting || (sameParent && plan.action == "move") || (telegram && !telegramWritable))
                 .padding().frame(maxWidth: .infinity).background(.bar)
             }
             .confirmationDialog(sendTitle, isPresented: $confirmSend, titleVisibility: .visible) {
@@ -197,20 +256,13 @@ struct DestinationPicker: View {
     private var telegramDestinations: some View {
         let folders = telegramRows.filter(\.item.isDir)
         ForEach(folders) { row in
-            Button { openTelegram(row) } label: { TelegramChatLabel(row: row) }
-                .disabled(row.readOnly && row.kind != .forum && row.kind != .archived)
-                .opacity(row.readOnly && row.kind != .forum && row.kind != .archived ? 0.5 : 1)
+            // Read-only chats stay browsable; Send Here says why inside them.
+            Button { openTelegram(row) } label: { TelegramChatLabel(row: row, location: location) }
+                .buttonStyle(.plain)
         }
         if telegramNext != nil {
             Button("Loading More…") { Task { await loadMoreTelegram() } }
                 .task(id: telegramNext) { await loadMoreTelegram() }
-        }
-        if loaded && folders.contains(where: \.readOnly) {
-            Text("You don't have permission to send files to chats marked Read Only.").font(.footnote).foregroundStyle(.secondary)
-        }
-        if loaded && telegramScope.isChat && destinationChat?.canSendMedia == false {
-            Label("Read Only · You don't have permission to send files to this chat.", systemImage: "lock")
-                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 
@@ -373,8 +425,8 @@ struct TransfersView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(job.name).font(.headline)
                         Text(model.isTelegram(job.destination) ? "Sending “\(job.name)”" : (job.action == "move" ? "Move" : "Copy")).font(.subheadline)
-                        Text("From: \(job.sourceLabel) / \(sourceDirectory(job))").font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Text("To: \(job.destinationLabel) / \(job.destinationDirectory.isEmpty ? "Root" : job.destinationDirectory) / \(job.destinationName)").font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: sourceLine(job)).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: destinationLine(job)).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Label(model.isTelegram(job.destination) && job.state == "completed" ? "Sent" : label(job.state), systemImage: stateSymbol(job.state))
                         if ["waiting", "copying", "moving"].contains(job.state) {
                             if let total = job.total, total > 0 {
@@ -425,9 +477,17 @@ struct TransfersView: View {
         .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
     }
 
-    private func sourceDirectory(_ job: TransferJob) -> String {
+    private func sourceLine(_ job: TransferJob) -> String {
         let parent = (job.sourcePath as NSString).deletingLastPathComponent
-        return parent.isEmpty || parent == "." ? "Root" : parent
+        let directory = parent == "." ? "" : parent
+        let chat = model.isTelegram(job.source) ? model.telegramDestinationSummary(location: job.source, path: directory) : nil
+        return TransferText.source(label: job.sourceLabel, directory: directory, chat: chat)
+    }
+
+    private func destinationLine(_ job: TransferJob) -> String {
+        let chat = model.isTelegram(job.destination)
+            ? (job.destinationChat ?? model.telegramDestinationSummary(location: job.destination, path: job.destinationDirectory)) : nil
+        return TransferText.destination(label: job.destinationLabel, directory: job.destinationDirectory, name: job.destinationName, chat: chat)
     }
 
     private func stateSymbol(_ state: String) -> String {

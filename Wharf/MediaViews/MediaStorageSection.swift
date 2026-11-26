@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Settings → Storage: the on-device thumbnails and track details.
 struct MediaStorageSection: View {
+    @EnvironmentObject private var model: AppModel
     var cache: MediaDetailsCache = .shared
     @State private var size: Int64?
 
@@ -11,13 +12,14 @@ struct MediaStorageSection: View {
                 if let size { Text(verbatim: FileText.bytes(size)) } else { Text(verbatim: "") }
             }
             Button("Clear Thumbnails") {
+                model.telegramCache.clearImages()
                 let cache = cache
                 Task {
                     await Task.detached(priority: .userInitiated) { cache.clear() }.value
                     await measure()
                 }
             }
-            .disabled(size == 0)
+            .disabled(size == 0 && model.telegramCache.photos.isEmpty && model.telegramCache.thumbnails.isEmpty)
         } header: {
             Text("Storage")
         } footer: {

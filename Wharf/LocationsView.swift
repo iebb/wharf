@@ -51,6 +51,7 @@ struct LocationsView: View {
                             }
                         }.frame(minHeight: 64)
                     }
+                    .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 16))
                     .tag(LocationRef.folder(folder.id))
                     .listRowBackground(rowBackground)
                     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
@@ -91,14 +92,21 @@ struct LocationsView: View {
     private func withChrome(_ content: some View) -> some View {
         content
         .navigationTitle("Wharf")
-        .modifier(MiniPlayerUnlessSidebar(isSidebar: isSidebar))
-        .searchable(text: $query, prompt: "Find a Location")
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color(.systemBackground))
+        .modifier(SidebarSearch(isSidebar: isSidebar, query: $query))
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !isSidebar {
+                BrowserDock(query: $query, prompt: String(localized: "Find a Location"), showTransfers: $showTransfers)
+            }
+        }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if !isSidebar {
-                    Button { showTransfers = true } label: { Image(systemName: "arrow.left.arrow.right") }
-                        .accessibilityLabel("Transfers")
-                        .accessibilityValue("\(model.activeTransferCount) active")
+            // The empty Connections state has its own prominent Add Connection.
+            if !model.connections.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showAdd = true } label: { Image(systemName: "plus") }
+                        .accessibilityLabel("Add Connection")
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -214,6 +222,7 @@ struct LocationsView: View {
             .padding(.horizontal, 8)
             .background(isSidebar && selected == location ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
         }
+        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 16))
         .tag(location)
         .accessibilityLabel(title)
         .listRowBackground(Color.clear)
@@ -255,6 +264,7 @@ struct LocationsView: View {
             }
             .frame(minHeight: 64)
         }
+        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 16))
         .tag(LocationRef.connection(connection.id))
         .listRowBackground(rowBackground)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
@@ -272,11 +282,13 @@ struct LocationsView: View {
     }
 }
 
-/// The iPad sidebar sits beside a folder that already shows the mini-player.
-private struct MiniPlayerUnlessSidebar: ViewModifier {
+/// The iPad sidebar keeps the system search field; the dock belongs to the
+/// content column beside it.
+private struct SidebarSearch: ViewModifier {
     let isSidebar: Bool
+    @Binding var query: String
     func body(content: Content) -> some View {
-        if isSidebar { content } else { content.miniPlayerInset() }
+        if isSidebar { content.searchable(text: $query, prompt: "Find a Location") } else { content }
     }
 }
 

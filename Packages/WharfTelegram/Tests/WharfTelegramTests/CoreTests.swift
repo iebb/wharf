@@ -82,6 +82,18 @@ import MTProtoCrypto
         #expect(TelegramService.documentsBanned(TL.ChatBannedRights(sendMedia: true, untilDate: 0)))
         #expect(!TelegramService.documentsBanned(TL.ChatBannedRights(sendDocs: true, untilDate: 1)))
     }
+    @Test func chatPhotosUseTheSmallPeerPhoto() throws {
+        let user = TL.UserProfilePhotoType.userProfilePhoto(TL.UserProfilePhoto(photoId: 91, dcId: 4))
+        #expect(TelegramService.photo(user) == TelegramChatPhoto(id: 91, dc: 4))
+        #expect(TelegramService.photo(TL.UserProfilePhotoType?.none) == nil)
+        #expect(TelegramService.photo(.userProfilePhotoEmpty(TL.UserProfilePhotoEmpty())) == nil)
+        #expect(TelegramService.photo(TL.ChatPhotoType.chatPhoto(TL.ChatPhoto(photoId: 92, dcId: 2))) == TelegramChatPhoto(id: 92, dc: 2))
+        #expect(TelegramService.photo(TL.ChatPhotoType.chatPhotoEmpty(TL.ChatPhotoEmpty())) == nil)
+        let location = TelegramService.chatPhotoLocation(peer.input, photo: TelegramChatPhoto(id: 92, dc: 2))
+        guard case let .inputPeerPhotoFileLocation(v) = location else { Issue.record("Expected peer photo location"); return }
+        #expect(!v.big)
+        #expect(v.photoId == 92)
+    }
     @Test func SRPProofMatchesServerVerifier() throws {
         // Fixed salts and server secret make the challenge reproducible. The
         // independent library verifier checks A/M1 produced by Telisten's proof.
