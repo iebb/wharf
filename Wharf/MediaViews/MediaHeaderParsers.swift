@@ -90,6 +90,12 @@ enum ExifReader {
 
     /// `bytes` start at the beginning of the file.
     static func parseJPEG(_ bytes: [UInt8]) -> ExifInfo? {
+        exifSegment(bytes).map { parseTIFF(bytes, tiffStart: $0.tiffStart, base: 0) }
+    }
+
+    /// The Exif APP1 segment of a JPEG whose marker is within `bytes` (which
+    /// start at the beginning of the file); `end` may lie past the bytes given.
+    static func exifSegment(_ bytes: [UInt8]) -> (tiffStart: Int, end: Int)? {
         let b = ByteView(bytes)
         guard isJPEG(b) else { return nil }
         var i = 2
@@ -100,7 +106,7 @@ enum ExifReader {
             if marker == 0xDA || marker == 0xD9 { return nil }
             guard let length = b.u16(i + 2), length >= 2 else { return nil }
             if marker == 0xE1, b.slice(i + 4, 6) == Array("Exif".utf8) + [0, 0] {
-                return parseTIFF(bytes, tiffStart: i + 10, base: 0)
+                return (i + 10, i + 2 + length)
             }
             i += 2 + length
         }

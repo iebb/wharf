@@ -8,6 +8,12 @@ enum MediaLimits {
     /// Total any one file may cost in header reads.
     static let perFileBudget = 6 << 20
     static let photoWindow = 128 << 10
+    /// A capture date alone: the first read, then at most this far into the
+    /// file for an Exif segment that runs past it.
+    static let dateFirstRead = 16 << 10
+    static let dateWindow = 64 << 10
+    /// Room for a HEIF's Exif item beyond its header.
+    static let dateBudget = 2 * dateWindow
     static let audioWindow = 256 << 10
     /// Largest zero-filled container rebuilt around a HEIF thumbnail.
     static let maxSparseContainer: Int64 = 96 << 20
@@ -113,13 +119,7 @@ enum MediaHeaderReader {
         }
         guard let layout = HEIFReader.parse(window) else { return PhotoHeader() }
         var header = PhotoHeader()
-        if let exif = layout.exif.first, exif.length <= 256 << 10, let bytes = try? await span(exif, window: window, source: source) {
-            // An Exif item starts with the offset of its TIFF header.
-            if let skip = ByteView(bytes).u32(0) {
-                let parsed = ExifReader.parseTIFF(bytes, tiffStart: 4 + skip, base: exif.offset)
-                header.date = parsed.date
-            }
-        }
+        header.date = await heifDate(layout, window: window, source: source, limit: 256 << 10)
         let total = layout.thumbnail.reduce(Int64(0)) { $0 + $1.length }
         guard !layout.thumbnail.isEmpty, total <= ExifReader.maxThumbnailBytes,
               let end = layout.thumbnail.map(\.end).max(), end <= MediaLimits.maxSparseContainer else { return header }
@@ -133,6 +133,42 @@ enum MediaHeaderReader {
         header.preview = container
         header.previewIsContainer = true
         return header
+    }
+
+    /// The capture date only, for a whole folder's month headers: the Exif
+    /// segment near the start of the file, never a preview. Nil when it isn't
+    /// within `MediaLimits.dateWindow`.
+    static func photoDate(_ source: BoundedSource) async throws -> Date? {
+        var window = try await source.read(offset: 0, length: MediaLimits.dateFirstRead)
+        let b = ByteView(window)
+        if ExifReader.isJPEG(b) {
+            if let date = ExifReader.parseJPEG(window)?.date { return date }
+            guard let segment = ExifReader.exifSegment(window), segment.end > window.count else { return nil }
+            let end = min(segment.end, MediaLimits.dateWindow)
+            guard end > window.count else { return nil }
+            window += try await source.read(offset: Int64(window.count), length: end - window.count)
+            return ExifReader.parseJPEG(window)?.date
+        }
+        if ExifReader.isTIFF(b) {
+            if window.count == MediaLimits.dateFirstRead {
+                window += try await source.read(offset: Int64(window.count), length: MediaLimits.dateWindow - window.count)
+            }
+            return ExifReader.parseTIFF(window, tiffStart: 0, base: 0).date
+        }
+        guard HEIFReader.isHEIF(b) else { return nil }
+        if let meta = HEIFReader.metaExtent(window), meta.end > Int64(window.count), meta.end <= Int64(MediaLimits.dateWindow) {
+            window += try await source.read(offset: Int64(window.count), length: Int(meta.end) - window.count)
+        }
+        guard let layout = HEIFReader.parse(window) else { return nil }
+        return await heifDate(layout, window: window, source: source, limit: MediaLimits.dateWindow)
+    }
+
+    private static func heifDate(_ layout: HEIFLayout, window: [UInt8], source: BoundedSource, limit: Int) async -> Date? {
+        guard let exif = layout.exif.first, exif.length <= Int64(limit),
+              let bytes = try? await span(exif, window: window, source: source),
+              // An Exif item starts with the offset of its TIFF header.
+              let skip = ByteView(bytes).u32(0) else { return nil }
+        return ExifReader.parseTIFF(bytes, tiffStart: 4 + skip, base: exif.offset).date
     }
 
     static func audio(_ source: BoundedSource, fileExtension: String) async throws -> AudioTags {

@@ -15,6 +15,9 @@ struct MediaDetails: Codable, Equatable, Sendable {
     var disc: Int?
     var year: Int?
     var hasThumbnail = false
+    /// Only the date was read, for a folder's month headers; a cell still
+    /// reads its own header. Optional so records cached earlier still decode.
+    var dateOnly: Bool?
 }
 
 struct MediaRecord: Sendable {

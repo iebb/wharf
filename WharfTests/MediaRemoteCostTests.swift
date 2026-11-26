@@ -44,6 +44,11 @@ struct MediaRemoteCostTests {
         var largestServerFileBytes: Int64
         var withThumbnail: Int
         var withDetails: Int
+        /// Photos: the month-header fill alone (MediaFolderStore.fillDates),
+        /// every date with an empty cache, after the phases above.
+        var dateFill: Phase?
+        var dateFillWithDate: Int?
+        var dateFillLargestFileBytes: Int?
     }
 
     struct Loaded: Sendable {
@@ -108,6 +113,28 @@ struct MediaRemoteCostTests {
         }
     }
 
+    /// What MediaFolderStore.fillDates does: date-only reads, a few in flight.
+    nonisolated private static func loadDates(_ items: [EngineItem], spec: EngineSpec, location: LocationRef,
+                                              cache: MediaDetailsCache) async -> [Loaded] {
+        await withTaskGroup(of: Loaded.self) { group in
+            var pending = items[...]
+            var running = 0
+            var loaded: [Loaded] = []
+            while true {
+                while running < MediaLoader.dateFillWidth, let item = pending.popFirst() {
+                    let key = MediaDetailsCache.key(location: location, path: item.path.isEmpty ? item.name : item.path,
+                                                    size: item.hasSize ? item.size : nil, modTime: item.modTime)
+                    group.addTask { Loaded(item: item, result: await MediaLoader.loadDate(source: .remote(spec, name: item.name), key: key, cache: cache)) }
+                    running += 1
+                }
+                guard let done = await group.next() else { break }
+                running -= 1
+                loaded.append(done)
+            }
+            return loaded
+        }
+    }
+
     private static func ms(_ duration: Duration?) -> Double? {
         guard let duration else { return nil }
         return Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
@@ -150,6 +177,34 @@ struct MediaRemoteCostTests {
         let afterAll = meter.snapshot
         let serverAll = await serverReads(folder)
 
+        // The month-header fill on its own, with an empty cache. The server log
+        // is per file and cumulative, so its figures are what this phase added.
+        var dateFill: Phase?
+        var dateFillWithDate: Int?
+        var dateFillLargest: Int?
+        if kind == .photos {
+            let dateCache = MediaDetailsCache(directory: cacheDirectory.appendingPathComponent("dates"), capacity: 200 << 20)
+            let fillStarted = clock.now
+            let dates = await Self.loadDates(ordered, spec: spec, location: location, cache: dateCache)
+            let fillMilliseconds = Self.ms(clock.now - fillStarted) ?? 0
+            let serverDates = await serverReads(folder)
+            var fillServerBytes: Int64 = 0
+            var fillServerReads = 0
+            for item in media {
+                let after = serverDates[item.name] ?? (0, 0), before = serverAll[item.name] ?? (0, 0)
+                fillServerBytes += after.bytes - before.bytes
+                fillServerReads += after.reads - before.reads
+                #expect(after.bytes - before.bytes < item.size, "\(item.name): date fill sent the whole file")
+            }
+            let results = dates.compactMap(\.result)
+            #expect(results.count == media.count, "\(folder): \(media.count - results.count) dates never loaded")
+            #expect(results.allSatisfy { !$0.cacheHit && $0.record.thumbnail == nil && $0.bytes <= MediaLimits.dateBudget })
+            dateFillWithDate = results.filter { $0.record.details.date != nil }.count
+            dateFillLargest = results.map(\.bytes).max() ?? 0
+            dateFill = Phase(milliseconds: fillMilliseconds, loads: dates.count, bytes: results.reduce(Int64(0)) { $0 + Int64($1.bytes) },
+                             requests: results.reduce(0) { $0 + $1.requests }, serverBytes: fillServerBytes, serverReads: fillServerReads)
+        }
+
         let budget = MediaLimits.perFileBudget
         var fresh: [String: Loaded] = [:]
         for loaded in first + all where loaded.result?.cacheHit == false { fresh[loaded.item.name] = loaded }
@@ -191,7 +246,10 @@ struct MediaRemoteCostTests {
             largestFileRequests: fresh.values.map { $0.result?.requests ?? 0 }.max() ?? 0,
             largestServerFileBytes: serverAll.values.map(\.bytes).max() ?? 0,
             withThumbnail: withThumbnail,
-            withDetails: withDetails
+            withDetails: withDetails,
+            dateFill: dateFill,
+            dateFillWithDate: dateFillWithDate,
+            dateFillLargestFileBytes: dateFillLargest
         )
     }
 
@@ -207,6 +265,9 @@ struct MediaRemoteCostTests {
         let report = try await measure(folder: "Photos", kind: .photos, expectedFiles: 500)
         try publish(report)
         #expect(report.wholeFolder.bytes < report.folderBytes)
+        // Month headers for the whole folder cost a fraction of its thumbnails.
+        #expect(report.dateFillWithDate == report.files)
+        #expect((report.dateFill?.serverBytes ?? .max) < 32 << 20)
     }
 
     @Test func songFolderReadsHeadersOnly() async throws {

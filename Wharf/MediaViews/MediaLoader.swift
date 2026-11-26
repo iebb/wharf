@@ -24,6 +24,8 @@ enum MediaLoader {
     static let remoteSlots = AsyncLimiter(3)
     /// A first video frame holds a loopback stream open; keep few at once.
     static let streamSlots = AsyncLimiter(2)
+    /// Date reads a folder fill keeps in flight, leaving a remote slot for cells.
+    static let dateFillWidth = 2
 
     static let photoPixels = 400
     static let videoPixels = 512
@@ -34,7 +36,7 @@ enum MediaLoader {
     /// the location couldn't be reached (that isn't cached, so it's tried again).
     @concurrent
     static func load(kind: MediaKind, source: MediaSourceRef, key: String, cache: MediaDetailsCache = .shared) async -> MediaLoadResult? {
-        if let record = cache.record(for: key) {
+        if let record = cache.record(for: key), record.details.dateOnly != true {
             return MediaLoadResult(record: record, bytes: 0, requests: 0, cacheHit: true)
         }
         let slots: AsyncLimiter
@@ -49,6 +51,39 @@ enum MediaLoader {
         guard let produced else { return nil }
         if produced.cacheable { cache.store(produced.record, for: key) }
         return MediaLoadResult(record: produced.record, bytes: produced.bytes, requests: produced.requests, cacheHit: false)
+    }
+
+    /// A photo's capture date only, for the month headers of a whole folder:
+    /// a small header read through the same slots, no thumbnail. Cached as
+    /// date-only, so a cell still makes its own read. Nil as for `load`.
+    @concurrent
+    static func loadDate(source: MediaSourceRef, key: String, cache: MediaDetailsCache = .shared) async -> MediaLoadResult? {
+        if let details = cache.details(for: key, touch: false) {
+            return MediaLoadResult(record: MediaRecord(details: details), bytes: 0, requests: 0, cacheHit: true)
+        }
+        let slots: AsyncLimiter
+        if case .local = source { slots = localSlots } else { slots = remoteSlots }
+        guard await slots.acquire() else { return nil }
+        var details = MediaDetails(dateOnly: true)
+        var bytes = 0, requests = 0, cacheable = true
+        switch source {
+        case .local(let url):
+            details.date = imageDate(url)
+        case .remote(let spec, let name):
+            let bounded = BoundedSource(EngineRangeSource(spec: spec, name: name), budget: MediaLimits.dateBudget)
+            do {
+                details.date = try await MediaHeaderReader.photoDate(bounded)
+            } catch {
+                if error is CancellationError { await slots.release(); return nil }
+                cacheable = isPermanent(error)
+            }
+            bytes = await bounded.bytesRead
+            requests = await bounded.requests
+        }
+        await slots.release()
+        let record = MediaRecord(details: details)
+        if cacheable { cache.store(record, for: key) }
+        return MediaLoadResult(record: record, bytes: bytes, requests: requests, cacheHit: false)
     }
 
     private struct Produced {
@@ -326,19 +361,48 @@ final class MediaFolderStore {
     }
 
     /// Reads the rest of the folder when a sort or grouping needs every
-    /// track's tags. Still bounded per file and by the shared slot limits.
+    /// track's tags, or every photo's date for month headers. Still bounded
+    /// per file and by the shared slot limits.
     func fill(_ items: [EngineItem], kind: MediaKind) {
         let missing = items.filter { MediaKind.of($0) == kind && known[$0.path] == nil }
         guard fillTask == nil, !missing.isEmpty, !isTelegram else { return }
         fillTask = Task { [weak self] in
-            await withTaskGroup(of: Void.self) { group in
-                for item in missing {
-                    group.addTask { await self?.load(item, kind: kind) }
+            if kind == .photos {
+                await self?.fillDates(missing)
+            } else {
+                await withTaskGroup(of: Void.self) { group in
+                    for item in missing {
+                        group.addTask { await self?.load(item, kind: kind) }
+                    }
                 }
             }
             guard let self, !Task.isCancelled else { return }
             fillTask = nil
             revision += 1
+        }
+    }
+
+    /// Dates only, a few at a time, so cells on screen aren't queued for
+    /// their slots behind the whole folder.
+    private func fillDates(_ items: [EngineItem]) async {
+        guard let model, let spec = try? model.spec(for: location, directory: path) else { return }
+        var pending = items[...]
+        await withTaskGroup(of: (path: String, details: MediaDetails?).self) { group in
+            var running = 0
+            while !Task.isCancelled {
+                while running < MediaLoader.dateFillWidth, let item = pending.popFirst() {
+                    let source: MediaSourceRef = spec.kind == "local"
+                        ? .local(URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(item.name))
+                        : .remote(spec, name: item.name)
+                    let key = self.key(for: item)
+                    group.addTask { (item.path, await MediaLoader.loadDate(source: source, key: key)?.record.details) }
+                    running += 1
+                }
+                guard let done = await group.next() else { break }
+                running -= 1
+                // A cell's full read may have landed first; keep it.
+                if let details = done.details, known[done.path] == nil { known[done.path] = details }
+            }
         }
     }
 
