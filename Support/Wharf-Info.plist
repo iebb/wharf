@@ -6,6 +6,8 @@
 	<string>$(WHARF_APP_GROUP)</string>
 	<key>WharfKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(WHARF_KEYCHAIN_GROUP)</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>This lets Wharf add photos and videos to your photo library when you choose to save them.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
