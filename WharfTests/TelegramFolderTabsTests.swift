@@ -100,14 +100,102 @@ struct TelegramFolderTabsTests {
     @Test func folderListPersistsPerAccount() {
         let id = UUID()
         defer { TelegramFolderStore.remove(id) }
-        #expect(TelegramFolderStore.load(id) == nil)
+        #expect(TelegramFolderStore.load(id, account: "123") == nil)
         let folders = [TelegramDialogFilter(id: 2, title: "Work", pinned: [TelegramPeer(kind: .channel, id: 5, accessHash: 6)], categories: .groups, excludeMuted: true),
                        TelegramDialogFilter(id: 8, title: "Archive 2025")]
-        TelegramFolderStore.save(folders, connection: id)
-        #expect(TelegramFolderStore.load(id) == folders)
-        #expect(TelegramFolderStore.load(UUID()) == nil)
+        TelegramFolderStore.save(folders, connection: id, account: "123")
+        #expect(TelegramFolderStore.load(id, account: "123") == folders)
+        #expect(TelegramFolderStore.load(UUID(), account: "123") == nil)
         TelegramFolderStore.remove(id)
-        #expect(TelegramFolderStore.load(id) == nil)
+        #expect(TelegramFolderStore.load(id, account: "123") == nil)
+    }
+
+    @Test @MainActor func folderCacheDoesNotCrossAccountsOrLoginGenerations() throws {
+        let id = UUID()
+        let key = TelegramFolderTabs.key(id)
+        let cache = TelegramCache()
+        defer { cache.forget(id) }
+        let first = try #require(cache.browseSession(id, account: "123"))
+        let old = [TelegramDialogFilter(id: 2, title: "Private")]
+        cache.updateFolders(old, session: first)
+        UserDefaults.standard.set("2", forKey: key)
+
+        cache.forget(id)
+        let second = try #require(cache.browseSession(id, account: "456"))
+        let fresh = [TelegramDialogFilter(id: 2, title: "New account")]
+        #expect(cache.cachedFolders(second).isEmpty)
+        #expect(UserDefaults.standard.string(forKey: key) == nil)
+        cache.updateFolders(fresh, session: second)
+        cache.updateFolders(old, session: first)
+        cache.updateFolders(nil, session: first)
+        #expect(cache.cachedFolders(second) == fresh)
+        #expect(TelegramFolderStore.load(id, account: "456") == fresh)
+
+        cache.invalidateFolderSession(id)
+        let reconnected = try #require(cache.browseSession(id, account: "456"))
+        cache.updateFolders(fresh, session: second)
+        #expect(cache.cachedFolders(reconnected).isEmpty)
+    }
+
+    @Test @MainActor func failedRefreshDropsPreviouslySuccessfulFolderSnapshot() throws {
+        let id = UUID()
+        let cache = TelegramCache()
+        defer { cache.forget(id) }
+        let session = try #require(cache.browseSession(id, account: "123"))
+        let folders = [TelegramDialogFilter(id: 6, title: "Private")]
+        cache.updateFolders(folders, session: session)
+        #expect(TelegramFolderTabs.showsRow(cache.cachedFolders(session)))
+        cache.updateFolders(nil, session: session)
+        #expect(!TelegramFolderTabs.showsRow(cache.cachedFolders(session)))
+        #expect(TelegramFolderStore.load(id, account: "123") == nil)
+    }
+
+    @Test func diskSnapshotMustMatchTheAccount() {
+        let id = UUID()
+        defer { TelegramFolderStore.remove(id) }
+        TelegramFolderStore.save([.init(id: 2, title: "Private")], connection: id, account: "123")
+        #expect(TelegramFolderStore.load(id, account: "456") == nil)
+        #expect(TelegramFolderStore.load(id, account: "123") == nil)
+    }
+
+    @Test func pollingReevaluatesSelectedRuleFolderEvenWithIdenticalDefinitions() {
+        let rules = TelegramDialogFilter(id: 4, title: "Unread groups", categories: .groups, excludeRead: true)
+        let explicit = TelegramDialogFilter(id: 7, title: "Named chats")
+        let refresh = TelegramFolderRefresh.loaded([rules, explicit])
+        #expect(refresh.shouldReload(rules, previous: rules, periodic: true))
+        #expect(!refresh.shouldReload(rules, previous: rules, periodic: false))
+        #expect(!refresh.shouldReload(explicit, previous: explicit, periodic: true))
+        #expect(refresh.shouldReload(explicit, previous: nil, periodic: false))
+        #expect(TelegramFolderRefresh.unavailable.folders.isEmpty)
+    }
+
+    @Test func inFlightLocalListingSurvivesQueryChangeButNotTabChange() {
+        let id = UUID()
+        for (scope, tab) in [(TelegramScope.root, TelegramTab.all), (.archived, .all), (.root, .folder(7))] {
+            let started = TelegramListingRequest(id: id, tab: tab, scope: scope, query: "old")
+            let typed = TelegramListingRequest(id: id, tab: tab, scope: scope, query: "atlas")
+            #expect(started == typed)
+            #expect(started.serverQuery == nil)
+            #expect(TelegramFolderTabs.search([row("Project Atlas")], query: "atlas").map(\.item.name) == ["Project Atlas"])
+        }
+        let oldTab = TelegramListingRequest(id: id, tab: .all, scope: .root, query: "atlas")
+        #expect(oldTab != TelegramListingRequest(id: id, tab: .folder(7), scope: .root, query: "atlas"))
+        #expect(oldTab != TelegramListingRequest(id: UUID(), tab: .all, scope: .root, query: "atlas"))
+    }
+
+    @Test func inFlightServerSearchStillRejectsOldQuery() {
+        let id = UUID()
+        let scope = TelegramScope.chat(TelegramFolder(peer: TelegramPeer(kind: .user, id: 1)))
+        let old = TelegramListingRequest(id: id, tab: .all, scope: scope, query: "old")
+        #expect(old.serverQuery == "old")
+        #expect(old != TelegramListingRequest(id: id, tab: .all, scope: scope, query: "new"))
+    }
+
+    @Test func rootNameSortDoesNotReorderCustomFolderMatches() {
+        let rows = [row("Zulu chat"), row("Hidden row"), row("Alpha chat")]
+        let matches = TelegramFolderTabs.search(rows, query: "chat")
+        #expect(TelegramFolderTabs.order(matches, tab: .all, byName: true).map(\.item.name) == ["Alpha chat", "Zulu chat"])
+        #expect(TelegramFolderTabs.order(matches, tab: .folder(7), byName: true) == matches)
     }
 
     // MARK: Tab row and search

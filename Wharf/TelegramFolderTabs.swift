@@ -31,8 +31,13 @@ enum TelegramFolderTabs {
         return tab
     }
 
-    /// No folders, not loaded yet, or failed with nothing cached: no row at all.
+    /// No folders, not loaded yet, or failed: no row at all.
     static func showsRow(_ folders: [TelegramDialogFilter]) -> Bool { !folders.isEmpty }
+
+    /// A custom folder is already in Telegram order (including its pins).
+    static func order(_ rows: [TelegramRow], tab: TelegramTab, byName: Bool) -> [TelegramRow] {
+        tab == .all ? TelegramOrdering.root(rows, byName: byName) : rows
+    }
 
     /// Search Chats matches names within the selected tab's chats only.
     static func search(_ rows: [TelegramRow], query: String) -> [TelegramRow] {
@@ -42,22 +47,49 @@ enum TelegramFolderTabs {
     }
 }
 
-/// The last folder list per account, so the tab row is there at once on the
-/// next launch. Titles and chat IDs only; removed on sign-out.
+enum TelegramFolderRefresh {
+    case loaded([TelegramDialogFilter])
+    case unavailable
+
+    var folders: [TelegramDialogFilter] {
+        switch self {
+        case .loaded(let folders): folders
+        case .unavailable: []
+        }
+    }
+
+    /// Definitions can stay unchanged while category membership changes.
+    func shouldReload(_ folder: TelegramDialogFilter, previous: TelegramDialogFilter?, periodic: Bool) -> Bool {
+        folder != previous || (periodic && !folder.isShared && !folder.categories.isEmpty)
+    }
+}
+
+/// The last successful folder list, owned by a specific Telegram account.
+/// Removed on refresh failure, sign-out, or reconnect.
 enum TelegramFolderStore {
+    struct Snapshot: Codable, Equatable {
+        let account: String
+        let folders: [TelegramDialogFilter]
+    }
+
     private static var directory: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("TelegramFolders", isDirectory: true)
     }
     private static func file(_ connection: UUID) -> URL { directory.appendingPathComponent(connection.uuidString + ".json") }
 
-    static func load(_ connection: UUID) -> [TelegramDialogFilter]? {
+    static func load(_ connection: UUID, account: String) -> [TelegramDialogFilter]? {
         guard let data = try? Data(contentsOf: file(connection)) else { return nil }
-        return try? JSONDecoder().decode([TelegramDialogFilter].self, from: data)
+        guard let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data), snapshot.account == account else {
+            // Legacy snapshots were keyed only by connection; do not reuse them.
+            remove(connection)
+            return nil
+        }
+        return snapshot.folders
     }
 
-    static func save(_ folders: [TelegramDialogFilter], connection: UUID) {
+    static func save(_ folders: [TelegramDialogFilter], connection: UUID, account: String) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(folders) else { return }
+        guard let data = try? JSONEncoder().encode(Snapshot(account: account, folders: folders)) else { return }
         try? data.write(to: file(connection), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 

@@ -265,6 +265,14 @@ enum TelegramOrdering {
     }
 }
 
+/// A connection UUID can be reused for a new account or login. An old
+/// request may only publish into the identity and login it started with.
+struct TelegramBrowseSession: Hashable {
+    let connection: UUID
+    let account: String
+    let generation: UInt64
+}
+
 /// In-memory Telegram state the UI derives. Everything is per connection and
 /// is dropped on sign-out; nothing here is persisted.
 @MainActor
@@ -285,7 +293,45 @@ final class TelegramCache {
     var archivedTotals: [UUID: Int] = [:]
     /// Each account's chat folders as last loaded (build 5 §2). The disk
     /// copy (TelegramFolderStore) fills this on the next launch.
-    var folders: [UUID: [TelegramDialogFilter]] = [:]
+    private var folders: [UUID: TelegramFolderStore.Snapshot] = [:]
+    private var browseGenerations: [UUID: UInt64] = [:]
+
+    func browseSession(_ id: UUID, account: String) -> TelegramBrowseSession? {
+        guard !closing.contains(id) else { return nil }
+        return TelegramBrowseSession(connection: id, account: account, generation: browseGenerations[id, default: 0])
+    }
+
+    func cachedFolders(_ session: TelegramBrowseSession) -> [TelegramDialogFilter] {
+        let id = session.connection
+        guard browseSession(id, account: session.account) == session else { return [] }
+        if let cached = folders[id], cached.account == session.account { return cached.folders }
+        guard let stored = TelegramFolderStore.load(id, account: session.account) else { return [] }
+        folders[id] = .init(account: session.account, folders: stored)
+        return stored
+    }
+
+    /// `nil` means the refresh failed: do not serve its previous snapshot on
+    /// the next visit or process launch. Keep the preference for a later retry.
+    func updateFolders(_ fresh: [TelegramDialogFilter]?, session: TelegramBrowseSession) {
+        let id = session.connection
+        guard browseSession(id, account: session.account) == session else { return }
+        guard let fresh else {
+            folders[id] = nil
+            TelegramFolderStore.remove(id)
+            return
+        }
+        let snapshot = TelegramFolderStore.Snapshot(account: session.account, folders: fresh)
+        if folders[id] != snapshot {
+            folders[id] = snapshot
+            TelegramFolderStore.save(fresh, connection: id, account: session.account)
+        }
+    }
+
+    func invalidateFolderSession(_ id: UUID) {
+        browseGenerations[id, default: 0] &+= 1
+        folders[id] = nil
+        TelegramFolderStore.remove(id)
+    }
     /// Chats and topics listed this session, in list order, for Save to
     /// Wharf: title, kind and posting right only. Saved to the App Group.
     var shareDestinations: [UUID: [TelegramDestination]] = [:]
@@ -314,8 +360,8 @@ final class TelegramCache {
         photos[id] = nil
         archivedTotals[id] = nil
         shareDestinations[id] = nil
-        folders[id] = nil
-        TelegramFolderStore.remove(id)
+        invalidateFolderSession(id)
+        UserDefaults.standard.removeObject(forKey: TelegramFolderTabs.key(id))
     }
 
     /// Settings → Clear Thumbnails: Telegram thumbnails and chat photos too.
@@ -344,24 +390,27 @@ extension AppModel {
     /// adapter so viewers can resolve the same names; chat lists come from the
     /// service because rows need kind and posting rights.
     func telegramPage(location: LocationRef, path: String, query: String, cursor: TelegramCursor?) async throws -> TelegramPageResult {
-        guard let id = telegramConnectionID(location) else { throw EngineFailure(code: "notfound", message: "", data: nil) }
+        guard let session = telegramBrowseSession(location) else { throw TelegramError.notSignedIn }
+        let id = session.connection
         let scope = try TelegramScope(path: path)
         #if DEBUG
         if TelegramSamples.isSample(id) { return try samplePage(id, scope: scope) }
         #endif
         if offline { throw TelegramError.network }
-        let service = try await telegramService(id)
+        let service = try await telegramFolderService(session)
         switch scope {
         case .root:
             var after: TelegramPageCursor?
             if case .chats(let value) = cursor { after = value }
             let page = try await service.chats(after: after)
+            try checkTelegramBrowseSession(session)
             fetchAutomaticIcon(for: id)
             return try rootPage(page, connection: id)
         case .archived:
             var after: TelegramPageCursor?
             if case .archived(let value) = cursor { after = value }
             let page = try await service.archivedChats(after: after)
+            try checkTelegramBrowseSession(session)
             if let total = page.total { telegramCache.archivedTotals[id] = total }
             let rows = try page.items.map { try chatRow($0, connection: id) }
             noteShareDestinations(id, rows: rows)
@@ -371,6 +420,7 @@ extension AppModel {
             var after: TelegramPageCursor?
             if case .topics(let value) = cursor { after = value }
             let page = try await service.topics(in: folder.peer, after: after)
+            try checkTelegramBrowseSession(session)
             let rows = try page.items.map { topic in
                 let path = try TelegramRoute.folder(topic.folder).appending(to: "")
                 telegramCache.titles[TelegramCache.key(id, path)] = topic.title
@@ -388,6 +438,7 @@ extension AppModel {
             request.search = trimmed.isEmpty ? nil : trimmed
             request.limit = 100
             let data = try await EngineClient.call(request).data
+            try checkTelegramBrowseSession(session)
             let rows = (data?.items ?? []).filter { !$0.isDir }.map {
                 TelegramRow(item: $0, kind: .file, readOnly: true, protected: chat.isProtected)
             }
@@ -430,47 +481,49 @@ extension AppModel {
 
     // MARK: Chat folders (build 5 §2). Read-only: Wharf never edits them.
 
-    /// The account's folders as last loaded, from memory or the disk cache.
-    func telegramCachedFolders(_ location: LocationRef) -> [TelegramDialogFilter] {
-        guard let id = telegramConnectionID(location) else { return [] }
-        if let folders = telegramCache.folders[id] { return folders }
-        #if DEBUG
-        if TelegramSamples.isSample(id) { return [] }
-        #endif
-        let stored = TelegramFolderStore.load(id) ?? []
-        telegramCache.folders[id] = stored
-        return stored
+    func telegramBrowseSession(_ location: LocationRef) -> TelegramBrowseSession? {
+        guard let id = telegramConnectionID(location),
+              let account = connections.first(where: { $0.id == id })?.user else { return nil }
+        return telegramCache.browseSession(id, account: account)
     }
 
-    /// Asks Telegram for the folder list. A failure keeps the last list
-    /// (none, the first time) and shows no error; All Chats works as before.
-    func refreshTelegramFolders(_ location: LocationRef) async -> [TelegramDialogFilter] {
-        guard let id = telegramConnectionID(location) else { return [] }
-        let folders: [TelegramDialogFilter]
+    /// The account's last successful snapshot, never an unowned legacy cache.
+    func telegramCachedFolders(_ location: LocationRef) -> [TelegramDialogFilter] {
+        guard let session = telegramBrowseSession(location) else { return [] }
+        #if DEBUG
+        if TelegramSamples.isSample(session.connection) { return TelegramSamples.folders }
+        #endif
+        return telegramCache.cachedFolders(session)
+    }
+
+    /// A failed refresh hides the tabs. Cancellation or a replaced session is
+    /// not a refresh result and must not erase the current account's cache.
+    func refreshTelegramFolders(_ location: LocationRef) async -> TelegramFolderRefresh? {
+        guard let session = telegramBrowseSession(location) else { return nil }
+        #if DEBUG
+        if TelegramSamples.isSample(session.connection) { return .loaded(TelegramSamples.folders) }
+        #endif
         do {
-            #if DEBUG
-            if TelegramSamples.isSample(id) {
-                telegramCache.folders[id] = TelegramSamples.folders
-                return TelegramSamples.folders
-            }
-            #endif
             if offline { throw TelegramError.network }
-            folders = try await telegramService(id).chatFolders()
+            let service = try await telegramFolderService(session)
+            let folders = try await service.chatFolders()
+            try await checkTelegramFolderAccount(service, session: session)
+            guard telegramBrowseSession(location) == session else { return nil }
+            telegramCache.updateFolders(folders, session: session)
+            return .loaded(folders)
+        } catch is CancellationError {
+            return nil
         } catch {
-            return telegramCachedFolders(location)
+            guard !Task.isCancelled, telegramBrowseSession(location) == session else { return nil }
+            telegramCache.updateFolders(nil, session: session)
+            return .unavailable
         }
-        guard !telegramCache.closing.contains(id), connections.contains(where: { $0.id == id }) else { return [] }
-        if telegramCache.folders[id] != folders {
-            telegramCache.folders[id] = folders
-            TelegramFolderStore.save(folders, connection: id)
-        }
-        return folders
     }
 
     /// One folder's chats, in the folder's order, as root rows.
     func telegramFolderPage(location: LocationRef, folder: TelegramDialogFilter) async throws -> TelegramPageResult {
-        guard let id = telegramConnectionID(location) else { throw EngineFailure(code: "notfound", message: "", data: nil) }
-        let chats: [TelegramChat]
+        guard let session = telegramBrowseSession(location) else { throw TelegramError.notSignedIn }
+        let id = session.connection
         #if DEBUG
         if TelegramSamples.isSample(id) {
             let rows = try folder.order(TelegramSamples.chats).map { try chatRow($0, connection: id) }
@@ -478,10 +531,34 @@ extension AppModel {
         }
         #endif
         if offline { throw TelegramError.network }
-        chats = try await telegramService(id).chats(in: folder)
+        let service = try await telegramFolderService(session)
+        let chats = try await service.chats(in: folder)
+        try await checkTelegramFolderAccount(service, session: session)
+        try checkTelegramBrowseSession(session)
         let rows = try chats.map { try chatRow($0, connection: id) }
         noteShareDestinations(id, rows: rows)
         return TelegramPageResult(rows: rows, next: nil)
+    }
+
+    private func checkTelegramBrowseSession(_ session: TelegramBrowseSession) throws {
+        try Task.checkCancellation()
+        guard telegramBrowseSession(.connection(session.connection)) == session else { throw CancellationError() }
+    }
+
+    private func telegramFolderService(_ session: TelegramBrowseSession) async throws -> TelegramService {
+        let service = try await telegramService(session.connection)
+        try await checkTelegramFolderAccount(service, session: session)
+        return service
+    }
+
+    /// Sign-in can change the Keychain session before the connection record is
+    /// saved. Do not fetch or publish folders for that mismatched identity.
+    private func checkTelegramFolderAccount(_ service: TelegramService, session: TelegramBrowseSession) async throws {
+        let state = await service.authorizationState()
+        try checkTelegramBrowseSession(session)
+        guard case .signedIn(let account) = state, String(account.userID) == session.account else {
+            throw TelegramError.notSignedIn
+        }
     }
 
     /// Records listed chats or topics for Save to Wharf and refreshes its snapshot.
@@ -542,10 +619,12 @@ extension AppModel {
     /// The chat's current rights and protection. Refreshed once per folder
     /// open; protection is never assumed absent when the chat is unknown.
     func telegramChat(_ id: UUID, folder: TelegramFolder, refresh: Bool = true) async throws -> TelegramChat {
+        guard let session = telegramBrowseSession(.connection(id)) else { throw TelegramError.notSignedIn }
         let key = TelegramCache.key(id, TelegramCache.peerKey(folder.peer))
         if !refresh, let cached = telegramCache.chats[key] { return cached }
         do {
-            let chat = try await telegramService(id).chat(folder.peer)
+            let chat = try await telegramFolderService(session).chat(folder.peer)
+            try checkTelegramBrowseSession(session)
             let previous = telegramCache.chats[key]
             if previous?.canSendMedia != chat.canSendMedia || previous?.isProtected != chat.isProtected || previous?.lastMessageDate != chat.lastMessageDate {
                 telegramCache.observations[key] = nil
@@ -553,6 +632,7 @@ extension AppModel {
             telegramCache.chats[key] = chat
             return chat
         } catch {
+            try checkTelegramBrowseSession(session)
             objectWillChange.send()
             telegramCache.observations[key] = nil
             throw error
@@ -668,9 +748,18 @@ extension AppModel {
     /// Persists only the account ID and public names; the session stays in
     /// the package's Keychain items for this connection UUID.
     func saveTelegramConnection(id: UUID, account: TelegramAccount, name: String = "Telegram") throws {
-        telegramCache.closing.remove(id)
+        guard !telegramCache.closing.contains(id) else { throw TelegramError.notSignedIn }
+        let user = String(account.userID)
+        if let previous = connections.first(where: { $0.id == id }), previous.user != user {
+            telegramCache.forget(id)
+            NotificationCenter.default.post(name: .wharfTelegramSignedOut, object: id)
+        } else {
+            // Same account reconnect: retain its tab preference, but require
+            // fresh definitions and reject work started before this login.
+            telegramCache.invalidateFolderSession(id)
+        }
         let connection = Connection(id: id, name: name, service: .telegram, address: account.displayName,
-            port: nil, user: String(account.userID), share: account.username ?? "", startFolder: "", guest: false,
+            port: nil, user: user, share: account.username ?? "", startFolder: "", guest: false,
             usesPrivateKey: false, hostKey: "", fingerprint: "")
         try upsert(connection, password: nil, keyPEM: nil, passphrase: nil)
     }
@@ -688,13 +777,15 @@ extension AppModel {
     func signOutTelegram(_ connection: Connection, removing: Bool) async throws {
         let id = connection.id
         telegramCache.closing.insert(id)
+        telegramCache.forget(id)
+        publishSharedPlaces()
+        NotificationCenter.default.post(name: .wharfTelegramSignedOut, object: id)
         let registry = TelegramProviderRegistry.shared
         // The registry refuses new services for this connection, including
         // the adapter's, until sign-out ends either way.
         await registry.beginClosing(id)
         let service = await registry.serviceForSignOut(id)
         await registry.remove(connectionID: id.uuidString)
-        telegramCache.forget(id)
         do {
             // Remote logout is best effort inside; only local deletion throws.
             try await service.logOut()
@@ -706,8 +797,6 @@ extension AppModel {
         // Drop any instance a racing adapter request created from the old
         // Keychain snapshot while the logout was in flight.
         await registry.remove(connectionID: id.uuidString)
-        telegramCache.forget(id)
-        publishSharedPlaces()
         failedConnections.remove(id)
         await registry.endClosing(id)
         if removing {

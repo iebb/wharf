@@ -69,6 +69,14 @@ struct TelegramFolderView: View {
     }
     private var tabKey: String? { model.telegramConnectionID(location).map(TelegramFolderTabs.key) }
     private var showsTabs: Bool { scope == .root && TelegramFolderTabs.showsRow(folders) }
+    private var browseRoute: BrowseRoute {
+        BrowseRoute(route: FolderRoute(location: location, path: path), session: model.telegramBrowseSession(location))
+    }
+
+    private struct BrowseRoute: Hashable {
+        let route: FolderRoute
+        let session: TelegramBrowseSession?
+    }
     private var selectedFolder: TelegramDialogFilter? {
         guard case .folder(let id) = tab else { return nil }
         return folders.first { $0.id == id }
@@ -86,11 +94,9 @@ struct TelegramFolderView: View {
         let filtered = TelegramFolderTabs.search(rows, query: query)
         switch scope {
         case .root:
-            // A folder keeps Telegram's order for it; Saved isn't forced first.
-            if selectedFolder != nil { return rootByName ? TelegramOrdering.root(filtered, byName: true) : filtered }
             // An archive container alone isn't evidence of a chat.
             let root = rootEmpty == .noChats ? filtered.filter { $0.kind != .archived } : filtered
-            return TelegramOrdering.root(root, byName: rootByName)
+            return TelegramFolderTabs.order(root, tab: tab, byName: rootByName)
         case .archived: return rootByName ? TelegramOrdering.root(filtered, byName: true) : filtered
         default: return filtered
         }
@@ -128,7 +134,12 @@ struct TelegramFolderView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await reload() }
-        .task(id: FolderRoute(location: location, path: path)) {
+        .task(id: browseRoute) {
+            clear()
+            guard model.telegramBrowseSession(location) != nil else {
+                problem = .init(kind: .signIn)
+                return
+            }
             if scope == .root {
                 folders = model.telegramCachedFolders(location)
                 tab = TelegramFolderTabs.resolve(stored: tabKey.flatMap { UserDefaults.standard.string(forKey: $0) }, folders: folders)
@@ -149,19 +160,17 @@ struct TelegramFolderView: View {
             // query is active, so it isn't limited to the first loaded page.
             if !isChat, !query.isEmpty { Task { await loadMore() } }
         }
-        .task(id: scope == .root ? FolderRoute(location: location, path: path) : nil) {
-            // Telegram has no folder push here; ask again while the root is open.
-            guard scope == .root else { return }
-            while !Task.isCancelled {
-                await refreshFolders()
-                try? await Task.sleep(for: .seconds(60))
+        .task(id: scope == .root && scenePhase == .active ? browseRoute : nil) {
+            // The transport only exposes RPC replies. Poll serially while
+            // this root is visible and foregrounded; never scan other tabs.
+            guard scope == .root, scenePhase == .active,
+                  let session = model.telegramBrowseSession(location) else { return }
+            var periodic = false
+            while !Task.isCancelled, model.telegramBrowseSession(location) == session {
+                await refreshFolders(session: session, periodic: periodic)
+                do { try await Task.sleep(for: .seconds(60)) } catch { break }
+                periodic = true
             }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active, scope == .root { Task { await refreshFolders() } }
-        }
-        .onChange(of: model.connections) { _, _ in
-            if model.telegramConnectionID(location) == nil { clear() }
         }
         .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { Task { await reload() } }
         .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { notification in
@@ -188,7 +197,9 @@ struct TelegramFolderView: View {
                     .frame(minHeight: 44)
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) { options }
+            if scope != .root || tab == .all {
+                ToolbarItem(placement: .topBarTrailing) { options }
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             BrowserDock(query: $query, prompt: searchPrompt, showTransfers: $showTransfers) {
@@ -298,7 +309,7 @@ struct TelegramFolderView: View {
                 .font(.footnote).foregroundStyle(.secondary)
                 .listRowSeparator(.hidden)
         }
-        if loading && rows.isEmpty {
+        if loading && displayed.isEmpty {
             ProgressView(isChat ? "Loading Files…" : "Loading Chats…")
                 .frame(maxWidth: .infinity, minHeight: 100)
                 .listRowSeparator(.hidden)
@@ -537,87 +548,114 @@ struct TelegramFolderView: View {
 
     /// A tab tap: remembered per account; rows already loaded show at once.
     private func choose(_ value: TelegramTab) {
-        guard value != tab else { return }
+        guard value != tab, let session = model.telegramBrowseSession(location) else { return }
         if let key = tabKey { UserDefaults.standard.set(value.storage, forKey: key) }
+        showTab(value)
+        let token = requestID
+        Task {
+            guard requestID == token, model.telegramBrowseSession(location) == session else { return }
+            await reload()
+        }
+    }
+
+    private func showTab(_ value: TelegramTab) {
         tab = value
+        requestID = UUID()
         selection = []
+        loading = true; paging = false; problem = nil; pageProblem = nil
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
             rows = tabRows[value] ?? []
             next = nil
         }
-        Task { await reload() }
     }
 
-    /// Fresh folders replace the cached ones silently; a deleted selected
-    /// folder falls back to All Chats without an alert.
-    private func refreshFolders() async {
-        let fresh = await model.refreshTelegramFolders(location)
-        guard !Task.isCancelled, fresh != folders else { return }
-        folders = fresh
-        if case .folder(let id) = tab, !fresh.contains(where: { $0.id == id }) {
-            tab = .all
-            if let key = tabKey { UserDefaults.standard.set(TelegramTab.all.storage, forKey: key) }
-            rows = tabRows[.all] ?? []
-            next = nil
+    /// A missing or unavailable folder falls back to All Chats. A transient
+    /// failure hides the tabs without discarding the remembered selection.
+    private func refreshFolders(session: TelegramBrowseSession, periodic: Bool) async {
+        guard let refresh = await model.refreshTelegramFolders(location), !Task.isCancelled,
+              model.telegramBrowseSession(location) == session else { return }
+        let previous = selectedFolder
+        let fresh = refresh.folders
+        if folders != fresh {
+            // Reusing a folder ID isn't enough: its membership rules may
+            // have changed, or the folder could have disappeared.
+            for folder in folders where !fresh.contains(folder) { tabRows[.folder(folder.id)] = nil }
+            folders = fresh
+        }
+        let stored = tabKey.flatMap { UserDefaults.standard.string(forKey: $0) }
+        let resolved = TelegramFolderTabs.resolve(stored: stored, folders: fresh)
+        if case .loaded = refresh, resolved == .all, case .folder = TelegramTab(storage: stored), let key = tabKey {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        if resolved != tab {
+            showTab(resolved)
             await reload()
-        } else if selectedFolder != nil {
-            await reload()
+        } else if let folder = selectedFolder,
+                  refresh.shouldReload(folder, previous: previous, periodic: periodic) {
+            if folder != previous { showTab(resolved) }
+            if folder != previous || !loading { await reload(keepingRowsOnFailure: folder == previous) }
         }
     }
 
     private func clear() {
-        rows = []; next = nil; pageProblem = nil; selection = []; loading = false
-        tabRows = [:]; folders = []; tab = .all
+        rows = []; next = nil; problem = nil; pageProblem = nil; selection = []; loading = false; paging = false
+        tabRows = [:]; folders = []; tab = .all; readOnly = false
         requestID = UUID()
     }
 
-    private func reload() async {
-        let token = UUID()
-        requestID = token
-        let search = query
-        let shown = tab, folder = scope == .root ? selectedFolder : nil
-        loading = true; problem = nil; pageProblem = nil; next = nil
-        defer { if requestID == token { loading = false } }
+    private func listingRequest() -> TelegramListingRequest {
+        TelegramListingRequest(id: requestID, tab: tab, scope: scope, query: query)
+    }
+
+    private func reload(keepingRowsOnFailure: Bool = false) async {
+        guard let session = model.telegramBrowseSession(location) else { return }
+        requestID = UUID()
+        let request = listingRequest()
+        let folder = scope == .root ? selectedFolder : nil
+        loading = true; paging = false; problem = nil; pageProblem = nil; next = nil
+        defer { if requestID == request.id { loading = false } }
         do {
             let page = if let folder {
                 try await model.telegramFolderPage(location: location, folder: folder)
             } else {
-                try await model.telegramPage(location: location, path: path, query: isChat ? search : "", cursor: nil)
+                try await model.telegramPage(location: location, path: path, query: request.serverQuery ?? "", cursor: nil)
             }
             try Task.checkCancellation()
-            guard requestID == token, query == search else { return }
-            rows = page.rows; next = page.next
-            if scope == .root { tabRows[shown] = page.rows }
-            if isChat && search.isEmpty { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
+            guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
+            if rows != page.rows { rows = page.rows }
+            next = page.next
+            if scope == .root, tabRows[request.tab] != page.rows { tabRows[request.tab] = page.rows }
+            if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
             if isChat { await media.listed(rows.map(\.item), fallback: layout) }
+            guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             readOnly = model.telegramCanSendMedia(location, path: path) == false
         } catch is CancellationError { }
         catch {
-            guard requestID == token, query == search else { return }
+            guard !Task.isCancelled, listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             let mapped = TelegramProblem.from(error)
-            rows = []; next = nil; problem = mapped
-            model.forgetTelegramFiles(location, path: path)
+            if mapped.kind == .signIn { clear(); problem = mapped }
+            else if !keepingRowsOnFailure { rows = []; next = nil; problem = mapped }
+            if isChat { model.forgetTelegramFiles(location, path: path) }
         }
     }
 
     private func loadMore() async {
-        guard let cursor = next, !paging, !loading else { return }
-        let token = requestID
-        let search = query
+        guard let cursor = next, !paging, !loading, let session = model.telegramBrowseSession(location) else { return }
+        let request = listingRequest()
         paging = true; pageProblem = nil
-        defer { paging = false }
+        defer { if requestID == request.id { paging = false } }
         do {
-            let page = try await model.telegramPage(location: location, path: path, query: isChat ? search : "", cursor: cursor)
+            let page = try await model.telegramPage(location: location, path: path, query: request.serverQuery ?? "", cursor: cursor)
             try Task.checkCancellation()
-            guard requestID == token, query == search else { return }
+            guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             var existing = Set(rows.map(\.id))
             rows.append(contentsOf: page.rows.filter { existing.insert($0.id).inserted })
             next = page.next
-            if scope == .root { tabRows[tab] = rows }
-            if isChat && search.isEmpty { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
+            if scope == .root { tabRows[request.tab] = rows }
+            if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
         } catch is CancellationError { }
         catch {
-            guard requestID == token else { return }
+            guard !Task.isCancelled, listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             let mapped = TelegramProblem.from(error)
             if mapped.kind == .signIn { clear(); problem = mapped } else { pageProblem = mapped }
         }
@@ -638,6 +676,20 @@ struct TelegramFolderView: View {
             try await model.sendToTelegram(pickedURLs, location: location, path: path)
             showTransfers = true
         } catch { sendProblem = TelegramProblem.from(error) }
+    }
+}
+
+/// Local directory filters never change the underlying request. In-chat
+/// media searches do, so their late results must still be rejected.
+struct TelegramListingRequest: Equatable {
+    let id: UUID
+    let tab: TelegramTab
+    let serverQuery: String?
+
+    init(id: UUID, tab: TelegramTab, scope: TelegramScope, query: String) {
+        self.id = id
+        self.tab = tab
+        serverQuery = scope.isChat ? query : nil
     }
 }
 
