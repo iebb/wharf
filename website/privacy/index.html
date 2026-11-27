@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wharf Privacy Policy</title>
+<meta name="description" content="How Wharf, the file explorer for iPhone and iPad, handles your files, passwords, Telegram sign-in and lyrics lookups.">
+<link rel="canonical" href="https://wharf.ieb.app/privacy/">
+<link rel="icon" type="image/png" href="/assets/favicon-64.png">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap"><a class="brand" href="/"><img src="/assets/icon-256.png" alt="" width="32" height="32">Wharf</a><nav aria-label="Main"><a href="/support/">Support</a><a href="/privacy/" aria-current="page">Privacy</a></nav></div></header>
+<main id="main" class="doc"><div class="wrap">
+<h1>Wharf Privacy Policy</h1>
+<p class="meta">Effective 28 November 2026, for Wharf 1.0</p>
+<p class="lede">Wharf is a file explorer for iPhone and iPad, published by Kitta Ltd. This policy explains how Wharf handles information when you use the app and its Save to Wharf share extension.</p>
+
+<div class="summary">
+<p>Kitta Ltd does not collect or receive your files, passwords or usage data. Wharf has no accounts of its own, no analytics, no advertising and no tracking. Wharf talks to the servers and services you add. On its own it contacts only LRCLIB, to look up song lyrics, and you can turn that off.</p>
+</div>
+
+<h2>What Wharf collects</h2>
+<p>We don't collect anything. Wharf has no server of ours, and nothing you do in the app is sent to Kitta Ltd. What the app keeps stays on your device, and what it sends goes only to the places described below.</p>
+
+<h2>Your connections</h2>
+<p>When you add a connection (SMB, SFTP, WebDAV, Amazon S3, S3-compatible storage or FTP), Wharf stores its details on your device: its name, service, address, port, user name, folder or bucket, region and, for SFTP, the server's verified host key. Passwords, access keys, private keys and passphrases are stored in your device's Keychain, set so they don't sync to iCloud and don't move to another device.</p>
+<p>Wharf uses these details only to sign in to the server you entered them for, and sends your files and folder requests only to that server. The server's owner handles what it receives under their own practices.</p>
+<ul>
+<li>FTP connections are not encrypted, so your FTP password and files cross the network as plain text. Use SFTP or WebDAV over https:// where you can.</li>
+<li>For a WebDAV connection, Wharf fetches the site's icon from the same server, signing in with the details you saved, to show it next to the connection. If the address starts with http:// rather than https://, that request is not encrypted either.</li>
+</ul>
+<p>Folders you add from the Files app are remembered as bookmarks, so Wharf can open them again. Wharf can see only the folders you pick.</p>
+
+<h2>Telegram</h2>
+<p>If you add a Telegram connection, Wharf connects your device directly to Telegram's servers. Nothing passes through Kitta Ltd.</p>
+<ul>
+<li><strong>Signing in.</strong> Your phone number and the code Telegram sends you go to Telegram. If you use two-step verification, Wharf proves your password to Telegram using Telegram's secure protocol; the password itself is never sent.</li>
+<li><strong>Each connection.</strong> Like every Telegram app, Wharf tells Telegram its name and version, your iOS or iPadOS version and your language.</li>
+<li><strong>Browsing.</strong> Wharf asks Telegram for your chat list and the photos, videos and files in each chat. It doesn't show message text, doesn't send read receipts or your online status, and doesn't request or show ads. A search you type inside a chat is sent to Telegram.</li>
+<li><strong>Sending files.</strong> When you confirm Send Here, Wharf uploads the files you chose, with their names, to that chat. Anyone in the chat can then see them.</li>
+</ul>
+<p>Your Telegram session is stored in the Keychain on your device and doesn't sync. Wharf keeps your account name, user ID and username with the connection, and stores chat names, chat photos and your folder list on your device so the app opens quickly. Sign Out ends the session with Telegram and deletes the session, chat names, chat photos and folder list from your device. Remove Connection also deletes the account name and ID. Telegram handles your account under the <a href="https://telegram.org/privacy">Telegram Privacy Policy</a>. Wharf is an independent app and is not affiliated with Telegram.</p>
+
+<h2>Lyrics</h2>
+<p>When you play a song, Wharf first looks for lyrics in the song file and in a lyrics file with the same name in the same folder. If neither has any, Wharf sends the song's title, artist and album, as written in the file, and its length to LRCLIB (lrclib.net), a free lyrics service. It never sends the file name, its location, your servers or your accounts. Like any website, LRCLIB can see your device's IP address. Lyrics aren't saved on your device.</p>
+<p>This lookup is on by default. To turn it off, go to Settings › Music › Look Up Lyrics Online in Wharf. LRCLIB handles requests under its own practices.</p>
+
+<h2>Stored on your device</h2>
+<ul>
+<li><strong>Your files</strong> in On My iPhone or On My iPad, and files you save with the Save to Wharf share extension.</li>
+<li><strong>Thumbnails and track details.</strong> Wharf keeps thumbnails, artwork and track details (such as dates taken, durations, titles, artists and albums) read from your files, up to 200 MB, so folders open faster. Settings › Storage › Clear Thumbnails deletes them.</li>
+<li><strong>Transfer history</strong>, including file, source and destination names, so you can see, cancel and retry transfers.</li>
+<li><strong>Preferences</strong>, such as appearance, the view you chose for each folder, editor settings and recent Save to Wharf destinations.</li>
+</ul>
+<p>Music and video you play from a server are streamed as needed rather than saved. Temporary copies made while sending files to Telegram are deleted afterwards.</p><p>Your files in On My iPhone or On My iPad, your connection details (without passwords and keys) and your preferences can be included in your device backup, as with other apps.</p>
+
+<h2>Permissions</h2>
+<ul>
+<li><strong>Local Network</strong>, to reach file servers on your network that you choose. You can turn it off in Settings › Privacy &amp; Security › Local Network.</li>
+<li><strong>Photos.</strong> Wharf doesn't ask for access to your photo library. If you pick a photo as a connection's icon, Apple's picker gives Wharf only that photo.</li>
+</ul>
+
+<h2>How information is used</h2>
+<p>Everything above is used only to provide Wharf's features: browsing, playing, editing and moving your files, showing lyrics and keeping the app quick. None of it is used for advertising, profiling or analytics.</p>
+
+<h2>Third parties</h2>
+<p>Kitta Ltd doesn't share or sell your data, because we don't receive it. Wharf sends data only to:</p>
+<ul>
+<li>the servers and storage services you add, which handle it under their owners' practices;</li>
+<li>Telegram, if you add a Telegram connection;</li>
+<li>LRCLIB, for lyrics lookups, unless you turn them off.</li>
+</ul>
+<p>Wharf includes open-source components, such as rclone for file connections and Runestone for the code editor. They run on your device and have no analytics, advertising or tracking in Wharf. Links you tap, such as Made with AirBuild, open in your browser, and the site you visit handles the request.</p>
+
+<h2>Retention and deletion</h2>
+<p>Data stays on your device until you delete it. You can remove a connection, which deletes its details and saved passwords and keys; sign out of Telegram; clear thumbnails in Settings › Storage; and delete files in Wharf. Deleting Wharf removes its files and data from your device. iOS may keep Keychain items after an app is deleted; reinstalled, Wharf can't use them, and they are removed if you erase your device. Kitta Ltd holds no copy of your data, so there is nothing held by us to delete. Telegram, LRCLIB and your own servers keep data under their own policies.</p>
+
+<h2>Your choices</h2>
+<p>You can turn off Look Up Lyrics Online, sign out of Telegram, remove any connection, and turn off Local Network access at any time. Each takes effect straight away.</p>
+
+<h2>Children</h2>
+<p>Wharf does not knowingly collect personal data from children or anyone else.</p>
+
+<h2>Changes</h2>
+<p>If Wharf's data practices change, this policy and the App Store privacy details will be updated, with a new effective date. The current policy is always at wharf.ieb.app/privacy.</p>
+
+<h2>Contact</h2>
+<p>For privacy questions, email Kitta Ltd at <a href="mailto:privacy@ieb.app">privacy@ieb.app</a>. For help with the app, see <a href="/support/">Support</a>.</p>
+</div></main>
+<footer>
+  <div class="wrap">
+    <p>© 2026 Kitta Ltd</p>
+    <a href="/support/">Support</a>
+    <a href="/privacy/">Privacy</a>
+    <a class="made-with-airbuild" href="https://air.build/?utm_source=made-with-airbuild&amp;utm_medium=website"><svg aria-hidden="true" width="0.9em" height="0.9em" viewBox="0 0 256 256" fill="currentColor" style="vertical-align: -0.1em; margin-inline-end: 0.35em"><path d="M89.5996 0C103.041 0 109.762 0.000398636 114.896 2.61621C119.411 4.91717 123.083 8.5886 125.384 13.1045C128 18.2384 128 24.9592 128 38.4004V55.7365C128 55.882 128.118 56 128.263 56C128.396 56 128.508 55.9001 128.525 55.7683C132.565 24.3101 159.443 0 192 0C227.346 0 256 28.6538 256 64C256 96.4664 231.825 123.285 200.494 127.439C200.213 127.477 200 127.716 200 128C200 128.283 200.213 128.522 200.494 128.56C231.825 132.714 256 159.534 256 192C256 227.346 227.346 256 192 256C159.533 256 132.714 231.825 128.56 200.494C128.522 200.213 128.283 200 128 200C127.717 200 127.478 200.213 127.44 200.494C123.286 231.825 96.4666 256 64 256C28.6538 256 0 227.346 0 192C0 159.443 24.3101 132.565 55.7683 128.525C55.9001 128.508 56 128.396 56 128.263C56 128.118 55.882 128 55.7365 128H38.4004C24.9592 128 18.2384 128 13.1045 125.384C8.5886 123.083 4.91717 119.411 2.61621 114.896C0.000398636 109.762 0 103.041 0 89.5996V38.4004C0 24.9592 0.000398636 18.2384 2.61621 13.1045C4.91717 8.5886 8.5886 4.91717 13.1045 2.61621C18.2384 0.000398636 24.9592 0 38.4004 0H89.5996ZM112 80C100.799 80 95.1982 79.9998 90.9199 82.1797C87.1568 84.0971 84.0971 87.1568 82.1797 90.9199C79.9998 95.1982 80 100.799 80 112V144C80 155.201 79.9998 160.802 82.1797 165.08C84.0971 168.843 87.1568 171.903 90.9199 173.82C95.1982 176 100.799 176 112 176H144C155.201 176 160.802 176 165.08 173.82C168.843 171.903 171.903 168.843 173.82 165.08C176 160.802 176 155.201 176 144V112C176 100.799 176 95.1982 173.82 90.9199C171.903 87.1568 168.843 84.0971 165.08 82.1797C160.802 79.9998 155.201 80 144 80H112Z"/></svg>Made with AirBuild</a>
+  </div>
+</footer>
+</body>
+</html>

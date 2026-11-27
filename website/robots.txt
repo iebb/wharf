@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://wharf.ieb.app/sitemap.xml
