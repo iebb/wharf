@@ -433,7 +433,6 @@
 				CURRENT_PROJECT_VERSION = 5;
 				INFOPLIST_FILE = "Support/Wharf-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
-				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Wharf uses your local network to find and connect to file servers you choose.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -532,7 +531,6 @@
 				CURRENT_PROJECT_VERSION = 5;
 				INFOPLIST_FILE = "Support/Wharf-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
-				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Wharf uses your local network to find and connect to file servers you choose.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
