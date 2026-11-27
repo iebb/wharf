@@ -10,6 +10,9 @@ struct BrowserDock<Actions: View>: View {
     @Binding var query: String
     var prompt: String
     @Binding var showTransfers: Bool
+    /// The page colour the dock fades into: Home's grouped page, or the
+    /// folders' system background.
+    var background = Color(.systemBackground)
     @ViewBuilder var actions: () -> Actions
     @FocusState private var searching: Bool
 
@@ -38,14 +41,14 @@ struct BrowserDock<Actions: View>: View {
                 .padding(.leading, 16)
                 .padding(.trailing, query.isEmpty ? 16 : 0)
                 .frame(height: 48)
-                .glassEffect(.regular, in: .capsule)
+                .dockSurface(Capsule())
                 Button { searching = false; showTransfers = true } label: {
                     Image(systemName: "arrow.up.arrow.down").font(.body).frame(width: 48, height: 48)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Transfers")
                 .accessibilityValue("\(model.activeTransferCount) active")
-                .glassEffect(.regular, in: .circle)
+                .dockSurface(Circle())
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .accessibilityShowsLargeContentViewer()
             }
@@ -56,9 +59,9 @@ struct BrowserDock<Actions: View>: View {
         .background {
             GeometryReader { geometry in
                 LinearGradient(stops: [
-                    .init(color: Color(.systemBackground).opacity(0), location: 0),
-                    .init(color: Color(.systemBackground).opacity(0.96), location: 20 / max(20, geometry.size.height + 20)),
-                    .init(color: Color(.systemBackground).opacity(0.96), location: 1)
+                    .init(color: background.opacity(0), location: 0),
+                    .init(color: background.opacity(0.96), location: 20 / max(20, geometry.size.height + 20)),
+                    .init(color: background.opacity(0.96), location: 1)
                 ], startPoint: .top, endPoint: .bottom)
                 .padding(.top, -20)
                 .ignoresSafeArea(edges: .bottom)
@@ -68,10 +71,29 @@ struct BrowserDock<Actions: View>: View {
 }
 
 extension BrowserDock where Actions == EmptyView {
-    init(query: Binding<String>, prompt: String, showTransfers: Binding<Bool>) {
+    init(query: Binding<String>, prompt: String, showTransfers: Binding<Bool>, background: Color = Color(.systemBackground)) {
         self._query = query
         self.prompt = prompt
         self._showTransfers = showTransfers
+        self.background = background
         self.actions = { EmptyView() }
     }
+}
+
+/// Glass, or the opaque card colour with Reduce Transparency (design rev. 2 §1).
+private struct DockSurface<S: Shape>: ViewModifier {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background(WharfColor.card, in: shape).overlay(shape.stroke(Color(.separator), lineWidth: 0.5))
+        } else {
+            content.glassEffect(.regular, in: shape)
+        }
+    }
+}
+
+private extension View {
+    func dockSurface<S: Shape>(_ shape: S) -> some View { modifier(DockSurface(shape: shape)) }
 }

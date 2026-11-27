@@ -4,67 +4,6 @@ import SwiftUI
 import UIKit
 import WharfTelegram
 
-enum Service: String, Codable, CaseIterable, Identifiable {
-    case smb, sftp, webdav, s3, s3Compatible, ftp, telegram
-
-    // Add services here only after their protocol checks pass.
-    static let verified: [Service] = [.smb, .sftp, .webdav, .s3, .s3Compatible, .ftp, .telegram]
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .smb: "SMB"
-        case .sftp: "SFTP"
-        case .webdav: "WebDAV"
-        case .s3: "Amazon S3"
-        case .s3Compatible: "S3-Compatible"
-        case .ftp: "FTP"
-        case .telegram: "Telegram"
-        }
-    }
-    var symbol: String { if self == .telegram { return "bubble.left.and.bubble.right" }; return self == .sftp ? "terminal" : (isS3 ? "externaldrive.connected.to.line.below" : "server.rack") }
-    var isS3: Bool { self == .s3 || self == .s3Compatible }
-    var detail: String {
-        switch self {
-        case .smb: "Files on a shared folder."
-        case .sftp: "Files on an SSH server."
-        case .webdav: "Files on a WebDAV server, including Nextcloud."
-        case .s3: "Files in an Amazon S3 bucket."
-        case .s3Compatible: "Files in an S3-compatible store."
-        case .ftp: "Files on an FTP server."
-        case .telegram: "Files and media from your chats."
-        }
-    }
-}
-
-struct Connection: Codable, Identifiable, Hashable {
-    var id: UUID
-    var name: String
-    var service: Service
-    var address: String
-    var port: Int?
-    var user: String
-    var share: String
-    var startFolder: String
-    var guest: Bool
-    var usesPrivateKey: Bool
-    var hostKey: String
-    var fingerprint: String
-    var bucket: String?
-    var region: String?
-}
-
-struct PickedFolder: Codable, Identifiable, Hashable {
-    var id: UUID
-    var name: String
-    var bookmark: Data
-}
-
-enum LocationRef: Hashable, Codable {
-    case local
-    case connection(UUID)
-    case folder(UUID)
-}
-
 struct FolderRoute: Hashable {
     var location: LocationRef
     var path: String
@@ -132,27 +71,6 @@ struct ListingPresentation: Identifiable {
     var offerGoUp: Bool
     var offerRetry: Bool
     var detail: String?
-}
-
-enum NameRules {
-    static func problem(for name: String) -> String? {
-        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.contains("/") || name.contains("\\") || name.contains("\u{0}") || name == "." || name == ".." {
-            return "Enter a name this location allows."
-        }
-        return nil
-    }
-
-    static func keepBothName(original: String, existing: Set<String>) -> String {
-        let ext = (original as NSString).pathExtension
-        let base = (original as NSString).deletingPathExtension
-        var index = 2
-        var candidate = ""
-        repeat {
-            candidate = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
-            index += 1
-        } while existing.contains(candidate) && index < 10000
-        return candidate
-    }
 }
 
 enum FileSort {
@@ -328,13 +246,16 @@ final class AppModel: ObservableObject {
 
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        localRoot = documents.appendingPathComponent("Wharf", isDirectory: true)
+        // On My iPhone lives in the App Group so Save to Wharf can save there.
+        localRoot = SharedContainer.appLocalRoot(legacy: documents.appendingPathComponent("Wharf", isDirectory: true))
         support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wharf", isDirectory: true)
         try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         load()
+        publishSharedPlaces()
         #if DEBUG
+        HomeSamples.install(in: self)
         if ProcessInfo.processInfo.environment["WHARF_UI_FIXTURES"] == "1" {
             let testFolder = localRoot.appendingPathComponent("Verification files", isDirectory: true)
             if !FileManager.default.fileExists(atPath: testFolder.path) {
@@ -370,6 +291,7 @@ final class AppModel: ObservableObject {
         case .local: deviceName
         case .connection(let id): connections.first { $0.id == id }?.name ?? "Connection"
         case .folder(let id): pickedFolders.first { $0.id == id }?.name ?? "Folder"
+        case .shareInbox: String(localized: "Save to Wharf")
         }
     }
 
@@ -386,10 +308,34 @@ final class AppModel: ObservableObject {
 
     func saveConnections() {
         write(connections, name: "connections.json")
+        publishSharedPlaces()
     }
 
     func saveFolders() {
         write(pickedFolders, name: "folders.json")
+        publishSharedPlaces()
+    }
+
+    /// Off while DEBUG samples fill the model, so they never reach the share sheet.
+    var publishesSharedPlaces = true
+
+    /// Refreshes what Save to Wharf may offer: saved places with secrets moved
+    /// to the shared keychain group, and the Telegram chats listed so far.
+    func publishSharedPlaces() {
+        guard publishesSharedPlaces else { return }
+        var places = SharedPlaces()
+        places.connections = connections.map { connection in
+            var needsApp = connection.service == .sftp && connection.hostKey.isEmpty
+            if connection.service != .telegram {
+                for account in KeychainStore.accounts(connection.id) where KeychainStore.get(account: account) != nil {
+                    if !KeychainStore.share(account: account) { needsApp = true }
+                }
+            }
+            return SharedPlaces.Entry(connection: connection, needsApp: needsApp)
+        }
+        places.folders = pickedFolders
+        places.telegram = telegramCache.shareDestinations
+        places.save()
     }
 
     func remove(_ connection: Connection) {
@@ -639,44 +585,15 @@ final class AppModel: ObservableObject {
                 // New operations stop as soon as sign-out begins.
                 guard !telegramCache.closing.contains(id) else { throw EngineFailure(code: "auth", message: "", data: nil) }
                 return EngineSpec(kind: "telegram", root: directory, user: id.uuidString)
-            case .sftp:
-                return EngineSpec(
-                    kind: "sftp",
-                    root: relative,
-                    host: connection.address,
-                    port: String(connection.port ?? 22),
-                    user: connection.user,
-                    pass: connection.usesPrivateKey ? "" : (KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? ""),
-                    keyPEM: connection.usesPrivateKey ? (KeychainStore.get(account: KeychainStore.keyAccount(connection.id)) ?? "") : "",
-                    keyPass: KeychainStore.get(account: KeychainStore.passphraseAccount(connection.id)) ?? "",
-                    hostKey: connection.hostKey
-                )
-            case .smb:
-                return EngineSpec(
-                    kind: "smb",
-                    root: relative,
-                    host: connection.address,
-                    port: String(connection.port ?? 445),
-                    user: connection.guest ? "guest" : connection.user,
-                    pass: connection.guest ? "" : (KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? ""),
-                    share: connection.share,
-                    guest: connection.guest
-                )
-            case .ftp:
-                return EngineSpec(kind: "ftp", root: relative, host: connection.address, port: String(connection.port ?? 21), user: connection.user, pass: KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? "")
-            case .webdav:
-                var spec = EngineSpec(kind: "webdav", root: relative, user: connection.user, pass: KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? "")
-                spec.url = connection.address
-                return spec
-            case .s3, .s3Compatible:
-                var spec = EngineSpec(kind: "s3", root: joined(connection.bucket ?? "", relative))
-                spec.endpoint = connection.service == .s3Compatible ? connection.address : ""
-                spec.region = connection.region ?? ""
-                spec.provider = connection.service == .s3 ? "AWS" : "Other"
-                spec.accessKey = KeychainStore.get(account: KeychainStore.accessKeyAccount(connection.id)) ?? ""
-                spec.secretKey = KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? ""
+            default:
+                guard let spec = ConnectionSpec.make(connection, relative: relative) else {
+                    throw EngineFailure(code: "other", message: "", data: nil)
+                }
                 return spec
             }
+        case .shareInbox:
+            guard let inbox = SharedContainer.inbox else { throw EngineFailure(code: "notfound", message: "", data: nil) }
+            return EngineSpec(kind: "local", root: appending(inbox, directory).path)
         }
     }
 
