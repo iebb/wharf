@@ -69,6 +69,11 @@ struct IconPolicyTests {
         let again = try JSONDecoder().decode(IconChoice.self, from: JSONEncoder().encode(choice))
         #expect(again.photo == stored)
         #expect(again.custom == .photo(stored))
+        _ = try #require(SharedContainer.url)
+        let id = UUID()
+        defer { PlaceIconStore.remove(id) }
+        PlaceIconStore.save(choice, id: id)
+        #expect(PlaceIconStore.load(id) == choice)
     }
 
     @Test func addConnectionSearch() {

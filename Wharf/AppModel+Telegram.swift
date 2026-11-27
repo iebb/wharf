@@ -348,6 +348,7 @@ extension AppModel {
             var after: TelegramPageCursor?
             if case .chats(let value) = cursor { after = value }
             let page = try await service.chats(after: after)
+            fetchAutomaticIcon(for: id)
             var rows = try page.items.filter { !$0.isArchived }.map { try chatRow($0, connection: id) }
             // The service continues into the archive after the main list; stop
             // there and offer Archived as the last folder instead.
