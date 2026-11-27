@@ -11,6 +11,7 @@ struct TelegramFolderView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
     let location: LocationRef
     let path: String
     var highlightedName: String?
@@ -110,26 +111,33 @@ struct TelegramFolderView: View {
     }
 
     var body: some View {
-        // At most a 200 ms cross-fade; instant with Reduce Motion. Each
-        // layout has its own reader, so the anchor never targets the outgoing one.
-        ZStack {
-            if directoryGrid {
-                ScrollViewReader { proxy in chatGrid.onAppear { keepFirstVisibleChat(proxy, grid: true) } }
-                    .transition(.opacity)
-            } else {
-                ScrollViewReader { proxy in list.onAppear { keepFirstVisibleChat(proxy, grid: false) } }
-                    .transition(.opacity)
-            }
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: directoryGrid)
-        .background(Color(.systemBackground))
-        // Joins the bar's scroll-edge effect; no row and no space without folders.
-        .safeAreaBar(edge: .top, spacing: showsTabs ? 8 : 0) {
+        VStack(spacing: 0) {
+            // Outside both scroll views: the system's top-edge material can
+            // cover a safeAreaBar and the first row in Dark appearance.
             if showsTabs {
                 TelegramFolderTabBar(folders: folders, selection: tab) { choose($0) }
+                    .padding(.bottom, 8)
             }
+            // At most a 200 ms cross-fade; instant with Reduce Motion. Each
+            // layout has its own reader, so the anchor never targets the outgoing one.
+            ZStack {
+                if directoryGrid {
+                    ScrollViewReader { proxy in chatGrid.onAppear { keepFirstVisibleChat(proxy, grid: true) } }
+                        .transition(.opacity)
+                } else {
+                    ScrollViewReader { proxy in
+                        Group {
+                            if scope == .root { rootChatList } else { list }
+                        }
+                        .onAppear { keepFirstVisibleChat(proxy, grid: false) }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: directoryGrid)
         }
+        .background(Color(.systemBackground))
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
@@ -261,6 +269,55 @@ struct TelegramFolderView: View {
         .coordinateSpace(name: "telegram-directory")
     }
 
+    /// List's navigation-linked rows get extra platform padding on iOS 27
+    /// even with zero vertical insets. Lay out the root rows explicitly so
+    /// their 56-point label actually determines separator-to-separator pitch.
+    private var rootChatList: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                if let problem {
+                    TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
+                } else {
+                    status
+                    ForEach(displayed) { row in
+                        NavigationLink(value: FolderRoute(location: location, path: row.item.path)) {
+                            HStack(spacing: 8) {
+                                TelegramChatLabel(row: row, location: location)
+                                Image(systemName: "chevron.forward")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.leading, 20)
+                            .padding(.trailing, 16)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(Color(.separator))
+                                .frame(height: 1 / displayScale)
+                                .padding(.leading, 76)
+                                .padding(.trailing, 16)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                        .contextMenu { chatActions(row) }
+                        .id(row.id)
+                        .onGeometryChange(for: Bool.self) { geometry in
+                            let bounds = geometry.frame(in: .named("telegram-directory"))
+                            return bounds.maxY > 0 && bounds.minY < viewportHeight
+                        } action: { visible.report(row.id, grid: false, visible: $0) }
+                        .onDisappear { visible.report(row.id, grid: false, visible: false) }
+                        .task { await prefetchIfNeeded(row) }
+                    }
+                    pageFooter.padding(.horizontal, 20)
+                }
+            }
+        }
+        .scrollEdgeEffectHidden(true, for: .top)
+        .coordinateSpace(name: "telegram-directory")
+    }
+
     /// Chat directories in Grid: unboxed tiles, adaptive 104 pt columns (build 5 §4).
     private var chatGrid: some View {
         ScrollView {
@@ -298,6 +355,7 @@ struct TelegramFolderView: View {
             // The last tile ends clear of the dock.
             .padding(.bottom, 8)
         }
+        .scrollEdgeEffectHidden(scope == .root, for: .top)
         .coordinateSpace(name: "telegram-directory")
     }
 
