@@ -127,9 +127,12 @@ enum EngineClient {
     private static let readQueue = DispatchQueue(label: "ad.neko.wharf.engine.read", attributes: .concurrent)
 
     static func call(_ request: EngineRequest) async throws -> EngineResponse {
+        // Save to Wharf never runs Telegram; it hands those sends to the app.
+        #if !WHARF_SHARE_EXTENSION
         if TelegramEngineAdapter.handles(request) {
             return try await TelegramEngineAdapter.shared.call(request)
         }
+        #endif
         return try await callGo(request)
     }
 

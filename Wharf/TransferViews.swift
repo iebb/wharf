@@ -181,28 +181,14 @@ struct DestinationPicker: View {
                 if cancelBatch { dismiss() }
                 else if continueDecisions { continueDecisions = false; advanceDecisions() }
             }) { decision in
-                NavigationStack {
-                    Form {
-                        Section {
-                            Text("“\(decision.sourceName)” Already Exists").font(.headline)
-                            Text("Choose what to do with the item already in this folder. Each conflict is decided separately.")
-                        }
-                        Section {
-                            if decision.canReplace {
-                                Button("Replace", role: .destructive) { decide(decision, name: decision.sourceName, replace: true) }
-                                Text("Replace permanently overwrites the existing file.").font(.footnote)
-                            }
-                            Button("Keep Both") { decide(decision, name: decision.proposedName, replace: false) }
-                            Text("Save as “\(decision.proposedName)”.").font(.footnote)
-                            Button("Skip") { skip(decision) }
-                            Button("Cancel Transfer", role: .cancel) { choices = []; cancelBatch = true; conflict = nil }
-                        }
+                FileConflictSheet(name: decision.sourceName, proposedName: decision.proposedName, canReplace: decision.canReplace) { answer in
+                    switch answer {
+                    case .replace: decide(decision, name: decision.sourceName, replace: true)
+                    case .keepBoth: decide(decision, name: decision.proposedName, replace: false)
+                    case .skip: skip(decision)
+                    case .cancel: choices = []; cancelBatch = true; conflict = nil
                     }
-                    .navigationTitle("File Conflict")
-                    .navigationBarTitleDisplayMode(.inline)
                 }
-                .interactiveDismissDisabled()
-                .presentationDetents([.large])
             }
             .alert("New Folder", isPresented: $showNewFolder) {
                 TextField("Name", text: $newFolderName)
@@ -562,6 +548,7 @@ struct TransfersView: View {
     }
 
     private func sourceLine(_ job: TransferJob) -> String {
+        if job.source == .shareInbox { return String(localized: "From Save to Wharf") }
         let parent = (job.sourcePath as NSString).deletingLastPathComponent
         let directory = parent == "." ? "" : parent
         let chat = model.isTelegram(job.source) ? model.telegramDestinationSummary(location: job.source, path: directory) : nil

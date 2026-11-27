@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyLists/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>WharfAppGroup</key>
+	<string>$(WHARF_APP_GROUP)</string>
+	<key>WharfKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)$(WHARF_KEYCHAIN_GROUP)</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

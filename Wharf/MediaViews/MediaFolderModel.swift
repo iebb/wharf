@@ -118,6 +118,7 @@ struct FolderViewStore {
         case .local: owner = "local"
         case .connection(let id): owner = "connection:" + id.uuidString
         case .folder(let id): owner = "folder:" + id.uuidString
+        case .shareInbox: owner = "share-inbox"
         }
         return owner + "|" + path
     }

@@ -1,0 +1,611 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "%@ of %@" : {
+      "comment" : "Loading byte progress or accessible playback position: transferred bytes of total bytes, or elapsed time of duration. Both values are formatted quantities."
+    },
+    "%@, %@, %@ line endings" : {
+      "comment" : "Accessibility label of the editor status line: language, text encoding, line ending (such as LF)."
+    },
+    "%@, photo" : {
+      "comment" : "Accessibility label of a photo cell: file name."
+    },
+    "%@, video" : {
+      "comment" : "Accessibility label of a video cell when its duration isn't known: file name."
+    },
+    "%@, video, %@" : {
+      "comment" : "Accessibility label of a video cell: file name, spoken duration (such as 3 minutes, 12 seconds)."
+    },
+    "%lld Items" : {
+      "comment" : "Save to Wharf items card header. %lld is the item count."
+    },
+    "%lld More Items" : {
+      "comment" : "Save to Wharf row that shows the remaining items in place. %lld is how many are hidden."
+    },
+    "%lld items" : {
+      "comment" : "Other Items section detail: number of folders and files in it."
+    },
+    "%lld items couldn't be saved. The others are in “%@”." : {
+      "comment" : "Save to Wharf partial failure note. %lld is the failed count; %@ is the destination folder."
+    },
+    "%lld items couldn't be sent. The others were sent to “%@”." : {
+      "comment" : "Save to Wharf partial failure note for Telegram. %lld is the failed count; %@ is the chat."
+    },
+    "%lld items in %@" : {
+      "comment" : "Save to Wharf summary detail. %lld is the item count; %@ is the location: On My iPhone, a picked folder or a connection."
+    },
+    "%lld of %lld" : {
+      "comment" : "Image viewer position: one-based index of total image count."
+    },
+    "%lld tracks" : {
+      "comment" : "Music view header detail: number of tracks in the folder."
+    },
+    "-%@" : {
+      "comment" : "Audio player remaining time. %@ is the formatted remaining duration; the minus sign denotes time left."
+    },
+    "1 Item" : {
+      "comment" : "Save to Wharf items card header for one item."
+    },
+    "1 item" : {
+      "comment" : "Folder or section detail: one item."
+    },
+    "1 item couldn't be saved. The others are in “%@”." : {
+      "comment" : "Save to Wharf partial failure note. %@ is the destination folder."
+    },
+    "1 item couldn't be sent. The others were sent to “%@”." : {
+      "comment" : "Save to Wharf partial failure note for Telegram. %@ is the chat."
+    },
+    "1 item in %@" : {
+      "comment" : "Save to Wharf summary detail. %@ is the location: On My iPhone, a picked folder or a connection."
+    },
+    "1 track" : {
+      "comment" : "Music view header detail: one track in the folder."
+    },
+    "Access Denied" : {
+      "comment" : "Save to Wharf failed row detail."
+    },
+    "Access Needed" : {
+      "comment" : "Home detail line, in the error colour, for a picked folder Wharf can no longer open; tapping asks for the folder again."
+    },
+    "Add Connection" : {
+      "comment" : "Accessibility label of the + in the Home Connections header, and the empty state's button: adds a server, cloud storage or Telegram."
+    },
+    "Add Folder from Files" : {
+      "comment" : "Accessibility label of the + in the Home Locations header (and the iPad sidebar row): picks a folder in the Files app."
+    },
+    "Add Your First Connection" : {
+      "comment" : "Home empty Connections title."
+    },
+    "Add to Queue" : {
+      "comment" : "File context action: appends the media file to the player queue."
+    },
+    "AirPlay" : {
+      "comment" : "Accessibility label of the system audio route picker. Keep the Apple feature name."
+    },
+    "Airbuild is ready" : {},
+    "Album" : {
+      "comment" : "Music view sort option and column heading: the track's album tag."
+    },
+    "An item with that name already exists here." : {
+      "comment" : "Save a Copy: the chosen name is taken."
+    },
+    "Artist" : {
+      "comment" : "Music view sort option and column heading: the track's artist tag."
+    },
+    "Automatic" : {
+      "comment" : "View Options: Wharf picks the view from the folder's files."
+    },
+    "Back 15 Seconds" : {
+      "comment" : "Accessibility label of the audio control that skips back fifteen seconds."
+    },
+    "Bot" : {
+      "comment" : "Save To breadcrumb part: a Telegram bot."
+    },
+    "Browse files on your NAS, servers and cloud storage." : {
+      "comment" : "Home empty Connections description."
+    },
+    "Can't Connect" : {
+      "comment" : "Home detail line, in the error colour, for a connection whose last listing failed."
+    },
+    "Can't Open “%@”" : {
+      "comment" : "Unsupported file title. %@ is the file name."
+    },
+    "Can't Play “%@”" : {
+      "comment" : "Playback failure title, used only when AVFoundation identifies an unsupported format. %@ is the file name."
+    },
+    "Can't Sign In" : {
+      "comment" : "Save to Wharf failed row detail."
+    },
+    "Cancel" : {
+      "comment" : "Dismisses a dialog without acting."
+    },
+    "Channel" : {
+      "comment" : "Save To breadcrumb part: a Telegram channel."
+    },
+    "Chat" : {
+      "comment" : "Save To breadcrumb part: a Telegram one-to-one chat."
+    },
+    "Check Server Identity" : {
+      "comment" : "Save to Wharf failed row detail: the SFTP server's identity changed."
+    },
+    "Check the connection and try again." : {
+      "comment" : "Fallback explanation for a media or image read failure; does not claim file corruption."
+    },
+    "Check the sign-in details for this connection." : {
+      "comment" : "Mapped authentication failure while reading media or an image."
+    },
+    "Choose another place" : {
+      "comment" : "Accessibility hint of the Save To row."
+    },
+    "Clear Thumbnails" : {
+      "comment" : "Settings button: deletes the on-device thumbnails, artwork and track details. Files aren't touched."
+    },
+    "Close Player" : {
+      "comment" : "Player menu: stops playback and closes the player."
+    },
+    "Connect to a network, then try again." : {
+      "comment" : "Mapped offline failure while reading media or an image."
+    },
+    "Connection Timed Out" : {
+      "comment" : "Save to Wharf failed row detail."
+    },
+    "Connections" : {
+      "comment" : "Home card or section title for saved servers, cloud storage and Telegram; also a Save To picker card."
+    },
+    "Continuing in Wharf" : {
+      "comment" : "Save to Wharf summary title once Telegram sends are handed to the app. Never say Saved for this."
+    },
+    "Copy To…" : {
+      "comment" : "Copies the item to another location."
+    },
+    "Couldn't Confirm Send" : {
+      "comment" : "Save to Wharf row detail for a Telegram send Wharf couldn't confirm. That item isn't retried."
+    },
+    "Couldn't Read “%@”" : {
+      "comment" : "Read failure title. %@ is the file name."
+    },
+    "Couldn't Save" : {
+      "comment" : "Save to Wharf failed row detail for any other failure."
+    },
+    "Couldn't Save “%@”" : {
+      "comment" : "Failed save title. %@ is the file name."
+    },
+    "Couldn't save these items." : {
+      "comment" : "Save to Wharf note when nothing could be saved."
+    },
+    "Couldn't send these items." : {
+      "comment" : "Save to Wharf note when nothing could be sent to Telegram."
+    },
+    "Date" : {
+      "comment" : "Photos view sort option: date taken when Wharf has read it, otherwise date modified."
+    },
+    "Don't Save" : {
+      "comment" : "Unsaved-changes dialog: closes the editor and discards edits."
+    },
+    "Done" : {
+      "comment" : "Closes the editor or viewer."
+    },
+    "Edit" : {
+      "comment" : "Folder item action that opens a text or code file in the editor."
+    },
+    "File Name" : {
+      "comment" : "Music view sort option: the file's name."
+    },
+    "Find" : {
+      "comment" : "Editor menu: shows the find bar."
+    },
+    "Find a Location" : {
+      "comment" : "Placeholder and label of the Home search field."
+    },
+    "Folder Not Found" : {
+      "comment" : "Save to Wharf failed row detail."
+    },
+    "Forward 15 Seconds" : {
+      "comment" : "Accessibility label of the audio control that skips ahead fifteen seconds."
+    },
+    "From Files" : {
+      "comment" : "Home and Save To detail line under a folder picked from the Files app."
+    },
+    "From Save to Wharf" : {
+      "comment" : "Transfers source line for files sent from the share sheet."
+    },
+    "Get Info" : {
+      "comment" : "Viewer action and screen title: shows file details."
+    },
+    "Go" : {
+      "comment" : "Go to Line: moves to the entered line."
+    },
+    "Go to Line" : {
+      "comment" : "Editor menu item and prompt title."
+    },
+    "Grid" : {
+      "comment" : "View Options: show the folder as a grid of icons."
+    },
+    "Group" : {
+      "comment" : "Save To breadcrumb part: a Telegram group."
+    },
+    "Group by Album" : {
+      "comment" : "Music view toggle in View Options: group tracks under album headers."
+    },
+    "Group · Topics" : {
+      "comment" : "Save To breadcrumb part: a Telegram group with topics."
+    },
+    "It may have been moved or deleted." : {
+      "comment" : "Mapped missing-file failure while reading media or an image."
+    },
+    "Kind" : {
+      "comment" : "File information label for file type or extension."
+    },
+    "Larger Thumbnails" : {
+      "comment" : "Photos view: fewer, bigger photos per row (menu item and accessibility action)."
+    },
+    "Line" : {
+      "comment" : "Placeholder for the line number in Go to Line."
+    },
+    "Line Numbers" : {
+      "comment" : "Editor menu toggle for the line-number gutter."
+    },
+    "List" : {
+      "comment" : "View Options: show the folder as a list."
+    },
+    "Loading…" : {
+      "comment" : "Media player or image viewer: waiting for the file to load."
+    },
+    "Location" : {
+      "comment" : "File information label for the containing saved location."
+    },
+    "Locations" : {
+      "comment" : "Home card or section title for On My iPhone and folders picked from Files; also a Save To picker card."
+    },
+    "Made with AirBuild" : {
+      "comment" : "Credit at the bottom of Settings. Keep the name AirBuild as is."
+    },
+    "More" : {
+      "comment" : "Viewer or editor menu containing actions and view options."
+    },
+    "Music" : {
+      "comment" : "View Options: track list view."
+    },
+    "Name" : {
+      "comment" : "File information label or placeholder for a copy’s file name."
+    },
+    "Next" : {
+      "comment" : "Audio player control: plays the next queued file."
+    },
+    "Next Image" : {
+      "comment" : "Accessibility label of the image viewer next-image button."
+    },
+    "No Date" : {
+      "comment" : "Photos view section header for photos without a usable date."
+    },
+    "No Folders" : {
+      "comment" : "Save To picker: the place has no folders inside."
+    },
+    "No Music" : {
+      "comment" : "Empty state when Music was chosen by hand and the folder has no audio files."
+    },
+    "No Photos" : {
+      "comment" : "Empty state when Photos was chosen by hand and the folder has no photos."
+    },
+    "No Results" : {
+      "comment" : "Home: nothing matches the Find a Location search."
+    },
+    "No Videos" : {
+      "comment" : "Empty state when Videos was chosen by hand and the folder has no videos."
+    },
+    "Not Enough Space" : {
+      "comment" : "Save to Wharf failed row detail."
+    },
+    "Nothing else is queued." : {
+      "comment" : "Empty Up Next state when no more media files are queued."
+    },
+    "Now Playing" : {
+      "comment" : "Audio player screen title and queue section for the current file."
+    },
+    "Now Playing, %@" : {
+      "comment" : "Accessibility label of the mini-player button that opens the player. %@ is the current media title."
+    },
+    "OK" : {
+      "comment" : "Dismisses a viewer read error."
+    },
+    "On My iPad" : {
+      "comment" : "The device's own files location on iPad."
+    },
+    "On My iPhone" : {
+      "comment" : "The device's own files location."
+    },
+    "Only you" : {
+      "comment" : "Save To breadcrumb part for Telegram Saved Messages."
+    },
+    "Open" : {
+      "comment" : "File context action: opens the appropriate viewer."
+    },
+    "Open Wharf to Sign In" : {
+      "comment" : "Save To picker detail for a place the share sheet can't use until it's opened in Wharf (a sign-in or server identity is needed)."
+    },
+    "Open Wharf to see progress in Transfers." : {
+      "comment" : "Save to Wharf summary detail under Continuing in Wharf."
+    },
+    "Opening “%@”…" : {
+      "comment" : "Viewer or editor loading state. %@ is the file name."
+    },
+    "Order" : {
+      "comment" : "Folder menu: ascending or descending sort order."
+    },
+    "Other Items" : {
+      "comment" : "Header of the section with folders and files that don't fit the current view."
+    },
+    "Other items in this folder are below." : {
+      "comment" : "Empty state body under No Photos / No Videos / No Music."
+    },
+    "Path" : {
+      "comment" : "File information label for the path within the location."
+    },
+    "Pause" : {
+      "comment" : "Media player: pauses playback."
+    },
+    "Pause %@" : {
+      "comment" : "Accessibility label of the player pause button. %@ is the file name."
+    },
+    "People who can read this chat can access these files. You'll confirm before sending." : {
+      "comment" : "Save to Wharf note under Save To for a Telegram chat, group, channel, bot or topic."
+    },
+    "Photos" : {
+      "comment" : "View Options: square photo grid view."
+    },
+    "Play" : {
+      "comment" : "Media player: starts or resumes playback."
+    },
+    "Play %@" : {
+      "comment" : "Accessibility label of the player play button. %@ is the file name."
+    },
+    "Play All" : {
+      "comment" : "Music view header button: play the tracks in view order."
+    },
+    "Play Folder" : {
+      "comment" : "Folder action: starts the playable media files in the folder."
+    },
+    "Play Next" : {
+      "comment" : "File context action: inserts the media file after the currently playing file."
+    },
+    "Playback Position" : {
+      "comment" : "Accessibility label of the audio playback scrubber."
+    },
+    "Playback Speed" : {
+      "comment" : "Media player menu and accessibility label for the playback-rate control."
+    },
+    "Player Options" : {
+      "comment" : "Accessibility label of the mini-player options menu."
+    },
+    "Previous" : {
+      "comment" : "Audio player control: plays the previous queued file."
+    },
+    "Previous Image" : {
+      "comment" : "Accessibility label of the image viewer previous-image button."
+    },
+    "Read Only" : {
+      "comment" : "Editor state when the file can't be changed."
+    },
+    "Recent" : {
+      "comment" : "Save To picker card of the last three destinations used."
+    },
+    "Replace" : {
+      "comment" : "Editor menu: shows find and replace. Save conflict: overwrites the changed file with the edits."
+    },
+    "Replace “%@”?" : {
+      "comment" : "Confirms overwriting a changed file. %@ is the file name."
+    },
+    "Save" : {
+      "comment" : "Editor toolbar and unsaved-changes dialog: writes the edits to the file."
+    },
+    "Save Changes to “%@”?" : {
+      "comment" : "Unsaved-changes dialog title. %@ is the file name."
+    },
+    "Save Here" : {
+      "comment" : "Save To picker button: chooses the folder being browsed."
+    },
+    "Save To" : {
+      "comment" : "Save to Wharf card header for the destination, and the picker's title."
+    },
+    "Save To, %@, %@" : {
+      "comment" : "Accessibility label of the Save To row. First %@ is the folder or chat, second the breadcrumb."
+    },
+    "Save a Copy" : {
+      "comment" : "Title of the prompt for the copy's file name."
+    },
+    "Save a Copy…" : {
+      "comment" : "Saves the edits to a new file next to the original."
+    },
+    "Save to Wharf" : {
+      "comment" : "Title of the share extension sheet; also the source named in Transfers."
+    },
+    "Saved" : {
+      "comment" : "Accessibility status of a saved item."
+    },
+    "Saved to “%@”" : {
+      "comment" : "Confirmation after the write is verified. %@ is the location name. Also the Save to Wharf summary title; %@ is the destination folder."
+    },
+    "Saved “%@”" : {
+      "comment" : "Title after a save that left a file behind. %@ is the file name."
+    },
+    "Saving %lld of %lld…" : {
+      "comment" : "Save to Wharf disabled button while saving: one-based index of the item being saved, then the item count. One ellipsis character."
+    },
+    "Saving, %lld percent" : {
+      "comment" : "Accessibility status of the item being saved. %lld is the percentage."
+    },
+    "Seeking isn't available for this file." : {
+      "comment" : "Audio player explanation when the source does not support seeking."
+    },
+    "Send" : {
+      "comment" : "Save to Wharf primary button when the destination is a Telegram chat; opens the send confirmation. Keep parallel to Save."
+    },
+    "Send %lld Files" : {
+      "comment" : "Telegram send confirmation button. %lld is the file count."
+    },
+    "Send %lld Files to “%@”?" : {
+      "comment" : "Telegram send confirmation title. %lld is the file count; %@ is the chat."
+    },
+    "Send File" : {
+      "comment" : "Telegram send confirmation button for one file."
+    },
+    "Send Here" : {
+      "comment" : "Save To picker button: chooses the Telegram chat being browsed."
+    },
+    "Send “%@” to “%@”?" : {
+      "comment" : "Telegram send confirmation title. First %@ is the file name, second the chat."
+    },
+    "Sent to “%@”" : {
+      "comment" : "Save to Wharf summary title after Telegram confirmed every message. %@ is the chat name."
+    },
+    "Share" : {
+      "comment" : "Viewer action: opens the system share sheet for the file."
+    },
+    "Showing Grid" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Showing List" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Showing Music" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Showing Photos" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Showing Videos" : {
+      "comment" : "Subtitle under Automatic in View Options: the view Automatic picked."
+    },
+    "Shuffle" : {
+      "comment" : "Music view header button: play the tracks in random order."
+    },
+    "Size" : {
+      "comment" : "File information label for the known file byte size."
+    },
+    "Skip to Next File" : {
+      "comment" : "Playback error action: skips to the next queued file."
+    },
+    "Smaller Thumbnails" : {
+      "comment" : "Photos view: more, smaller photos per row (menu item and accessibility action)."
+    },
+    "Sort By" : {
+      "comment" : "Folder menu: submenu of sort options."
+    },
+    "Stop" : {
+      "comment" : "Save to Wharf bar button while saving. Keeps finished files and removes the partly saved one."
+    },
+    "Stopped at %@" : {
+      "comment" : "Playback failure state: retained playback position. %@ is formatted elapsed time."
+    },
+    "Storage" : {
+      "comment" : "Settings section header for data Wharf keeps on this device."
+    },
+    "Tap count: %lld" : {},
+    "The existing item will be overwritten." : {
+      "comment" : "Message when confirming Replace after a save conflict."
+    },
+    "The server didn't respond. Check that you can reach it from this network." : {
+      "comment" : "Mapped timeout failure while reading media or an image; does not claim file corruption."
+    },
+    "The version in “%@” changed after you opened it. Replace overwrites it with your edits." : {
+      "comment" : "Save conflict message. %@ is the location name, such as a connection."
+    },
+    "This file is too large to edit in Wharf. You can still view it." : {
+      "comment" : "Editor read-only explanation for files above the edit limit."
+    },
+    "This file is too large to open in Wharf." : {
+      "comment" : "Shown when a file is above the view limit."
+    },
+    "This file's format isn't supported." : {
+      "comment" : "Playback failure explanation, used only when AVFoundation identifies an unsupported format."
+    },
+    "This image couldn't be decoded." : {
+      "comment" : "Image viewer error when the downloaded bytes cannot be decoded as an image."
+    },
+    "This sends the selected files as documents in “%@”. People who can read this chat can access them." : {
+      "comment" : "Telegram send confirmation message. %@ is the chat."
+    },
+    "This sends the selected files to Saved Messages in your Telegram account." : {
+      "comment" : "Telegram send confirmation message for Saved Messages."
+    },
+    "Thumbnails and Track Details" : {
+      "comment" : "Settings row; the value is the size of the on-device thumbnails and track details."
+    },
+    "Title" : {
+      "comment" : "Music view sort option and column heading: the track's title tag."
+    },
+    "Topic" : {
+      "comment" : "Save To breadcrumb part: a topic in a Telegram group."
+    },
+    "Try Again" : {
+      "comment" : "Repeats the failed action."
+    },
+    "Unknown Album" : {
+      "comment" : "Group by Album header for tracks without an album tag."
+    },
+    "Unsaved Changes" : {
+      "comment" : "Accessibility value of the editor title when there are unsaved edits."
+    },
+    "Up Next" : {
+      "comment" : "Media player queue title and action that opens the queue."
+    },
+    "Using List at this text size." : {
+      "comment" : "View Options note shown when Grid is saved but accessibility text sizes show List."
+    },
+    "Videos" : {
+      "comment" : "View Options: video thumbnail grid view."
+    },
+    "View Options" : {
+      "comment" : "Accessibility label of the view button in a folder's top bar, and the button in a view's empty state that opens the same menu."
+    },
+    "Wharf can only edit text saved as UTF-8 or UTF-16." : {
+      "comment" : "Shown for text in other encodings, which the editor doesn't convert."
+    },
+    "Wharf can't open this file type." : {
+      "comment" : "Shown for binary files the editor can't show."
+    },
+    "Wharf couldn't confirm whether “%@” was sent. Check the chat before trying again." : {
+      "comment" : "Save to Wharf note when the only item left is an unconfirmed Telegram send. %@ is the file name."
+    },
+    "Wharf couldn't remove “%@” from this folder afterwards. It holds an earlier version or a temporary copy, and you can delete it." : {
+      "comment" : "Save succeeded but a file couldn't be removed. %@ is that file's name."
+    },
+    "Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files." : {
+      "comment" : "Settings footer under Clear Thumbnails."
+    },
+    "Wrap Lines" : {
+      "comment" : "Editor menu toggle for soft wrapping."
+    },
+    "You can't send files to this chat." : {
+      "comment" : "Save to Wharf note under Save To for a Telegram chat known to be read-only; also the disabled button's hint."
+    },
+    "You don't have permission to change this file." : {
+      "comment" : "Editor read-only explanation."
+    },
+    "You don't have permission to open this file." : {
+      "comment" : "Read failure when access is refused."
+    },
+    "You'll confirm before sending." : {
+      "comment" : "Save to Wharf note under Save To for Telegram Saved Messages."
+    },
+    "You're Offline" : {
+      "comment" : "Save to Wharf failed row detail."
+    },
+    "Your edits are still open. A temporary file with them, “%@”, couldn't be removed from this folder. Check the connection and try again." : {
+      "comment" : "Failed save that left a temporary file. %@ is the temporary file name."
+    },
+    "Your edits are still open. Check the connection and try again." : {
+      "comment" : "Failed save message."
+    },
+    "Your edits are still open. The new version was saved as “%@” and the original was kept as “%@”, but neither could be put back under this name." : {
+      "comment" : "Save that couldn't restore the original. The first %@ is the new version's temporary name, the second the original's."
+    },
+    "Your edits are still open. The new version was saved as “%@”, but it couldn't replace the original." : {
+      "comment" : "Save that wrote a temporary file but couldn't rename it. %@ is the temporary file name."
+    },
+    "“%@” Has Changed" : {
+      "comment" : "Save conflict title. %@ is the file name."
+    }
+  },
+  "version" : "1.0"
+}

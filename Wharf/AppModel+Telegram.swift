@@ -283,6 +283,18 @@ final class TelegramCache {
     var topicWritable: [String: Bool] = [:]
     /// The archive's chat count, when Telegram reported it.
     var archivedTotals: [UUID: Int] = [:]
+    /// Chats and topics listed this session, in list order, for Save to
+    /// Wharf: title, kind and posting right only. Saved to the App Group.
+    var shareDestinations: [UUID: [TelegramDestination]] = [:]
+
+    func noteShareDestinations(_ id: UUID, _ destinations: [TelegramDestination]) {
+        var list = shareDestinations[id] ?? []
+        for destination in destinations {
+            if let index = list.firstIndex(where: { $0.path == destination.path }) { list[index] = destination }
+            else { list.append(destination) }
+        }
+        shareDestinations[id] = list
+    }
 
     static func key(_ id: UUID, _ value: String) -> String { id.uuidString + "|" + value }
     static func peerKey(_ peer: TelegramPeer) -> String { "\(peer.kind.rawValue):\(peer.id)" }
@@ -297,6 +309,7 @@ final class TelegramCache {
         thumbnails[id] = nil
         photos[id] = nil
         archivedTotals[id] = nil
+        shareDestinations[id] = nil
     }
 
     /// Settings → Clear Thumbnails: Telegram thumbnails and chat photos too.
@@ -341,6 +354,7 @@ extension AppModel {
             if page.items.contains(where: \.isArchived) || (page.items.isEmpty && page.next == nil), let total = page.total {
                 telegramCache.archivedTotals[id] = total
             }
+            noteShareDestinations(id, rows: rows)
             if reachedArchive {
                 rows.append(TelegramRow(item: EngineItem(name: String(localized: "Archived"), path: TelegramScope.archivedPath, isDir: true, size: 0, hasSize: false), kind: .archived))
             }
@@ -350,7 +364,9 @@ extension AppModel {
             if case .archived(let value) = cursor { after = value }
             let page = try await service.archivedChats(after: after)
             if let total = page.total { telegramCache.archivedTotals[id] = total }
-            return TelegramPageResult(rows: try page.items.map { try chatRow($0, connection: id) }, next: page.next.map(TelegramCursor.archived))
+            let rows = try page.items.map { try chatRow($0, connection: id) }
+            noteShareDestinations(id, rows: rows)
+            return TelegramPageResult(rows: rows, next: page.next.map(TelegramCursor.archived))
         case .topics(let folder):
             let chat = try await telegramChat(id, folder: folder)
             var after: TelegramPageCursor?
@@ -363,6 +379,7 @@ extension AppModel {
                 return TelegramRow(item: EngineItem(name: topic.title, path: path, isDir: true, size: 0, hasSize: false),
                                    kind: .topic, readOnly: !chat.canSendMedia || topic.isClosed, protected: chat.isProtected)
             }
+            noteShareDestinations(id, rows: rows, parent: path)
             return TelegramPageResult(rows: rows, next: page.next.map(TelegramCursor.topics))
         case .chat(let folder):
             let chat = try await telegramChat(id, folder: folder)
@@ -377,6 +394,28 @@ extension AppModel {
             }
             return TelegramPageResult(rows: rows, next: data?.nextCursor.map(TelegramCursor.media))
         }
+    }
+
+    /// Records listed chats or topics for Save to Wharf and refreshes its snapshot.
+    func noteShareDestinations(_ id: UUID, rows: [TelegramRow], parent: String? = nil) {
+        let destinations: [TelegramDestination] = rows.compactMap { row in
+            let kind: TelegramDestination.Kind
+            switch row.kind {
+            case .saved: kind = .saved
+            case .chat: kind = .chat
+            case .bot: kind = .bot
+            case .group: kind = .group
+            case .forum: kind = .forum
+            case .channel: kind = .channel
+            case .topic: kind = .topic
+            case .archived, .file: return nil
+            }
+            // A forum receives files in its topics; its own row only opens them.
+            return TelegramDestination(path: row.item.path, title: row.item.name, kind: kind, canSend: kind == .forum ? nil : !row.readOnly, parent: parent)
+        }
+        guard !destinations.isEmpty else { return }
+        telegramCache.noteShareDestinations(id, destinations)
+        publishSharedPlaces()
     }
 
     private func chatRow(_ chat: TelegramChat, connection id: UUID) throws -> TelegramRow {
@@ -576,6 +615,7 @@ extension AppModel {
         // Keychain snapshot while the logout was in flight.
         await registry.remove(connectionID: id.uuidString)
         telegramCache.forget(id)
+        publishSharedPlaces()
         failedConnections.remove(id)
         await registry.endClosing(id)
         if removing {
