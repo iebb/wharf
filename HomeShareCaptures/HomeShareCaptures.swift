@@ -178,8 +178,11 @@ final class HomeShareCaptures: XCTestCase {
         if waitFor(nas, "Home NAS") { nas.tap() }
         pause(1.2)
         shot("31-share-browse-home-nas")
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        pause(0.8)
+        // Back again from a fresh sheet; the picker's back button isn't
+        // reliably the first bar button on iPhone.
+        launch(share: "ready")
+        if waitFor(destination, "destination") { destination.tap() }
+        pause(1.2)
         let telegram = id("place-Telegram")
         if waitFor(telegram, "Telegram") { telegram.tap() }
         pause(1.2)
@@ -191,7 +194,10 @@ final class HomeShareCaptures: XCTestCase {
     func test6Pad() throws {
         XCUIDevice.shared.orientation = .landscapeLeft
         launch()
-        try XCTSkipUnless(app.windows.firstMatch.frame.width >= 1000, "iPad only")
+        guard app.windows.firstMatch.frame.width >= 1000 else {
+            XCUIDevice.shared.orientation = .portrait
+            throw XCTSkip("iPad only")
+        }
         choose("Grid")
         shot("40-ipad-sidebar-home-grid-pane")
         launch(dark: true)
@@ -202,6 +208,7 @@ final class HomeShareCaptures: XCTestCase {
         // Choosing a place in the pane opens it beside the sidebar.
         let nas = id("connection-Home NAS")
         if nas.exists { nas.tap(); pause(1.5); shot("43-ipad-sidebar-selected") }
+        XCUIDevice.shared.orientation = .portrait
     }
 
     // MARK: Real share sheet (best effort)
@@ -209,19 +216,39 @@ final class HomeShareCaptures: XCTestCase {
     /// Photos → Share → Wharf in the system share sheet, then the extension.
     func test7PhotosShareSheet() {
         tag = "light_default"
+        XCUIDevice.shared.orientation = .portrait
         let photos = XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow")
         photos.launch()
         pause(3)
+        // First launch shows What's New.
+        let welcome = photos.buttons["Continue"].firstMatch
+        if welcome.waitForExistence(timeout: 3) { welcome.tap(); pause(2) }
         shot("50-photos")
-        let firstPhoto = photos.images.firstMatch
-        let cell = photos.cells.firstMatch
-        if cell.waitForExistence(timeout: 8) { cell.tap() } else if firstPhoto.exists { firstPhoto.tap() }
-        pause(1.5)
+        // Photos asks for notifications on first launch.
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let dontAllow = springboard.buttons["Don’t Allow"].firstMatch
+        if dontAllow.waitForExistence(timeout: 4) { dontAllow.tap(); pause(1) }
+        // First tile of the Library grid.
+        photos.coordinate(withNormalizedOffset: CGVector(dx: 0.16, dy: 0.22)).tap()
+        pause(2)
+        // What's New can appear only after the first tap.
+        if welcome.waitForExistence(timeout: 2) {
+            welcome.tap(); pause(2)
+            photos.coordinate(withNormalizedOffset: CGVector(dx: 0.16, dy: 0.22)).tap()
+            pause(2)
+        }
+        shot("50b-photo-open")
         let share = photos.buttons["Share"].firstMatch
         if share.waitForExistence(timeout: 8) { share.tap() } else { shot("MISSING-photos-share") }
         pause(2.5)
         shot("51-system-share-sheet")
-        let wharf = photos.descendants(matching: .any).matching(NSPredicate(format: "label == 'Wharf'")).firstMatch
+        var wharf = photos.descendants(matching: .any).matching(NSPredicate(format: "label == 'Wharf'")).firstMatch
+        // A new share extension is listed under More until it's moved up.
+        if !wharf.waitForExistence(timeout: 4) {
+            let more = photos.descendants(matching: .any).matching(NSPredicate(format: "label == 'More'")).firstMatch
+            if more.exists { more.tap(); pause(2); shot("51b-share-sheet-more") }
+            wharf = photos.descendants(matching: .any).matching(NSPredicate(format: "label == 'Wharf'")).firstMatch
+        }
         if wharf.waitForExistence(timeout: 5) {
             wharf.tap()
             pause(4)
