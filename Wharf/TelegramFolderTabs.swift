@@ -123,6 +123,7 @@ struct TelegramFolderTabBar: View {
         .background(Color(.systemBackground))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Telegram Folders"))
+        .accessibilityIdentifier("telegram-tabs")
     }
 
     private func capsule(_ tab: TelegramTab, title: String) -> some View {
