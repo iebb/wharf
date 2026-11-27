@@ -668,6 +668,21 @@
     },
     "“%@” Has Changed" : {
       "comment" : "Save conflict title. %@ is the file name."
+    },
+    "All Chats" : {
+      "comment" : "Telegram root: the first folder tab, every chat."
+    },
+    "No Chats in This Folder" : {
+      "comment" : "Telegram root: empty state title when the selected chat folder has no chats."
+    },
+    "Search Chats" : {
+      "comment" : "Telegram root: search field prompt; searches the selected folder tab."
+    },
+    "Telegram Folders" : {
+      "comment" : "Accessibility label of the Telegram chat folder tab row."
+    },
+    "When “%@” has chats in Telegram, they appear here." : {
+      "comment" : "Telegram root: empty folder message. %@ is the chat folder's name."
     }
   },
   "version" : "1.0"

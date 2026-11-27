@@ -302,7 +302,8 @@ struct DestinationPicker: View {
         let folders = telegramRows.filter(\.item.isDir)
         // Read-only chats stay browsable; Send Here says why inside them.
         if telegramGrid {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: .infinity), spacing: 16, alignment: .top)], spacing: 16) {
+            // The Telegram root's tile rhythm (build 5 §4).
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16, alignment: .top)], spacing: 16) {
                 ForEach(folders) { row in
                     destinationButton(row, grid: true)
                 }

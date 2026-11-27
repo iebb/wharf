@@ -10,13 +10,15 @@ final class HomeShareCaptures: XCTestCase {
 
     override func setUp() { continueAfterFailure = true }
 
-    private func launch(dark: Bool = false, large: Bool = false, home: String = "1", share: String? = nil, width320: Bool = false, iconPhoto: String? = nil) {
+    private func launch(dark: Bool = false, large: Bool = false, home: String = "1", share: String? = nil, width320: Bool = false, iconPhoto: String? = nil,
+                        telegram: String? = nil) {
         app?.terminate()
         app = XCUIApplication()
         app.launchEnvironment["WHARF_SAMPLE_HOME"] = home
         if let share { app.launchEnvironment["WHARF_SAMPLE_SHARE"] = share }
         if width320 { app.launchEnvironment["WHARF_SAMPLE_WIDTH"] = "320" }
         if let iconPhoto { app.launchEnvironment["WHARF_SAMPLE_ICON_PHOTO"] = iconPhoto }
+        if let telegram { app.launchEnvironment["WHARF_SAMPLE_TELEGRAM"] = telegram }
         app.launchArguments = ["-appearance", dark ? "dark" : "light"]
         if large { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
         app.launch()
@@ -254,6 +256,112 @@ final class HomeShareCaptures: XCTestCase {
         shot("review1-fix-5-saving")
         launch()
         choose("List")
+    }
+
+    // MARK: Build 5: Telegram folder tabs and density (spec §6)
+
+    private var isPad: Bool { app.windows.firstMatch.frame.width >= 700 }
+
+    /// Opens the sample Telegram account's root (invented chats, no network).
+    private func openTelegramRoot() {
+        let place = id("connection-Telegram")
+        if waitFor(place, "Telegram place") { place.tap() }
+        waitFor(id("telegram-chat-Harbour Crew"), "Telegram root")
+        pause(1)
+    }
+
+    private func tab(_ storage: String) {
+        let capsule = id("telegram-tab-" + storage)
+        if waitFor(capsule, "tab-\(storage)", timeout: 5) { capsule.tap() }
+        pause(1)
+    }
+
+    private func searchChats(_ text: String) {
+        let field = app.textFields["Search Chats"].firstMatch
+        if waitFor(field, "Search Chats") { field.tap(); field.typeText(text); pause(1) }
+    }
+
+    /// §6 1, 2, 3, 5: List and Grid with tabs, folders with and without
+    /// Saved Messages, the empty folder, and search inside a tab.
+    func test11TelegramTabs() throws {
+        for dark in [false, true] {
+            launch(dark: dark, telegram: "folders")
+            if isPad { throw XCTSkip("iPhone only; see test14TelegramPad") }
+            openTelegramRoot()
+            tab("all")
+            choose("List")
+            shot("b5-01-list-all-chats")
+            tab("2"); shot("b5-02-list-work-with-saved")
+            tab("3"); shot("b5-03-list-music-no-saved")
+            id("telegram-tab-all").swipeLeft(); pause()
+            tab("8"); shot("b5-05-empty-folder")
+            id("telegram-tab-8").swipeRight(); pause()
+            tab("all")
+            choose("Grid")
+            shot("b5-04-grid-all-chats")
+            tab("2"); shot("b5-04b-grid-work")
+            searchChats("Design"); shot("b5-04c-search-in-work")
+            launch(dark: dark, telegram: "folders")
+            openTelegramRoot()
+            tab("all")
+            choose("List")
+        }
+    }
+
+    /// §6 4 and 6: no folders, no band; a long name and a restored tab.
+    func test12TelegramNoFoldersAndLongName() throws {
+        for dark in [false, true] {
+            launch(dark: dark, telegram: "nofolders")
+            if isPad { throw XCTSkip("iPhone only; see test14TelegramPad") }
+            openTelegramRoot()
+            choose("List"); shot("b5-06-no-folders-list")
+            choose("Grid"); shot("b5-07-no-folders-grid")
+            choose("List")
+        }
+        launch(telegram: "folders-long")
+        openTelegramRoot()
+        tab("all")
+        shot("b5-08-long-folder-name")
+        for _ in 0..<3 { id("telegram-tab-all").swipeLeft(); pause(0.5) }
+        let travel = id("telegram-tab-7")
+        if waitFor(travel, "Travel tab", timeout: 5) { travel.tap() }
+        pause(1)
+        shot("b5-09-travel-selected")
+        // Remembered per account and scrolled back into view on launch.
+        launch(telegram: "folders-long")
+        openTelegramRoot()
+        shot("b5-10-travel-restored-after-relaunch")
+        tab("all")
+    }
+
+    /// §6 7: the largest accessibility size, tab row and rows.
+    func test13TelegramLargeText() throws {
+        for dark in [false, true] {
+            launch(dark: dark, large: true, telegram: "folders")
+            if isPad { throw XCTSkip("iPhone only; see test14TelegramPad") }
+            openTelegramRoot()
+            tab("all")
+            shot("b5-11-ax5-all-chats")
+            tab("2"); shot("b5-12-ax5-work")
+            tab("all")
+        }
+    }
+
+    /// §6 8: iPad content pane with tabs, List and Grid.
+    func test14TelegramPad() throws {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        for dark in [false, true] {
+            launch(dark: dark, telegram: "folders")
+            guard isPad else { throw XCTSkip("iPad only") }
+            openTelegramRoot()
+            tab("all")
+            choose("List"); shot("b5-13-ipad-list-all-chats")
+            tab("2"); shot("b5-14-ipad-list-work")
+            choose("Grid"); shot("b5-15-ipad-grid-work")
+            tab("all"); shot("b5-16-ipad-grid-all-chats")
+            choose("List")
+        }
     }
 
     // MARK: Icons and Add Connection

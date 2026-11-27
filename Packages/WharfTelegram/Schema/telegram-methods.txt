@@ -36,6 +36,9 @@ messages.getFullChat
 messages.getForumTopics
 messages.getForumTopicsByID
 
+# Chat folders (read-only)
+messages.getDialogFilters
+
 # Sending files
 upload.saveFilePart
 upload.saveBigFilePart

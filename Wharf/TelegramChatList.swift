@@ -1,82 +1,41 @@
 import SwiftUI
 import WharfTelegram
 
-/// The root's filter chips. Private chats appear only in All; Archived is a
-/// row of All, not a filter.
-enum TelegramFilter: String, CaseIterable, Identifiable {
-    case all, saved, groups, channels, bots
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .all: String(localized: "All")
-        case .saved: String(localized: "Saved")
-        case .groups: String(localized: "Groups")
-        case .channels: String(localized: "Channels")
-        case .bots: String(localized: "Bots")
-        }
-    }
-
-    func includes(_ kind: TelegramRowKind) -> Bool {
-        switch self {
-        case .all: true
-        case .saved: kind == .saved
-        case .groups: kind == .group || kind == .forum
-        case .channels: kind == .channel
-        case .bots: kind == .bot
-        }
-    }
-
-    func apply(_ rows: [TelegramRow]) -> [TelegramRow] { rows.filter { includes($0.kind) } }
-
-    static func key(_ connection: UUID) -> String { "telegram.filter." + connection.uuidString }
-}
-
 /// The full-pane state of a root listing with nothing to show.
 enum TelegramEmptyRoot: Equatable {
     /// Successfully loaded, and Telegram returned no chats at all.
     case noChats
-    /// Chats exist, but none of the selected kind.
-    case filter(TelegramFilter)
+    /// A folder tab loaded with no chats; carries the folder's title.
+    case folder(String)
 
     /// Only after the listing finished successfully: while more pages may
-    /// match, keep paging instead. A failed or loading listing keeps its own
-    /// state. Saved Messages that didn't resolve gets no invented state.
-    static func select(filter: TelegramFilter, loaded: [TelegramRow], finished: Bool, failed: Bool) -> TelegramEmptyRoot? {
+    /// come, keep paging instead. A failed or loading listing keeps its own
+    /// state. `folder` is the selected folder tab's title, nil for All Chats.
+    static func select(folder: String?, loaded: [TelegramRow], finished: Bool, failed: Bool) -> TelegramEmptyRoot? {
         guard finished, !failed else { return nil }
-        let chats = loaded.filter { $0.kind != .archived }
-        if chats.isEmpty { return .noChats }
-        guard filter.apply(loaded).isEmpty else { return nil }
-        switch filter {
-        case .groups, .channels, .bots: return .filter(filter)
-        case .all, .saved: return nil
-        }
+        // An archive container alone isn't evidence of a chat.
+        guard loaded.allSatisfy({ $0.kind == .archived }) else { return nil }
+        return folder.map(TelegramEmptyRoot.folder) ?? .noChats
     }
 
     var title: String {
         switch self {
         case .noChats: String(localized: "No Chats")
-        case .filter(.groups): String(localized: "No Groups to Show")
-        case .filter(.channels): String(localized: "No Channels to Show")
-        case .filter(.bots): String(localized: "No Bots to Show")
-        case .filter: String(localized: "No Chats")
+        case .folder: String(localized: "No Chats in This Folder")
         }
     }
 
     var message: String {
         switch self {
         case .noChats: String(localized: "Your chats will appear here when Telegram returns them.")
-        case .filter: String(localized: "Switch to All to see your other chats.")
+        case .folder(let name): String(localized: "When “\(name)” has chats in Telegram, they appear here.")
         }
     }
 
     var symbol: String {
         switch self {
         case .noChats: "bubble.left.and.bubble.right"
-        case .filter(.channels): "megaphone"
-        case .filter(.bots): "cpu"
-        case .filter: "person.2"
+        case .folder: "folder"
         }
     }
 }
@@ -98,8 +57,9 @@ struct TelegramFileObservation: Equatable {
     }
 }
 
-/// Second line of a chat row (Camo msg3154), from Telegram-provided or
-/// verified cache values only.
+/// Second line of a chat row (Camo msg3154, build 5 §3), from
+/// Telegram-provided or verified cache values only. Without a fact there is
+/// no second line and no VoiceOver value.
 struct TelegramRowDetail: Equatable {
     var total: Int?
     var lastFile: Date?
@@ -110,17 +70,21 @@ struct TelegramRowDetail: Equatable {
         count == 1 ? String(localized: "1 file") : String(localized: "\(count) files")
     }
 
-    /// The file count and date parts; "Open to browse files" when neither is known.
+    /// The file count and date parts; nil when not known.
     func facts(now: Date = Date(), calendar: Calendar = .current) -> (count: String?, date: String?) {
         if total == 0 { return (String(localized: "No files"), nil) }
         let count = total.map(countText)
         let date = lastFile.map { String(localized: "Last file \(TelegramText.relativeDate($0, now: now, calendar: calendar))") }
-        if count == nil && date == nil { return (String(localized: "Open to browse files"), nil) }
         return (count, date)
     }
 
     /// One line joined with " · ", or at accessibility sizes the date and
-    /// Read Only each start their own line.
+    /// Read Only each start their own line. Nil when there's no fact.
+    func line(stacked: Bool = false, now: Date = Date(), calendar: Calendar = .current) -> String? {
+        let value = text(stacked: stacked, now: now, calendar: calendar)
+        return value.isEmpty ? nil : value
+    }
+
     func text(stacked: Bool = false, now: Date = Date(), calendar: Calendar = .current) -> String {
         let facts = facts(now: now, calendar: calendar)
         let readOnlyText = readOnly ? String(localized: "Read Only") : nil
@@ -132,6 +96,7 @@ struct TelegramRowDetail: Equatable {
     }
 
     /// VoiceOver value, as sentences: "28 files. Last file Yesterday."
+    /// Empty without a fact.
     func spoken(now: Date = Date(), calendar: Calendar = .current) -> String {
         let facts = facts(now: now, calendar: calendar)
         return [topics ? String(localized: "Topics") : nil, facts.count, facts.date].compactMap { $0 }.map { $0 + "." }.joined(separator: " ")
@@ -204,8 +169,9 @@ extension TelegramRowKind {
 
 // MARK: - Views
 
-/// A chat as a List row (44 pt folder, name, file details line) or a Grid
-/// tile (72 pt folder, up to two lines of name, up to three of details).
+/// A chat as a List row (44 pt folder, name, file details line; 56 pt pitch)
+/// or a Grid tile (72 pt folder, up to two lines of name, one of details),
+/// build 5 §3–4. The second line appears only with a real fact.
 struct TelegramChatLabel: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -223,7 +189,7 @@ struct TelegramChatLabel: View {
             guard let location, let count = model.telegramArchivedTotal(location) else { return nil }
             return count == 1 ? String(localized: "1 chat") : String(localized: "\(count) chats")
         }
-        return detail?.text(stacked: !tile && dynamicTypeSize.isAccessibilitySize)
+        return detail?.line(stacked: !tile && dynamicTypeSize.isAccessibilitySize)
     }
 
     var body: some View {
@@ -232,29 +198,30 @@ struct TelegramChatLabel: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(verbatim: spokenLabel))
             .accessibilityValue(Text(verbatim: row.kind == .archived ? (secondLine ?? "") : (detail?.spoken() ?? "")))
+            .accessibilityIdentifier("telegram-chat-" + row.item.name)
     }
 
     @ViewBuilder
     private var content: some View {
         if tile {
-            // Unboxed: no fill, outline or shadow. Text grows the tile.
+            // Unboxed: no fill, outline or shadow; no minimum height or
+            // vertical padding. The row takes its tallest tile.
             VStack(spacing: 0) {
                 TelegramChatFolder(row: row, location: location, size: .grid)
                 Text(verbatim: row.item.name)
-                    .font(.body.weight(.semibold)).foregroundStyle(.primary)
+                    .font(.footnote.weight(.semibold)).foregroundStyle(.primary)
                     .multilineTextAlignment(.center).lineLimit(2).truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 12)
+                    .padding(.top, 2)
                 if let secondLine {
                     Text(verbatim: secondLine)
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center).lineLimit(3).truncationMode(.tail)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 4)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).lineLimit(1).truncationMode(.tail)
+                        .padding(.top, 2)
                 }
             }
-            .padding(.horizontal, 8).padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 168, alignment: .top)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, alignment: .top)
         } else {
             rowContent
         }
@@ -276,7 +243,7 @@ struct TelegramChatLabel: View {
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
             Spacer(minLength: 0)
         }
-        .frame(minHeight: 60)
+        .frame(minHeight: 56)
     }
 
     private var spokenLabel: String {
@@ -418,38 +385,5 @@ private struct ChatFolderFront: Shape {
     func path(in rect: CGRect) -> Path {
         let s = rect.width / 44
         return Path(roundedRect: CGRect(x: rect.minX + 3 * s, y: rect.minY + 14 * s, width: 38 * s, height: 23 * s), cornerRadius: 3 * s)
-    }
-}
-
-/// All / Saved / Groups / Channels / Bots, pinned under the navigation bar.
-struct TelegramFilterBar: View {
-    @Binding var selection: TelegramFilter
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(TelegramFilter.allCases) { filter in
-                    let on = filter == selection
-                    Button { selection = filter } label: {
-                        Text(filter.label)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(on ? Color.white : Color.primary)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 32)
-                            .background(on ? WharfColor.primaryAction : Color(.tertiarySystemFill), in: Capsule())
-                            // The visible capsule is 32 pt; the target is 44 pt.
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(on ? [.isSelected] : [])
-                }
-            }
-            .padding(.horizontal, 20)
-        }
-        .frame(minHeight: 44)
-        .background(Color(.systemBackground))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Filter")
     }
 }

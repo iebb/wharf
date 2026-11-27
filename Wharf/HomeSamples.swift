@@ -48,11 +48,11 @@ enum HomeSamples {
         sample("Photo Server", .sftp, address: "photos.example.net"),
         sample("Cloud Docs", .webdav, address: "https://dav.example.com/remote.php/dav"),
         sample("Harbour Archive", .s3Compatible, address: "https://s3.harbour.example.org"),
-        sample("Telegram", .telegram, address: "Mika Tanaka"),
+        sample("Telegram", .telegram, address: "Mika Tanaka", id: TelegramSamples.connectionID),
     ]
 
-    private static func sample(_ name: String, _ service: Service, address: String) -> Connection {
-        Connection(id: UUID(), name: name, service: service, address: address, port: nil, user: "mika", share: "",
+    private static func sample(_ name: String, _ service: Service, address: String, id: UUID = UUID()) -> Connection {
+        Connection(id: id, name: name, service: service, address: address, port: nil, user: "mika", share: "",
                    startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "", bucket: nil, region: nil)
     }
 

@@ -112,8 +112,14 @@ public struct TelegramChat: Sendable, Hashable, Identifiable {
     public var lastMessageDate: Date?
     /// The chat's profile photo, when it has one. Fetch it with `chatPhoto`.
     public var photo: TelegramChatPhoto?
+    /// For chat folders' kind rules: a user in the account's contacts, a
+    /// muted chat, and one with unread messages or marked unread.
+    public var isContact: Bool
+    public var isMuted: Bool
+    public var isUnread: Bool
 
-    public init(peer: TelegramPeer, kind: Kind, title: String, isArchived: Bool, isForum: Bool, isProtected: Bool, canSendMedia: Bool, lastMessageDate: Date? = nil, photo: TelegramChatPhoto? = nil) {
+    public init(peer: TelegramPeer, kind: Kind, title: String, isArchived: Bool, isForum: Bool, isProtected: Bool, canSendMedia: Bool, lastMessageDate: Date? = nil, photo: TelegramChatPhoto? = nil,
+                isContact: Bool = false, isMuted: Bool = false, isUnread: Bool = false) {
         self.peer = peer
         self.kind = kind
         self.title = title
@@ -123,6 +129,9 @@ public struct TelegramChat: Sendable, Hashable, Identifiable {
         self.canSendMedia = canSendMedia
         self.lastMessageDate = lastMessageDate
         self.photo = photo
+        self.isContact = isContact
+        self.isMuted = isMuted
+        self.isUnread = isUnread
     }
 }
 
