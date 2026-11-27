@@ -117,12 +117,17 @@ struct TelegramFolderView: View {
             if showsTabs {
                 TelegramFolderTabBar(folders: folders, selection: tab) { choose($0) }
                     .padding(.bottom, 8)
+                    .zIndex(1)
             }
             // At most a 200 ms cross-fade; instant with Reduce Motion. Each
             // layout has its own reader, so the anchor never targets the outgoing one.
             ZStack {
                 if directoryGrid {
-                    ScrollViewReader { proxy in chatGrid.onAppear { keepFirstVisibleChat(proxy, grid: true) } }
+                    ScrollViewReader { proxy in
+                        chatGrid
+                            .onAppear { keepFirstVisibleChat(proxy, grid: true) }
+                            .onChange(of: tab) { if scope == .root { proxy.scrollTo(DirectoryStart.top, anchor: .top) } }
+                    }
                         .transition(.opacity)
                 } else {
                     ScrollViewReader { proxy in
@@ -130,6 +135,7 @@ struct TelegramFolderView: View {
                             if scope == .root { rootChatList } else { list }
                         }
                         .onAppear { keepFirstVisibleChat(proxy, grid: false) }
+                        .onChange(of: tab) { if scope == .root { proxy.scrollTo(DirectoryStart.top, anchor: .top) } }
                     }
                     .transition(.opacity)
                 }
@@ -269,12 +275,19 @@ struct TelegramFolderView: View {
         .coordinateSpace(name: "telegram-directory")
     }
 
+    private enum DirectoryStart: Hashable { case top }
+
+    private var directoryStart: some View {
+        Color.clear.frame(height: 0).id(DirectoryStart.top).accessibilityHidden(true)
+    }
+
     /// List's navigation-linked rows get extra platform padding on iOS 27
     /// even with zero vertical insets. Lay out the root rows explicitly so
     /// their 56-point label actually determines separator-to-separator pitch.
     private var rootChatList: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
+                directoryStart
                 if let problem {
                     TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
                 } else {
@@ -315,6 +328,7 @@ struct TelegramFolderView: View {
             }
         }
         .scrollEdgeEffectHidden(true, for: .top)
+        .clipped()
         .coordinateSpace(name: "telegram-directory")
     }
 
@@ -322,6 +336,7 @@ struct TelegramFolderView: View {
     private var chatGrid: some View {
         ScrollView {
             VStack(spacing: 0) {
+                if scope == .root { directoryStart }
                 if let problem {
                     TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
                 } else {
@@ -356,6 +371,7 @@ struct TelegramFolderView: View {
             .padding(.bottom, 8)
         }
         .scrollEdgeEffectHidden(scope == .root, for: .top)
+        .modifier(RootDirectoryClip(enabled: scope == .root))
         .coordinateSpace(name: "telegram-directory")
     }
 
@@ -617,6 +633,7 @@ struct TelegramFolderView: View {
     }
 
     private func showTab(_ value: TelegramTab) {
+        if tab != value { visible.reset() }
         tab = value
         requestID = UUID()
         selection = []
@@ -737,6 +754,14 @@ struct TelegramFolderView: View {
     }
 }
 
+private struct RootDirectoryClip: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled { content.clipped() } else { content }
+    }
+}
+
 /// Local directory filters never change the underlying request. In-chat
 /// media searches do, so their late results must still be rejected.
 struct TelegramListingRequest: Equatable {
@@ -757,6 +782,8 @@ struct TelegramListingRequest: Equatable {
 final class VisibleChats {
     private var shown: [Bool: Set<String>] = [:]
     private var current: Bool?
+
+    func reset() { shown.removeAll() }
 
     func report(_ id: String, grid: Bool, visible: Bool) {
         guard current == nil || current == grid else { return }
