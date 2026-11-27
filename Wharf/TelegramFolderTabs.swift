@@ -240,9 +240,18 @@ private struct TelegramFolderTabStrip: UIViewRepresentable {
             super.layoutSubviews()
             guard bounds.width > 0, centerOnLayout || widthChanged,
                   let index = entries.firstIndex(where: { $0.tab == selection }) else { return }
+            let widths = widths.map(\.constant)
+            let contentWidth = 40 + widths.reduce(0, +) + row.spacing * CGFloat(max(0, widths.count - 1))
+            // UIKit can lay out the strip before the content guide has its
+            // final width. Do not consume the initial restore in that pass.
+            guard contentSize.width + 1 >= contentWidth else {
+                centerOnLayout = true
+                return
+            }
             centerOnLayout = false
-            let center = row.convert(buttons[index].center, to: self).x
-            let target = min(max(0, center - bounds.width / 2), max(0, contentSize.width - bounds.width))
+            let preceding = widths.prefix(index).reduce(0, +) + row.spacing * CGFloat(index)
+            let center = 20 + preceding + widths[index] / 2
+            let target = min(max(0, center - bounds.width / 2), max(0, contentWidth - bounds.width))
             setContentOffset(CGPoint(x: target, y: 0), animated: animateCenter && !widthChanged)
             animateCenter = false
         }
