@@ -263,17 +263,63 @@ final class HomeShareCaptures: XCTestCase {
     private var isPad: Bool { app.windows.firstMatch.frame.width >= 700 }
 
     /// Opens the sample Telegram account's root (invented chats, no network).
-    private func openTelegramRoot() {
+    private func openTelegramRoot(expectChat: String = "Harbour Crew") {
         let place = id("connection-Telegram")
         if waitFor(place, "Telegram place") { place.tap() }
-        waitFor(id("telegram-chat-Harbour Crew"), "Telegram root")
+        XCTAssertTrue(waitFor(id("telegram-chat-" + expectChat), "Telegram root"))
         pause(1)
     }
 
-    private func tab(_ storage: String) {
+    /// XCUI's activation point may be invalid for a partly clipped pill.
+    /// Use a comfortable point inside the visible portion of the strip.
+    private func visibleTelegramTab(_ storage: String, inside strip: CGRect) -> CGRect? {
         let capsule = id("telegram-tab-" + storage)
-        if waitFor(capsule, "tab-\(storage)", timeout: 5) { capsule.tap() }
+        guard capsule.exists else { return nil }
+        let visible = capsule.frame.intersection(strip)
+        return visible.width >= 28 && visible.height >= 28 ? visible : nil
+    }
+
+    private func tab(_ storage: String) {
+        let row = id("telegram-tabs")
+        XCTAssertTrue(waitFor(row, "Telegram Folders"))
+        let strip = row.frame.intersection(app.frame).insetBy(dx: 8, dy: 0)
+        guard !strip.isEmpty else { return }
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
+            origin.withOffset(CGVector(dx: x - app.frame.minX, dy: y - app.frame.minY))
+        }
+        for towardEnd in [true, true, true, false, false, false] where visibleTelegramTab(storage, inside: strip) == nil {
+            let start = point(towardEnd ? strip.maxX - 12 : strip.minX + 12, strip.midY)
+            let end = point(towardEnd ? strip.minX + 12 : strip.maxX - 12, strip.midY)
+            start.press(forDuration: 0.05, thenDragTo: end)
+            pause(0.5)
+        }
+        guard let visible = visibleTelegramTab(storage, inside: strip) else {
+            XCTFail("Folder tab \(storage) should be visible and tappable")
+            return
+        }
+        point(visible.midX, visible.midY).tap()
         pause(1)
+    }
+
+    private func assertTelegramTop(list: Bool) {
+        let all = id("telegram-tab-all")
+        let saved = id("telegram-chat-Saved Messages")
+        let harbour = id("telegram-chat-Harbour Crew")
+        let strip = id("telegram-tabs").frame.intersection(app.frame)
+        XCTAssertNotNil(visibleTelegramTab("all", inside: strip))
+        XCTAssertTrue(saved.isHittable)
+        XCTAssertGreaterThanOrEqual(saved.frame.minY, all.frame.maxY + 8)
+        if list {
+            // Accessibility rows share the same origins as their labels;
+            // compare consecutive origins to catch platform row padding.
+            let atlas = id("telegram-chat-Project Atlas")
+            for pitch in [harbour.frame.minY - saved.frame.minY, atlas.frame.minY - harbour.frame.minY] {
+                XCTAssertEqual(pitch, 56, accuracy: 1)
+            }
+        } else {
+            XCTAssertEqual(harbour.frame.minY, saved.frame.minY, accuracy: 1, "Grid shows its first row")
+        }
     }
 
     private func searchChats(_ text: String) {
@@ -290,14 +336,14 @@ final class HomeShareCaptures: XCTestCase {
             openTelegramRoot()
             tab("all")
             choose("List")
+            assertTelegramTop(list: true)
             shot("b5-01-list-all-chats")
             tab("2"); shot("b5-02-list-work-with-saved")
             tab("3"); shot("b5-03-list-music-no-saved")
-            id("telegram-tab-all").swipeLeft(); pause()
             tab("8"); shot("b5-05-empty-folder")
-            id("telegram-tab-8").swipeRight(); pause()
             tab("all")
             choose("Grid")
+            assertTelegramTop(list: false)
             shot("b5-04-grid-all-chats")
             tab("2"); shot("b5-04b-grid-work")
             searchChats("Design"); shot("b5-04c-search-in-work")
@@ -314,32 +360,25 @@ final class HomeShareCaptures: XCTestCase {
             launch(dark: dark, telegram: "nofolders")
             if isPad { throw XCTSkip("iPhone only; see test14TelegramPad") }
             openTelegramRoot()
-            choose("List"); shot("b5-06-no-folders-list")
-            choose("Grid"); shot("b5-07-no-folders-grid")
+            choose("List")
+            XCTAssertFalse(id("telegram-tabs").exists)
+            shot("b5-06-no-folders-list")
+            choose("Grid")
+            XCTAssertFalse(id("telegram-tabs").exists)
+            shot("b5-07-no-folders-grid")
             choose("List")
         }
         launch(telegram: "folders-long")
         openTelegramRoot()
         tab("all")
         shot("b5-08-long-folder-name")
-        let travel = id("telegram-tab-7")
-        // After the first drag All Chats can be outside the viewport. Keep
-        // dragging the visible tab strip, not the original offscreen button.
-        let rowY = id("telegram-tab-all").frame.midY - app.frame.minY
-        let origin = app.coordinate(withNormalizedOffset: .zero)
-        let start = origin.withOffset(CGVector(dx: app.frame.width * 0.85, dy: rowY))
-        let end = origin.withOffset(CGVector(dx: app.frame.width * 0.15, dy: rowY))
-        for _ in 0..<3 where !travel.isHittable {
-            start.press(forDuration: 0.05, thenDragTo: end)
-            pause(0.5)
-        }
-        XCTAssertTrue(travel.isHittable)
-        if travel.isHittable { travel.tap() }
-        pause(1)
+        tab("7")
         shot("b5-09-travel-selected")
         // Remembered per account and scrolled back into view on launch.
         launch(telegram: "folders-long")
-        openTelegramRoot()
+        openTelegramRoot(expectChat: "Weekend Trips")
+        let strip = id("telegram-tabs").frame.intersection(app.frame)
+        XCTAssertNotNil(visibleTelegramTab("7", inside: strip), "Restored selection should scroll into view")
         shot("b5-10-travel-restored-after-relaunch")
         tab("all")
     }
