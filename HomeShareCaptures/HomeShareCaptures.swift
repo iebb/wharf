@@ -459,6 +459,146 @@ final class HomeShareCaptures: XCTestCase {
         choose("List")
     }
 
+    // MARK: Build 5 visual review (short, fixture-only capture cases)
+
+    func testBuild5SaveToUnavailableLight() { captureUnavailable() }
+    func testBuild5SaveToUnavailableDark() { captureUnavailable(dark: true) }
+
+    private func captureUnavailable(dark: Bool = false) {
+        launch(dark: dark, share: "ready")
+        let destination = id("share-destination")
+        guard waitFor(destination, "destination") else { return }
+        destination.tap()
+        let unavailable = id("place-Studio FTP")
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["place-Studio FTP"].exists)
+        pause()
+        shot("b5-save-to-unavailable")
+    }
+
+    func testBuild5IconSelectionsLight() { captureIconSelections() }
+    func testBuild5IconSelectionsDark() { captureIconSelections(dark: true) }
+
+    private func captureIconSelections(dark: Bool = false) {
+        launch(dark: dark, iconPhoto: "good")
+        choose("List")
+        openIconEditor("connection-Home NAS")
+        let defaultRow = id("icon-default")
+        guard waitFor(defaultRow, "Default icon row") else { return }
+        shot("b5-change-icon-default")
+
+        let photo = id("icon-photo")
+        photo.tap()
+        waitForSelection(photo)
+        XCTAssertEqual(photo.label, "Photo")
+        XCTAssertFalse(defaultRow.isSelected)
+        shot("b5-change-icon-photo")
+
+        let house = button("House")
+        let grey = button("Grey")
+        XCTAssertGreaterThanOrEqual(grey.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(grey.frame.height, 44)
+        XCTAssertTrue(grey.isHittable)
+        house.tap()
+        grey.tap()
+        waitForSelection(house)
+        XCTAssertTrue(grey.isSelected)
+        XCTAssertFalse(photo.isSelected)
+        shot("b5-change-icon-grey-house")
+    }
+
+    private func waitForSelection(_ element: XCUIElement) {
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "selected == true"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
+        pause(1)
+    }
+
+    private func openAddConnection() -> XCUIElement {
+        let add = id("add-connection")
+        if waitFor(add, "Add Connection") { add.tap() }
+        let telegram = id("service-telegram")
+        _ = waitFor(id("service-s3"), "catalogue")
+        pause()
+        return telegram
+    }
+
+    func testBuild5AddConnectionLargestText() {
+        launch(large: true)
+        let telegram = openAddConnection()
+        let s3 = id("service-s3")
+        let ftp = id("service-ftp")
+        XCTAssertEqual(s3.frame.minX, ftp.frame.minX, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(ftp.frame.minY, s3.frame.maxY)
+        shot("b5-add-connection-one-column")
+        let scroll = app.scrollViews.firstMatch
+        for _ in 0..<5 {
+            scroll.swipeUp()
+            pause(0.3)
+        }
+        assertTelegramClearsSearch(telegram)
+    }
+
+    func testBuild5AddConnectionClearanceAndSearch() {
+        launch()
+        let telegram = openAddConnection()
+        app.scrollViews.firstMatch.swipeUp()
+        pause()
+        assertTelegramClearsSearch(telegram)
+        let field = app.searchFields.firstMatch
+        guard waitFor(field, "Search Services", timeout: 5) else { return }
+        field.tap()
+        field.typeText("WebDAV")
+        XCTAssertTrue(id("service-webdav").waitForExistence(timeout: 5))
+        XCTAssertFalse(id("service-s3").exists)
+        pause()
+        shot("b5-add-connection-one-result")
+        field.typeText("zzzz")
+        XCTAssertTrue(app.staticTexts["No Matching Services"].waitForExistence(timeout: 5))
+        pause()
+        shot("b5-add-connection-no-results")
+    }
+
+    private func assertTelegramClearsSearch(_ telegram: XCUIElement) {
+        shot("b5-add-connection-scrolled-end")
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(telegram.isHittable)
+        XCTAssertTrue(search.isHittable)
+        XCTAssertLessThanOrEqual(telegram.frame.maxY, search.frame.minY)
+    }
+
+    func testBuild5PhoneSettingsLight() { capturePhoneSettings() }
+    func testBuild5PhoneSettingsDark() { capturePhoneSettings(dark: true) }
+    func testBuild5PhoneSettingsLargestText() { capturePhoneSettings(large: true) }
+
+    private func capturePhoneSettings(dark: Bool = false, large: Bool = false) {
+        launch(dark: dark, large: large)
+        openSettings()
+        XCTAssertTrue(id("appearance-system").waitForExistence(timeout: 5))
+        shot("b5-phone-settings")
+        guard large else { return }
+        let scroll = app.scrollViews.firstMatch
+        scroll.swipeUp()
+        pause()
+        shot("b5-phone-settings-storage")
+        scroll.swipeUp()
+        pause()
+        shot("b5-phone-settings-version")
+    }
+
+    func testBuild5PadSettingsCredit() {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        launch()
+        openSettings()
+        let credit = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Made with AirBuild")).firstMatch
+        for _ in 0..<3 where !credit.isHittable {
+            app.scrollViews.firstMatch.swipeUp()
+            pause()
+        }
+        XCTAssertTrue(credit.isHittable)
+        shot("b5-pad-settings-credit")
+    }
+
     // MARK: Real share sheet (best effort)
 
     /// Photos → Share → Wharf in the system share sheet, then the extension.
