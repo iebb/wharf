@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct AddConnectionView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var model: AppModel
     @State private var query = ""
     @State private var service: Service?
@@ -17,7 +18,10 @@ struct AddConnectionView: View {
                     if !messaging.isEmpty { section("Messaging", messaging) }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.top, 14)
+                // The native bottom search bar can overlay content at the initial offset.
+                // Keep enough scrollable space to bring the last tile above it.
+                .padding(.bottom, 80)
             }
             .background(WharfColor.page.ignoresSafeArea())
             .navigationTitle("Add Connection")
@@ -43,19 +47,29 @@ struct AddConnectionView: View {
 
     private func section(_ title: LocalizedStringKey, _ items: [Service]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.footnote).foregroundStyle(.secondary).textCase(.uppercase).padding(.leading, 4)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 136), spacing: 12)], spacing: 12) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(WharfColor.mutedForeground)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.leading, 4)
+            LazyVGrid(columns: columns, spacing: 12) {
                 ForEach(items) { item in tile(item) }
             }
         }
+    }
+
+    private var columns: [GridItem] {
+        dynamicTypeSize.isAccessibilitySize
+            ? [GridItem(.flexible())]
+            : [GridItem(.adaptive(minimum: 136), spacing: 12)]
     }
 
     private func tile(_ item: Service) -> some View {
         Button { service = item } label: {
             VStack(alignment: .leading, spacing: 8) {
                 KindSquare(kind: PlaceKind(item), size: 40)
-                Text(item.title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2)
-                Text(item.detail).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
+                Text(item.title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                Text(item.detail).font(.footnote).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
                 Spacer(minLength: 0)
             }
             .padding(16)

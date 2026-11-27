@@ -129,13 +129,14 @@ struct ChangeIconSheet: View {
                     }
                 }
                 Spacer(minLength: 8)
-                if selection == .automatic { Image(systemName: "checkmark").foregroundStyle(WharfColor.accent).fontWeight(.semibold) }
+                if selection == .automatic { Image(systemName: "checkmark").foregroundStyle(WharfColor.accent).fontWeight(.semibold).accessibilityHidden(true) }
             }
             .padding(.horizontal, 16)
             .frame(minHeight: 58)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selection == .automatic ? .isSelected : [])
         .accessibilityIdentifier("icon-default")
     }
 
@@ -154,35 +155,30 @@ struct ChangeIconSheet: View {
                     .font(.body)
                     .foregroundStyle(selection == .photo && photo != nil ? Color.primary : WharfColor.accent)
                 Spacer(minLength: 8)
-                if selection == .photo { Image(systemName: "checkmark").foregroundStyle(WharfColor.accent).fontWeight(.semibold) }
+                if selection == .photo { Image(systemName: "checkmark").foregroundStyle(WharfColor.accent).fontWeight(.semibold).accessibilityHidden(true) }
             }
             .padding(.horizontal, 16)
             .frame(minHeight: 58)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selection == .photo ? .isSelected : [])
         .accessibilityIdentifier("icon-photo")
     }
 
     private var symbolCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Symbol").font(.footnote).foregroundStyle(.secondary).textCase(.uppercase).padding(.leading, 4)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    ForEach(Array(IconSymbols.colors.enumerated()), id: \.offset) { _, hex in
-                        Button {
-                            symbol.hex = hex
-                            selection = .symbol
-                        } label: {
-                            Circle().fill(Color(WharfColor.hex(hex))).frame(width: 28, height: 28)
-                                .overlay { if symbol.hex == hex && selection == .symbol { Circle().strokeBorder(Color(.secondarySystemGroupedBackground), lineWidth: 2.5).padding(-2.5)
-                                    Circle().strokeBorder(Color.primary, lineWidth: 2).padding(-4.5) } }
-                                .frame(width: 44, height: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text(verbatim: IconSymbols.colorName(hex)))
-                        .accessibilityAddTraits(symbol.hex == hex && selection == .symbol ? .isSelected : [])
-                    }
+            Text("Symbol")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(WharfColor.mutedForeground)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.leading, 4)
+            ViewThatFits(in: .horizontal) {
+                // The fixed ideal row needs 8 × 44 pt of actual inner card width.
+                swatchRow(IconSymbols.colors[...])
+                VStack(alignment: .leading, spacing: 0) {
+                    swatchRow(IconSymbols.colors.prefix(4))
+                    swatchRow(IconSymbols.colors.dropFirst(4))
                 }
             }
             let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 4 : 5)
@@ -195,17 +191,45 @@ struct ChangeIconSheet: View {
                         Image(systemName: name)
                             .font(.system(size: 22, weight: .medium))
                             .frame(maxWidth: .infinity, minHeight: 52)
-                            .foregroundStyle(selection == .symbol && symbol.symbol == name ? Color.white : Color.secondary)
+                            .foregroundStyle(selection == .symbol && symbol.symbol == name ? Color.white : WharfColor.mutedForeground)
                             .background(selection == .symbol && symbol.symbol == name ? Color(WharfColor.hex(symbol.hex)) : Color(.tertiarySystemFill),
                                         in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(verbatim: IconSymbols.symbolName(name)))
+                    .accessibilityAddTraits(selection == .symbol && symbol.symbol == name ? .isSelected : [])
                 }
             }
         }
         .padding(16)
         .wharfCard()
+    }
+
+    private func swatchRow(_ colors: ArraySlice<UInt32>) -> some View {
+        HStack(spacing: 0) {
+            ForEach(colors, id: \.self) { hex in
+                let selected = selection == .symbol && symbol.hex == hex
+                Button {
+                    symbol.hex = hex
+                    selection = .symbol
+                } label: {
+                    Circle().fill(Color(WharfColor.hex(hex)))
+                        .frame(width: 28, height: 28)
+                        .overlay {
+                            if selected {
+                                Circle().strokeBorder(WharfColor.card, lineWidth: 2.5).padding(-2.5)
+                                Circle().strokeBorder(Color.primary, lineWidth: 2).padding(-4.5)
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: IconSymbols.colorName(hex)))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func choosePhoto() {

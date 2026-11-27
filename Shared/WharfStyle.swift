@@ -15,6 +15,9 @@ enum WharfColor {
     /// The primary button when it can't be used: visible against the page.
     static let disabledFill = dynamic(light: 0xE3E3E8, dark: 0x2C2C2E)
 
+    /// Readable neutral foreground for unavailable rows and unselected icon glyphs.
+    static let mutedForeground = dynamic(light: 0x636366, dark: 0xAEAEB2)
+
     static func hex(_ value: UInt32) -> UIColor {
         UIColor(red: CGFloat((value >> 16) & 0xFF) / 255, green: CGFloat((value >> 8) & 0xFF) / 255, blue: CGFloat(value & 0xFF) / 255, alpha: 1)
     }
