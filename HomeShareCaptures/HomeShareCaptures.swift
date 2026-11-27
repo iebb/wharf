@@ -608,18 +608,67 @@ final class HomeShareCaptures: XCTestCase {
         app.scrollViews.firstMatch.swipeUp()
         pause()
         assertTelegramClearsSearch(telegram)
+        assertAddConnectionSearch()
+    }
+
+    func testBuild5AddConnectionSearchDark() {
+        launch(dark: true)
+        _ = openAddConnection()
+        assertAddConnectionSearch()
+    }
+
+    func testBuild5AddConnectionSearchLargestText() {
+        launch(large: true)
+        _ = openAddConnection()
+        assertAddConnectionSearch()
+    }
+
+    private func assertAddConnectionSearch() {
         let field = app.searchFields.firstMatch
-        guard waitFor(field, "Search Services", timeout: 5) else { return }
+        guard waitFor(field, "Search Services", timeout: 5) else {
+            XCTFail("Search Services did not appear")
+            return
+        }
+        let keyboard = app.keyboards.firstMatch
+        let emptyTitle = app.staticTexts["No Matching Services"]
+        let webDAV = id("service-webdav")
         field.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
         field.typeText("WebDAV")
-        XCTAssertTrue(id("service-webdav").waitForExistence(timeout: 5))
+        XCTAssertTrue(webDAV.waitForExistence(timeout: 5))
         XCTAssertFalse(id("service-s3").exists)
         pause()
         shot("b5-add-connection-one-result")
         field.typeText("zzzz")
-        XCTAssertTrue(app.staticTexts["No Matching Services"].waitForExistence(timeout: 5))
-        pause()
+        XCTAssertTrue(emptyTitle.waitForExistence(timeout: 5))
+        pause(1.5) // Let the native search transition settle before sampling the viewport.
         shot("b5-add-connection-no-results")
+
+        // Accessibility existence alone passed when the overlay was visually blank.
+        XCTAssertTrue(keyboard.exists)
+        XCTAssertTrue(field.isHittable)
+        XCTAssertEqual(field.value as? String, "WebDAVzzzz")
+        XCTAssertTrue(emptyTitle.isHittable)
+        XCTAssertFalse(webDAV.exists)
+        let content = app.scrollViews.containing(.staticText, identifier: "No Matching Services").firstMatch
+        XCTAssertTrue(content.exists, "The empty state belongs in the scroll content")
+        let viewport = content.exists ? content.frame : CGRect.zero
+        let titleFrame = emptyTitle.frame
+        XCTAssertFalse(titleFrame.isEmpty)
+        XCTAssertTrue(viewport.contains(titleFrame), "\(titleFrame) must fit in \(viewport)")
+        XCTAssertLessThanOrEqual(titleFrame.maxY, field.frame.minY)
+        XCTAssertLessThanOrEqual(titleFrame.maxY, keyboard.frame.minY)
+
+        let accessibility = XCTAttachment(string: app.debugDescription)
+        accessibility.name = "b5-add-connection-no-results-ax_\(tag)"
+        accessibility.lifetime = .keepAlways
+        add(accessibility)
+
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4))
+        XCTAssertTrue(webDAV.waitForExistence(timeout: 5))
+        XCTAssertTrue(webDAV.isHittable)
+        XCTAssertFalse(emptyTitle.exists)
+        XCTAssertTrue(keyboard.exists)
     }
 
     private func assertTelegramClearsSearch(_ telegram: XCUIElement) {
