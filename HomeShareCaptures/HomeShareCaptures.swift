@@ -583,12 +583,16 @@ final class HomeShareCaptures: XCTestCase {
             pause()
         }
         shot("b5-phone-settings-storage")
-        let version = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Version")).firstMatch
-        for _ in 0..<4 where !version.isHittable {
+        let version = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Version,")).firstMatch
+        // Hittability alone permits a partially visible row (label visible,
+        // value still below the viewport). Keep the whole element in frame.
+        let safeFrame = scroll.frame.insetBy(dx: 1, dy: 18)
+        for _ in 0..<4 {
+            if version.exists, safeFrame.contains(version.frame), version.isHittable { break }
             scroll.swipeUp()
             pause()
         }
-        XCTAssertTrue(version.isHittable)
+        XCTAssertTrue(version.exists && safeFrame.contains(version.frame) && version.isHittable)
         shot("b5-phone-settings-version")
     }
 
