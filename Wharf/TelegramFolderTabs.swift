@@ -106,6 +106,7 @@ struct TelegramFolderTabBar: View {
     let select: (TelegramTab) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .subheadline) private var labelSize: CGFloat = 15
 
     var body: some View {
@@ -115,7 +116,8 @@ struct TelegramFolderTabBar: View {
             entries: [.init(tab: .all, title: String(localized: "All Chats"))]
                 + folders.map { .init(tab: .folder($0.id), title: $0.title) },
             selection: selection, font: font, capsuleHeight: capsuleHeight,
-            dark: colorScheme == .dark, reduceMotion: reduceMotion, select: select
+            dark: colorScheme == .dark, accessibilitySize: dynamicTypeSize.isAccessibilitySize,
+            reduceMotion: reduceMotion, select: select
         )
         .frame(height: capsuleHeight + 12)
     }
@@ -132,6 +134,7 @@ private struct TelegramFolderTabStrip: UIViewRepresentable {
     let font: UIFont
     let capsuleHeight: CGFloat
     let dark: Bool
+    let accessibilitySize: Bool
     let reduceMotion: Bool
     let select: (TelegramTab) -> Void
 
@@ -140,13 +143,17 @@ private struct TelegramFolderTabStrip: UIViewRepresentable {
     func updateUIView(_ view: Strip, context: Context) {
         view.select = select
         view.overrideUserInterfaceStyle = dark ? .dark : .light
-        view.update(entries, selection: selection, font: font, height: capsuleHeight, animated: !reduceMotion)
+        view.update(entries, selection: selection, font: font, height: capsuleHeight,
+                    accessibilitySize: accessibilitySize, animated: !reduceMotion)
     }
 
     final class Strip: UIScrollView {
         private let row = UIStackView()
         private var entries: [Entry] = []
         private var buttons: [Pill] = []
+        private var widths: [NSLayoutConstraint] = []
+        private var naturalWidths: [CGFloat] = []
+        private var accessibilitySize = false
         private var selection: TelegramTab = .all
         private var font = UIFont.systemFont(ofSize: 15, weight: .medium)
         private var height: CGFloat = 32
@@ -181,16 +188,22 @@ private struct TelegramFolderTabStrip: UIViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        func update(_ fresh: [Entry], selection: TelegramTab, font: UIFont, height: CGFloat, animated: Bool) {
+        func update(_ fresh: [Entry], selection: TelegramTab, font: UIFont, height: CGFloat,
+                    accessibilitySize: Bool, animated: Bool) {
             let first = entries.isEmpty
             let selectedChanged = self.selection != selection
             let rebuild = entries != fresh || self.font != font || self.height != height
-            guard rebuild || selectedChanged else { return }
+            let sizingChanged = self.accessibilitySize != accessibilitySize
+            guard rebuild || selectedChanged || sizingChanged else { return }
             self.selection = selection
+            self.accessibilitySize = accessibilitySize
             if rebuild {
                 entries = fresh
                 self.font = font
                 self.height = height
+                NSLayoutConstraint.deactivate(widths)
+                widths.removeAll()
+                naturalWidths.removeAll()
                 for button in buttons { row.removeArrangedSubview(button); button.removeFromSuperview() }
                 buttons = fresh.map { entry in
                     let button = Pill(title: entry.title, font: font, height: height)
@@ -198,9 +211,14 @@ private struct TelegramFolderTabStrip: UIViewRepresentable {
                     button.addAction(UIAction { [weak self] _ in self?.select?(entry.tab) }, for: .touchUpInside)
                     row.addArrangedSubview(button)
                     let width = (entry.title as NSString).size(withAttributes: [.font: font]).width
-                    button.widthAnchor.constraint(equalToConstant: min(200, ceil(width) + 28)).isActive = true
+                    naturalWidths.append(ceil(width) + 28)
+                    widths.append(button.widthAnchor.constraint(equalToConstant: 0))
                     return button
                 }
+                updateWidths()
+                NSLayoutConstraint.activate(widths)
+            } else if sizingChanged {
+                updateWidths()
             }
             for (entry, button) in zip(entries, buttons) { button.highlightSelection(entry.tab == selection) }
             centerOnLayout = true
@@ -208,10 +226,18 @@ private struct TelegramFolderTabStrip: UIViewRepresentable {
             setNeedsLayout()
         }
 
+        private func updateWidths() {
+            // Accessibility pills may use the pane's full padded width so
+            // the text doesn't shrink. Standard pills still cap at 200 pt.
+            let maximum: CGFloat = accessibilitySize && bounds.width > 40 ? bounds.width - 40 : 200
+            for (constraint, natural) in zip(widths, naturalWidths) { constraint.constant = min(maximum, natural) }
+        }
+
         override func layoutSubviews() {
-            super.layoutSubviews()
             let widthChanged = lastWidth != bounds.width
             lastWidth = bounds.width
+            if widthChanged { updateWidths() }
+            super.layoutSubviews()
             guard bounds.width > 0, centerOnLayout || widthChanged,
                   let index = entries.firstIndex(where: { $0.tab == selection }) else { return }
             centerOnLayout = false
