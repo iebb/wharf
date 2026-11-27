@@ -322,9 +322,19 @@ final class HomeShareCaptures: XCTestCase {
         openTelegramRoot()
         tab("all")
         shot("b5-08-long-folder-name")
-        for _ in 0..<3 { id("telegram-tab-all").swipeLeft(); pause(0.5) }
         let travel = id("telegram-tab-7")
-        if waitFor(travel, "Travel tab", timeout: 5) { travel.tap() }
+        // After the first drag All Chats can be outside the viewport. Keep
+        // dragging the visible tab strip, not the original offscreen button.
+        let rowY = id("telegram-tab-all").frame.midY - app.frame.minY
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let start = origin.withOffset(CGVector(dx: app.frame.width * 0.85, dy: rowY))
+        let end = origin.withOffset(CGVector(dx: app.frame.width * 0.15, dy: rowY))
+        for _ in 0..<3 where !travel.isHittable {
+            start.press(forDuration: 0.05, thenDragTo: end)
+            pause(0.5)
+        }
+        XCTAssertTrue(travel.isHittable)
+        if travel.isHittable { travel.tap() }
         pause(1)
         shot("b5-09-travel-selected")
         // Remembered per account and scrolled back into view on launch.
