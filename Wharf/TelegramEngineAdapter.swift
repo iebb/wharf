@@ -106,6 +106,7 @@ struct TelegramRoute: Codable, Hashable, Sendable {
 actor TelegramEngineAdapter {
     static let shared = TelegramEngineAdapter()
     private var streams: [String: (String, TelegramRangeServer)] = [:]
+    private var streamGenerations: [String: UUID] = [:]
     // Ambiguous display names are kept as multiple paths and never guessed.
     private var names: [String: [String: Set<String>]] = [:]
     private struct Job {
@@ -148,6 +149,8 @@ actor TelegramEngineAdapter {
         case "list", "telegramList": return try await list(request)
         case "stat", "readText", "streamOpen", "telegramThumbnail":
             guard let spec = request.spec else { throw notFound }
+            let connection = UUID(uuidString: spec.user)?.uuidString ?? spec.user
+            let streamGeneration = streamGenerations[connection]
             let route = try await resolve(spec, path: request.path ?? "")
             if request.op == "stat", route?.media == nil {
                 return success(EngineData(exists: true, isDir: true, hasSize: false))
@@ -183,12 +186,21 @@ actor TelegramEngineAdapter {
                 guard item.size > 0 else {
                     throw EngineFailure(code: "unsupported", message: "Telegram didn't report this file's size, so it can't be streamed.", data: nil)
                 }
+                guard streamGenerations[connection] == streamGeneration else { throw CancellationError() }
                 let server = try TelegramRangeServer(service: service, item: item)
+                // Register before suspending, so account cleanup can cancel startup too.
+                streams[server.id] = (connection, server)
                 do {
                     let data = try await server.open()
-                    streams[server.id] = (spec.user, server)
+                    guard streams[server.id] != nil, streamGenerations[connection] == streamGeneration else {
+                        throw CancellationError()
+                    }
                     return success(data)
-                } catch { await server.close(); throw error }
+                } catch {
+                    streams.removeValue(forKey: server.id)
+                    await server.close()
+                    throw error
+                }
             }
         default:
             throw EngineFailure(code: "unsupported", message: "Telegram items are read-only. Copy a file to a chat to send a new message.", data: nil)
@@ -575,8 +587,11 @@ actor TelegramEngineAdapter {
     }
 
     func close(connectionID: String) async {
-        let closing = streams.filter { $0.value.0 == connectionID }
-        for (id, entry) in closing { streams.removeValue(forKey: id); await entry.1.close() }
+        let connection = UUID(uuidString: connectionID)?.uuidString ?? connectionID
+        streamGenerations[connection] = UUID()
+        let closing = streams.filter { $0.value.0 == connection }
+        for (id, _) in closing { streams.removeValue(forKey: id) }
+        for (_, entry) in closing { await entry.1.close() }
         let canceling = jobs.filter { $0.value.connectionIDs.contains(connectionID) && ["waiting", "copying"].contains($0.value.data.state ?? "") }
         for (id, _) in canceling { await cancel(id) }
         for (_, job) in canceling { await job.task?.value }

@@ -300,7 +300,11 @@ final class PlaybackController: ObservableObject {
                 let asset = AVURLAsset(url: url)
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
                 guard id == loadID else { return }
-                guard playable else { phase = .failed(.unsupported); publishNowPlaying(); return }
+                guard playable else {
+                    // AVFoundation can return false instead of throwing when a remote read failed.
+                    await fail(NSError(domain: AVFoundationErrorDomain, code: AVError.Code.fileFormatNotRecognized.rawValue), id: id)
+                    return
+                }
                 let visual = (try? await asset.loadTracks(withMediaCharacteristic: .visual)) ?? []
                 let metadata = await SongMetadata.load(from: asset)
                 guard id == loadID else { return }
