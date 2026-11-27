@@ -430,7 +430,7 @@
 				CODE_SIGN_ENTITLEMENTS = Support/Wharf.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 4;
 				INFOPLIST_FILE = "Support/Wharf-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
@@ -529,7 +529,7 @@
 				CODE_SIGN_ENTITLEMENTS = Support/Wharf.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 4;
 				INFOPLIST_FILE = "Support/Wharf-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
@@ -569,7 +569,7 @@
 				CODE_SIGN_ENTITLEMENTS = Support/ShareExtension.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 4;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Support/ShareExtension-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
@@ -608,7 +608,7 @@
 				CODE_SIGN_ENTITLEMENTS = Support/ShareExtension.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 4;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Support/ShareExtension-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
