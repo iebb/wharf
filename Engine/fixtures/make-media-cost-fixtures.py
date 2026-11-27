@@ -12,9 +12,12 @@ Fallback/  photos with no embedded preview, read whole on Wi-Fi when 6 MB or
          smaller: a JPEG export, a PNG screenshot over one 4 MB read, a GIF and
          (when Pillow has it) a WebP; a 9 MB PNG over the cap; and one camera
          JPEG from Photos/, whose own preview keeps it header-only.
+HEIC/    3 HEIC photos (HEVC, Exif item with DateTimeOriginal) taken in three
+         different months, with file dates in three other months, so month
+         headers show which date was read.
 manifest.json  counts, sizes and totals per folder.
 
-Needs Pillow, piexif, mutagen and ffmpeg (libmp3lame, aac).
+Needs Pillow, pillow-heif, piexif, mutagen and ffmpeg (libmp3lame, aac).
 """
 import datetime, io, json, os, random, shutil, subprocess, sys
 
@@ -22,6 +25,9 @@ import piexif
 from mutagen.id3 import APIC, ID3, TALB, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK
 from mutagen.mp4 import MP4, MP4Cover
 from PIL import Image, ImageDraw, features
+from pillow_heif import register_heif_opener
+
+register_heif_opener()
 
 PHOTOS, SONGS, ALBUMS = 500, 200, 20
 MIN_PHOTO, MIN_SONG = 1 << 20, 3 << 20
@@ -29,8 +35,8 @@ MIN_PHOTO, MIN_SONG = 1 << 20, 3 << 20
 WHOLE_PHOTO, MAX_RANGE = 6 << 20, 4 << 20
 
 out = os.path.abspath(sys.argv[1])
-photos_dir, songs_dir, fallback_dir, work = (os.path.join(out, d) for d in ("Photos", "Songs", "Fallback", ".work"))
-for d in (photos_dir, songs_dir, fallback_dir, work):
+photos_dir, songs_dir, fallback_dir, heic_dir, work = (os.path.join(out, d) for d in ("Photos", "Songs", "Fallback", "HEIC", ".work"))
+for d in (photos_dir, songs_dir, fallback_dir, heic_dir, work):
     os.makedirs(d, exist_ok=True)
 rng = random.Random(20261127)
 
@@ -111,6 +117,36 @@ for name in ("Export.jpg", "Animation.gif", "Photo.webp"):
     if name in fallback_sizes and not 128 << 10 < fallback_sizes[name] <= WHOLE_PHOTO:
         raise SystemExit(f"Fallback: {name} is {fallback_sizes[name]} bytes")
 
+# --- HEIC -----------------------------------------------------------------
+# Name, taken (UTC, mid-month so no time zone moves it) and file date: the
+# file dates fall in other months, in the opposite order. Matches
+# MediaRemoteCostTests.heicDatesComeFromHeaderReads.
+HEIC_PHOTOS = (
+    ("IMG_H001.HEIC", datetime.datetime(2025, 3, 14, 12, 0, 0), datetime.datetime(2026, 8, 20, 12, 0, 0)),
+    ("IMG_H002.HEIC", datetime.datetime(2025, 7, 9, 12, 0, 0), datetime.datetime(2026, 6, 10, 12, 0, 0)),
+    ("IMG_H003.HEIC", datetime.datetime(2025, 11, 21, 12, 0, 0), datetime.datetime(2026, 4, 5, 12, 0, 0)),
+)
+for index, (name, taken, modified) in enumerate(HEIC_PHOTOS):
+    stamp = taken.strftime("%Y:%m:%d %H:%M:%S").encode()
+    exif = piexif.dump({
+        "0th": {piexif.ImageIFD.Make: b"Wharf Fixtures", piexif.ImageIFD.Orientation: 1, piexif.ImageIFD.DateTime: stamp},
+        "Exif": {
+            piexif.ExifIFD.DateTimeOriginal: stamp,
+            piexif.ExifIFD.DateTimeDigitized: stamp,
+            piexif.ExifIFD.OffsetTimeOriginal: b"+00:00",
+        },
+    })
+    path = os.path.join(heic_dir, name)
+    noisy(2016, 1512, 950 + index).save(path, "HEIF", quality=90, exif=exif)
+    # The date must survive the encoder, or the test proves nothing.
+    with Image.open(path) as check:
+        found = piexif.load(check.info.get("exif") or b"Exif\0\0").get("Exif", {}).get(piexif.ExifIFD.DateTimeOriginal)
+    with open(path, "rb") as f:
+        brand = f.read(12)[8:12]
+    if found != stamp or brand not in (b"heic", b"heix", b"mif1"):
+        raise SystemExit(f"HEIC: {name} has date {found!r}, brand {brand!r}; wanted {stamp!r}")
+    os.utime(path, (modified.timestamp(), modified.timestamp()))
+
 # --- Songs ----------------------------------------------------------------
 FF = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
 tones = []
@@ -160,7 +196,7 @@ for index in range(SONGS):
 shutil.rmtree(work)
 
 manifest = {}
-for name, folder, minimum in (("Photos", photos_dir, MIN_PHOTO), ("Songs", songs_dir, MIN_SONG), ("Fallback", fallback_dir, 1)):
+for name, folder, minimum in (("Photos", photos_dir, MIN_PHOTO), ("Songs", songs_dir, MIN_SONG), ("Fallback", fallback_dir, 1), ("HEIC", heic_dir, MIN_PHOTO)):
     sizes = {f: os.path.getsize(os.path.join(folder, f)) for f in sorted(os.listdir(folder))}
     small = [f for f, s in sizes.items() if s < minimum]
     if small:

@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Testing
 import UIKit
 @testable import Wharf
@@ -348,5 +349,70 @@ struct MediaRemoteCostTests {
         #expect(again.allSatisfy { $0.result?.cacheHit == true && $0.result?.bytes == 0 })
         let serverAgain = await serverReads("Fallback")
         #expect(serverAgain.values.reduce(0) { $0 + $1.reads } == reads)
+    }
+
+    /// HEIC capture dates come from the header: the Exif item iloc points at,
+    /// on a metered network so no photo is read whole. The file dates fall in
+    /// other months, so the month headers show which date was used.
+    @Test func heicDatesComeFromHeaderReads() async throws {
+        // make-media-cost-fixtures.py HEIC_PHOTOS: DateTimeOriginal, +00:00.
+        let taken = ["IMG_H001.HEIC": "2025:03:14 12:00:00", "IMG_H002.HEIC": "2025:07:09 12:00:00", "IMG_H003.HEIC": "2025:11:21 12:00:00"]
+        let spec = try await sftpSpec(root: "MediaCost/HEIC")
+        let items = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: "")).data?.items ?? []
+        let photos = items.filter { MediaKind.of($0) == .photos }
+        #expect(Set(photos.map(\.name)) == Set(taken.keys))
+        let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("MediaHEIC-\(UUID().uuidString)")
+        let cache = MediaDetailsCache(directory: cacheDirectory, capacity: 200 << 20)
+        let dateCache = MediaDetailsCache(directory: cacheDirectory.appendingPathComponent("dates"), capacity: 200 << 20)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try #require(TimeZone(identifier: "UTC"))
+
+        // A cell's read, then the month-header fill, each with its own empty cache.
+        let before = await serverReads("HEIC")
+        #expect(before.isEmpty, "HEIC was read before the measurement")
+        let cells = await Self.loadFallback(photos, spec: spec, location: location, cache: cache, network: .metered)
+        let afterCells = await serverReads("HEIC")
+        let fills = await Self.loadDates(photos, spec: spec, location: location, cache: dateCache)
+        let afterFills = await serverReads("HEIC")
+
+        var known: [String: MediaDetails] = [:]
+        var figures: [String] = []
+        for item in photos {
+            let want = try #require(taken[item.name].flatMap { ExifReader.parseDate($0, offset: "+00:00") })
+            let modified = try #require(MediaText.modified(item))
+            #expect(utc.component(.month, from: modified) != utc.component(.month, from: want), "\(item.name): file date in the Exif month")
+            let cell = try #require(cells.first { $0.item.name == item.name }?.result)
+            let fill = try #require(fills.first { $0.item.name == item.name }?.result)
+            #expect(cell.record.details.date == want, "\(item.name): cell date \(String(describing: cell.record.details.date))")
+            #expect(fill.record.details.date == want, "\(item.name): fill date \(String(describing: fill.record.details.date))")
+            let cellServer = (afterCells[item.name]?.bytes ?? 0) - (before[item.name]?.bytes ?? 0)
+            let fillServer = (afterFills[item.name]?.bytes ?? 0) - (afterCells[item.name]?.bytes ?? 0)
+            // The first window plus the Exif item, never the image data.
+            #expect(cell.bytes <= 2 * MediaLimits.photoWindow && Int64(cell.bytes) < item.size, "\(item.name): cell read \(cell.bytes) of \(item.size)")
+            #expect(fill.bytes <= MediaLimits.dateBudget, "\(item.name): fill read \(fill.bytes) of \(item.size)")
+            #expect(cellServer < item.size && fillServer < item.size, "\(item.name): server sent \(cellServer) and \(fillServer) of \(item.size)")
+            known[item.path] = cell.record.details
+            figures.append("\(item.name) size=\(item.size) cellBytes=\(cell.bytes) cellReads=\(cell.requests) cellServer=\(cellServer) fillBytes=\(fill.bytes) fillReads=\(fill.requests) fillServer=\(fillServer)")
+        }
+        for line in figures.sorted() { print("WHARF-HEIC-COST " + line) }
+        Attachment.record(figures.sorted().joined(separator: "\n"), named: "media-cost-heic.txt")
+
+        // Newest first by Exif date; by file date the order and months differ.
+        let byExif = MediaOrdering.photos(photos, sort: MediaSortState(), known: known, calendar: utc)
+        #expect(byExif.map(\.id) == ["2025-11", "2025-7", "2025-3"])
+        #expect(byExif.map { $0.items.map(\.name) } == [["IMG_H003.HEIC"], ["IMG_H002.HEIC"], ["IMG_H001.HEIC"]])
+        let byFile = MediaOrdering.photos(photos, sort: MediaSortState(), known: [:], calendar: utc)
+        #expect(byFile.map(\.id) == ["2026-8", "2026-6", "2026-4"])
+
+        // The fixture itself: ImageIO reads the same date from the whole file.
+        for item in photos {
+            let source = BoundedSource(EngineRangeSource(spec: spec, name: item.name), budget: Int(item.size) + 1)
+            let data = try await MediaHeaderReader.whole(source, head: [])
+            let image = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+            let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any]
+            let exif = properties?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+            #expect(exif?[kCGImagePropertyExifDateTimeOriginal] as? String == taken[item.name], "\(item.name): ImageIO reads another date")
+        }
     }
 }
