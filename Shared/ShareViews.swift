@@ -394,7 +394,7 @@ struct PlaceRowLabel: View {
     var squareSize: CGFloat = 32
     var icon: PlaceIcon = .kind
     var showsChevron = true
-    /// Can't be chosen here: secondary text, half-opacity square, no chevron.
+    /// Can't be chosen here: muted text, half-opacity square, no chevron.
     var unavailable = false
 
     var body: some View {
@@ -404,12 +404,12 @@ struct PlaceRowLabel: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: title)
                     .font(.system(size: 17))
-                    .foregroundStyle(unavailable ? Color.secondary : Color.primary)
+                    .foregroundStyle(unavailable ? WharfColor.mutedForeground : Color.primary)
                     .lineLimit(1)
                 if let detail, !detail.isEmpty {
                     Text(verbatim: detail)
                         .font(.system(size: 13))
-                        .foregroundStyle(detailIsError ? WharfColor.error : Color.secondary)
+                        .foregroundStyle(unavailable ? WharfColor.mutedForeground : (detailIsError ? WharfColor.error : Color.secondary))
                         .lineLimit(1)
                         .truncationMode(detailTruncation)
                 }
@@ -489,17 +489,18 @@ struct SharePlacesView: View {
     private func rows(_ list: [SharePlace]) -> some View {
         ForEach(Array(list.enumerated()), id: \.element.id) { index, place in
             if index > 0 { CardSeparator(leading: 62) }
-            Button { path.append(.browse(place.destination)) } label: {
-                PlaceRowLabel(kind: place.destination.kind, title: place.destination.placeName,
-                              detail: place.unavailable ?? place.detail, icon: model.backend.icon(for: place.destination),
-                              unavailable: place.unavailable != nil)
+            let label = PlaceRowLabel(kind: place.destination.kind, title: place.destination.placeName,
+                                      detail: place.unavailable ?? place.detail, icon: model.backend.icon(for: place.destination),
+                                      unavailable: place.unavailable != nil)
+            if place.unavailable != nil {
+                // Static text keeps the sign-in instruction readable and exposes no action.
+                label.accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("place-\(place.destination.placeName)")
+            } else {
+                Button { path.append(.browse(place.destination)) } label: { label }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("place-\(place.destination.placeName)")
             }
-            .buttonStyle(.plain)
-            // Not .disabled: that draws the instruction too faint to read
-            // (review 1, item 3). The row ignores taps instead.
-            .allowsHitTesting(place.unavailable == nil)
-            .accessibilityRemoveTraits(place.unavailable != nil ? .isButton : [])
-            .accessibilityIdentifier("place-\(place.destination.placeName)")
         }
     }
 }
