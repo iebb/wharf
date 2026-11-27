@@ -103,6 +103,10 @@ struct TelegramFolderTabBar: View {
     let selection: TelegramTab
     let select: (TelegramTab) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .subheadline) private var labelHeight: CGFloat = 18
+
+    private var capsuleHeight: CGFloat { max(32, ceil(labelHeight) + 8) }
+    private var stripHeight: CGFloat { capsuleHeight + 12 }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -113,13 +117,18 @@ struct TelegramFolderTabBar: View {
                 }
                 .padding(.horizontal, 20)
             }
+            // Pin the horizontal scroller's cross-axis size to the scaled
+            // labels and keep automatic scroll material off the pills.
+            .frame(height: stripHeight)
+            .scrollEdgeEffectHidden(true, for: .all)
+            .clipped()
             .onAppear { proxy.scrollTo(selection, anchor: .center) }
             .onChange(of: folders) { proxy.scrollTo(selection, anchor: .center) }
             .onChange(of: selection) { _, value in
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { proxy.scrollTo(value, anchor: .center) }
             }
         }
-        .frame(minHeight: 44)
+        .frame(height: stripHeight)
         .background(Color(.systemBackground))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Telegram Folders"))
@@ -129,17 +138,15 @@ struct TelegramFolderTabBar: View {
     private func capsule(_ tab: TelegramTab, title: String) -> some View {
         let on = tab == selection
         return Button { select(tab) } label: {
-            CappedWidth(maximum: 200) {
-                Text(verbatim: title)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1).truncationMode(.tail)
-                    .foregroundStyle(on ? Color.white : Color.primary)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 32)
-                    .background(on ? WharfColor.primaryAction : Color(.tertiarySystemFill), in: Capsule())
-            }
-            // The visible capsule is 32 pt; the target is 44 pt.
-            .frame(minHeight: 44)
+            Text(verbatim: title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1).truncationMode(.tail)
+                .foregroundStyle(on ? Color.white : Color.primary)
+                .frame(maxWidth: 172)
+                .padding(.horizontal, 14)
+                .frame(height: capsuleHeight)
+                .background(on ? WharfColor.primaryAction : Color(.tertiarySystemFill), in: Capsule())
+                .frame(height: stripHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -147,20 +154,5 @@ struct TelegramFolderTabBar: View {
         .accessibilityLabel(Text(verbatim: title))
         .accessibilityAddTraits(on ? [.isSelected] : [])
         .accessibilityIdentifier("telegram-tab-" + tab.storage)
-    }
-}
-
-/// Proposes at most `maximum` points of width, so a long title truncates
-/// inside a horizontal scroll view instead of overflowing its capsule.
-private struct CappedWidth: Layout {
-    var maximum: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let child = subviews.first else { return .zero }
-        return child.sizeThatFits(ProposedViewSize(width: min(proposal.width ?? .infinity, maximum), height: proposal.height))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
     }
 }
