@@ -275,4 +275,78 @@ struct MediaRemoteCostTests {
         try publish(report)
         #expect(report.wholeFolder.bytes < report.folderBytes)
     }
+
+    /// A cell's load as above, with the network state injected so the fallback
+    /// is deterministic.
+    nonisolated private static func loadFallback(_ items: [EngineItem], spec: EngineSpec, location: LocationRef,
+                                                 cache: MediaDetailsCache, network: MediaNetwork) async -> [Loaded] {
+        await withTaskGroup(of: Loaded.self) { group in
+            for item in items {
+                group.addTask {
+                    let key = MediaDetailsCache.key(location: location, path: item.path.isEmpty ? item.name : item.path,
+                                                    size: item.hasSize ? item.size : nil, modTime: item.modTime)
+                    let result = await MediaLoader.load(kind: .photos, source: .remote(spec, name: item.name), key: key, cache: cache, network: network)
+                    return Loaded(item: item, result: result)
+                }
+            }
+            return await group.reduce(into: [Loaded]()) { $0.append($1) }
+        }
+    }
+
+    @Test func fallbackPhotosReadWholeOnWiFiAndHeadersOnlyOnCellular() async throws {
+        let spec = try await sftpSpec(root: "MediaCost/Fallback")
+        let items = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: "")).data?.items ?? []
+        let photos = items.filter { MediaKind.of($0) == .photos }
+        #expect(photos.count >= 5)
+        let over = try #require(photos.first { $0.size > Int64(MediaLimits.wholePhoto) })
+        let embedded = try #require(photos.first { $0.name == "IMG_0001.JPG" })
+        let small = photos.filter { $0.size <= Int64(MediaLimits.wholePhoto) && $0.name != embedded.name }
+        #expect(small.count >= 3)
+        let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("MediaFallback-\(UUID().uuidString)")
+        let cache = MediaDetailsCache(directory: cacheDirectory, capacity: 200 << 20)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+
+        // Cellular (or Low Data Mode, or Personal Hotspot): header reads only.
+        let before = await serverReads("Fallback")
+        let metered = await Self.loadFallback(photos, spec: spec, location: location, cache: cache, network: .metered)
+        let serverMetered = await serverReads("Fallback")
+        for item in photos {
+            let loaded = try #require(metered.first { $0.item.name == item.name }?.result)
+            let sent = (serverMetered[item.name]?.bytes ?? 0) - (before[item.name]?.bytes ?? 0)
+            #expect(loaded.bytes <= MediaLimits.photoWindow, "\(item.name): \(loaded.bytes) bytes on a metered network")
+            #expect(sent < item.size, "\(item.name): the whole file on a metered network")
+            #expect(item.name == embedded.name ? loaded.record.thumbnail != nil : loaded.record.thumbnail == nil)
+            #expect((loaded.record.details.previewPending == true) == small.contains { $0.name == item.name }, "\(item.name)")
+        }
+
+        // Wi-Fi: the small ones are read whole, the one over the cap is not,
+        // and the one with its own preview stays header-only.
+        let wifi = await Self.loadFallback(photos, spec: spec, location: location, cache: cache, network: .unmetered)
+        let serverWifi = await serverReads("Fallback")
+        for item in small {
+            let loaded = try #require(wifi.first { $0.item.name == item.name }?.result)
+            #expect(!loaded.cacheHit && loaded.record.thumbnail != nil && loaded.record.details.previewPending == nil, "\(item.name)")
+            #expect(loaded.bytes == Int(item.size), "\(item.name): \(loaded.bytes) of \(item.size)")
+            let sent = (serverWifi[item.name]?.bytes ?? 0) - (before[item.name]?.bytes ?? 0)
+            #expect(sent >= item.size, "\(item.name): server sent \(sent) of \(item.size)")
+            // The metered header read plus one whole read, never two whole reads.
+            #expect(sent < 2 * item.size, "\(item.name): read more than once (\(sent) of \(item.size))")
+        }
+        let large = try #require(wifi.first { $0.item.name == over.name }?.result)
+        #expect(large.cacheHit && large.bytes == 0 && large.record.thumbnail == nil)
+        let camera = try #require(wifi.first { $0.item.name == embedded.name }?.result)
+        #expect(camera.cacheHit && camera.bytes == 0 && camera.record.thumbnail != nil)
+
+        // Only the small previews are kept.
+        let kept = (try? FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
+        #expect(!kept.isEmpty && kept.allSatisfy { ["json", "jpg"].contains($0.pathExtension) })
+        #expect(cache.totalBytes < small.reduce(Int64(0)) { $0 + $1.size })
+
+        // A second visit comes from the cache: no further reads.
+        let reads = serverWifi.values.reduce(0) { $0 + $1.reads }
+        let again = await Self.loadFallback(photos, spec: spec, location: location, cache: cache, network: .unmetered)
+        #expect(again.allSatisfy { $0.result?.cacheHit == true && $0.result?.bytes == 0 })
+        let serverAgain = await serverReads("Fallback")
+        #expect(serverAgain.values.reduce(0) { $0 + $1.reads } == reads)
+    }
 }

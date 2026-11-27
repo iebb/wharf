@@ -8,6 +8,10 @@ Photos/  500 JPEGs, each with an Exif APP1 segment right after SOI holding
          thumbnail (160x120), as cameras and phones write them.
 Songs/   150 .mp3 (MPEG-1 Layer III, ID3v2.3 with APIC artwork) and 50 .m4a
          (AAC, iTunes ilst tags with covr artwork), 20 albums of 10 tracks.
+Fallback/  photos with no embedded preview, read whole on Wi-Fi when 6 MB or
+         smaller: a JPEG export, a PNG screenshot over one 4 MB read, a GIF and
+         (when Pillow has it) a WebP; a 9 MB PNG over the cap; and one camera
+         JPEG from Photos/, whose own preview keeps it header-only.
 manifest.json  counts, sizes and totals per folder.
 
 Needs Pillow, piexif, mutagen and ffmpeg (libmp3lame, aac).
@@ -17,14 +21,16 @@ import datetime, io, json, os, random, shutil, subprocess, sys
 import piexif
 from mutagen.id3 import APIC, ID3, TALB, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK
 from mutagen.mp4 import MP4, MP4Cover
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, features
 
 PHOTOS, SONGS, ALBUMS = 500, 200, 20
 MIN_PHOTO, MIN_SONG = 1 << 20, 3 << 20
+# MediaLimits.wholePhoto and MediaLimits.maxRangeBytes.
+WHOLE_PHOTO, MAX_RANGE = 6 << 20, 4 << 20
 
 out = os.path.abspath(sys.argv[1])
-photos_dir, songs_dir, work = (os.path.join(out, d) for d in ("Photos", "Songs", ".work"))
-for d in (photos_dir, songs_dir, work):
+photos_dir, songs_dir, fallback_dir, work = (os.path.join(out, d) for d in ("Photos", "Songs", "Fallback", ".work"))
+for d in (photos_dir, songs_dir, fallback_dir, work):
     os.makedirs(d, exist_ok=True)
 rng = random.Random(20261127)
 
@@ -88,6 +94,23 @@ for index in range(PHOTOS):
     when = taken.timestamp()
     os.utime(path, (when, when))
 
+# --- Fallback -------------------------------------------------------------
+shutil.copy2(os.path.join(photos_dir, "IMG_0001.JPG"), os.path.join(fallback_dir, "IMG_0001.JPG"))
+noisy(2016, 1512, 900).save(os.path.join(fallback_dir, "Export.jpg"), "JPEG", quality=88)
+# Stored, not deflated, so its size is known: 1600 x 1200 x 3 plus filter bytes.
+noisy(1600, 1200, 901).save(os.path.join(fallback_dir, "Screenshot.png"), "PNG", compress_level=0)
+frames = [noisy(640, 480, 902 + i).convert("P") for i in range(2)]
+frames[0].save(os.path.join(fallback_dir, "Animation.gif"), save_all=True, append_images=frames[1:], duration=200, loop=0)
+if features.check("webp"):
+    noisy(1200, 900, 904).save(os.path.join(fallback_dir, "Photo.webp"), "WEBP", quality=80)
+noisy(2016, 1512, 905).save(os.path.join(fallback_dir, "Large.png"), "PNG", compress_level=0)
+fallback_sizes = {f: os.path.getsize(os.path.join(fallback_dir, f)) for f in os.listdir(fallback_dir)}
+if not MAX_RANGE < fallback_sizes["Screenshot.png"] <= WHOLE_PHOTO or fallback_sizes["Large.png"] <= WHOLE_PHOTO:
+    raise SystemExit(f"Fallback: sizes off the caps: {fallback_sizes}")
+for name in ("Export.jpg", "Animation.gif", "Photo.webp"):
+    if name in fallback_sizes and not 128 << 10 < fallback_sizes[name] <= WHOLE_PHOTO:
+        raise SystemExit(f"Fallback: {name} is {fallback_sizes[name]} bytes")
+
 # --- Songs ----------------------------------------------------------------
 FF = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
 tones = []
@@ -137,7 +160,7 @@ for index in range(SONGS):
 shutil.rmtree(work)
 
 manifest = {}
-for name, folder, minimum in (("Photos", photos_dir, MIN_PHOTO), ("Songs", songs_dir, MIN_SONG)):
+for name, folder, minimum in (("Photos", photos_dir, MIN_PHOTO), ("Songs", songs_dir, MIN_SONG), ("Fallback", fallback_dir, 1)):
     sizes = {f: os.path.getsize(os.path.join(folder, f)) for f in sorted(os.listdir(folder))}
     small = [f for f, s in sizes.items() if s < minimum]
     if small:

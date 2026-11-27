@@ -1,7 +1,9 @@
 import AVFoundation
 import ImageIO
+import Network
 import Observation
 import QuickLookThumbnailing
+import Synchronization
 import UIKit
 
 /// Where a file's header is read from.
@@ -10,6 +12,53 @@ enum MediaSourceRef: Sendable {
     case local(URL)
     /// In a remote location: bounded readRange spans, or the stream bridge for a video frame.
     case remote(EngineSpec, name: String)
+    /// Any other range source, read as a remote file is; for tests.
+    case range(any ByteRangeSource)
+
+    /// Spans of a file that isn't on this device.
+    var rangeSource: (any ByteRangeSource)? {
+        switch self {
+        case .local: nil
+        case .remote(let spec, let name): EngineRangeSource(spec: spec, name: name)
+        case .range(let source): source
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .local(let url): url.pathExtension
+        case .remote(_, let name): (name as NSString).pathExtension
+        case .range: ""
+        }
+    }
+}
+
+/// Whether a small photo with no preview of its own may be read whole for
+/// one: only on a network that isn't expensive (cellular, Personal Hotspot)
+/// or constrained (Low Data Mode).
+struct MediaNetwork: Sendable {
+    let allowsWholePhotos: @Sendable () -> Bool
+
+    static let system = MediaNetwork { PathWatcher.shared.unmetered }
+    static let unmetered = MediaNetwork { true }
+    static let metered = MediaNetwork { false }
+
+    /// Unmetered only once the first path update says so.
+    private final class PathWatcher: @unchecked Sendable {
+        static let shared = PathWatcher()
+        private let monitor = NWPathMonitor()
+        private let state = Mutex(false)
+
+        private init() {
+            monitor.pathUpdateHandler = { [weak self] path in
+                let unmetered = path.status == .satisfied && !path.isExpensive && !path.isConstrained
+                self?.state.withLock { $0 = unmetered }
+            }
+            monitor.start(queue: DispatchQueue(label: "ad.neko.wharf.media-network"))
+        }
+
+        var unmetered: Bool { state.withLock { $0 } }
+    }
 }
 
 struct MediaLoadResult: Sendable {
@@ -24,6 +73,9 @@ enum MediaLoader {
     static let remoteSlots = AsyncLimiter(3)
     /// A first video frame holds a loopback stream open; keep few at once.
     static let streamSlots = AsyncLimiter(2)
+    /// Whole small photos read for a preview, apart from the header slots so
+    /// they never hold up a cell's header read.
+    static let wholePhotoSlots = AsyncLimiter(2)
     /// Date reads a folder fill keeps in flight, leaving a remote slot for cells.
     static let dateFillWidth = 2
 
@@ -32,25 +84,87 @@ enum MediaLoader {
     static let artworkPixels = 192
 
     /// Cached details when there are any, else one bounded read of the file's
-    /// header. Returns nil when the task was cancelled before it got a slot or
-    /// the location couldn't be reached (that isn't cached, so it's tried again).
+    /// header. A remote photo with no preview of its own and no larger than
+    /// `MediaLimits.wholePhoto` is then read whole, if `network` allows, and
+    /// only its preview kept. Returns nil when the task was cancelled before it
+    /// got a slot or during a read, or the location couldn't be reached (that
+    /// isn't cached, so it's tried again).
     @concurrent
-    static func load(kind: MediaKind, source: MediaSourceRef, key: String, cache: MediaDetailsCache = .shared) async -> MediaLoadResult? {
-        if let record = cache.record(for: key), record.details.dateOnly != true {
-            return MediaLoadResult(record: record, bytes: 0, requests: 0, cacheHit: true)
+    static func load(kind: MediaKind, source: MediaSourceRef, key: String, cache: MediaDetailsCache = .shared,
+                     network: MediaNetwork = .system) async -> MediaLoadResult? {
+        if var record = cache.record(for: key), record.details.dateOnly != true {
+            guard record.details.previewPending == true, network.allowsWholePhotos(), let base = source.rangeSource else {
+                return MediaLoadResult(record: record, bytes: 0, requests: 0, cacheHit: true)
+            }
+            let bounded = BoundedSource(base)
+            switch await wholePreview(bounded, head: []) {
+            case .cancelled: return nil
+            case .retry: return MediaLoadResult(record: record, bytes: await bounded.bytesRead, requests: await bounded.requests, cacheHit: false)
+            case .unreadable: record.details.previewPending = nil
+            case .made(let thumbnail): record.details.previewPending = nil; record.thumbnail = thumbnail
+            }
+            cache.store(record, for: key)
+            return MediaLoadResult(record: record, bytes: await bounded.bytesRead, requests: await bounded.requests, cacheHit: false)
         }
         let slots: AsyncLimiter
         switch (kind, source) {
         case (_, .local): slots = localSlots
         case (.videos, .remote): slots = streamSlots
-        case (_, .remote): slots = remoteSlots
+        case (_, .remote), (_, .range): slots = remoteSlots
         }
         guard await slots.acquire() else { return nil }
-        let produced = await produce(kind: kind, source: source)
+        let produced = await produce(kind: kind, source: source, network: network)
         await slots.release()
-        guard let produced else { return nil }
+        guard var produced else { return nil }
+        if let whole = produced.whole {
+            // The header slot is free again before the long read starts.
+            switch await wholePreview(whole.source, head: whole.head) {
+            case .cancelled: return nil
+            case .retry: produced.record.details.previewPending = true
+            case .unreadable: break
+            case .made(let thumbnail): produced.record.thumbnail = thumbnail
+            }
+            produced.bytes = await whole.source.bytesRead
+            produced.requests = await whole.source.requests
+        }
         if produced.cacheable { cache.store(produced.record, for: key) }
         return MediaLoadResult(record: produced.record, bytes: produced.bytes, requests: produced.requests, cacheHit: false)
+    }
+
+    private enum WholePreview {
+        case made(Data)
+        /// Not an image ImageIO can draw, or past the budget: no preview until it changes.
+        case unreadable
+        /// The location dropped; still pending.
+        case retry
+        case cancelled
+    }
+
+    /// The rest of a small photo through its own slots, drawn down to a cell's
+    /// preview. Only the preview leaves here; the file's bytes never touch disk.
+    private static func wholePreview(_ source: BoundedSource, head: [UInt8]) async -> WholePreview {
+        guard await wholePhotoSlots.acquire() else { return .cancelled }
+        let outcome: WholePreview
+        do {
+            let data = try await MediaHeaderReader.whole(source, head: head)
+            outcome = ThumbnailRendering.jpeg(from: data, maxPixel: photoPixels, embeddedOnly: false, orientation: nil).map(WholePreview.made) ?? .unreadable
+        } catch {
+            outcome = error is CancellationError || Task.isCancelled ? .cancelled : isPermanent(error) ? .unreadable : .retry
+        }
+        await wholePhotoSlots.release()
+        return outcome
+    }
+
+    /// The size of a photo with no preview that may be read whole: no larger
+    /// than `MediaLimits.wholePhoto`, within the budget left, and in a format
+    /// ImageIO knows from the first bytes. Nil for any other.
+    private static func wholeReadSize(_ source: BoundedSource, head: [UInt8]) async -> Int64? {
+        let size = await source.fileSize ?? (head.count < MediaLimits.photoWindow ? Int64(head.count) : nil)
+        let left = source.budget - (await source.bytesRead)
+        guard let size, size > 0, size <= Int64(MediaLimits.wholePhoto), size - Int64(head.count) <= Int64(left),
+              let image = CGImageSourceCreateWithData(Data(head) as CFData, nil),
+              CGImageSourceGetType(image) != nil else { return nil }
+        return size
     }
 
     /// A photo's capture date only, for the month headers of a whole folder:
@@ -69,8 +183,9 @@ enum MediaLoader {
         switch source {
         case .local(let url):
             details.date = imageDate(url)
-        case .remote(let spec, let name):
-            let bounded = BoundedSource(EngineRangeSource(spec: spec, name: name), budget: MediaLimits.dateBudget)
+        case .remote, .range:
+            guard let base = source.rangeSource else { break }
+            let bounded = BoundedSource(base, budget: MediaLimits.dateBudget)
             do {
                 details.date = try await MediaHeaderReader.photoDate(bounded)
             } catch {
@@ -91,15 +206,21 @@ enum MediaLoader {
         var bytes = 0
         var requests = 0
         var cacheable = true
+        /// A photo to read whole next, outside the header slot.
+        var whole: (source: BoundedSource, head: [UInt8])?
     }
 
-    private static func produce(kind: MediaKind, source: MediaSourceRef) async -> Produced? {
+    private static func produce(kind: MediaKind, source: MediaSourceRef, network: MediaNetwork) async -> Produced? {
         switch source {
         case .local(let url):
             return await local(kind: kind, url: url)
-        case .remote(let spec, let name):
-            if kind == .videos { return await remoteVideo(spec: spec, name: name) }
-            let bounded = BoundedSource(EngineRangeSource(spec: spec, name: name))
+        case .remote, .range:
+            if kind == .videos {
+                guard case .remote(let spec, let name) = source else { return Produced(record: MediaRecord(details: MediaDetails())) }
+                return await remoteVideo(spec: spec, name: name)
+            }
+            guard let base = source.rangeSource else { return nil }
+            let bounded = BoundedSource(base)
             var produced = Produced(record: MediaRecord(details: MediaDetails()))
             do {
                 switch kind {
@@ -109,8 +230,18 @@ enum MediaLoader {
                     produced.record.thumbnail = header.preview.flatMap {
                         ThumbnailRendering.jpeg(from: $0, maxPixel: photoPixels, embeddedOnly: header.previewIsContainer, orientation: header.orientation)
                     }
+                    if produced.record.thumbnail == nil, let size = await wholeReadSize(bounded, head: header.head) {
+                        if size <= Int64(header.head.count) {
+                            // Already all here: no further read.
+                            produced.record.thumbnail = ThumbnailRendering.jpeg(from: Data(header.head), maxPixel: photoPixels, embeddedOnly: false, orientation: nil)
+                        } else if network.allowsWholePhotos() {
+                            produced.whole = (bounded, header.head)
+                        } else {
+                            produced.record.details.previewPending = true
+                        }
+                    }
                 case .music:
-                    let tags = try await MediaHeaderReader.audio(bounded, fileExtension: (name as NSString).pathExtension)
+                    let tags = try await MediaHeaderReader.audio(bounded, fileExtension: source.fileExtension)
                     produced.record.details = MediaDetails(tags)
                     produced.record.thumbnail = tags.artwork.flatMap { ThumbnailRendering.jpeg(from: $0, maxPixel: artworkPixels, embeddedOnly: false, orientation: nil) }
                 case .videos:
@@ -357,7 +488,8 @@ final class MediaFolderStore {
         }.value
         slot.details = result.record.details
         slot.thumbnail = image
-        slot.finished = true
+        // A photo waiting for Wi-Fi tries again when its cell next appears.
+        slot.finished = result.record.details.previewPending != true
     }
 
     /// Reads the rest of the folder when a sort or grouping needs every

@@ -8,6 +8,9 @@ enum MediaLimits {
     /// Total any one file may cost in header reads.
     static let perFileBudget = 6 << 20
     static let photoWindow = 128 << 10
+    /// Largest photo with no preview of its own that is read whole to make
+    /// one, on a network that isn't expensive or constrained (brief, Ato 3231).
+    static let wholePhoto = perFileBudget
     /// A capture date alone: the first read, then at most this far into the
     /// file for an Exif segment that runs past it.
     static let dateFirstRead = 16 << 10
@@ -95,12 +98,33 @@ struct PhotoHeader: Sendable {
     var previewIsContainer = false
     var date: Date?
     var orientation: Int?
+    /// The file's first bytes, so a whole-file preview doesn't read them again.
+    var head: [UInt8] = []
 }
 
 /// Plans header reads from what the first bytes say, never the whole file.
 enum MediaHeaderReader {
     static func photo(_ source: BoundedSource) async throws -> PhotoHeader {
         let first = try await source.read(offset: 0, length: MediaLimits.photoWindow)
+        var header = try await photo(first, source: source)
+        header.head = first
+        return header
+    }
+
+    /// The rest of a small file after `head`, for a photo with no preview of
+    /// its own. Held in memory only; past the source's budget it throws.
+    static func whole(_ source: BoundedSource, head: [UInt8]) async throws -> Data {
+        var data = Data(head)
+        while true {
+            if let size = await source.fileSize, Int64(data.count) >= size { break }
+            let chunk = try await source.read(offset: Int64(data.count), length: MediaLimits.maxRangeBytes)
+            if chunk.isEmpty { break }
+            data.append(contentsOf: chunk)
+        }
+        return data
+    }
+
+    private static func photo(_ first: [UInt8], source: BoundedSource) async throws -> PhotoHeader {
         let b = ByteView(first)
         if ExifReader.isJPEG(b) || ExifReader.isTIFF(b) {
             let exif = ExifReader.isJPEG(b) ? ExifReader.parseJPEG(first) : ExifReader.parseTIFF(first, tiffStart: 0, base: 0)
