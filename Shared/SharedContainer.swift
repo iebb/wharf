@@ -51,18 +51,11 @@ enum SharedContainer {
             }
         }
         guard legacyExists else { return target }
-        // Both exist (an earlier move was interrupted): move what doesn't clash.
-        let children = (try? fileManager.contentsOfDirectory(atPath: legacy.path)) ?? []
-        var kept = false
-        for name in children {
-            let destination = target.appendingPathComponent(name)
-            if fileManager.fileExists(atPath: destination.path) { kept = true; continue }
-            do { try fileManager.moveItem(at: legacy.appendingPathComponent(name), to: destination) } catch { kept = true }
-        }
-        // Anything that couldn't move keeps the old folder in use, so no file disappears.
-        if kept { return legacy }
-        try? fileManager.removeItem(at: legacy)
-        return target
+        // Both roots exist: leave the entire legacy tree intact. Moving its
+        // children individually could split the visible root on a collision,
+        // a failed move or a crash. A later migration can reconcile both roots;
+        // until then the app continues to expose every original legacy file.
+        return target == legacy ? target : legacy
     }
 
     static func read<T: Decodable>(_ type: T.Type, name: String) -> T? {

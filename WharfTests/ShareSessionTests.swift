@@ -178,7 +178,7 @@ struct ShareSessionTests {
         try Data("b".utf8).write(to: legacy.appendingPathComponent("a.txt"))
         try Data("c".utf8).write(to: legacy.appendingPathComponent("c.txt"))
         #expect(SharedContainer.migrate(legacy: legacy, to: target) == legacy)
-        #expect(FileManager.default.fileExists(atPath: target.appendingPathComponent("c.txt").path))
+        #expect(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("c.txt").path))
         try? FileManager.default.removeItem(at: root)
     }
 }
