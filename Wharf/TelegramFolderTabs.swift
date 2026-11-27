@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WharfTelegram
 
 /// A tab of the Telegram root (build 5 §2): All Chats, or one of the
@@ -97,62 +98,168 @@ enum TelegramFolderStore {
 }
 
 /// All Chats and the account's folders, pinned under the navigation bar.
-/// Read-only: no menu, reorder, add or edit.
+/// Use the native UIKit scroller: on iOS 27 the SwiftUI horizontal scroller
+/// in this header can reserve space and handle input without painting pills.
 struct TelegramFolderTabBar: View {
     let folders: [TelegramDialogFilter]
     let selection: TelegramTab
     let select: (TelegramTab) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .subheadline) private var labelHeight: CGFloat = 18
-
-    private var capsuleHeight: CGFloat { max(32, ceil(labelHeight) + 8) }
-    private var stripHeight: CGFloat { capsuleHeight + 12 }
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .subheadline) private var labelSize: CGFloat = 15
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    capsule(.all, title: String(localized: "All Chats"))
-                    ForEach(folders) { folder in capsule(.folder(folder.id), title: folder.title) }
-                }
-                .padding(.horizontal, 20)
-            }
-            // Pin the horizontal scroller's cross-axis size to the scaled
-            // labels and keep automatic scroll material off the pills.
-            .frame(height: stripHeight)
-            .scrollEdgeEffectHidden(true, for: .all)
-            .clipped()
-            .onAppear { proxy.scrollTo(selection, anchor: .center) }
-            .onChange(of: folders) { proxy.scrollTo(selection, anchor: .center) }
-            .onChange(of: selection) { _, value in
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { proxy.scrollTo(value, anchor: .center) }
-            }
-        }
-        .frame(height: stripHeight)
-        .background(Color(.systemBackground))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("Telegram Folders"))
-        .accessibilityIdentifier("telegram-tabs")
+        let font = UIFont.systemFont(ofSize: labelSize, weight: .medium)
+        let capsuleHeight = max(32, ceil(font.lineHeight) + 8)
+        TelegramFolderTabStrip(
+            entries: [.init(tab: .all, title: String(localized: "All Chats"))]
+                + folders.map { .init(tab: .folder($0.id), title: $0.title) },
+            selection: selection, font: font, capsuleHeight: capsuleHeight,
+            dark: colorScheme == .dark, reduceMotion: reduceMotion, select: select
+        )
+        .frame(height: capsuleHeight + 12)
+    }
+}
+
+private struct TelegramFolderTabStrip: UIViewRepresentable {
+    struct Entry: Equatable {
+        let tab: TelegramTab
+        let title: String
     }
 
-    private func capsule(_ tab: TelegramTab, title: String) -> some View {
-        let on = tab == selection
-        return Button { select(tab) } label: {
-            Text(verbatim: title)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1).truncationMode(.tail)
-                .foregroundStyle(on ? Color.white : Color.primary)
-                .frame(maxWidth: 172)
-                .padding(.horizontal, 14)
-                .frame(height: capsuleHeight)
-                .background(on ? WharfColor.primaryAction : Color(.tertiarySystemFill), in: Capsule())
-                .frame(height: stripHeight)
-            .contentShape(Rectangle())
+    let entries: [Entry]
+    let selection: TelegramTab
+    let font: UIFont
+    let capsuleHeight: CGFloat
+    let dark: Bool
+    let reduceMotion: Bool
+    let select: (TelegramTab) -> Void
+
+    func makeUIView(context: Context) -> Strip { Strip() }
+
+    func updateUIView(_ view: Strip, context: Context) {
+        view.select = select
+        view.overrideUserInterfaceStyle = dark ? .dark : .light
+        view.update(entries, selection: selection, font: font, height: capsuleHeight, animated: !reduceMotion)
+    }
+
+    final class Strip: UIScrollView {
+        private let row = UIStackView()
+        private var entries: [Entry] = []
+        private var buttons: [Pill] = []
+        private var selection: TelegramTab = .all
+        private var font = UIFont.systemFont(ofSize: 15, weight: .medium)
+        private var height: CGFloat = 32
+        private var centerOnLayout = false
+        private var animateCenter = false
+        private var lastWidth: CGFloat = 0
+        var select: ((TelegramTab) -> Void)?
+
+        init() {
+            super.init(frame: .zero)
+            backgroundColor = .systemBackground
+            showsHorizontalScrollIndicator = false
+            showsVerticalScrollIndicator = false
+            contentInsetAdjustmentBehavior = .never
+            alwaysBounceHorizontal = false
+            clipsToBounds = true
+            accessibilityIdentifier = "telegram-tabs"
+            accessibilityLabel = String(localized: "Telegram Folders")
+            accessibilityContainerType = .semanticGroup
+            row.axis = .horizontal
+            row.spacing = 8
+            addSubview(row)
+            row.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                row.leadingAnchor.constraint(equalTo: contentLayoutGuide.leadingAnchor, constant: 20),
+                row.trailingAnchor.constraint(equalTo: contentLayoutGuide.trailingAnchor, constant: -20),
+                row.topAnchor.constraint(equalTo: contentLayoutGuide.topAnchor),
+                row.bottomAnchor.constraint(equalTo: contentLayoutGuide.bottomAnchor),
+                row.heightAnchor.constraint(equalTo: frameLayoutGuide.heightAnchor),
+            ])
         }
-        .buttonStyle(.plain)
-        .id(tab)
-        .accessibilityLabel(Text(verbatim: title))
-        .accessibilityAddTraits(on ? [.isSelected] : [])
-        .accessibilityIdentifier("telegram-tab-" + tab.storage)
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        func update(_ fresh: [Entry], selection: TelegramTab, font: UIFont, height: CGFloat, animated: Bool) {
+            let first = entries.isEmpty
+            let selectedChanged = self.selection != selection
+            let rebuild = entries != fresh || self.font != font || self.height != height
+            guard rebuild || selectedChanged else { return }
+            self.selection = selection
+            if rebuild {
+                entries = fresh
+                self.font = font
+                self.height = height
+                for button in buttons { row.removeArrangedSubview(button); button.removeFromSuperview() }
+                buttons = fresh.map { entry in
+                    let button = Pill(title: entry.title, font: font, height: height)
+                    button.accessibilityIdentifier = "telegram-tab-" + entry.tab.storage
+                    button.addAction(UIAction { [weak self] _ in self?.select?(entry.tab) }, for: .touchUpInside)
+                    row.addArrangedSubview(button)
+                    let width = (entry.title as NSString).size(withAttributes: [.font: font]).width
+                    button.widthAnchor.constraint(equalToConstant: min(200, ceil(width) + 28)).isActive = true
+                    return button
+                }
+            }
+            for (entry, button) in zip(entries, buttons) { button.highlightSelection(entry.tab == selection) }
+            centerOnLayout = true
+            animateCenter = !first && selectedChanged && animated
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let widthChanged = lastWidth != bounds.width
+            lastWidth = bounds.width
+            guard bounds.width > 0, centerOnLayout || widthChanged,
+                  let index = entries.firstIndex(where: { $0.tab == selection }) else { return }
+            centerOnLayout = false
+            let center = row.convert(buttons[index].center, to: self).x
+            let target = min(max(0, center - bounds.width / 2), max(0, contentSize.width - bounds.width))
+            setContentOffset(CGPoint(x: target, y: 0), animated: animateCenter && !widthChanged)
+            animateCenter = false
+        }
+    }
+
+    final class Pill: UIButton {
+        private let capsule = UIView()
+        private let capsuleHeight: CGFloat
+
+        init(title: String, font: UIFont, height: CGFloat) {
+            capsuleHeight = height
+            super.init(frame: .zero)
+            setTitle(title, for: .normal)
+            titleLabel?.font = font
+            titleLabel?.lineBreakMode = .byTruncatingTail
+            titleLabel?.numberOfLines = 1
+            var configuration = UIButton.Configuration.plain()
+            configuration.title = title
+            configuration.titleLineBreakMode = .byTruncatingTail
+            configuration.contentInsets = .init(top: 0, leading: 14, bottom: 0, trailing: 14)
+            configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = font
+                return attributes
+            }
+            self.configuration = configuration
+            capsule.isUserInteractionEnabled = false
+            insertSubview(capsule, at: 0)
+            accessibilityLabel = title
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            capsule.frame = CGRect(x: 0, y: (bounds.height - capsuleHeight) / 2, width: bounds.width, height: capsuleHeight)
+            capsule.layer.cornerRadius = capsuleHeight / 2
+        }
+
+        func highlightSelection(_ on: Bool) {
+            accessibilityTraits = on ? [.button, .selected] : [.button]
+            capsule.backgroundColor = on ? UIColor(WharfColor.primaryAction) : .tertiarySystemFill
+            configuration?.baseForegroundColor = on ? .white : .label
+        }
     }
 }
