@@ -446,7 +446,7 @@ struct TelegramFolderView: View {
     /// The incoming layout keeps the first chat the other layout showed,
     /// from the same loaded rows; nothing reloads.
     private func keepFirstVisibleChat(_ proxy: ScrollViewProxy, grid: Bool) {
-        guard !isChat else { return }
+        guard !isChat, scope != .root || !visible.isCurrent(grid: grid) else { return }
         let id = visible.takeAnchor(entering: grid, order: displayed.map(\.id), requiresScroll: scope == .root)
         guard scope == .root || id != nil else { return }
         let shownTab = tab
