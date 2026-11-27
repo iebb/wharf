@@ -8,16 +8,27 @@ final class LyricsPreferences: ObservableObject {
     static let changed = Notification.Name("WharfLyricsPreferencesChanged")
     @Published var lookUpOnline: Bool {
         didSet {
-            UserDefaults.standard.set(lookUpOnline, forKey: "lyrics.lookUpOnline")
+            UserDefaults.standard.set(lookUpOnline, forKey: Self.lookupKey)
             NotificationCenter.default.post(name: Self.changed, object: nil)
         }
     }
     @Published private(set) var serverURL: URL
 
     private init() {
-        lookUpOnline = UserDefaults.standard.object(forKey: "lyrics.lookUpOnline") as? Bool ?? true
+        lookUpOnline = Self.storedLookup()
         serverURL = UserDefaults.standard.string(forKey: "lyrics.serverURL")
             .flatMap(LyricsServerConfiguration.normalizedURL(from:)) ?? LyricsServerConfiguration.defaultURL
+    }
+
+    /// `lyrics.lookupOnline`. A value already stored as `lyrics.lookUpOnline` moves across
+    /// once, so turning lookup off is not forgotten.
+    nonisolated static let lookupKey = "lyrics.lookupOnline"
+
+    nonisolated static func storedLookup(_ defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: lookupKey) == nil, let previous = defaults.object(forKey: "lyrics.lookUpOnline") as? Bool {
+            defaults.set(previous, forKey: lookupKey)
+        }
+        return defaults.object(forKey: lookupKey) as? Bool ?? true
     }
 
     func setServer(_ url: URL) {

@@ -39,6 +39,8 @@ protocol ShareBackend: AnyObject {
               progress: @escaping @MainActor (Int64, Int64?) -> Void) async throws
     /// Stages items for Wharf to send (Telegram). Never reports them as sent.
     func handOff(_ items: [ShareItem], to destination: ShareDestination) throws
+    /// The place's icon, or the kind square.
+    func icon(for destination: ShareDestination) -> PlaceIcon
 }
 
 extension ShareBackend {
@@ -168,6 +170,22 @@ final class EngineShareBackend: ShareBackend {
     private func removePartial(_ name: String, status: EngineData?, replace: Bool, target: EngineSpec) async {
         guard !replace, status?.destinationExists == true, status?.newNames?.contains(name) == true else { return }
         _ = try? await EngineClient.call(EngineRequest(op: "delete", spec: target, path: name))
+    }
+
+    func icon(for destination: ShareDestination) -> PlaceIcon {
+        guard case .connection(let id) = destination.location, let entry = connection(id) else {
+            if case .folder(let id) = destination.location { return IconPolicy.resolved(choice: PlaceIconStore.load(id), automatic: nil, kind: .files) }
+            if case .local = destination.location { return IconPolicy.resolved(choice: PlaceIconStore.load(IconChoice.deviceID), automatic: nil, kind: .device) }
+            return .kind
+        }
+        if destination.chat != nil {
+            let photo = ChatIconCache.picture(connection: id, path: destination.path)
+            return IconPolicy.chatAutomatic(photo: photo, title: destination.chatTitle ?? destination.folderName, kind: destination.chat?.kind ?? .group, fallback: .telegram)
+        }
+        let choice = PlaceIconStore.load(id)
+        let account = ChatIconCache.picture(connection: id, path: "account")
+        let automatic = IconPolicy.automatic(service: entry.connection.service, site: choice.site, accountPhoto: account)
+        return IconPolicy.resolved(choice: choice, automatic: automatic, kind: PlaceKind(entry.connection.service))
     }
 
     func handOff(_ items: [ShareItem], to destination: ShareDestination) throws {

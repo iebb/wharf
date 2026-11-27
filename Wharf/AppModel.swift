@@ -243,6 +243,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var refusedFolders: Set<String> = []
     /// Telegram titles, chats and thumbnails; dropped on sign-out.
     let telegramCache = TelegramCache()
+    /// Connections whose automatic icon has been asked for this launch.
+    var iconFetches: Set<UUID> = []
 
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -343,6 +345,7 @@ final class AppModel: ObservableObject {
         KeychainStore.delete(account: KeychainStore.passwordAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.keyAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.passphraseAccount(connection.id))
+        PlaceIconStore.remove(connection.id)
         connections.removeAll { $0.id == connection.id }
         failedConnections.remove(connection.id)
         saveConnections()
@@ -360,6 +363,13 @@ final class AppModel: ObservableObject {
             try KeychainStore.set(passphrase, account: KeychainStore.passphraseAccount(connection.id))
         }
         let isNew = !connections.contains(where: { $0.id == connection.id })
+        if !isNew {
+            var choice = PlaceIconStore.load(connection.id)
+            choice.site = nil
+            choice.siteFetched = false
+            PlaceIconStore.save(choice, id: connection.id)
+            iconFetches.remove(connection.id)
+        }
         if let index = connections.firstIndex(where: { $0.id == connection.id }) {
             connections[index] = connection
         } else {
@@ -405,7 +415,10 @@ final class AppModel: ObservableObject {
         let spec = try spec(for: location, directory: path)
         do {
             let response = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: ""))
-            if case .connection(let id) = location { failedConnections.remove(id) }
+            if case .connection(let id) = location {
+                failedConnections.remove(id)
+                if path.isEmpty { fetchAutomaticIcon(for: id) }
+            }
             return response.data?.items ?? []
         } catch {
             if case .connection(let id) = location, let failure = error as? EngineFailure, failure.code != "fingerprint" && failure.code != "fingerprint-changed" {

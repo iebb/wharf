@@ -2,82 +2,178 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("appearance") private var appearance = "system"
+    @AppStorage(HomeView.key) private var savedView = HomeView.list.rawValue
     @State private var showLicences = false
     @ObservedObject private var lyricsPreferences = LyricsPreferences.shared
-    @State private var lyricsServerDraft = ""
-    @State private var lyricsServerError: String?
+    @State private var sheetWidth: CGFloat = 390
+
+    private var twoColumns: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad && savedView == HomeView.grid.rawValue && !dynamicTypeSize.isAccessibilitySize && sheetWidth - 32 >= 484
+    }
+
+    private var valueUnderLabel: Bool { dynamicTypeSize.isAccessibilitySize }
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Appearance") {
-                    Picker("Appearance", selection: $appearance) {
-                        Text("System").tag("system")
-                        Text("Light").tag("light")
-                        Text("Dark").tag("dark")
+            ScrollView {
+                VStack(spacing: 14) {
+                    if twoColumns {
+                        HStack(alignment: .top, spacing: 12) {
+                            appearanceCard.frame(maxWidth: .infinity)
+                            storageCard(beside: false, footerInside: true).frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        appearanceCard
+                        musicCard
+                        storageCard(beside: !valueUnderLabel, footerInside: false)
+                        aboutCard
+                        creditCard
                     }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                }
-                Section {
-                    Toggle("Look Up Lyrics Online", isOn: $lyricsPreferences.lookUpOnline)
-                } header: {
-                    Text("Lyrics")
-                } footer: {
-                    Text("If lyrics aren’t in the song file or a matching lyrics file in the same folder, Wharf sends the song’s title, artist, album and duration to your selected lyrics server (LRCLIB by default). Turn this off to use only lyrics from your files.")
-                }
-                Section("Lyrics Server") {
-                    TextField("https://lrclib.net", text: $lyricsServerDraft)
-                        .textContentType(.URL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityLabel("Lyrics Server")
-                        .onSubmit { applyLyricsServer() }
-                    Button("Apply Server") { applyLyricsServer() }
-                        .disabled(lyricsServerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button("Use LRCLIB Default") {
-                        lyricsServerDraft = LyricsServerConfiguration.defaultAddress
-                        applyLyricsServer()
+                    if twoColumns {
+                        musicCard
+                        aboutCard
+                        creditCard
                     }
-                    .disabled(lyricsPreferences.serverURL == LyricsServerConfiguration.defaultURL)
-                    if let lyricsServerError {
-                        Text(lyricsServerError).font(.caption).foregroundStyle(.red)
-                    }
-                    Text("Use an HTTPS LRCLIB-compatible server.")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
-                MediaStorageSection()
-                Section("About") {
-                    LabeledContent("Version", value: version)
-                    Button("Open Source Licences") { showLicences = true }
-                }
-                Section {
-                    MadeWithAirBuild()
-                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
             }
+            .background(WharfColor.page.ignoresSafeArea())
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sheetWidth = $0 }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") { dismiss() }.fontWeight(.semibold)
                 }
             }
             .sheet(isPresented: $showLicences) { LicencesView() }
         }
         .presentationDetents([.large])
-        .onAppear { lyricsServerDraft = lyricsPreferences.serverURL.absoluteString }
+        .accessibilityIdentifier("settings-sheet")
     }
 
-    private func applyLyricsServer() {
-        guard let url = LyricsServerConfiguration.normalizedURL(from: lyricsServerDraft) else {
-            lyricsServerError = "Enter a valid HTTPS server URL without a username or password."
-            return
+    private var appearanceCard: some View {
+        VStack(spacing: 0) {
+            settingsHeader("Appearance")
+            appearanceRow("System", value: "system")
+            settingsSeparator()
+            appearanceRow("Light", value: "light")
+            settingsSeparator()
+            appearanceRow("Dark", value: "dark")
         }
-        lyricsServerError = nil
-        lyricsPreferences.setServer(url)
-        lyricsServerDraft = url.absoluteString
+        .padding(.bottom, 4)
+        .wharfCard()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Appearance")
+    }
+
+    private func appearanceRow(_ title: LocalizedStringKey, value: String) -> some View {
+        let selected = appearance == value
+        return Button { appearance = value } label: {
+            HStack(spacing: 12) {
+                Text(title).font(.body).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if selected {
+                    Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(WharfColor.accent)
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("appearance-\(value)")
+    }
+
+    private var musicCard: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                settingsHeader("Music")
+                Toggle(isOn: $lyricsPreferences.lookUpOnline) {
+                    Text("Look Up Lyrics Online").font(.body).fixedSize(horizontal: false, vertical: true)
+                }
+                .toggleStyle(SettingsSwitchStyle())
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("lyrics-lookup")
+            }
+            .wharfCard()
+            Text("If lyrics aren’t in the song file or a matching lyrics file in the same folder, Wharf sends the song’s title, artist, album and duration to your selected lyrics server (LRCLIB by default). Turn this off to use only lyrics from your files.")
+                .font(.footnote)
+                .foregroundStyle(SettingsColor.footer)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+        }
+    }
+
+    private func storageCard(beside: Bool, footerInside: Bool) -> some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                MediaStorageSection(sizeBeside: beside, footerInside: footerInside)
+            }
+            .wharfCard()
+            if !footerInside {
+                Text("Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files.")
+                    .font(.footnote)
+                    .foregroundStyle(SettingsColor.footer)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+            }
+        }
+    }
+
+    private var aboutCard: some View {
+        VStack(spacing: 0) {
+            settingsHeader("About")
+            Group {
+                if valueUnderLabel {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Version").font(.body)
+                        Text(verbatim: version).font(.body).foregroundStyle(SettingsColor.value)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack {
+                        Text("Version").font(.body)
+                        Spacer(minLength: 8)
+                        Text(verbatim: version).font(.body).foregroundStyle(SettingsColor.value)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .accessibilityElement(children: .combine)
+            settingsSeparator()
+            Button { showLicences = true } label: {
+                HStack {
+                    Text("Open Source Licences").font(.body).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("open-source-licences")
+        }
+        .padding(.bottom, 4)
+        .wharfCard()
+    }
+
+    private var creditCard: some View {
+        MadeWithAirBuild(.compact)
+            .frame(minHeight: 52)
+            .wharfCard()
     }
 
     private var version: String {
@@ -85,6 +181,19 @@ struct SettingsView: View {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         return "\(short) (\(build))"
     }
+}
+
+/// Keep the native switch's accessibility and interaction.
+struct SettingsSwitchStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Toggle(isOn: configuration.$isOn) { configuration.label }
+            .toggleStyle(.switch)
+            .tint(WharfColor.accent)
+    }
+}
+
+private extension SettingsColor {
+    static var offTrack: Color { WharfColor.dynamic(light: 0xE9E9EB, dark: 0x39393D) }
 }
 
 struct LicencesView: View {

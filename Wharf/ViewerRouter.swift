@@ -196,6 +196,18 @@ final class ViewerCenter: ObservableObject {
         }
     }
 
+    /// Home closes the viewer with the same unsaved-editor protection.
+    func chooseHome(show: @escaping () -> Void) {
+        guard surface != nil else { show(); return }
+        if surface == .editor, editorSession?.isDirty == true {
+            afterEditorClose = show
+            editorCloseRequest += 1
+        } else {
+            closeSurface()
+            show()
+        }
+    }
+
     /// The folders to show for a chosen location: its top level, or down to
     /// the open file's folder when the file is in that location.
     nonisolated static func folderStack(choosing location: LocationRef, openFolder: FolderRoute?) -> [FolderRoute] {

@@ -9,18 +9,20 @@ struct AddConnectionView: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            ScrollView {
                 let storage = services.filter { $0 != .telegram }
                 let messaging = services.filter { $0 == .telegram }
-                if !storage.isEmpty {
-                    Section("Servers & Storage") { ForEach(storage) { item in row(item) } }
+                VStack(alignment: .leading, spacing: 14) {
+                    if !storage.isEmpty { section("Servers & Storage", storage) }
+                    if !messaging.isEmpty { section("Messaging", messaging) }
                 }
-                if !messaging.isEmpty {
-                    Section("Messaging") { ForEach(messaging) { item in row(item) } }
-                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
             }
+            .background(WharfColor.page.ignoresSafeArea())
             .navigationTitle("Add Connection")
             .navigationBarTitleDisplayMode(.inline)
+            .modifier(AddConnectionSubtitle())
             .searchable(text: $query, prompt: "Search Services")
             .overlay {
                 if services.isEmpty {
@@ -39,31 +41,43 @@ struct AddConnectionView: View {
         .onChange(of: model.savedConnectionID) { _, id in if id != nil { dismiss() } }
     }
 
-
-    private func row(_ item: Service) -> some View {
-            Button { service = item } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: item.symbol)
-                        .frame(width: 32, height: 32)
-                        .foregroundStyle(.primary)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.title).font(.body).foregroundStyle(.primary)
-                        Text(item.detail).font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.footnote)
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
-                .frame(minHeight: 64)
+    private func section(_ title: LocalizedStringKey, _ items: [Service]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.footnote).foregroundStyle(.secondary).textCase(.uppercase).padding(.leading, 4)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 136), spacing: 12)], spacing: 12) {
+                ForEach(items) { item in tile(item) }
             }
-            .accessibilityIdentifier("service-\(item.rawValue)")
+        }
     }
 
-    private var services: [Service] {
-        Service.verified.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.detail.localizedStandardContains(query) }
+    private func tile(_ item: Service) -> some View {
+        Button { service = item } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                KindSquare(kind: PlaceKind(item), size: 40)
+                Text(item.title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2)
+                Text(item.detail).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
+            .wharfCard()
+            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("service-\(item.rawValue)")
+    }
+
+    private var services: [Service] { ServiceSearch.matching(Service.verified, query: query) }
+}
+
+/// "Choose where your files live." under the title (iOS 26).
+private struct AddConnectionSubtitle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content.navigationSubtitle("Choose where your files live.")
+        } else {
+            content
+        }
     }
 }
 

@@ -300,6 +300,7 @@ final class TelegramCache {
     static func peerKey(_ peer: TelegramPeer) -> String { "\(peer.kind.rawValue):\(peer.id)" }
 
     func forget(_ id: UUID) {
+        ChatIconCache.remove(connection: id)
         imageGeneration = UUID()
         let prefix = id.uuidString + "|"
         titles = titles.filter { !$0.key.hasPrefix(prefix) }
@@ -552,6 +553,10 @@ extension AppModel {
         if cache.count >= 400, let evicted = cache.keys.first { cache[evicted] = nil }
         cache[key] = image
         telegramCache.photos[id] = cache
+        if let path = try? TelegramRoute.folder(TelegramFolder(peer: chat.peer), topics: chat.isForum).appending(to: ""),
+           let data = image.jpegData(compressionQuality: 0.85) {
+            ChatIconCache.store(data, connection: id, path: path)
+        }
         return image
     }
 

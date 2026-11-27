@@ -34,6 +34,16 @@ enum Service: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// Add Connection's search (design §11): title or detail, sorted by title.
+enum ServiceSearch {
+    static func matching(_ services: [Service], query: String) -> [Service] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return services.filter { service in
+            trimmed.isEmpty || service.title.localizedStandardContains(trimmed) || service.detail.localizedStandardContains(trimmed)
+        }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+}
+
 struct Connection: Codable, Identifiable, Hashable {
     var id: UUID
     var name: String

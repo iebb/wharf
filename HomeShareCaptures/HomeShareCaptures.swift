@@ -10,12 +10,13 @@ final class HomeShareCaptures: XCTestCase {
 
     override func setUp() { continueAfterFailure = true }
 
-    private func launch(dark: Bool = false, large: Bool = false, home: String = "1", share: String? = nil, width320: Bool = false) {
+    private func launch(dark: Bool = false, large: Bool = false, home: String = "1", share: String? = nil, width320: Bool = false, iconPhoto: String? = nil) {
         app?.terminate()
         app = XCUIApplication()
         app.launchEnvironment["WHARF_SAMPLE_HOME"] = home
         if let share { app.launchEnvironment["WHARF_SAMPLE_SHARE"] = share }
         if width320 { app.launchEnvironment["WHARF_SAMPLE_WIDTH"] = "320" }
+        if let iconPhoto { app.launchEnvironment["WHARF_SAMPLE_ICON_PHOTO"] = iconPhoto }
         app.launchArguments = ["-appearance", dark ? "dark" : "light"]
         if large { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
         app.launch()
@@ -61,6 +62,11 @@ final class HomeShareCaptures: XCTestCase {
         let choice = button(label)
         if waitFor(choice, "choice-\(label)", timeout: 5) { choice.tap() } else { dismissMenu() }
         pause()
+    }
+
+    private func openSettings() {
+        let gear = id("settings")
+        if waitFor(gear, "settings gear") { gear.tap(); pause(1.2) }
     }
 
     private func search(_ text: String) {
@@ -208,7 +214,131 @@ final class HomeShareCaptures: XCTestCase {
         // Choosing a place in the pane opens it beside the sidebar.
         let nas = id("connection-Home NAS")
         if nas.exists { nas.tap(); pause(1.5); shot("43-ipad-sidebar-selected") }
+        let home = id("sidebar-home")
+        if waitFor(home, "sidebar home", timeout: 5) { home.tap(); pause(1.2); shot("44-ipad-sidebar-back-home") }
+        choose("Grid")
+        openSettings()
+        shot("settings-grid")
+        if waitFor(button("Done"), "settings done", timeout: 4) { button("Done").tap(); pause(0.6) }
+        choose("List")
+        openSettings()
+        shot("settings-list")
         XCUIDevice.shared.orientation = .portrait
+    }
+
+    // MARK: Review 1 fixes (iPhone light)
+
+    func test8Review1Fixes() {
+        launch(share: "telegram")
+        if waitFor(primary(), "share sheet") { primary().tap() }
+        pause(1.2)
+        shot("review1-fix-1-telegram-confirmation")
+
+        launch()
+        choose("Grid")
+        launch(width320: true)
+        shot("review1-fix-2-grid-320")
+
+        launch(share: "ready")
+        waitFor(primary(), "share sheet")
+        pause(2)
+        shot("review1-fix-3-ready-pdf")
+        let destination = id("share-destination")
+        if waitFor(destination, "destination") { destination.tap() }
+        pause(1.2)
+        shot("review1-fix-4-signin-row")
+
+        launch(share: "saving")
+        if waitFor(primary(), "share sheet") { primary().tap() }
+        pause(2.5)
+        shot("review1-fix-5-saving")
+        launch()
+        choose("List")
+    }
+
+    // MARK: Icons and Add Connection
+
+    func test9IconsAndAddConnection() {
+        for dark in [false, true] {
+            launch(dark: dark, iconPhoto: "good")
+            choose("List")
+            shot("icons-home-list")
+            choose("Grid")
+            shot("icons-home-grid")
+            choose("List")
+            openIconEditor("connection-Home NAS")
+            if waitFor(id("icon-default"), "Default") { id("icon-default").tap() }
+            shot("change-icon-default")
+            if waitFor(id("icon-photo"), "Photo") { id("icon-photo").tap() }
+            shot("change-icon-photo")
+            if waitFor(button("House"), "House symbol") { button("House").tap() }
+            shot("change-icon-symbol")
+        }
+        launch()
+        choose("List")
+        let nas = id("connection-Home NAS")
+        if waitFor(nas, "Home NAS") { nas.press(forDuration: 1.1) }
+        shot("change-icon-menu-connection")
+        launch()
+        choose("List")
+        let device = id("on-my-device")
+        if waitFor(device, "On My iPhone") { device.press(forDuration: 1.1) }
+        shot("change-icon-menu-device")
+
+        launch(iconPhoto: "bad")
+        choose("List")
+        openIconEditor("connection-Home NAS")
+        if waitFor(id("icon-photo"), "Choose Photo") { id("icon-photo").tap() }
+        shot("change-icon-photo-error")
+
+        launch(home: "fallback")
+        choose("List")
+        shot("icons-fallback-webdav-telegram")
+        openIconEditor("connection-Cloud Docs")
+        shot("change-icon-webdav-no-icon")
+        launch(home: "fallback")
+        choose("List")
+        openIconEditor("connection-Telegram")
+        shot("change-icon-telegram-no-photo")
+
+        launch(share: "ready")
+        if waitFor(id("share-destination"), "destination") { id("share-destination").tap() }
+        shot("icons-save-to-picker")
+        if waitFor(id("place-Cloud Docs"), "Cloud Docs") { id("place-Cloud Docs").press(forDuration: 1.1) }
+        shot("icons-save-to-no-context-menu")
+
+        for dark in [false, true] {
+            launch(dark: dark)
+            let add = id("add-connection")
+            if waitFor(add, "Add Connection") { add.tap() }
+            pause(1.2)
+            shot("add-connection-grid")
+        }
+        launch()
+        choose("List")
+    }
+
+    private func openIconEditor(_ identifier: String) {
+        let place = id(identifier)
+        if waitFor(place, identifier) { place.press(forDuration: 1.1) }
+        let change = button("Change Icon")
+        if waitFor(change, "Change Icon", timeout: 5) { change.tap() }
+        pause(1)
+    }
+
+    // MARK: Settings
+
+    func test10Settings() {
+        for dark in [false, true] {
+            launch(dark: dark)
+            openSettings()
+            shot("settings")
+        }
+        launch(large: true)
+        openSettings()
+        shot("settings")
+        launch()
+        choose("List")
     }
 
     // MARK: Real share sheet (best effort)

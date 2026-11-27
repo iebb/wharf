@@ -1,6 +1,69 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "About" : {
+
+    },
+    "Appearance" : {
+
+    },
+    "Change Icon" : {
+
+    },
+    "Choose Photo…" : {
+
+    },
+    "Choose where your files live." : {
+
+    },
+    "Couldn't Use This Photo" : {
+
+    },
+    "Custom icons are saved on this iPad only." : {
+
+    },
+    "Custom icons are saved on this iPhone only." : {
+
+    },
+    "Dark" : {
+
+    },
+    "Default" : {
+
+    },
+    "Home" : {
+
+    },
+    "Icon from %@" : {
+
+    },
+    "Icon, %@, %@" : {
+
+    },
+    "Light" : {
+
+    },
+    "Open Source Licences" : {
+
+    },
+    "Photo" : {
+
+    },
+    "Profile Photo" : {
+
+    },
+    "Symbol" : {
+
+    },
+    "System" : {
+
+    },
+    "Try a different photo." : {
+
+    },
+    "Version" : {
+
+    },
     "%@ of %@" : {
       "comment" : "Loading byte progress or accessible playback position: transferred bytes of total bytes, or elapsed time of duration. Both values are formatted quantities."
     },

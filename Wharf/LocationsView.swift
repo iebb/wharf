@@ -29,6 +29,7 @@ struct LocationsView: View {
     /// Home's List or Grid, per device (design rev. 2 §2).
     @AppStorage(HomeView.key) private var savedView = HomeView.list.rawValue
     @State private var gridWidth: CGFloat = 361
+    @State private var iconEdit: IconEdit?
 
     // Split so each modifier chain type-checks in reasonable time.
     var body: some View {
@@ -89,15 +90,56 @@ struct LocationsView: View {
     private func placeMenu(_ place: Place) -> some View {
         if let folder = place.folder {
             Button("Choose Folder Again") { reauthorizeFolder = folder; importFolder = true }
+            Button("Change Icon") { iconEdit = makeIconEdit(place) }
             Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
         } else if let connection = place.connection {
             Button("Edit Connection") { editing = connection }
+            Button("Change Icon") { iconEdit = makeIconEdit(place) }
             if connection.service == .telegram {
                 Button("Sign Out", role: .destructive) { telegramSignOut = connection }
             } else {
                 Button("Remove Connection", role: .destructive) { pendingRemoval = connection }
             }
+        } else if place.id == .local {
+            Button("Change Icon") { iconEdit = makeIconEdit(place) }
         }
+    }
+
+    private func icon(for place: Place) -> PlaceIcon {
+        if let connection = place.connection { return model.placeIcon(connection: connection) }
+        if let folder = place.folder { return model.placeIcon(folder: folder.id) }
+        if place.id == .local { return model.deviceIcon() }
+        return .kind
+    }
+
+    private func makeIconEdit(_ place: Place) -> IconEdit {
+        let id: UUID
+        let automatic: PlaceIcon
+        let detail: String?
+        if let connection = place.connection {
+            id = connection.id
+            var choice = PlaceIconStore.load(id)
+            choice.photo = nil
+            choice.symbol = nil
+            let account = ChatIconCache.picture(connection: id, path: "account")
+            automatic = IconPolicy.resolved(choice: choice, automatic: IconPolicy.automatic(service: connection.service, site: choice.site, accountPhoto: account), kind: place.kind)
+            if connection.service == .telegram, case .chat = automatic {
+                detail = String(localized: "Profile Photo")
+            } else if case .site = automatic {
+                detail = String(localized: "Icon from \(PlaceText.host(from: connection.address))")
+            } else {
+                detail = nil
+            }
+        } else if let folder = place.folder {
+            id = folder.id
+            automatic = .kind
+            detail = nil
+        } else {
+            id = IconChoice.deviceID
+            automatic = .kind
+            detail = nil
+        }
+        return IconEdit(id: id, name: place.name, kind: place.kind, automatic: automatic, automaticDetail: detail, existing: PlaceIconStore.load(id))
     }
 
     private func identifier(_ place: Place) -> String {
@@ -183,7 +225,7 @@ struct LocationsView: View {
     private func listRows(_ places: [Place]) -> some View {
         ForEach(Array(places.enumerated()), id: \.element.id) { index, place in
             if index > 0 { CardSeparator(leading: 62) }
-            Button { activate(place) } label: { HomeListRow(name: place.name, kind: place.kind, detail: place.detail, detailIsError: place.detailIsError) }
+            Button { activate(place) } label: { HomeListRow(name: place.name, kind: place.kind, icon: icon(for: place), detail: place.detail, detailIsError: place.detailIsError) }
                 .buttonStyle(HomePressStyle())
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: place.name))
@@ -194,8 +236,8 @@ struct LocationsView: View {
         }
     }
 
-    /// Adaptive columns, at least 160 pt wide with 12 pt gaps: 2 at 320–440 pt.
-    private var gridColumnCount: Int { max(1, Int((gridWidth + 12) / (160 + 12))) }
+    /// Adaptive columns, at least 136 pt wide with 12 pt gaps: 2 at 320 pt (review 1).
+    private var gridColumnCount: Int { max(1, Int((gridWidth + 12) / (136 + 12))) }
 
     private var gridContent: some View {
         let locations = locationPlaces
@@ -236,7 +278,7 @@ struct LocationsView: View {
             ForEach(rows, id: \.first?.id) { row in
                 GridRow {
                     ForEach(row) { place in
-                        Button { activate(place) } label: { HomeGridTile(name: place.name, kind: place.kind, detail: place.detail, detailIsError: place.detailIsError) }
+                        Button { activate(place) } label: { HomeGridTile(name: place.name, kind: place.kind, icon: icon(for: place), detail: place.detail, detailIsError: place.detailIsError) }
                             .buttonStyle(HomePressStyle())
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(Text(verbatim: place.name))
@@ -269,7 +311,7 @@ struct LocationsView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Button { showAdd = true } label: {
-                Label("Add Connection", systemImage: "plus")
+                Label { Text("Add Connection") } icon: { Image(systemName: "plus").frame(width: 28) }
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 20)
@@ -339,10 +381,30 @@ struct LocationsView: View {
 
     private var sidebarList: some View {
         List {
+            Section {
+                Button {
+                    viewer.chooseHome {
+                        selected = nil
+                        padPath = []
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SymbolSquare(fill: WharfColor.accent, symbol: "house.fill", size: 28)
+                        Text("Home").foregroundStyle(.primary)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: 52)
+                }
+                .listRowBackground(selected == nil ? Color.accentColor.opacity(0.12) : Color.clear)
+                .accessibilityIdentifier("sidebar-home")
+            }
             Section("Locations") {
                 ForEach(locationPlaces) { place in sidebarRow(place) }
-                Button("Add Folder from Files") { reauthorizeFolder = nil; importFolder = true }
-                    .accessibilityIdentifier("add-folder")
+                Button { reauthorizeFolder = nil; importFolder = true } label: {
+                    Label { Text("Add Folder from Files") } icon: { Image(systemName: "plus").frame(width: 28) }
+                }
+                .foregroundStyle(WharfColor.accent)
+                .accessibilityIdentifier("add-folder")
             }
             Section("Connections") {
                 if showsEmptyConnections {
@@ -362,7 +424,11 @@ struct LocationsView: View {
                 }
                 ForEach(connectionPlaces) { place in sidebarRow(place) }
                 if !showsEmptyConnections {
-                    Button("Add Connection") { showAdd = true }.accessibilityIdentifier("add-connection")
+                    Button { showAdd = true } label: {
+                        Label { Text("Add Connection") } icon: { Image(systemName: "plus").frame(width: 28) }
+                    }
+                    .foregroundStyle(WharfColor.accent)
+                    .accessibilityIdentifier("add-connection")
                 }
             }
         }
@@ -372,7 +438,7 @@ struct LocationsView: View {
         let isSelected = selected == place.id
         return Button { activate(place) } label: {
             HStack(spacing: 12) {
-                KindSquare(kind: place.kind, size: 28)
+                PlaceIconView(icon: icon(for: place), kind: place.kind, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: place.name).foregroundStyle(.primary)
                     if let detail = place.detail {
@@ -438,6 +504,11 @@ struct LocationsView: View {
         .sheet(isPresented: $showAdd, onDismiss: openSavedConnection) { AddConnectionView() }
         .sheet(item: $editing) { connection in EditConnectionView(connection: connection) }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(item: $iconEdit) { edit in
+            ChangeIconSheet(name: edit.name, kind: edit.kind, automatic: edit.automatic, automaticDetail: edit.automaticDetail, existing: edit.existing) { choice in
+                model.saveIcon(choice, id: edit.id)
+            }
+        }
         .fileImporter(isPresented: $importFolder, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let url):
@@ -521,6 +592,7 @@ enum HomeView: String, CaseIterable, Identifiable {
 private struct HomeListRow: View {
     let name: String
     let kind: PlaceKind
+    let icon: PlaceIcon
     let detail: String?
     let detailIsError: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -528,7 +600,7 @@ private struct HomeListRow: View {
     var body: some View {
         let large = dynamicTypeSize.isAccessibilitySize
         HStack(alignment: large ? .top : .center, spacing: 14) {
-            KindSquare(kind: kind, size: 32)
+            PlaceIconView(icon: icon, kind: kind, size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: name)
                     .font(.body)
@@ -559,12 +631,13 @@ private struct HomeListRow: View {
 private struct HomeGridTile: View {
     let name: String
     let kind: PlaceKind
+    let icon: PlaceIcon
     let detail: String?
     let detailIsError: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            KindSquare(kind: kind, size: 40)
+            PlaceIconView(icon: icon, kind: kind, size: 40)
             Spacer(minLength: 12)
             Text(verbatim: name)
                 .font(.body.weight(.semibold))
@@ -593,4 +666,13 @@ private struct HomePressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.opacity(configuration.isPressed ? 0.6 : 1)
     }
+}
+
+private struct IconEdit: Identifiable {
+    var id: UUID
+    var name: String
+    var kind: PlaceKind
+    var automatic: PlaceIcon
+    var automaticDetail: String?
+    var existing: IconChoice
 }

@@ -47,17 +47,22 @@ enum PlaceKind: String, Codable, Hashable {
         }
     }
 
-    var fill: Color {
+    /// The light fill; only On My iPhone / iPad differs in dark mode.
+    var hex: UInt32 {
         switch self {
-        case .device: WharfColor.dynamic(light: 0x636366, dark: 0x7C7C82)
-        case .files: Color(WharfColor.hex(0x1E7CE8))
-        case .smb: Color(WharfColor.hex(0xC76A0A))
-        case .sftp: Color(WharfColor.hex(0x2F8F5B))
-        case .webdav: Color(WharfColor.hex(0x5856D6))
-        case .s3: Color(WharfColor.hex(0xB23A6B))
-        case .ftp: Color(WharfColor.hex(0x4F6D8F))
-        case .telegram: Color(WharfColor.hex(0x0E8A9A))
+        case .device: 0x636366
+        case .files: 0x1E7CE8
+        case .smb: 0xC76A0A
+        case .sftp: 0x2F8F5B
+        case .webdav: 0x5856D6
+        case .s3: 0xB23A6B
+        case .ftp: 0x4F6D8F
+        case .telegram: 0x0E8A9A
         }
+    }
+
+    var fill: Color {
+        self == .device ? WharfColor.dynamic(light: 0x636366, dark: 0x7C7C82) : Color(WharfColor.hex(hex))
     }
 
     @MainActor
@@ -81,20 +86,52 @@ struct KindSquare: View {
     let kind: PlaceKind
     var size: CGFloat = 32
 
-    private var radius: CGFloat { size >= 40 ? 11 : (size >= 32 ? 9 : 8) }
-    private var symbolSize: CGFloat { size >= 40 ? 22 : (size >= 32 ? 18 : 16) }
+    var body: some View {
+        SymbolSquare(fill: kind.fill, symbol: kind.symbol, size: size)
+    }
+}
+
+/// The icon slot's square (design §10.1): 28, 32, 40 or 72 pt.
+enum IconSlot {
+    static func radius(_ size: CGFloat) -> CGFloat { size >= 72 ? 20 : (size >= 40 ? 11 : (size >= 32 ? 9 : 8)) }
+    static func symbolSize(_ size: CGFloat) -> CGFloat { size >= 72 ? 40 : (size >= 40 ? 22 : (size >= 32 ? 18 : 16)) }
+    static func shape(_ size: CGFloat) -> RoundedRectangle { RoundedRectangle(cornerRadius: radius(size), style: .continuous) }
+}
+
+/// Any solid square with a white symbol: a kind square or a custom symbol.
+struct SymbolSquare: View {
+    let fill: Color
+    let symbol: String
+    var size: CGFloat = 32
 
     var body: some View {
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .fill(kind.fill)
+        IconSlot.shape(size)
+            .fill(fill)
             .frame(width: size, height: size)
             .overlay {
-                Image(systemName: kind.symbol)
-                    .font(.system(size: symbolSize, weight: .medium))
+                Image(systemName: symbol)
+                    .font(.system(size: IconSlot.symbolSize(size), weight: .medium))
                     .foregroundStyle(.white)
             }
             .accessibilityHidden(true)
     }
+}
+
+/// The 0.5 pt inner edge on photos, plated site icons and thumbnails, so a
+/// pale image doesn't melt into a white card (design §10.2).
+struct ImageEdge<S: InsettableShape>: ViewModifier {
+    let shape: S
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            shape.strokeBorder(scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.1), lineWidth: 0.5)
+        }
+    }
+}
+
+extension View {
+    func imageEdge<S: InsettableShape>(_ shape: S) -> some View { modifier(ImageEdge(shape: shape)) }
 }
 
 /// Card surface: flat fill, hairline inner edge, a soft shadow in light

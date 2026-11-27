@@ -50,10 +50,11 @@ struct ShareSheetView: View {
                 case .browse(let destination): ShareFolderBrowser(model: model, start: destination, path: $path)
                 }
             }
-            .confirmationDialog(TelegramSendText.title(names: model.sendNames, chat: model.destination.folderName),
-                                isPresented: $model.confirmSend, titleVisibility: .visible) {
-                Button(TelegramSendText.button(count: model.sendNames.count)) { model.confirmTelegramSend() }
+            .alert(TelegramSendText.title(names: model.sendNames, chat: model.destination.folderName),
+                   isPresented: $model.confirmSend) {
                 Button("Cancel", role: .cancel) { }
+                Button(TelegramSendText.button(count: model.sendNames.count)) { model.confirmTelegramSend() }
+                    .keyboardShortcut(.defaultAction)
             } message: {
                 Text(TelegramSendText.message(savedMessages: model.destination.chat?.kind == .saved, chat: model.destination.folderName))
             }
@@ -88,17 +89,17 @@ struct ShareSheetView: View {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 62)
             }
             ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { CardSeparator(leading: 74) }
+                if index > 0 { CardSeparator(leading: 70) }
                 ShareItemRow(item: item, status: model.session.status(item.id))
             }
             if model.items.count > 6 && !expanded {
-                CardSeparator(leading: 74)
+                CardSeparator(leading: 70)
                 Button { expanded = true } label: {
                     HStack(spacing: 14) {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 40, height: 40)
                             .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .accessibilityHidden(true)
                         Text(ShareText.moreItems(model.items.count - 5)).foregroundStyle(WharfColor.accent)
@@ -124,7 +125,8 @@ struct ShareSheetView: View {
                 .frame(minHeight: 48)
             Button { path.append(.places) } label: {
                 PlaceRowLabel(kind: model.destination.kind, title: model.destination.folderName,
-                              detail: ShareText.breadcrumb(model.destination), detailTruncation: .head)
+                              detail: ShareText.breadcrumb(model.destination), detailTruncation: .head,
+                              icon: model.backend.icon(for: model.destination))
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
@@ -265,8 +267,7 @@ struct ShareItemRow: View {
     private var detail: String {
         switch status {
         case .saving(let done, let total):
-            let progress = String(localized: "\(ShareFormat.bytes(done)) of \(ShareFormat.bytes(total ?? item.size ?? done))")
-            return [sizeText, progress].compactMap { $0 }.joined(separator: " · ")
+            return String(localized: "\(ShareFormat.bytes(done)) of \(ShareFormat.bytes(total ?? item.size ?? done))")
         case .failed(let reason): return reason
         case .unconfirmed: return String(localized: "Couldn't Confirm Send")
         default: return sizeText ?? ""
@@ -317,15 +318,19 @@ struct ShareItemRow: View {
     private var thumbnailView: some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         if let thumbnail {
+            // Any shape of thumbnail (a portrait PDF page, say) sits whole in
+            // the same square, with the image edge (review 1, item 5).
             Image(uiImage: thumbnail)
                 .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: 44, height: 44)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 40, height: 40)
+                .background(Color(.tertiarySystemFill))
                 .clipShape(shape)
+                .imageEdge(shape)
                 .accessibilityHidden(true)
         } else {
             shape.fill(Color(.tertiarySystemFill))
-                .frame(width: 44, height: 44)
+                .frame(width: 40, height: 40)
                 .overlay {
                     Image(systemName: symbol).font(.system(size: 20)).foregroundStyle(.secondary)
                 }
@@ -344,7 +349,7 @@ struct ShareItemRow: View {
 
     private func loadThumbnail() async {
         guard thumbnail == nil, let file = item.file, [.image, .video, .pdf].contains(item.kind) else { return }
-        let request = QLThumbnailGenerator.Request(fileAt: file, size: CGSize(width: 44, height: 44), scale: displayScale, representationTypes: .thumbnail)
+        let request = QLThumbnailGenerator.Request(fileAt: file, size: CGSize(width: 40, height: 40), scale: displayScale, representationTypes: .thumbnail)
         if let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
             thumbnail = representation.uiImage
         }
@@ -387,17 +392,19 @@ struct PlaceRowLabel: View {
     var detailIsError = false
     var detailTruncation: Text.TruncationMode = .tail
     var squareSize: CGFloat = 32
+    var icon: PlaceIcon = .kind
     var showsChevron = true
-    var dimmed = false
+    /// Can't be chosen here: secondary text, half-opacity square, no chevron.
+    var unavailable = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
-            KindSquare(kind: kind, size: squareSize)
-                .opacity(dimmed ? 0.5 : 1)
+            PlaceIconView(icon: icon, kind: kind, size: squareSize)
+                .opacity(unavailable ? 0.5 : 1)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: title)
                     .font(.system(size: 17))
-                    .foregroundStyle(dimmed ? Color.secondary : Color.primary)
+                    .foregroundStyle(unavailable ? Color.secondary : Color.primary)
                     .lineLimit(1)
                 if let detail, !detail.isEmpty {
                     Text(verbatim: detail)
@@ -408,7 +415,7 @@ struct PlaceRowLabel: View {
                 }
             }
             Spacer(minLength: 8)
-            if showsChevron {
+            if showsChevron && !unavailable {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.tertiary)
@@ -453,7 +460,7 @@ struct SharePlacesView: View {
                         ForEach(Array(recents.enumerated()), id: \.element.id) { index, recent in
                             if index > 0 { CardSeparator(leading: 62) }
                             Button { model.choose(recent); path = [] } label: {
-                                PlaceRowLabel(kind: recent.kind, title: recent.folderName, detail: ShareText.breadcrumb(recent), detailTruncation: .head)
+                                PlaceRowLabel(kind: recent.kind, title: recent.folderName, detail: ShareText.breadcrumb(recent), detailTruncation: .head, icon: model.backend.icon(for: recent))
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("recent-\(recent.folderName)")
@@ -484,11 +491,14 @@ struct SharePlacesView: View {
             if index > 0 { CardSeparator(leading: 62) }
             Button { path.append(.browse(place.destination)) } label: {
                 PlaceRowLabel(kind: place.destination.kind, title: place.destination.placeName,
-                              detail: place.unavailable ?? place.detail, showsChevron: place.unavailable == nil,
-                              dimmed: place.unavailable != nil)
+                              detail: place.unavailable ?? place.detail, icon: model.backend.icon(for: place.destination),
+                              unavailable: place.unavailable != nil)
             }
             .buttonStyle(.plain)
-            .disabled(place.unavailable != nil)
+            // Not .disabled: that draws the instruction too faint to read
+            // (review 1, item 3). The row ignores taps instead.
+            .allowsHitTesting(place.unavailable == nil)
+            .accessibilityRemoveTraits(place.unavailable != nil ? .isButton : [])
             .accessibilityIdentifier("place-\(place.destination.placeName)")
         }
     }
@@ -575,7 +585,7 @@ struct ShareFolderBrowser: View {
         if let chat = destination.chat {
             var detail = ShareText.chatKindLabel(chat.kind)
             if chat.canSend == false { detail += " · " + String(localized: "Read Only") }
-            return PlaceRowLabel(kind: .telegram, title: destination.chatTitle ?? "", detail: detail)
+            return PlaceRowLabel(kind: .telegram, title: destination.chatTitle ?? "", detail: detail, icon: model.backend.icon(for: destination))
         }
         return PlaceRowLabel(kind: .files, title: destination.folders.last ?? "", detail: nil)
     }

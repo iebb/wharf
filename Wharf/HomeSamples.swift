@@ -14,7 +14,34 @@ enum HomeSamples {
         model.publishesSharedPlaces = false
         model.pickedFolders = [workProjects(), PickedFolder(id: UUID(), name: "Old Scans", bookmark: Data())]
         model.connections = mode == "empty" ? [] : connections
+        if mode != "empty" && mode != "fallback" { installIcons() }
     }
+
+    /// Sample icons (design §10.5): a symbol, a photo, a site icon and an account photo.
+    @MainActor
+    private static func installIcons() {
+        for connection in connections {
+            var choice = IconChoice()
+            switch connection.name {
+            case "Home NAS":
+                choice.symbol = SymbolIcon(symbol: "house.fill", hex: 0xB23A6B)
+            case "Photo Server":
+                choice.photo = SampleArt.landscape().flatMap(CustomPhoto.stored)
+            case "Cloud Docs":
+                choice.site = SampleArt.site()
+                choice.siteFetched = true
+            case "Telegram":
+                if let avatar = SampleArt.avatar() { ChatIconCache.store(avatar, connection: connection.id, path: "account") }
+            default:
+                break
+            }
+            if choice.photo != nil || choice.symbol != nil || choice.site != nil {
+                PlaceIconStore.save(choice, id: connection.id)
+            }
+        }
+    }
+
+    static func samplePhotoJPEG() -> Data? { SampleArt.landscape() }
 
     static let connections: [Connection] = [
         sample("Home NAS", .smb, address: "nas.local"),
@@ -115,6 +142,25 @@ final class SampleShareBackend: ShareBackend {
         recentList = ShareRecents.adding(first, to: [Self.photos, Self.harbourCrew, Self.portNews])
     }
 
+    func icon(for destination: ShareDestination) -> PlaceIcon {
+        switch destination.chatTitle ?? destination.placeName {
+        case "Home NAS":
+            return .symbol(SymbolIcon(symbol: "house.fill", hex: 0xB23A6B))
+        case "Photo Server":
+            return .photo(SampleArt.landscape() ?? Data())
+        case "Cloud Docs":
+            return .site(SampleArt.site() ?? Data())
+        case "Telegram":
+            return .chat(SampleArt.avatar() ?? Data())
+        case "Harbour Crew":
+            return .chat(SampleArt.crew() ?? Data())
+        case "Port News":
+            return IconPolicy.chatAutomatic(photo: nil, title: "Port News", kind: .channel, fallback: .telegram)
+        default:
+            return .kind
+        }
+    }
+
     func places() -> SharePlaceList {
         var list = SharePlaceList()
         list.locations = [
@@ -211,4 +257,48 @@ final class SampleShareBackend: ShareBackend {
         }
     }
 }
+#endif
+
+#if DEBUG
+/// Drawn pictures for sample icons. Not photographs of anyone.
+enum SampleArt {
+    static func landscape() -> Data? { draw(CGSize(width: 320, height: 200)) { context, size in
+        UIColor(red: 0.20, green: 0.45, blue: 0.72, alpha: 1).setFill()
+        context.fill(CGRect(origin: .zero, size: size))
+        UIColor(red: 0.95, green: 0.78, blue: 0.35, alpha: 1).setFill()
+        context.cgContext.fillEllipse(in: CGRect(x: size.width * 0.62, y: size.height * 0.18, width: 48, height: 48))
+    } }
+
+    static func avatar() -> Data? { draw(CGSize(width: 128, height: 128)) { context, size in
+        UIColor(red: 0.12, green: 0.45, blue: 0.62, alpha: 1).setFill()
+        context.fill(CGRect(origin: .zero, size: size))
+        UIColor.white.setFill()
+        context.cgContext.fillEllipse(in: CGRect(x: 40, y: 28, width: 48, height: 48))
+        context.fill(CGRect(x: 28, y: 84, width: 72, height: 44))
+    } }
+
+    static func crew() -> Data? { draw(CGSize(width: 128, height: 128)) { context, size in
+        UIColor(red: 0.75, green: 0.32, blue: 0.22, alpha: 1).setFill()
+        context.fill(CGRect(origin: .zero, size: size))
+        UIColor.white.setFill()
+        context.cgContext.fillEllipse(in: CGRect(x: 24, y: 36, width: 32, height: 32))
+        context.cgContext.fillEllipse(in: CGRect(x: 72, y: 36, width: 32, height: 32))
+    } }
+
+    /// Opaque, square, and not white at the corners, so it is a valid site icon.
+    static func site() -> Data? { draw(CGSize(width: 64, height: 64)) { context, size in
+        UIColor(red: 0.10, green: 0.36, blue: 0.72, alpha: 1).setFill()
+        context.fill(CGRect(origin: .zero, size: size))
+        UIColor.white.setFill()
+        context.fill(CGRect(x: 18, y: 16, width: 28, height: 32))
+    } }
+
+    private static func draw(_ size: CGSize, _ body: (UIGraphicsImageRendererContext, CGSize) -> Void) -> Data? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { body($0, size) }
+        return image.jpegData(compressionQuality: 0.9)
+    }
+}
+
 #endif
