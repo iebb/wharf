@@ -171,7 +171,7 @@ actor TelegramEngineAdapter {
                     try Task.checkCancellation()
                     let count = Int(min(Int64(TelegramRangeServer.chunkSize), item.size - Int64(payload.count)))
                     let part = try await service.read(id, offset: Int64(payload.count), length: count, purpose: .export)
-                    guard !part.isEmpty, part.count <= count else { throw TelegramError.mediaUnavailable }
+                    guard !part.isEmpty, part.count <= count else { throw TelegramRangeServer.incompleteRead }
                     payload.append(part)
                 }
                 return success(EngineData(size: item.size, data: payload.base64EncodedString(), modTime: timestamp(item.date),
@@ -271,6 +271,7 @@ actor TelegramEngineAdapter {
         // pages before accepting a legacy name, with a finite safety bound.
         if !path.contains("/"), let parent, parent.media == nil, !parent.topics, let folder = parent.folder {
             let service = try await telegramService(spec)
+            let listed = matches
             matches = []
             var cursor: TelegramPageCursor?
             var pages = 0
@@ -288,6 +289,10 @@ actor TelegramEngineAdapter {
                     throw EngineFailure(code: "ambiguous", message: "Open this file from the Telegram listing to use its message identity.", data: nil)
                 }
             } while cursor != nil
+            // Telegram's text search doesn't reliably find a file by its full
+            // name (music titles, generated names). The service gives a later
+            // duplicate its own name, so one listed match is that file.
+            if matches.isEmpty, listed.count == 1 { matches = listed }
         } else if !path.contains("/"), let parent, parent.media == nil, parent.topics, let folder = parent.folder {
             // A forum's topic list holds folders, not files. Titles can repeat
             // on later pages, so read every page as the media search does.

@@ -37,7 +37,8 @@ extension TelegramService {
                 }
                 try self.check(epoch)
                 let start = Int(position - aligned)
-                guard bytes.count > start else { throw TelegramError.mediaUnavailable }
+                // Fewer bytes than the file has is a failed read, not a missing file.
+                guard bytes.count > start else { throw TelegramError.telegram("FILE_READ_INCOMPLETE") }
                 let amount = min(bytes.count - start, Int(end - position))
                 output.append(bytes.subdata(in: start..<(start + amount)))
                 position += Int64(amount)

@@ -1,0 +1,102 @@
+import AVFoundation
+import Foundation
+import Testing
+import WharfTelegram
+@testable import Wharf
+
+/// Playing a Telegram file opens it by its message route, never by a search
+/// for its display name, and only a file that's really gone reads as missing.
+struct TelegramPlaybackTests {
+    let folder = TelegramFolder(peer: TelegramPeer(kind: .user, id: 42, accessHash: 7))
+    let name = "Division All Stars - CROSS A LINE.flac"
+
+    @Test func telegramFilesOpenByTheirMessageRoute() throws {
+        let directory = try TelegramRoute.folder(folder).component()
+        let media = TelegramMediaID(folder: folder, messageID: 1234)
+        let item = EngineItem(name: name, path: try TelegramRoute.media(media).appending(to: directory), isDir: false, size: 31_000_000, hasSize: true)
+        let file = FileRef(item, location: .connection(UUID()), directory: directory)
+        #expect(file.name == name)
+        #expect(file.openPath != name)
+        #expect(file.openPath.hasPrefix("tg1-"))
+        #expect(try TelegramRoute.decode(file.openPath)?.media == media)
+    }
+
+    @Test func otherLocationsStillOpenByName() {
+        let item = EngineItem(name: name, path: "Music/" + name, isDir: false, size: 1, hasSize: true)
+        let file = FileRef(item, location: .local, directory: "Music")
+        #expect(file.handle == nil)
+        #expect(file.openPath == name)
+        #expect(FileRef(location: .local, directory: "", name: name, size: nil).openPath == name)
+    }
+
+    /// The queue built from a Telegram folder keeps every file's route.
+    @Test func everyQueuedTelegramFileKeepsItsRoute() throws {
+        let directory = try TelegramRoute.folder(folder).component()
+        let items = try (1...3).map { id in
+            EngineItem(name: "Voice Message \(id).ogg", path: try TelegramRoute.media(TelegramMediaID(folder: folder, messageID: Int32(id))).appending(to: directory),
+                       isDir: false, size: 10, hasSize: true)
+        }
+        let files = items.map { FileRef($0, location: .local, directory: directory) }
+        #expect(try files.map { try TelegramRoute.decode($0.openPath)?.media?.messageID } == [1, 2, 3])
+    }
+
+    @Test(arguments: [
+        // FLAC sent as a document or as music, under any MIME type its client wrote.
+        ("Division All Stars - CROSS A LINE.flac", "audio/x-flac", "audio/flac"),
+        ("Division All Stars - CROSS A LINE.flac", "audio/flac", "audio/flac"),
+        ("Division All Stars - CROSS A LINE.flac", "application/octet-stream", "audio/flac"),
+        ("song.mp3", "audio/mpeg", "audio/mpeg"),
+        ("song.MP3", "application/octet-stream", "audio/mpeg"),
+        ("track.m4a", "audio/x-m4a", "audio/mp4"),
+        ("Voice Message 2026-11-27 10.00.00Z - 9.ogg", "audio/ogg", "audio/ogg"),
+        ("note.opus", "audio/opus", "audio/ogg"),
+    ])
+    func streamTypeFollowsTheFileName(name: String, sent: String, expected: String) {
+        let playable: Set = ["audio/flac", "audio/mpeg", "audio/mp4", "audio/ogg"]
+        #expect(TelegramRangeServer.contentType(fileName: name, mimeType: sent, playable: playable) == expected)
+        // Without AVFoundation's list it matches the engine's stream for other locations.
+        #expect(TelegramRangeServer.contentType(fileName: name, mimeType: sent, playable: []) == expected)
+    }
+
+    @Test func streamTypeFallsBackToTheSendersThenOctetStream() {
+        #expect(TelegramRangeServer.contentType(fileName: "clip.xyz", mimeType: "audio/x-special", playable: ["audio/x-special"]) == "audio/x-special")
+        #expect(TelegramRangeServer.contentType(fileName: "clip.xyz", mimeType: "audio/x-special", playable: []) == "audio/x-special")
+        #expect(TelegramRangeServer.contentType(fileName: "clip", mimeType: "", playable: []) == "application/octet-stream")
+        #expect(TelegramRangeServer.contentType(fileName: "clip", mimeType: "bad\u{7}type", playable: []) == "application/octet-stream")
+        // A sender's type AVFoundation plays beats a name AVFoundation doesn't.
+        #expect(TelegramRangeServer.contentType(fileName: "a.webm", mimeType: "audio/mpeg", playable: ["audio/mpeg"]) == "audio/mpeg")
+    }
+
+    @Test func onlyAMissingTelegramItemReadsAsNotFound() {
+        #expect(TelegramEngineAdapter.failure(TelegramError.mediaUnavailable).code == "notfound")
+        #expect(TelegramEngineAdapter.failure(TelegramRangeServer.incompleteRead).code == "other")
+        #expect(TelegramEngineAdapter.failure(TelegramError.network).code == "offline")
+        #expect(TelegramEngineAdapter.failure(TelegramError.timeout).code == "timeout")
+    }
+
+    @Test func movedOrDeletedIsShownOnlyForNotFound() {
+        let missing = PlaybackText.readMessage(code: "notfound")
+        #expect(missing == "It may have been moved or deleted.")
+        for code in ["other", "offline", "timeout", "auth", "denied", "unsupported", "flood-wait", "ambiguous", "protected"] {
+            #expect(PlaybackText.readMessage(code: code) != missing, "\(code)")
+        }
+    }
+
+    @Test func playbackFailuresKeepTheirCause() {
+        let format = NSError(domain: AVFoundationErrorDomain, code: AVError.Code.fileFormatNotRecognized.rawValue)
+        #expect(PlaybackText.failure(for: format, streamCode: nil) == .unsupported)
+        #expect(PlaybackText.failure(for: format, streamCode: "") == .unsupported)
+        // A failed remote read explains a format error that follows it.
+        #expect(PlaybackText.failure(for: format, streamCode: "offline") == .read(code: "offline"))
+        #expect(PlaybackText.failure(for: EngineFailure(code: "notfound", message: "", data: nil), streamCode: nil) == .read(code: "notfound"))
+        #expect(PlaybackText.failure(for: URLError(.notConnectedToInternet), streamCode: nil) == .read(code: "offline"))
+        #expect(PlaybackText.failure(for: URLError(.networkConnectionLost), streamCode: nil) == .read(code: "offline"))
+        #expect(PlaybackText.failure(for: URLError(.timedOut), streamCode: nil) == .read(code: "timeout"))
+        let wrapped = NSError(domain: AVFoundationErrorDomain, code: -11800, userInfo: [NSUnderlyingErrorKey: URLError(.notConnectedToInternet)])
+        #expect(PlaybackText.failure(for: wrapped, streamCode: nil) == .read(code: "offline"))
+        #expect(PlaybackText.failure(for: NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError), streamCode: nil) == .read(code: "notfound"))
+        // Anything unexplained is a generic read failure, never "moved or deleted".
+        #expect(PlaybackText.failure(for: NSError(domain: AVFoundationErrorDomain, code: -11800), streamCode: nil) == .read(code: "other"))
+        #expect(PlaybackText.failure(for: URLError(.badServerResponse), streamCode: nil) == .read(code: "other"))
+    }
+}

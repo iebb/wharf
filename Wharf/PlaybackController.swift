@@ -42,6 +42,33 @@ enum PlaybackText {
         if let underlying = error.userInfo[NSUnderlyingErrorKey] as? Error { return isFormatError(underlying) }
         return false
     }
+
+    /// What a failed load or playback shows. `streamCode` is the remote read's
+    /// own cause, if it reported one. Only a file that is really gone is
+    /// "notfound"; network and format failures say what actually happened.
+    static func failure(for error: Error, streamCode: String?) -> PlaybackFailure {
+        if let engine = error as? EngineFailure { return .read(code: engine.code) }
+        // The remote read failed: that's the cause, not the file's format.
+        if let streamCode, !streamCode.isEmpty { return .read(code: streamCode) }
+        if isFormatError(error) { return .unsupported }
+        return .read(code: readCode(error) ?? "other")
+    }
+
+    private static func readCode(_ error: Error) -> String? {
+        let error = error as NSError
+        switch (error.domain, error.code) {
+        case (NSURLErrorDomain, NSURLErrorNotConnectedToInternet), (NSURLErrorDomain, NSURLErrorNetworkConnectionLost),
+             (NSURLErrorDomain, NSURLErrorDataNotAllowed), (NSURLErrorDomain, NSURLErrorInternationalRoamingOff):
+            return "offline"
+        case (NSURLErrorDomain, NSURLErrorTimedOut), (NSURLErrorDomain, NSURLErrorCannotConnectToHost):
+            return "timeout"
+        case (NSURLErrorDomain, NSURLErrorFileDoesNotExist), (NSCocoaErrorDomain, NSFileNoSuchFileError),
+             (NSCocoaErrorDomain, NSFileReadNoSuchFileError), (NSPOSIXErrorDomain, Int(ENOENT)):
+            return "notfound"
+        default:
+            return (error.userInfo[NSUnderlyingErrorKey] as? Error).flatMap(readCode)
+        }
+    }
 }
 
 /// One player for the app: a queue built from a folder, Now Playing and
@@ -260,7 +287,7 @@ final class PlaybackController: ObservableObject {
                 if spec.kind == "local" {
                     url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
                 } else {
-                    let stream = try await StreamSession.open(spec: spec, path: file.name)
+                    let stream = try await StreamSession.open(spec: spec, path: file.openPath)
                     opened = stream
                     url = stream.url
                 }
@@ -310,17 +337,9 @@ final class PlaybackController: ObservableObject {
 
     private func fail(_ error: Error, id: UUID) async {
         guard id == loadID else { return }
-        let failure: PlaybackFailure
-        if let engine = error as? EngineFailure {
-            failure = .read(code: engine.code)
-        } else if let stats = await session?.stats(), let code = stats.code, !code.isEmpty {
-            // The remote read failed: that's the cause, not the file's format.
-            failure = .read(code: code)
-        } else if PlaybackText.isFormatError(error) {
-            failure = .unsupported
-        } else {
-            failure = .read(code: "other")
-        }
+        var streamCode: String?
+        if !(error is EngineFailure) { streamCode = await session?.stats()?.code }
+        let failure = PlaybackText.failure(for: error, streamCode: streamCode)
         guard id == loadID else { return }
         lyrics.cancel()
         player.pause()

@@ -49,18 +49,26 @@ struct FileRef: Identifiable, Hashable {
     let directory: String
     let name: String
     let size: Int64?
+    /// The listing's own identity for the file when it isn't the display name
+    /// (a Telegram message route). Opening by it needs no lookup by name.
+    let handle: String?
 
     var path: String { directory.isEmpty ? name : directory + "/" + name }
+    /// What to pass as the path when opening the file in its directory.
+    var openPath: String { handle ?? name }
 
-    init(location: LocationRef, directory: String, name: String, size: Int64?) {
+    init(location: LocationRef, directory: String, name: String, size: Int64?, handle: String? = nil) {
         self.location = location
         self.directory = directory
         self.name = name
         self.size = size
+        self.handle = handle
     }
 
     init(_ item: EngineItem, location: LocationRef, directory: String) {
-        self.init(location: location, directory: directory, name: item.name, size: item.hasSize ? item.size : nil)
+        let last = item.path.split(separator: "/").last.map(String.init)
+        self.init(location: location, directory: directory, name: item.name, size: item.hasSize ? item.size : nil,
+                  handle: last == item.name ? nil : last)
     }
 }
 

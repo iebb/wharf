@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 @preconcurrency import Network
 import Security
@@ -40,6 +41,8 @@ struct TelegramHTTPRange: Equatable, Sendable {
 /// another bounded Telegram read starts; no media is prefetched on open/HEAD.
 actor TelegramRangeServer {
     static let chunkSize = 512 * 1024
+    /// Telegram returned less than asked. The file exists; the read failed.
+    static let incompleteRead = TelegramError.telegram("FILE_READ_INCOMPLETE")
     let id: String
     private let token: String
     private let service: TelegramService
@@ -126,9 +129,32 @@ actor TelegramRangeServer {
     }
 
     private var safeContentType: String {
-        let value = item.mimeType
-        return !value.isEmpty && value.utf8.allSatisfy({ $0 >= 32 && $0 < 127 }) ? value : "application/octet-stream"
+        Self.contentType(fileName: item.fileName, mimeType: item.mimeType, playable: Self.playableTypes)
     }
+
+    private static let playableTypes = Set(AVURLAsset.audiovisualMIMETypes().map { $0.lowercased() })
+
+    /// AVFoundation picks its parser from Content-Type. Telegram's MIME type is
+    /// whatever the sender's app wrote (audio/x-flac, application/octet-stream),
+    /// so the type is taken from the name, as the engine's stream does for
+    /// other locations, unless only the sender's is one AVFoundation plays.
+    static func contentType(fileName: String, mimeType: String, playable: Set<String>) -> String {
+        let sent = !mimeType.isEmpty && mimeType.utf8.allSatisfy({ $0 >= 32 && $0 < 127 }) ? mimeType : nil
+        let named = TelegramRangeServer.namedTypes[(fileName as NSString).pathExtension.lowercased()]
+        if let named, playable.contains(named) { return named }
+        if let sent, playable.contains(sent.lowercased()) { return sent }
+        return named ?? sent ?? "application/octet-stream"
+    }
+
+    /// The same table as the engine's contentTypeFor (Engine/core/stream.go).
+    static let namedTypes: [String: String] = [
+        "mp4": "video/mp4", "m4v": "video/mp4", "mov": "video/quicktime", "qt": "video/quicktime", "3gp": "video/3gpp",
+        "m4a": "audio/mp4", "m4b": "audio/mp4", "alac": "audio/mp4", "aac": "audio/aac", "mp3": "audio/mpeg",
+        "wav": "audio/wav", "aif": "audio/aiff", "aiff": "audio/aiff", "aifc": "audio/aiff", "caf": "audio/x-caf",
+        "flac": "audio/flac", "opus": "audio/ogg", "ogg": "audio/ogg", "oga": "audio/ogg",
+        "mkv": "video/x-matroska", "webm": "video/webm", "avi": "video/x-msvideo",
+        "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "heic": "image/heic", "webp": "image/webp",
+    ]
 
     private func accept(_ connection: NWConnection) {
         guard !closed, clients.count < 16 else { connection.cancel(); return }
@@ -242,7 +268,7 @@ actor TelegramRangeServer {
                 let chunk: Data
                 if let ready = first { chunk = ready; first = nil }
                 else { chunk = try await read(offset: offset, length: count) }
-                guard !chunk.isEmpty, chunk.count <= count else { throw TelegramError.mediaUnavailable }
+                guard !chunk.isEmpty, chunk.count <= count else { throw Self.incompleteRead }
                 try await send(chunk, to: connection)
                 offset += Int64(chunk.count); remaining -= Int64(chunk.count)
             }
@@ -264,7 +290,7 @@ actor TelegramRangeServer {
         let data = try await service.read(item.id, offset: offset, length: length, purpose: .preview)
         bytes += Int64(data.count)
         try Task.checkCancellation()
-        guard data.count <= length else { throw TelegramError.mediaUnavailable }
+        guard data.count <= length else { throw Self.incompleteRead }
         return data
     }
 }
