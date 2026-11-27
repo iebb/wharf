@@ -282,8 +282,15 @@ final class HomeShareCaptures: XCTestCase {
     private func tab(_ storage: String) {
         let row = id("telegram-tabs")
         XCTAssertTrue(waitFor(row, "Telegram Folders"))
-        let strip = row.frame.intersection(app.frame).insetBy(dx: 8, dy: 0)
-        guard !strip.isEmpty else { return }
+        let bounds = row.frame.intersection(app.frame).insetBy(dx: 8, dy: 0)
+        // SwiftUI can expose the scroller's AX frame all the way to y=0.
+        // Use actual pill geometry for the swipe band, not that frame's y.
+        guard let pill = ["all", "2", "3", "4", "5", "6", "7", "8", "9"]
+            .lazy.compactMap({ self.visibleTelegramTab($0, inside: bounds) }).first else {
+            XCTFail("No visible folder tab to establish the swipe band")
+            return
+        }
+        let strip = CGRect(x: bounds.minX, y: pill.minY, width: bounds.width, height: pill.height)
         let origin = app.coordinate(withNormalizedOffset: .zero)
         func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
             origin.withOffset(CGVector(dx: x - app.frame.minX, dy: y - app.frame.minY))
