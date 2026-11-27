@@ -83,7 +83,7 @@ enum SettingsColor {
 func settingsHeader(_ title: LocalizedStringKey) -> some View {
     Text(title)
         .font(.headline.weight(.semibold))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(SettingsColor.value)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
         .frame(minHeight: 44)
