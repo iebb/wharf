@@ -496,8 +496,9 @@ final class HomeShareCaptures: XCTestCase {
 
         let house = button("House")
         let grey = button("Grey")
-        XCTAssertGreaterThanOrEqual(grey.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(grey.frame.height, 44)
+        // XCUI window-coordinate conversion can report 43.99999999999994 for 44 pt.
+        XCTAssertEqual(grey.frame.width, 44, accuracy: 0.01)
+        XCTAssertEqual(grey.frame.height, 44, accuracy: 0.01)
         XCTAssertTrue(grey.isHittable)
         house.tap()
         grey.tap()
@@ -577,11 +578,17 @@ final class HomeShareCaptures: XCTestCase {
         shot("b5-phone-settings")
         guard large else { return }
         let scroll = app.scrollViews.firstMatch
-        scroll.swipeUp()
-        pause()
+        for _ in 0..<2 {
+            scroll.swipeUp()
+            pause()
+        }
         shot("b5-phone-settings-storage")
-        scroll.swipeUp()
-        pause()
+        let version = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Version")).firstMatch
+        for _ in 0..<4 where !version.isHittable {
+            scroll.swipeUp()
+            pause()
+        }
+        XCTAssertTrue(version.isHittable)
         shot("b5-phone-settings-version")
     }
 
