@@ -1,0 +1,235 @@
+import XCTest
+
+/// Native captures for Home and Save to Wharf (design rev. 2 §9). Drives the
+/// DEBUG app with invented places (WHARF_SAMPLE_HOME) and the Save to Wharf
+/// sheet's own views and model over the app (WHARF_SAMPLE_SHARE). Nothing is
+/// written to a server or sent. Attachment names: <scene>_<appearance>_<text>.
+final class HomeShareCaptures: XCTestCase {
+    private var app: XCUIApplication!
+    private var tag = ""
+
+    override func setUp() { continueAfterFailure = true }
+
+    private func launch(dark: Bool = false, large: Bool = false, home: String = "1", share: String? = nil, width320: Bool = false) {
+        app?.terminate()
+        app = XCUIApplication()
+        app.launchEnvironment["WHARF_SAMPLE_HOME"] = home
+        if let share { app.launchEnvironment["WHARF_SAMPLE_SHARE"] = share }
+        if width320 { app.launchEnvironment["WHARF_SAMPLE_WIDTH"] = "320" }
+        app.launchArguments = ["-appearance", dark ? "dark" : "light"]
+        if large { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
+        app.launch()
+        tag = (dark ? "dark" : "light") + (large ? "_ax5" : "_default") + (width320 ? "_320" : "")
+        pause(1.5)
+    }
+
+    @discardableResult
+    private func waitFor(_ element: XCUIElement, _ what: String, timeout: TimeInterval = 10) -> Bool {
+        let found = element.waitForExistence(timeout: timeout)
+        if !found { shot("MISSING-\(what.replacingOccurrences(of: " ", with: "-"))") }
+        return found
+    }
+
+    private func shot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = "\(name)_\(tag)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func pause(_ seconds: TimeInterval = 0.8) { Thread.sleep(forTimeInterval: seconds) }
+
+    private func id(_ identifier: String) -> XCUIElement { app.descendants(matching: .any)[identifier].firstMatch }
+
+    private func button(_ label: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", label)).firstMatch
+    }
+
+    private func openViewOptions() {
+        let options = app.buttons["View Options"].firstMatch
+        if waitFor(options, "View Options") { options.tap() }
+        pause()
+    }
+
+    private func dismissMenu() {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)).tap()
+        pause(0.6)
+    }
+
+    private func choose(_ label: String) {
+        openViewOptions()
+        let choice = button(label)
+        if waitFor(choice, "choice-\(label)", timeout: 5) { choice.tap() } else { dismissMenu() }
+        pause()
+    }
+
+    private func search(_ text: String) {
+        let field = app.textFields["Find a Location"].firstMatch
+        if waitFor(field, "search field") { field.tap(); field.typeText(text); pause(1) }
+    }
+
+    // MARK: 1–2 Home List and Grid, View Options, relaunch
+
+    func test1HomeListGrid() {
+        for dark in [false, true] {
+            launch(dark: dark)
+            choose("List")
+            shot("01-home-list")
+            openViewOptions(); shot("02-view-options-list"); dismissMenu()
+            choose("Grid")
+            shot("03-home-grid")
+            openViewOptions(); shot("04-view-options-grid"); dismissMenu()
+        }
+        // Grid is saved per device and survives a relaunch.
+        launch(dark: false)
+        shot("05-grid-after-relaunch")
+        choose("List")
+    }
+
+    // MARK: 3 Empty Connections and a search with no connection match
+
+    func test2EmptyAndSearch() {
+        launch(home: "empty")
+        choose("List"); shot("06-empty-connections-list")
+        choose("Grid"); shot("07-empty-connections-grid")
+        launch()
+        choose("List")
+        search("Work"); shot("08-search-no-connection-list")
+        choose("Grid"); shot("09-search-no-connection-grid")
+        let field = app.textFields["Find a Location"].firstMatch
+        field.typeText("zzz"); pause(); shot("10-search-no-results")
+        launch()
+        choose("List")
+    }
+
+    // MARK: 4 Accessibility size with Grid saved; 320 pt Grid
+
+    func test3LargeTextAndNarrow() {
+        launch()
+        choose("Grid")
+        launch(large: true)
+        shot("11-ax5-grid-saved-shows-list")
+        openViewOptions(); shot("12-ax5-view-options-line"); dismissMenu()
+        launch(width320: true)
+        shot("13-grid-320")
+        launch()
+        choose("List")
+    }
+
+    // MARK: 5 Save to Wharf
+
+    private func primary() -> XCUIElement { id("share-primary") }
+
+    func test4ShareStates() {
+        launch(share: "ready")
+        waitFor(primary(), "share sheet")
+        pause(1.5)
+        shot("20-share-ready")
+
+        launch(share: "saving")
+        if waitFor(primary(), "share sheet") { primary().tap() }
+        pause(2.5)
+        shot("21-share-saving")
+        let stop = id("share-cancel")
+        if waitFor(stop, "Stop") { stop.tap() }
+        pause(1)
+        shot("22-share-after-stop")
+
+        launch(share: "saved")
+        if waitFor(primary(), "share sheet") { primary().tap() }
+        pause(3)
+        shot("23-share-saved")
+
+        launch(share: "failure")
+        if waitFor(primary(), "share sheet") { primary().tap() }
+        pause(3)
+        shot("24-share-one-failure")
+    }
+
+    func test5ShareTelegramAndPicker() {
+        launch(share: "telegram")
+        waitFor(primary(), "share sheet")
+        pause(1.5)
+        shot("25-share-telegram-writable")
+        primary().tap()
+        pause(1.2)
+        shot("26-share-telegram-confirmation")
+        let send = button("Send 3 Files")
+        if waitFor(send, "confirm send", timeout: 5) { send.tap() }
+        pause(1.2)
+        shot("27-share-telegram-continuing")
+
+        launch(share: "saved-messages")
+        waitFor(primary(), "share sheet")
+        pause(1.5)
+        shot("28-share-saved-messages")
+
+        launch(share: "readonly")
+        waitFor(primary(), "share sheet")
+        pause(1.5)
+        shot("29-share-telegram-readonly")
+
+        launch(share: "ready")
+        let destination = id("share-destination")
+        if waitFor(destination, "destination") { destination.tap() }
+        pause(1.2)
+        shot("30-share-save-to-picker")
+        let nas = id("place-Home NAS")
+        if waitFor(nas, "Home NAS") { nas.tap() }
+        pause(1.2)
+        shot("31-share-browse-home-nas")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        pause(0.8)
+        let telegram = id("place-Telegram")
+        if waitFor(telegram, "Telegram") { telegram.tap() }
+        pause(1.2)
+        shot("32-share-browse-telegram")
+    }
+
+    // MARK: 6 iPad
+
+    func test6Pad() throws {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        launch()
+        try XCTSkipUnless(app.windows.firstMatch.frame.width >= 1000, "iPad only")
+        choose("Grid")
+        shot("40-ipad-sidebar-home-grid-pane")
+        launch(dark: true)
+        shot("41-ipad-sidebar-home-grid-pane")
+        launch()
+        choose("List")
+        shot("42-ipad-sidebar-home-list-pane")
+        // Choosing a place in the pane opens it beside the sidebar.
+        let nas = id("connection-Home NAS")
+        if nas.exists { nas.tap(); pause(1.5); shot("43-ipad-sidebar-selected") }
+    }
+
+    // MARK: Real share sheet (best effort)
+
+    /// Photos → Share → Wharf in the system share sheet, then the extension.
+    func test7PhotosShareSheet() {
+        tag = "light_default"
+        let photos = XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow")
+        photos.launch()
+        pause(3)
+        shot("50-photos")
+        let firstPhoto = photos.images.firstMatch
+        let cell = photos.cells.firstMatch
+        if cell.waitForExistence(timeout: 8) { cell.tap() } else if firstPhoto.exists { firstPhoto.tap() }
+        pause(1.5)
+        let share = photos.buttons["Share"].firstMatch
+        if share.waitForExistence(timeout: 8) { share.tap() } else { shot("MISSING-photos-share") }
+        pause(2.5)
+        shot("51-system-share-sheet")
+        let wharf = photos.descendants(matching: .any).matching(NSPredicate(format: "label == 'Wharf'")).firstMatch
+        if wharf.waitForExistence(timeout: 5) {
+            wharf.tap()
+            pause(4)
+            shot("52-save-to-wharf-extension")
+            let cancel = photos.buttons["Cancel"].firstMatch
+            if cancel.exists { cancel.tap() }
+        } else {
+            shot("MISSING-wharf-in-share-sheet")
+        }
+    }
+}
