@@ -10,6 +10,7 @@ struct TelegramFolderView: View {
     @EnvironmentObject private var playback: PlaybackController
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     let location: LocationRef
     let path: String
     var highlightedName: String?
@@ -31,7 +32,11 @@ struct TelegramFolderView: View {
     @State private var requestID = UUID()
     @State private var query = ""
     @State private var rootByName = false
-    @State private var filter: TelegramFilter = .all
+    /// The root's folder tab (build 5 §2) and the account's folders.
+    @State private var tab: TelegramTab = .all
+    @State private var folders: [TelegramDialogFilter] = []
+    /// Rows already loaded per tab, so switching back shows them at once.
+    @State private var tabRows: [TelegramTab: [TelegramRow]] = [:]
     @State private var sortKey: SortKey = .date
     @State private var sortDirection: SortDirection = .descending
     /// Telegram folders' Automatic fallback; folders open in Grid (rev. 1.2.1 §1).
@@ -62,12 +67,15 @@ struct TelegramFolderView: View {
     private var directoryGrid: Bool {
         !isChat && media.isDirectory && DirectoryView.effective(saved: media.choice, accessibilitySize: dynamicTypeSize.isAccessibilitySize) == .grid
     }
-    private var filterKey: String {
-        model.telegramConnectionID(location).map(TelegramFilter.key) ?? "telegram.filter"
+    private var tabKey: String? { model.telegramConnectionID(location).map(TelegramFolderTabs.key) }
+    private var showsTabs: Bool { scope == .root && TelegramFolderTabs.showsRow(folders) }
+    private var selectedFolder: TelegramDialogFilter? {
+        guard case .folder(let id) = tab else { return nil }
+        return folders.first { $0.id == id }
     }
     private var rootEmpty: TelegramEmptyRoot? {
         guard scope == .root, query.isEmpty else { return nil }
-        return TelegramEmptyRoot.select(filter: filter, loaded: rows, finished: !loading && next == nil, failed: problem != nil || pageProblem != nil)
+        return TelegramEmptyRoot.select(folder: selectedFolder?.title, loaded: rows, finished: !loading && next == nil, failed: problem != nil || pageProblem != nil)
     }
     private var displayed: [TelegramRow] {
         if isChat {
@@ -75,12 +83,13 @@ struct TelegramFolderView: View {
             let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             return sorted.compactMap { byID[$0.path] }
         }
-        let filtered = rows.filter { query.isEmpty || $0.item.name.localizedStandardContains(query) }
+        let filtered = TelegramFolderTabs.search(rows, query: query)
         switch scope {
         case .root:
-            let matches = filter.apply(filtered)
+            // A folder keeps Telegram's order for it; Saved isn't forced first.
+            if selectedFolder != nil { return rootByName ? TelegramOrdering.root(filtered, byName: true) : filtered }
             // An archive container alone isn't evidence of a chat.
-            let root = rootEmpty == .noChats ? matches.filter { $0.kind != .archived } : matches
+            let root = rootEmpty == .noChats ? filtered.filter { $0.kind != .archived } : filtered
             return TelegramOrdering.root(root, byName: rootByName)
         case .archived: return rootByName ? TelegramOrdering.root(filtered, byName: true) : filtered
         default: return filtered
@@ -109,15 +118,21 @@ struct TelegramFolderView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: directoryGrid)
         .background(Color(.systemBackground))
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if scope == .root { TelegramFilterBar(selection: $filter) }
+        // Joins the bar's scroll-edge effect; no row and no space without folders.
+        .safeAreaBar(edge: .top, spacing: showsTabs ? 8 : 0) {
+            if showsTabs {
+                TelegramFolderTabBar(folders: folders, selection: tab) { choose($0) }
+            }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await reload() }
         .task(id: FolderRoute(location: location, path: path)) {
-            filter = UserDefaults.standard.string(forKey: filterKey).flatMap(TelegramFilter.init(rawValue:)) ?? .all
+            if scope == .root {
+                folders = model.telegramCachedFolders(location)
+                tab = TelegramFolderTabs.resolve(stored: tabKey.flatMap { UserDefaults.standard.string(forKey: $0) }, folders: folders)
+            }
             media.begin(model: model, location: location, path: path, initial: isChat ? .grid : .list, directory: !isChat)
             await reload()
         }
@@ -134,7 +149,17 @@ struct TelegramFolderView: View {
             // query is active, so it isn't limited to the first loaded page.
             if !isChat, !query.isEmpty { Task { await loadMore() } }
         }
-        .onChange(of: filter) { _, value in UserDefaults.standard.set(value.rawValue, forKey: filterKey) }
+        .task(id: scope == .root ? FolderRoute(location: location, path: path) : nil) {
+            // Telegram has no folder push here; ask again while the root is open.
+            guard scope == .root else { return }
+            while !Task.isCancelled {
+                await refreshFolders()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, scope == .root { Task { await refreshFolders() } }
+        }
         .onChange(of: model.connections) { _, _ in
             if model.telegramConnectionID(location) == nil { clear() }
         }
@@ -225,7 +250,7 @@ struct TelegramFolderView: View {
         .coordinateSpace(name: "telegram-directory")
     }
 
-    /// Chat directories in Grid: unboxed tiles, adaptive 160 pt columns.
+    /// Chat directories in Grid: unboxed tiles, adaptive 104 pt columns (build 5 §4).
     private var chatGrid: some View {
         ScrollView {
             VStack(spacing: 0) {
@@ -238,7 +263,7 @@ struct TelegramFolderView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 20).padding(.top, 12)
                     }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: .infinity), spacing: 16, alignment: .top)], spacing: 16) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16, alignment: .top)], spacing: 16) {
                         ForEach(displayed) { row in
                             NavigationLink(value: FolderRoute(location: location, path: row.item.path)) {
                                 TelegramChatLabel(row: row, location: location, tile: true)
@@ -254,7 +279,8 @@ struct TelegramFolderView: View {
                             .task { await prefetchIfNeeded(row) }
                         }
                     }
-                    .padding(.horizontal, 20).padding(.top, 12)
+                    // 8 pt below the bar; the tab row brings its own 8 pt.
+                    .padding(.horizontal, 20).padding(.top, showsTabs ? 0 : 8)
                     pageFooter.padding(.horizontal, 20)
                 }
             }
@@ -281,7 +307,7 @@ struct TelegramFolderView: View {
         } else if !loading && displayed.isEmpty && next == nil {
             // Saved Messages that didn't resolve gets no invented state;
             // a failed listing already shows its own problem.
-            if !(scope == .root && filter == .saved && query.isEmpty) { emptyState.listRowSeparator(.hidden) }
+            emptyState.listRowSeparator(.hidden)
         }
     }
 
@@ -442,10 +468,6 @@ struct TelegramFolderView: View {
             Label(empty.title, systemImage: empty.symbol)
         } description: {
             Text(empty.message)
-        } actions: {
-            if case .filter = empty {
-                Button("Show All") { filter = .all }.buttonStyle(.bordered)
-            }
         }
     }
 
@@ -513,8 +535,39 @@ struct TelegramFolderView: View {
         reconnect = connection
     }
 
+    /// A tab tap: remembered per account; rows already loaded show at once.
+    private func choose(_ value: TelegramTab) {
+        guard value != tab else { return }
+        if let key = tabKey { UserDefaults.standard.set(value.storage, forKey: key) }
+        tab = value
+        selection = []
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
+            rows = tabRows[value] ?? []
+            next = nil
+        }
+        Task { await reload() }
+    }
+
+    /// Fresh folders replace the cached ones silently; a deleted selected
+    /// folder falls back to All Chats without an alert.
+    private func refreshFolders() async {
+        let fresh = await model.refreshTelegramFolders(location)
+        guard !Task.isCancelled, fresh != folders else { return }
+        folders = fresh
+        if case .folder(let id) = tab, !fresh.contains(where: { $0.id == id }) {
+            tab = .all
+            if let key = tabKey { UserDefaults.standard.set(TelegramTab.all.storage, forKey: key) }
+            rows = tabRows[.all] ?? []
+            next = nil
+            await reload()
+        } else if selectedFolder != nil {
+            await reload()
+        }
+    }
+
     private func clear() {
         rows = []; next = nil; pageProblem = nil; selection = []; loading = false
+        tabRows = [:]; folders = []; tab = .all
         requestID = UUID()
     }
 
@@ -522,13 +575,19 @@ struct TelegramFolderView: View {
         let token = UUID()
         requestID = token
         let search = query
+        let shown = tab, folder = scope == .root ? selectedFolder : nil
         loading = true; problem = nil; pageProblem = nil; next = nil
         defer { if requestID == token { loading = false } }
         do {
-            let page = try await model.telegramPage(location: location, path: path, query: isChat ? search : "", cursor: nil)
+            let page = if let folder {
+                try await model.telegramFolderPage(location: location, folder: folder)
+            } else {
+                try await model.telegramPage(location: location, path: path, query: isChat ? search : "", cursor: nil)
+            }
             try Task.checkCancellation()
             guard requestID == token, query == search else { return }
             rows = page.rows; next = page.next
+            if scope == .root { tabRows[shown] = page.rows }
             if isChat && search.isEmpty { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
             if isChat { await media.listed(rows.map(\.item), fallback: layout) }
             readOnly = model.telegramCanSendMedia(location, path: path) == false
@@ -554,6 +613,7 @@ struct TelegramFolderView: View {
             var existing = Set(rows.map(\.id))
             rows.append(contentsOf: page.rows.filter { existing.insert($0.id).inserted })
             next = page.next
+            if scope == .root { tabRows[tab] = rows }
             if isChat && search.isEmpty { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
         } catch is CancellationError { }
         catch {

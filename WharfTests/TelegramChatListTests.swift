@@ -23,7 +23,10 @@ struct TelegramChatListTests {
         #expect(text(TelegramRowDetail(total: 1)) == "1 file")
         #expect(text(TelegramRowDetail(total: 28)) == "28 files")
         #expect(text(TelegramRowDetail(total: 0)) == "No files")
-        #expect(text(TelegramRowDetail(total: nil)) == "Open to browse files")
+        // No fact: no second line at all (build 5 §3).
+        #expect(text(TelegramRowDetail(total: nil)) == "")
+        #expect(TelegramRowDetail().line(now: now, calendar: calendar) == nil)
+        #expect(TelegramRowDetail(total: 28).line(now: now, calendar: calendar) == "28 files")
         #expect(text(TelegramRowDetail(total: 28, lastFile: yesterday)) == "28 files · Last file Yesterday")
         #expect(text(TelegramRowDetail(total: nil, lastFile: now)) == "Last file Today")
         let older = calendar.date(byAdding: .day, value: -7, to: now)!
@@ -33,7 +36,8 @@ struct TelegramChatListTests {
     }
 
     @Test func topicsPrefixAndReadOnlySuffix() {
-        #expect(TelegramRowDetail(topics: true).text(now: now, calendar: calendar) == "Topics · Open to browse files")
+        #expect(TelegramRowDetail(topics: true).text(now: now, calendar: calendar) == "Topics")
+        #expect(TelegramRowDetail(readOnly: true).line(now: now, calendar: calendar) == "Read Only")
         #expect(TelegramRowDetail(total: 3, readOnly: true).text(now: now, calendar: calendar) == "3 files · Read Only")
         #expect(TelegramRowDetail(total: 3, lastFile: yesterday, topics: true, readOnly: true).text(now: now, calendar: calendar)
             == "Topics · 3 files · Last file Yesterday · Read Only")
@@ -47,7 +51,8 @@ struct TelegramChatListTests {
 
     @Test func spokenValueUsesSentences() {
         #expect(TelegramRowDetail(total: 28, lastFile: yesterday).spoken(now: now, calendar: calendar) == "28 files. Last file Yesterday.")
-        #expect(TelegramRowDetail().spoken(now: now, calendar: calendar) == "Open to browse files.")
+        #expect(TelegramRowDetail().spoken(now: now, calendar: calendar) == "")
+        #expect(TelegramRowDetail(topics: true).spoken(now: now, calendar: calendar) == "Topics.")
     }
 
     @Test func loadedPagesAreNotATotal() {
@@ -89,44 +94,25 @@ struct TelegramChatListTests {
         }
     }
 
-    // MARK: Filters and empty states
+    // MARK: Empty states (build 5 §2)
 
-    @Test func filterClassification() {
-        let rows = [row(.saved), row(.chat), row(.bot), row(.group), row(.forum), row(.channel), row(.archived)]
-        #expect(TelegramFilter.all.apply(rows).map(\.kind) == rows.map(\.kind))
-        #expect(TelegramFilter.saved.apply(rows).map(\.kind) == [.saved])
-        #expect(TelegramFilter.groups.apply(rows).map(\.kind) == [.group, .forum])
-        #expect(TelegramFilter.channels.apply(rows).map(\.kind) == [.channel])
-        #expect(TelegramFilter.bots.apply(rows).map(\.kind) == [.bot])
-        #expect(TelegramFilter.allCases.map(\.label) == ["All", "Saved", "Groups", "Channels", "Bots"])
-        #expect(TelegramFilter.key(UUID(uuidString: "00000000-0000-0000-0000-000000000001")!) == "telegram.filter.00000000-0000-0000-0000-000000000001")
-    }
-
-    @Test func emptyFilterOnlyAfterASuccessfulFinishedListing() {
-        let loaded = [row(.saved), row(.chat), row(.archived)]
-        #expect(TelegramEmptyRoot.select(filter: .groups, loaded: loaded, finished: true, failed: false) == .filter(.groups))
-        #expect(TelegramEmptyRoot.select(filter: .channels, loaded: loaded, finished: true, failed: false) == .filter(.channels))
-        #expect(TelegramEmptyRoot.select(filter: .bots, loaded: loaded, finished: true, failed: false) == .filter(.bots))
-        // More pages may match, or the listing failed: no empty state.
-        #expect(TelegramEmptyRoot.select(filter: .groups, loaded: loaded, finished: false, failed: false) == nil)
-        #expect(TelegramEmptyRoot.select(filter: .groups, loaded: loaded, finished: true, failed: true) == nil)
-        // A match, All, and Saved never show the filter state.
-        #expect(TelegramEmptyRoot.select(filter: .groups, loaded: loaded + [row(.forum)], finished: true, failed: false) == nil)
-        #expect(TelegramEmptyRoot.select(filter: .all, loaded: loaded, finished: true, failed: false) == nil)
-        #expect(TelegramEmptyRoot.select(filter: .saved, loaded: [row(.chat)], finished: true, failed: false) == nil)
+    @Test func emptyRootOnlyAfterASuccessfulFinishedListing() {
         // No chats at all (an Archived container alone isn't one).
-        #expect(TelegramEmptyRoot.select(filter: .bots, loaded: [row(.archived)], finished: true, failed: false) == .noChats)
-        #expect(TelegramEmptyRoot.select(filter: .all, loaded: [], finished: true, failed: false) == .noChats)
+        #expect(TelegramEmptyRoot.select(folder: nil, loaded: [], finished: true, failed: false) == .noChats)
+        #expect(TelegramEmptyRoot.select(folder: nil, loaded: [row(.archived)], finished: true, failed: false) == .noChats)
+        #expect(TelegramEmptyRoot.select(folder: "Archive 2025", loaded: [], finished: true, failed: false) == .folder("Archive 2025"))
+        // More pages may come, the listing failed, or a chat loaded: no empty state.
+        #expect(TelegramEmptyRoot.select(folder: "Work", loaded: [], finished: false, failed: false) == nil)
+        #expect(TelegramEmptyRoot.select(folder: "Work", loaded: [], finished: true, failed: true) == nil)
+        #expect(TelegramEmptyRoot.select(folder: nil, loaded: [row(.saved), row(.archived)], finished: true, failed: false) == nil)
     }
 
     @Test func emptyStateCopy() {
-        #expect(TelegramEmptyRoot.filter(.groups).title == "No Groups to Show")
-        #expect(TelegramEmptyRoot.filter(.channels).title == "No Channels to Show")
-        #expect(TelegramEmptyRoot.filter(.bots).title == "No Bots to Show")
-        #expect(TelegramEmptyRoot.filter(.bots).message == "Switch to All to see your other chats.")
-        #expect([TelegramEmptyRoot.filter(.groups), .filter(.channels), .filter(.bots)].map(\.symbol) == ["person.2", "megaphone", "cpu"])
         #expect(TelegramEmptyRoot.noChats.title == "No Chats")
         #expect(TelegramEmptyRoot.noChats.message == "Your chats will appear here when Telegram returns them.")
+        #expect(TelegramEmptyRoot.folder("Music 🎵").title == "No Chats in This Folder")
+        #expect(TelegramEmptyRoot.folder("Music 🎵").message == "When “Music 🎵” has chats in Telegram, they appear here.")
+        #expect(TelegramEmptyRoot.folder("Work").symbol == "folder")
     }
 
     // MARK: Delete failures and the destination picker (Camo msg3156)

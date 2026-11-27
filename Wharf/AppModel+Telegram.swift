@@ -283,6 +283,9 @@ final class TelegramCache {
     var topicWritable: [String: Bool] = [:]
     /// The archive's chat count, when Telegram reported it.
     var archivedTotals: [UUID: Int] = [:]
+    /// Each account's chat folders as last loaded (build 5 §2). The disk
+    /// copy (TelegramFolderStore) fills this on the next launch.
+    var folders: [UUID: [TelegramDialogFilter]] = [:]
     /// Chats and topics listed this session, in list order, for Save to
     /// Wharf: title, kind and posting right only. Saved to the App Group.
     var shareDestinations: [UUID: [TelegramDestination]] = [:]
@@ -311,6 +314,8 @@ final class TelegramCache {
         photos[id] = nil
         archivedTotals[id] = nil
         shareDestinations[id] = nil
+        folders[id] = nil
+        TelegramFolderStore.remove(id)
     }
 
     /// Settings → Clear Thumbnails: Telegram thumbnails and chat photos too.
@@ -340,8 +345,11 @@ extension AppModel {
     /// service because rows need kind and posting rights.
     func telegramPage(location: LocationRef, path: String, query: String, cursor: TelegramCursor?) async throws -> TelegramPageResult {
         guard let id = telegramConnectionID(location) else { throw EngineFailure(code: "notfound", message: "", data: nil) }
-        if offline { throw TelegramError.network }
         let scope = try TelegramScope(path: path)
+        #if DEBUG
+        if TelegramSamples.isSample(id) { return try samplePage(id, scope: scope) }
+        #endif
+        if offline { throw TelegramError.network }
         let service = try await telegramService(id)
         switch scope {
         case .root:
@@ -349,18 +357,7 @@ extension AppModel {
             if case .chats(let value) = cursor { after = value }
             let page = try await service.chats(after: after)
             fetchAutomaticIcon(for: id)
-            var rows = try page.items.filter { !$0.isArchived }.map { try chatRow($0, connection: id) }
-            // The service continues into the archive after the main list; stop
-            // there and offer Archived as the last folder instead.
-            let reachedArchive = page.items.contains(where: \.isArchived) || page.next == nil
-            if page.items.contains(where: \.isArchived) || (page.items.isEmpty && page.next == nil), let total = page.total {
-                telegramCache.archivedTotals[id] = total
-            }
-            noteShareDestinations(id, rows: rows)
-            if reachedArchive {
-                rows.append(TelegramRow(item: EngineItem(name: String(localized: "Archived"), path: TelegramScope.archivedPath, isDir: true, size: 0, hasSize: false), kind: .archived))
-            }
-            return TelegramPageResult(rows: rows, next: reachedArchive ? nil : page.next.map(TelegramCursor.chats))
+            return try rootPage(page, connection: id)
         case .archived:
             var after: TelegramPageCursor?
             if case .archived(let value) = cursor { after = value }
@@ -396,6 +393,95 @@ extension AppModel {
             }
             return TelegramPageResult(rows: rows, next: data?.nextCursor.map(TelegramCursor.media))
         }
+    }
+
+    /// All Chats: the service continues into the archive after the main list;
+    /// stop there and offer Archived as the last folder instead.
+    private func rootPage(_ page: TelegramPage<TelegramChat>, connection id: UUID) throws -> TelegramPageResult {
+        var rows = try page.items.filter { !$0.isArchived }.map { try chatRow($0, connection: id) }
+        let reachedArchive = page.items.contains(where: \.isArchived) || page.next == nil
+        if page.items.contains(where: \.isArchived) || (page.items.isEmpty && page.next == nil), let total = page.total {
+            telegramCache.archivedTotals[id] = total
+        }
+        noteShareDestinations(id, rows: rows)
+        if reachedArchive {
+            rows.append(TelegramRow(item: EngineItem(name: String(localized: "Archived"), path: TelegramScope.archivedPath, isDir: true, size: 0, hasSize: false), kind: .archived))
+        }
+        return TelegramPageResult(rows: rows, next: reachedArchive ? nil : page.next.map(TelegramCursor.chats))
+    }
+
+    #if DEBUG
+    private func samplePage(_ id: UUID, scope: TelegramScope) throws -> TelegramPageResult {
+        switch scope {
+        case .root:
+            let result = try rootPage(TelegramPage(items: TelegramSamples.chats, next: nil, total: TelegramSamples.archived.count), connection: id)
+            for (peer, observation) in TelegramSamples.observations() {
+                telegramCache.observations[TelegramCache.key(id, TelegramCache.peerKey(peer))] = observation
+            }
+            return result
+        case .archived:
+            telegramCache.archivedTotals[id] = TelegramSamples.archived.count
+            return TelegramPageResult(rows: try TelegramSamples.archived.map { try chatRow($0, connection: id) }, next: nil)
+        default:
+            return TelegramPageResult(rows: [], next: nil)
+        }
+    }
+    #endif
+
+    // MARK: Chat folders (build 5 §2). Read-only: Wharf never edits them.
+
+    /// The account's folders as last loaded, from memory or the disk cache.
+    func telegramCachedFolders(_ location: LocationRef) -> [TelegramDialogFilter] {
+        guard let id = telegramConnectionID(location) else { return [] }
+        if let folders = telegramCache.folders[id] { return folders }
+        #if DEBUG
+        if TelegramSamples.isSample(id) { return [] }
+        #endif
+        let stored = TelegramFolderStore.load(id) ?? []
+        telegramCache.folders[id] = stored
+        return stored
+    }
+
+    /// Asks Telegram for the folder list. A failure keeps the last list
+    /// (none, the first time) and shows no error; All Chats works as before.
+    func refreshTelegramFolders(_ location: LocationRef) async -> [TelegramDialogFilter] {
+        guard let id = telegramConnectionID(location) else { return [] }
+        let folders: [TelegramDialogFilter]
+        do {
+            #if DEBUG
+            if TelegramSamples.isSample(id) {
+                telegramCache.folders[id] = TelegramSamples.folders
+                return TelegramSamples.folders
+            }
+            #endif
+            if offline { throw TelegramError.network }
+            folders = try await telegramService(id).chatFolders()
+        } catch {
+            return telegramCachedFolders(location)
+        }
+        guard !telegramCache.closing.contains(id), connections.contains(where: { $0.id == id }) else { return [] }
+        if telegramCache.folders[id] != folders {
+            telegramCache.folders[id] = folders
+            TelegramFolderStore.save(folders, connection: id)
+        }
+        return folders
+    }
+
+    /// One folder's chats, in the folder's order, as root rows.
+    func telegramFolderPage(location: LocationRef, folder: TelegramDialogFilter) async throws -> TelegramPageResult {
+        guard let id = telegramConnectionID(location) else { throw EngineFailure(code: "notfound", message: "", data: nil) }
+        let chats: [TelegramChat]
+        #if DEBUG
+        if TelegramSamples.isSample(id) {
+            let rows = try folder.order(TelegramSamples.chats).map { try chatRow($0, connection: id) }
+            return TelegramPageResult(rows: rows, next: nil)
+        }
+        #endif
+        if offline { throw TelegramError.network }
+        chats = try await telegramService(id).chats(in: folder)
+        let rows = try chats.map { try chatRow($0, connection: id) }
+        noteShareDestinations(id, rows: rows)
+        return TelegramPageResult(rows: rows, next: nil)
     }
 
     /// Records listed chats or topics for Save to Wharf and refreshes its snapshot.

@@ -54,6 +54,10 @@ extension TLClient {
     public func getSavedDialogs(excludePinned: Bool = false, parentPeer: TL.InputPeerType? = nil, offsetDate: Int32, offsetId: Int32, offsetPeer: TL.InputPeerType, limit: Int32, hash: Int64) async throws -> TL.Messages.SavedDialogsType {
       try await client.invoke(TL.Messages.GetSavedDialogs(excludePinned: excludePinned, parentPeer: parentPeer, offsetDate: offsetDate, offsetId: offsetId, offsetPeer: offsetPeer, limit: limit, hash: hash))
     }
+    /// TL: `messages.getDialogFilters#efd48c89 = messages.DialogFilters`
+    public func getDialogFilters() async throws -> TL.Messages.DialogFilters {
+      try await client.invoke(TL.Messages.GetDialogFilters())
+    }
     /// TL: `messages.getForumTopics#3ba47bff flags:# peer:InputPeer q:flags.0?string offset_date:int offset_id:int offset_topic:int limit:int = messages.ForumTopics`
     public func getForumTopics(peer: TL.InputPeerType, q: String? = nil, offsetDate: Int32, offsetId: Int32, offsetTopic: Int32, limit: Int32) async throws -> TL.Messages.ForumTopics {
       try await client.invoke(TL.Messages.GetForumTopics(peer: peer, q: q, offsetDate: offsetDate, offsetId: offsetId, offsetTopic: offsetTopic, limit: limit))

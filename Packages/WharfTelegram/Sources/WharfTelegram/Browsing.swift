@@ -36,28 +36,28 @@ extension TelegramService {
             let p = TelegramPeer(kind: .user, id: u.id, accessHash: u.accessHash ?? 0)
             let name = [u.firstName, u.lastName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
             let isSelf = u.id == state.account?.userID
-            chatCache[p.key] = TelegramChat(peer: p, kind: isSelf ? .savedMessages : (u.bot ? .bot : .user),
+            store(TelegramChat(peer: p, kind: isSelf ? .savedMessages : (u.bot ? .bot : .user),
                 title: isSelf ? "Saved Messages" : (name.isEmpty ? (u.username ?? "Chat") : name),
                 isArchived: chatCache[p.key]?.isArchived ?? false, isForum: u.botForumView,
                 isProtected: false, canSendMedia: !u.deleted, lastMessageDate: chatCache[p.key]?.lastMessageDate,
-                photo: isSelf ? nil : Self.photo(u.photo))
+                photo: isSelf ? nil : Self.photo(u.photo), isContact: u.contact))
         }
         for raw in chats {
             switch raw {
             case let .chat(c):
                 let p = TelegramPeer(kind: .basicGroup, id: c.id)
-                chatCache[p.key] = TelegramChat(peer: p, kind: .group, title: c.title.isEmpty ? "Group" : c.title,
+                store(TelegramChat(peer: p, kind: .group, title: c.title.isEmpty ? "Group" : c.title,
                     isArchived: chatCache[p.key]?.isArchived ?? false, isForum: false, isProtected: c.noforwards,
                     canSendMedia: !c.left && !c.deactivated && c.migratedTo == nil && (c.creator || c.adminRights != nil || !Self.documentsBanned(c.defaultBannedRights)),
-                    lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo))
+                    lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo)))
             case let .channel(c):
                 let p = TelegramPeer(kind: .channel, id: c.id, accessHash: c.accessHash ?? 0)
                 if c.min && chatCache[p.key] != nil { continue }
                 let admin = c.creator || (c.broadcast ? c.adminRights?.postMessages == true : c.adminRights != nil)
                 let allowed = c.broadcast ? admin : (admin || (!Self.documentsBanned(c.bannedRights) && !Self.documentsBanned(c.defaultBannedRights)))
-                chatCache[p.key] = TelegramChat(peer: p, kind: c.broadcast ? .channel : .supergroup, title: c.title.isEmpty ? (c.broadcast ? "Channel" : "Group") : c.title,
+                store(TelegramChat(peer: p, kind: c.broadcast ? .channel : .supergroup, title: c.title.isEmpty ? (c.broadcast ? "Channel" : "Group") : c.title,
                     isArchived: chatCache[p.key]?.isArchived ?? false, isForum: c.forum, isProtected: c.noforwards,
-                    canSendMedia: !c.left && allowed, lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo))
+                    canSendMedia: !c.left && allowed, lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo)))
             case let .chatForbidden(c):
                 let p = TelegramPeer(kind: .basicGroup, id: c.id)
                 chatCache[p.key] = TelegramChat(peer: p, kind: .group, title: c.title, isArchived: false, isForum: false, isProtected: true, canSendMedia: false, lastMessageDate: nil)
@@ -67,6 +67,16 @@ extension TelegramService {
             default: break
             }
         }
+    }
+
+    /// Keeps the dialog state a peer refresh doesn't carry.
+    func store(_ value: TelegramChat) {
+        var chat = value
+        if let previous = chatCache[chat.peer.key] {
+            chat.isMuted = previous.isMuted
+            chat.isUnread = previous.isUnread
+        }
+        chatCache[chat.peer.key] = chat
     }
 
     /// Saved Messages appears once, first. Section 0 is the main dialog list;
@@ -116,6 +126,7 @@ extension TelegramService {
             guard peer.id != state.account?.userID || peer.kind != .user else { continue }
             guard var chat = chatCache[peer.key] else { continue }
             chat.isArchived = section == 1
+            Self.applyDialogState(d, to: &chat)
             chat.lastMessageDate = date == 0 ? nil : Date(timeIntervalSince1970: TimeInterval(date))
             chatCache[peer.key] = chat
             items.append(chat)
