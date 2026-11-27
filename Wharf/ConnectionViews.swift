@@ -13,26 +13,28 @@ struct AddConnectionView: View {
             ScrollView {
                 let storage = services.filter { $0 != .telegram }
                 let messaging = services.filter { $0 == .telegram }
-                VStack(alignment: .leading, spacing: 14) {
-                    if !storage.isEmpty { section("Servers & Storage", storage) }
-                    if !messaging.isEmpty { section("Messaging", messaging) }
+                if storage.isEmpty && messaging.isEmpty {
+                    // Keep the empty state in the keyboard-resized scroll content.
+                    ContentUnavailableView("No Matching Services", systemImage: "magnifyingglass")
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 14)
+                } else {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !storage.isEmpty { section("Servers & Storage", storage) }
+                        if !messaging.isEmpty { section("Messaging", messaging) }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    // The native bottom search bar can overlay content at the initial offset.
+                    // Keep enough scrollable space to bring the last tile above it.
+                    .padding(.bottom, 80)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                // The native bottom search bar can overlay content at the initial offset.
-                // Keep enough scrollable space to bring the last tile above it.
-                .padding(.bottom, 80)
             }
             .background(WharfColor.page.ignoresSafeArea())
             .navigationTitle("Add Connection")
             .navigationBarTitleDisplayMode(.inline)
             .modifier(AddConnectionSubtitle())
             .searchable(text: $query, prompt: "Search Services")
-            .overlay {
-                if services.isEmpty {
-                    ContentUnavailableView("No Matching Services", systemImage: "magnifyingglass")
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
