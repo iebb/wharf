@@ -18,6 +18,9 @@ struct MediaDetails: Codable, Equatable, Sendable {
     /// Only the date was read, for a folder's month headers; a cell still
     /// reads its own header. Optional so records cached earlier still decode.
     var dateOnly: Bool?
+    /// A small remote photo with no preview of its own, waiting for a network
+    /// that isn't expensive or constrained to be read whole for one.
+    var previewPending: Bool?
 }
 
 struct MediaRecord: Sendable {

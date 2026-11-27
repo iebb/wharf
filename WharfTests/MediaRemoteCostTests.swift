@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Testing
 import UIKit
 @testable import Wharf
@@ -274,5 +275,144 @@ struct MediaRemoteCostTests {
         let report = try await measure(folder: "Songs", kind: .music, expectedFiles: 200)
         try publish(report)
         #expect(report.wholeFolder.bytes < report.folderBytes)
+    }
+
+    /// A cell's load as above, with the network state injected so the fallback
+    /// is deterministic.
+    nonisolated private static func loadFallback(_ items: [EngineItem], spec: EngineSpec, location: LocationRef,
+                                                 cache: MediaDetailsCache, network: MediaNetwork) async -> [Loaded] {
+        await withTaskGroup(of: Loaded.self) { group in
+            for item in items {
+                group.addTask {
+                    let key = MediaDetailsCache.key(location: location, path: item.path.isEmpty ? item.name : item.path,
+                                                    size: item.hasSize ? item.size : nil, modTime: item.modTime)
+                    let result = await MediaLoader.load(kind: .photos, source: .remote(spec, name: item.name), key: key, cache: cache, network: network)
+                    return Loaded(item: item, result: result)
+                }
+            }
+            return await group.reduce(into: [Loaded]()) { $0.append($1) }
+        }
+    }
+
+    @Test func fallbackPhotosReadWholeOnWiFiAndHeadersOnlyOnCellular() async throws {
+        let spec = try await sftpSpec(root: "MediaCost/Fallback")
+        let items = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: "")).data?.items ?? []
+        let photos = items.filter { MediaKind.of($0) == .photos }
+        #expect(photos.count >= 5)
+        let over = try #require(photos.first { $0.size > Int64(MediaLimits.wholePhoto) })
+        let embedded = try #require(photos.first { $0.name == "IMG_0001.JPG" })
+        let small = photos.filter { $0.size <= Int64(MediaLimits.wholePhoto) && $0.name != embedded.name }
+        #expect(small.count >= 3)
+        let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("MediaFallback-\(UUID().uuidString)")
+        let cache = MediaDetailsCache(directory: cacheDirectory, capacity: 200 << 20)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+
+        // Cellular (or Low Data Mode, or Personal Hotspot): header reads only.
+        let before = await serverReads("Fallback")
+        let metered = await Self.loadFallback(photos, spec: spec, location: location, cache: cache, network: .metered)
+        let serverMetered = await serverReads("Fallback")
+        for item in photos {
+            let loaded = try #require(metered.first { $0.item.name == item.name }?.result)
+            let sent = (serverMetered[item.name]?.bytes ?? 0) - (before[item.name]?.bytes ?? 0)
+            #expect(loaded.bytes <= MediaLimits.photoWindow, "\(item.name): \(loaded.bytes) bytes on a metered network")
+            #expect(sent < item.size, "\(item.name): the whole file on a metered network")
+            #expect(item.name == embedded.name ? loaded.record.thumbnail != nil : loaded.record.thumbnail == nil)
+            #expect((loaded.record.details.previewPending == true) == small.contains { $0.name == item.name }, "\(item.name)")
+        }
+
+        // Wi-Fi: the small ones are read whole, the one over the cap is not,
+        // and the one with its own preview stays header-only.
+        let wifi = await Self.loadFallback(photos, spec: spec, location: location, cache: cache, network: .unmetered)
+        let serverWifi = await serverReads("Fallback")
+        for item in small {
+            let loaded = try #require(wifi.first { $0.item.name == item.name }?.result)
+            #expect(!loaded.cacheHit && loaded.record.thumbnail != nil && loaded.record.details.previewPending == nil, "\(item.name)")
+            #expect(loaded.bytes == Int(item.size), "\(item.name): \(loaded.bytes) of \(item.size)")
+            let sent = (serverWifi[item.name]?.bytes ?? 0) - (before[item.name]?.bytes ?? 0)
+            #expect(sent >= item.size, "\(item.name): server sent \(sent) of \(item.size)")
+            // The metered header read plus one whole read, never two whole reads.
+            #expect(sent < 2 * item.size, "\(item.name): read more than once (\(sent) of \(item.size))")
+        }
+        let large = try #require(wifi.first { $0.item.name == over.name }?.result)
+        #expect(large.cacheHit && large.bytes == 0 && large.record.thumbnail == nil)
+        let camera = try #require(wifi.first { $0.item.name == embedded.name }?.result)
+        #expect(camera.cacheHit && camera.bytes == 0 && camera.record.thumbnail != nil)
+
+        // Only the small previews are kept.
+        let kept = (try? FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
+        #expect(!kept.isEmpty && kept.allSatisfy { ["json", "jpg"].contains($0.pathExtension) })
+        #expect(cache.totalBytes < small.reduce(Int64(0)) { $0 + $1.size })
+
+        // A second visit comes from the cache: no further reads.
+        let reads = serverWifi.values.reduce(0) { $0 + $1.reads }
+        let again = await Self.loadFallback(photos, spec: spec, location: location, cache: cache, network: .unmetered)
+        #expect(again.allSatisfy { $0.result?.cacheHit == true && $0.result?.bytes == 0 })
+        let serverAgain = await serverReads("Fallback")
+        #expect(serverAgain.values.reduce(0) { $0 + $1.reads } == reads)
+    }
+
+    /// HEIC capture dates come from the header: the Exif item iloc points at,
+    /// on a metered network so no photo is read whole. The file dates fall in
+    /// other months, so the month headers show which date was used.
+    @Test func heicDatesComeFromHeaderReads() async throws {
+        // make-media-cost-fixtures.py HEIC_PHOTOS: DateTimeOriginal, +00:00.
+        let taken = ["IMG_H001.HEIC": "2025:03:14 12:00:00", "IMG_H002.HEIC": "2025:07:09 12:00:00", "IMG_H003.HEIC": "2025:11:21 12:00:00"]
+        let spec = try await sftpSpec(root: "MediaCost/HEIC")
+        let items = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: "")).data?.items ?? []
+        let photos = items.filter { MediaKind.of($0) == .photos }
+        #expect(Set(photos.map(\.name)) == Set(taken.keys))
+        let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("MediaHEIC-\(UUID().uuidString)")
+        let cache = MediaDetailsCache(directory: cacheDirectory, capacity: 200 << 20)
+        let dateCache = MediaDetailsCache(directory: cacheDirectory.appendingPathComponent("dates"), capacity: 200 << 20)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try #require(TimeZone(identifier: "UTC"))
+
+        // A cell's read, then the month-header fill, each with its own empty cache.
+        let before = await serverReads("HEIC")
+        #expect(before.isEmpty, "HEIC was read before the measurement")
+        let cells = await Self.loadFallback(photos, spec: spec, location: location, cache: cache, network: .metered)
+        let afterCells = await serverReads("HEIC")
+        let fills = await Self.loadDates(photos, spec: spec, location: location, cache: dateCache)
+        let afterFills = await serverReads("HEIC")
+
+        var known: [String: MediaDetails] = [:]
+        var figures: [String] = []
+        for item in photos {
+            let want = try #require(taken[item.name].flatMap { ExifReader.parseDate($0, offset: "+00:00") })
+            let modified = try #require(MediaText.modified(item))
+            #expect(utc.component(.month, from: modified) != utc.component(.month, from: want), "\(item.name): file date in the Exif month")
+            let cell = try #require(cells.first { $0.item.name == item.name }?.result)
+            let fill = try #require(fills.first { $0.item.name == item.name }?.result)
+            #expect(cell.record.details.date == want, "\(item.name): cell date \(String(describing: cell.record.details.date))")
+            #expect(fill.record.details.date == want, "\(item.name): fill date \(String(describing: fill.record.details.date))")
+            let cellServer = (afterCells[item.name]?.bytes ?? 0) - (before[item.name]?.bytes ?? 0)
+            let fillServer = (afterFills[item.name]?.bytes ?? 0) - (afterCells[item.name]?.bytes ?? 0)
+            // The first window plus the Exif item, never the image data.
+            #expect(cell.bytes <= 2 * MediaLimits.photoWindow && Int64(cell.bytes) < item.size, "\(item.name): cell read \(cell.bytes) of \(item.size)")
+            #expect(fill.bytes <= MediaLimits.dateBudget, "\(item.name): fill read \(fill.bytes) of \(item.size)")
+            #expect(cellServer < item.size && fillServer < item.size, "\(item.name): server sent \(cellServer) and \(fillServer) of \(item.size)")
+            known[item.path] = cell.record.details
+            figures.append("\(item.name) size=\(item.size) cellBytes=\(cell.bytes) cellReads=\(cell.requests) cellServer=\(cellServer) fillBytes=\(fill.bytes) fillReads=\(fill.requests) fillServer=\(fillServer)")
+        }
+        for line in figures.sorted() { print("WHARF-HEIC-COST " + line) }
+        Attachment.record(figures.sorted().joined(separator: "\n"), named: "media-cost-heic.txt")
+
+        // Newest first by Exif date; by file date the order and months differ.
+        let byExif = MediaOrdering.photos(photos, sort: MediaSortState(), known: known, calendar: utc)
+        #expect(byExif.map(\.id) == ["2025-11", "2025-7", "2025-3"])
+        #expect(byExif.map { $0.items.map(\.name) } == [["IMG_H003.HEIC"], ["IMG_H002.HEIC"], ["IMG_H001.HEIC"]])
+        let byFile = MediaOrdering.photos(photos, sort: MediaSortState(), known: [:], calendar: utc)
+        #expect(byFile.map(\.id) == ["2026-8", "2026-6", "2026-4"])
+
+        // The fixture itself: ImageIO reads the same date from the whole file.
+        for item in photos {
+            let source = BoundedSource(EngineRangeSource(spec: spec, name: item.name), budget: Int(item.size) + 1)
+            let data = try await MediaHeaderReader.whole(source, head: [])
+            let image = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+            let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any]
+            let exif = properties?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+            #expect(exif?[kCGImagePropertyExifDateTimeOriginal] as? String == taken[item.name], "\(item.name): ImageIO reads another date")
+        }
     }
 }

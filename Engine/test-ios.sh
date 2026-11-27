@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 bash Engine/build-library.sh
 mkdir -p Engine/out/native-fixtures/{sftp,smb}
 python3 -m venv Engine/out/venv
-Engine/out/venv/bin/pip -q install asyncssh impacket wsgidav cheroot pyftpdlib "moto[server]" Pillow piexif mutagen
+Engine/out/venv/bin/pip -q install asyncssh impacket wsgidav cheroot pyftpdlib "moto[server]" Pillow pillow-heif piexif mutagen
 printf 'hello from sftp\n' > Engine/out/native-fixtures/sftp/hello.txt
 # MediaRemoteCostTests: 500 photos and 200 songs (about 2 GB) on the SFTP
 # fixture. build-library.sh caches Engine/out, so the media is removed again
