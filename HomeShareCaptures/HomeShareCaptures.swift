@@ -361,6 +361,23 @@ final class HomeShareCaptures: XCTestCase {
         }
     }
 
+    /// Narrow regression: returning from a short tab must not make the
+    /// layout switch scroll past the first All Chats row.
+    func test15TelegramDarkLayoutSwitch() throws {
+        launch(dark: true, telegram: "folders")
+        if isPad { throw XCTSkip("iPhone only") }
+        openTelegramRoot()
+        tab("all")
+        choose("List")
+        tab("8")
+        tab("all")
+        assertTelegramTop(list: true)
+        shot("b5-dark-list-after-empty")
+        choose("Grid")
+        shot("b5-dark-grid-after-empty")
+        assertTelegramTop(list: false)
+    }
+
     /// §6 4 and 6: no folders, no band; a long name and a restored tab.
     func test12TelegramNoFoldersAndLongName() throws {
         for dark in [false, true] {

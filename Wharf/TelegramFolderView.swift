@@ -327,6 +327,9 @@ struct TelegramFolderView: View {
                 }
             }
         }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top > 1
+        } action: { _, scrolled in visible.reportScroll(scrolled, grid: false) }
         .scrollEdgeEffectHidden(true, for: .top)
         .clipped()
         .coordinateSpace(name: "telegram-directory")
@@ -370,6 +373,9 @@ struct TelegramFolderView: View {
             // The last tile ends clear of the dock.
             .padding(.bottom, 8)
         }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top > 1
+        } action: { _, scrolled in visible.reportScroll(scrolled, grid: true) }
         .scrollEdgeEffectHidden(scope == .root, for: .top)
         .modifier(RootDirectoryClip(enabled: scope == .root))
         .coordinateSpace(name: "telegram-directory")
@@ -440,10 +446,15 @@ struct TelegramFolderView: View {
     /// The incoming layout keeps the first chat the other layout showed,
     /// from the same loaded rows; nothing reloads.
     private func keepFirstVisibleChat(_ proxy: ScrollViewProxy, grid: Bool) {
-        guard !isChat, let id = visible.takeAnchor(entering: grid, order: displayed.map(\.id)) else { return }
+        guard !isChat, scope != .root || !visible.isCurrent(grid: grid) else { return }
+        let id = visible.takeAnchor(entering: grid, order: displayed.map(\.id), requiresScroll: scope == .root)
+        guard scope == .root || id != nil else { return }
+        let shownTab = tab
         Task { @MainActor in
             await Task.yield()
-            proxy.scrollTo(id, anchor: .top)
+            guard tab == shownTab, visible.isCurrent(grid: grid) else { return }
+            if let id { proxy.scrollTo(id, anchor: .top) }
+            else { proxy.scrollTo(DirectoryStart.top, anchor: .top) }
         }
     }
 
@@ -782,8 +793,19 @@ struct TelegramListingRequest: Equatable {
 final class VisibleChats {
     private var shown: [Bool: Set<String>] = [:]
     private var current: Bool?
+    private var scrolled: [Bool: Bool] = [:]
 
-    func reset() { shown.removeAll() }
+    func isCurrent(grid: Bool) -> Bool { current == grid }
+
+    func reset() {
+        shown.removeAll()
+        scrolled.removeAll()
+    }
+
+    func reportScroll(_ didScroll: Bool, grid: Bool) {
+        guard current == nil || current == grid else { return }
+        scrolled[grid] = didScroll
+    }
 
     func report(_ id: String, grid: Bool, visible: Bool) {
         guard current == nil || current == grid else { return }
@@ -793,10 +815,14 @@ final class VisibleChats {
     /// The layout `grid` appeared. Returns the other layout's first visible
     /// chat in `order`; nil at the top or the first time. The other
     /// layout's record is cleared, so returning from a chat doesn't scroll again.
-    func takeAnchor(entering grid: Bool, order: [String]) -> String? {
+    func takeAnchor(entering grid: Bool, order: [String], requiresScroll: Bool = false) -> String? {
+        let changingLayout = current == !grid
         current = grid
         let previous = shown[!grid] ?? []
+        let didScroll = scrolled[!grid] == true
         shown[!grid] = nil
+        scrolled[!grid] = nil
+        if requiresScroll, !(changingLayout && didScroll) { return nil }
         guard let first = order.first(where: previous.contains), first != order.first else { return nil }
         return first
     }
