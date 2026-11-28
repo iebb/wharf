@@ -61,6 +61,15 @@
     "Try a different photo." : {
 
     },
+    "Look Up Lyrics Online" : {
+      "comment" : "Settings Music switch for the optional online lookup feature."
+    },
+    "Turn On" : {
+      "comment" : "Affirmative action in the online lyrics consent alert."
+    },
+    "Turn On Online Lyrics?" : {
+      "comment" : "Native confirmation title when enabling optional online lookup."
+    },
     "Version" : {
 
     },
@@ -635,6 +644,15 @@
     },
     "Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files." : {
       "comment" : "Settings footer under Clear Thumbnails."
+    },
+    "Wharf uses lyrics from your files first. Online lookup is optional." : {
+      "comment" : "Settings Music footer explaining local lyrics take precedence."
+    },
+    "When lyrics aren’t in your files, Wharf sends available track details (title, artist, album and duration) to %@ to look them up. %@ and its hosting providers can see your IP address and that the request came from Wharf. Wharf doesn’t send audio or account details. You can turn this off in Settings under Music." : {
+      "comment" : "Online lyrics consent message for a custom destination. Both placeholders are the actual hostname, including any non-default port."
+    },
+    "When lyrics aren’t in your files, Wharf sends available track details (title, artist, album and duration) to LRCLIB to look them up. LRCLIB and its hosting providers can see your IP address and that the request came from Wharf. Wharf doesn’t send audio or account details. You can turn this off in Settings under Music." : {
+      "comment" : "Online lyrics consent message for the default destination."
     },
     "Wrap Lines" : {
       "comment" : "Editor menu toggle for soft wrapping."

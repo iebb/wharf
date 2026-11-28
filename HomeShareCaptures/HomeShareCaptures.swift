@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 /// Native captures for Home and Save to Wharf (design rev. 2 §9). Drives the
@@ -720,6 +721,139 @@ final class HomeShareCaptures: XCTestCase {
         }
         XCTAssertTrue(credit.isHittable)
         shot("b5-pad-settings-credit")
+    }
+
+    // MARK: Online lyrics opt-in
+
+    private enum LyricsConsentCopy {
+        static let title = "Turn On Online Lyrics?"
+        static let cancel = "Cancel"
+        static let confirm = "Turn On"
+        static let footer = "Wharf uses lyrics from your files first. Online lookup is optional."
+    }
+
+    @MainActor
+    func testLyricsOptInCancelOnPhone() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
+        XCUIDevice.shared.orientation = .portrait
+        let lookup = startLyricsSettingsOff()
+        shot("lyrics-off-iphone")
+
+        let alert = openLyricsConsent(using: lookup)
+        shot("lyrics-confirmation-iphone")
+        alert.buttons[LyricsConsentCopy.cancel].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        assertLyricsLookup(lookup, value: "0")
+    }
+
+    @MainActor
+    func testLyricsOptInPersistenceOnPhone() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
+        XCUIDevice.shared.orientation = .portrait
+        var lookup = startLyricsSettingsOff()
+        let alert = openLyricsConsent(using: lookup)
+        alert.buttons[LyricsConsentCopy.confirm].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        assertLyricsLookup(lookup, value: "1")
+        shot("lyrics-on-iphone")
+
+        lookup = launchLyricsSettings() // terminates and relaunches; does not reset consent
+        assertLyricsLookup(lookup, value: "1")
+        turnLyricsLookupOff(lookup)
+
+        lookup = launchLyricsSettings()
+        assertLyricsLookup(lookup, value: "0")
+    }
+
+    @MainActor
+    func testLyricsOptInConfirmationFitsOnPad() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad only")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let lookup = startLyricsSettingsOff()
+        let alert = openLyricsConsent(using: lookup)
+        let window = app.windows.firstMatch.frame
+        XCTAssertGreaterThan(window.width, window.height, "Expected landscape iPad")
+        XCTAssertTrue(window.contains(alert.frame), "Alert outside the window")
+        for element in [alert.staticTexts[LyricsConsentCopy.title], lyricsDisclosure(in: alert),
+                        alert.buttons[LyricsConsentCopy.cancel], alert.buttons[LyricsConsentCopy.confirm]] {
+            XCTAssertFalse(element.frame.isEmpty)
+            XCTAssertTrue(alert.frame.contains(element.frame), "Content outside the alert: \(element.label)")
+        }
+        shot("lyrics-confirmation-ipad")
+        alert.buttons[LyricsConsentCopy.cancel].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        assertLyricsLookup(lookup, value: "0")
+    }
+
+    private func launchLyricsSettings() -> XCUIElement {
+        // The empty synthetic Home has no track to play; these tests only visit Settings.
+        launch(home: "empty")
+        let gear = id("settings")
+        XCTAssertTrue(waitFor(gear, "settings gear"))
+        gear.tap()
+        let identified = id("lyrics-lookup")
+        XCTAssertTrue(waitFor(identified, "lyrics lookup switch"))
+        let native = app.switches["lyrics-lookup"].firstMatch
+        let lookup = native.exists ? native : identified.switches.firstMatch
+        XCTAssertTrue(lookup.exists, "Expected a native switch for lyrics-lookup")
+        let scroll = app.scrollViews.firstMatch
+        for _ in 0..<3 where !lookup.isHittable { scroll.swipeUp() }
+        XCTAssertTrue(lookup.isHittable)
+        XCTAssertEqual(lookup.label, "Look Up Lyrics Online")
+        XCTAssertTrue(app.staticTexts[LyricsConsentCopy.footer].exists)
+        return lookup
+    }
+
+    private func startLyricsSettingsOff() -> XCUIElement {
+        continueAfterFailure = false
+        var lookup = launchLyricsSettings()
+        // Disposable test destination only: revoke any leftover affirmative
+        // consent through Settings, without clearing data or overriding defaults.
+        if (lookup.value as? String) == "1" {
+            turnLyricsLookupOff(lookup)
+            lookup = launchLyricsSettings()
+        }
+        assertLyricsLookup(lookup, value: "0")
+        return lookup
+    }
+
+    private func assertLyricsLookup(_ lookup: XCUIElement, value: String) {
+        let state = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: lookup)
+        XCTAssertEqual(XCTWaiter.wait(for: [state], timeout: 5), .completed, "Expected lyrics switch value \(value)")
+    }
+
+    private func tapLyricsLookup(_ lookup: XCUIElement) {
+        // Some OS versions expose the native switch thumb as a nested switch.
+        let control = lookup.switches.firstMatch
+        (control.exists && control.isHittable ? control : lookup).tap()
+    }
+
+    private func turnLyricsLookupOff(_ lookup: XCUIElement) {
+        tapLyricsLookup(lookup)
+        let prompt = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true"), object: app.alerts.firstMatch)
+        prompt.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [prompt], timeout: 1), .completed, "Turning lookup off must not prompt")
+        assertLyricsLookup(lookup, value: "0")
+    }
+
+    private func lyricsDisclosure(in alert: XCUIElement) -> XCUIElement {
+        alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "LRCLIB")).firstMatch
+    }
+
+    private func openLyricsConsent(using lookup: XCUIElement) -> XCUIElement {
+        tapLyricsLookup(lookup)
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(waitFor(alert, "lyrics consent alert"))
+        XCTAssertTrue(alert.staticTexts[LyricsConsentCopy.title].exists)
+        let disclosure = lyricsDisclosure(in: alert)
+        XCTAssertTrue(disclosure.exists)
+        for detail in ["title", "artist", "album", "duration", "IP address", "audio or account details"] {
+            XCTAssertTrue(disclosure.label.localizedCaseInsensitiveContains(detail), "Missing disclosure: \(detail)")
+        }
+        XCTAssertTrue(alert.buttons[LyricsConsentCopy.cancel].isHittable)
+        XCTAssertTrue(alert.buttons[LyricsConsentCopy.confirm].isHittable)
+        return alert
     }
 
     // MARK: Real share sheet (best effort)

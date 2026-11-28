@@ -31,6 +31,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 import Foundation
+import Synchronization
 
 struct LyricLine: Identifiable, Equatable, Sendable {
     var id: Int { sequence }
@@ -180,15 +181,27 @@ enum LyricsServerConfiguration {
         guard var components = URLComponents(string: value),
               let scheme = components.scheme?.lowercased(),
               scheme == "https",
-              components.host?.isEmpty == false,
+              let host = components.percentEncodedHost?.lowercased(), !host.isEmpty,
               components.user == nil, components.password == nil else { return nil }
         components.scheme = scheme
+        components.percentEncodedHost = host
+        if components.port == 443 { components.port = nil }
         components.query = nil
         components.fragment = nil
-        while components.path.count > 1, components.path.hasSuffix("/") {
-            components.path.removeLast()
+        while components.percentEncodedPath.hasSuffix("/") {
+            components.percentEncodedPath.removeLast()
         }
         return components.url
+    }
+
+    static func isDefaultEndpoint(_ serverURL: URL) -> Bool {
+        endpoint("get", at: serverURL) == endpoint("get", at: defaultURL)
+    }
+
+    static func displayHost(at serverURL: URL) -> String {
+        let host = serverURL.host(percentEncoded: true) ?? ""
+        let bracketed = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return serverURL.port.map { "\(bracketed):\($0)" } ?? bracketed
     }
 
     static func endpoint(_ name: String, at serverURL: URL) -> URL {
@@ -204,8 +217,8 @@ enum LyricsServerConfiguration {
 /// Filename/title swapping and keyword fallbacks are intentionally omitted:
 /// Wharf only submits embedded song metadata, never filesystem or account data.
 struct LRCLIBProvider: Sendable {
-    enum Result: Sendable { case lyrics(TrackLyrics), instrumental, unavailable }
-    private struct Response: Decodable {
+    enum Result: Equatable, Sendable { case lyrics(TrackLyrics), instrumental, unavailable }
+    private struct Response: Decodable, Sendable {
         var trackName: String
         var artistName: String
         var duration: Double
@@ -214,7 +227,19 @@ struct LRCLIBProvider: Sendable {
         var syncedLyrics: String?
     }
 
-    let serverURL: URL
+    private let startRequest: LyricsTransport
+    private let waitBeforeFallback: @MainActor @Sendable () async throws -> Void
+
+    @MainActor
+    init(
+        startRequest: @escaping LyricsTransport = LyricsURLSessionTransport.start,
+        waitBeforeFallback: @escaping @MainActor @Sendable () async throws -> Void = {
+            try await Task.sleep(for: .milliseconds(250))
+        }
+    ) {
+        self.startRequest = startRequest
+        self.waitBeforeFallback = waitBeforeFallback
+    }
 
     static func request(metadata: LyricsMetadata, serverURL: URL, search: Bool = false) throws -> URLRequest {
         guard let normalized = LyricsServerConfiguration.normalizedURL(from: serverURL.absoluteString),
@@ -241,22 +266,28 @@ struct LRCLIBProvider: Sendable {
         return request
     }
 
-    func lyrics(for metadata: LyricsMetadata) async throws -> Result {
-        // Ephemeral, cookieless requests carry no existing web credentials.
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        let session = URLSession(configuration: configuration, delegate: LyricsRedirectPolicy(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+    @MainActor
+    func lyrics(for metadata: LyricsMetadata, preferences: LyricsPreferences, snapshot: LyricsPreferences.Snapshot) async throws -> Result {
+        guard preferences.allowsLookup(snapshot) else { throw CancellationError() }
+        let serverURL = snapshot.serverURL
         let exact = try Self.request(metadata: metadata, serverURL: serverURL)
-        if let value: Response = try await fetch(exact, session: session) {
-            return result(value)
+        if let value: Response = try await fetch(exact, preferences: preferences, snapshot: snapshot) {
+            let parsed = await parse(exact: value, metadata: metadata, serverURL: serverURL)
+            try checkLookup(preferences, snapshot: snapshot)
+            return parsed
         }
         try Task.checkCancellation()
-        try await Task.sleep(for: .milliseconds(250))
+        try await waitBeforeFallback()
         let search = try Self.request(metadata: metadata, serverURL: serverURL, search: true)
-        let candidates: [Response] = try await fetch(search, session: session) ?? []
+        let candidates: [Response] = try await fetch(search, preferences: preferences, snapshot: snapshot) ?? []
+        let parsed = await parse(candidates: candidates, metadata: metadata, serverURL: serverURL)
+        try checkLookup(preferences, snapshot: snapshot)
+        return parsed
+    }
+
+    @concurrent
+    private func parse(exact: Response? = nil, candidates: [Response] = [], metadata: LyricsMetadata, serverURL: URL) async -> Result {
+        if let exact { return result(exact, serverURL: serverURL) }
         let ranked = candidates.filter {
             comparable($0.trackName) == comparable(metadata.title)
                 && (metadata.artist.isEmpty || comparable($0.artistName) == comparable(metadata.artist))
@@ -268,7 +299,7 @@ struct LRCLIBProvider: Sendable {
             return $0.syncedLyrics?.isEmpty == false && $1.syncedLyrics?.isEmpty != false
         }
         guard let match = ranked.first else { return .unavailable }
-        return result(match)
+        return result(match, serverURL: serverURL)
     }
 
     private func comparable(_ text: String) -> String {
@@ -276,57 +307,159 @@ struct LRCLIBProvider: Sendable {
             .lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
-    private func result(_ response: Response) -> Result {
+    private func result(_ response: Response, serverURL: URL) -> Result {
         if response.instrumental { return .instrumental }
         for text in [response.syncedLyrics, response.plainLyrics].compactMap({ $0 }) {
-            let lyrics = TrackLyrics(contents: text, source: serverURL.host == "lrclib.net" ? "LRCLIB" : "Lyrics server")
+            let lyrics = TrackLyrics(contents: text, source: LyricsServerConfiguration.isDefaultEndpoint(serverURL) ? "LRCLIB" : "Lyrics server")
             if !lyrics.lines.isEmpty { return .lyrics(lyrics) }
         }
         return .unavailable
     }
 
-    private func fetch<Value: Decodable>(_ request: URLRequest, session: URLSession) async throws -> Value? {
+    @MainActor
+    private func checkLookup(_ preferences: LyricsPreferences, snapshot: LyricsPreferences.Snapshot) throws {
         try Task.checkCancellation()
-        try await LyricsRequestGate.shared.check(request.url?.host ?? "")
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard preferences.allowsLookup(snapshot) else { throw CancellationError() }
+    }
+
+    @MainActor
+    private func fetch<Value: Decodable & Sendable>(_ request: URLRequest, preferences: LyricsPreferences, snapshot: LyricsPreferences.Snapshot) async throws -> Value? {
+        try checkLookup(preferences, snapshot: snapshot)
+        let endpoint = LyricsServerConfiguration.endpoint("get", at: snapshot.serverURL)
+        try LyricsRequestGate.shared.check(endpoint)
+        let id = UUID()
+        defer { preferences.finishRequest(id) }
+        let response: LyricsHTTPResponse
+        do {
+            response = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    // The last check, actual request launch and revocation registration
+                    // share the preferences actor. There is no suspension between them.
+                    guard !Task.isCancelled, preferences.allowsLookup(snapshot) else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let cancel = startRequest(request) { continuation.resume(with: $0) }
+                    preferences.trackRequest(id, cancel: cancel)
+                }
+            } onCancel: {
+                Task { @MainActor in preferences.cancelRequest(id) }
+            }
+        } catch {
+            try checkLookup(preferences, snapshot: snapshot)
+            throw error
+        }
+        try checkLookup(preferences, snapshot: snapshot)
         if response.statusCode == 429 || response.statusCode == 503 {
-            await LyricsRequestGate.shared.block(request.url?.host ?? "", retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
+            LyricsRequestGate.shared.block(endpoint, retryAfter: response.retryAfter)
         }
         if response.statusCode == 404 { return nil }
         guard (200..<300).contains(response.statusCode) else { throw URLError(.badServerResponse) }
-        var data = Data()
-        // Lyrics responses are small; bound even a custom server's response.
-        for try await byte in bytes {
-            guard data.count < 2 * 1_024 * 1_024 else { throw URLError(.dataLengthExceedsMaximum) }
-            data.append(byte)
-        }
+        let decoded: Value = try await decode(response.data)
+        try checkLookup(preferences, snapshot: snapshot)
+        return decoded
+    }
+
+    @concurrent
+    private func decode<Value: Decodable & Sendable>(_ data: Data) async throws -> Value {
         try Task.checkCancellation()
         return try JSONDecoder().decode(Value.self, from: data)
     }
 }
 
-private final class LyricsRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
+struct LyricsHTTPResponse: Sendable {
+    let statusCode: Int
+    var retryAfter: String? = nil
+    var data = Data()
+}
+
+/// Synchronously starts one request and returns its cancellation operation.
+/// The transport must complete exactly once, including after cancellation.
+typealias LyricsTransport = @MainActor @Sendable (
+    URLRequest, @escaping @Sendable (Result<LyricsHTTPResponse, any Error>) -> Void
+) -> (@MainActor () -> Void)
+
+private final class LyricsURLSessionTransport: NSObject, URLSessionDataDelegate, Sendable {
+    private struct State {
+        var response: HTTPURLResponse?
+        var data = Data()
+        var tooLarge = false
+    }
+
+    private let state = Mutex(State())
+    private let completion: @Sendable (Result<LyricsHTTPResponse, any Error>) -> Void
+
+    private init(completion: @escaping @Sendable (Result<LyricsHTTPResponse, any Error>) -> Void) {
+        self.completion = completion
+    }
+
+    @MainActor
+    static func start(_ request: URLRequest, completion: @escaping @Sendable (Result<LyricsHTTPResponse, any Error>) -> Void) -> @MainActor () -> Void {
+        // No app cookies, stored credentials or shared cache accompany a lookup.
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        let delegate = LyricsURLSessionTransport(completion: completion)
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        session.dataTask(with: request).resume()
+        return { session.invalidateAndCancel() }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        // Keep metadata at the selected HTTPS server; reject credential-bearing,
-        // downgraded and cross-host redirects rather than forwarding it elsewhere.
-        let allowed = request.url?.scheme == "https"
-            && request.url?.host == task.originalRequest?.url?.host
-            && request.url?.user == nil && request.url?.password == nil
-        completionHandler(allowed ? request : nil)
+        // Even a redirect on the same hostname may change port or API path.
+        // None is needed by this client; don't allow any second outbound hop.
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        let http = response as? HTTPURLResponse
+        state.withLock { $0.response = http }
+        completionHandler(http.map { (200..<300).contains($0.statusCode) } == true ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let tooLarge = state.withLock { state in
+            // Bound successful responses, including from a custom server.
+            if data.count > 2 * 1_024 * 1_024 - state.data.count { state.tooLarge = true }
+            if !state.tooLarge { state.data.append(data) }
+            return state.tooLarge
+        }
+        if tooLarge { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        defer { session.finishTasksAndInvalidate() }
+        let result: Result<LyricsHTTPResponse, any Error> = state.withLock { state in
+            if state.tooLarge { return .failure(URLError(.dataLengthExceedsMaximum)) }
+            if let response = state.response {
+                // A non-success status intentionally cancels the body, not the status.
+                if (200..<300).contains(response.statusCode), let error { return .failure(error) }
+                return .success(LyricsHTTPResponse(
+                    statusCode: response.statusCode,
+                    retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
+                    data: state.data
+                ))
+            }
+            return .failure(error ?? URLError(.badServerResponse))
+        }
+        completion(result)
     }
 }
 
-/// Honor a server's Retry-After even if the person taps Try Again immediately.
-private actor LyricsRequestGate {
+/// Honor Retry-After on this API endpoint even if the person taps Try Again.
+/// Share the preferences actor so a stale response cannot install backoff.
+@MainActor
+private final class LyricsRequestGate {
     static let shared = LyricsRequestGate()
-    private var blockedUntil: [String: Date] = [:]
+    private var blockedUntil: [URL: Date] = [:]
 
-    func check(_ host: String) throws {
-        if let until = blockedUntil[host], Date() < until { throw URLError(.resourceUnavailable) }
+    func check(_ endpoint: URL) throws {
+        if let until = blockedUntil[endpoint], Date() < until { throw URLError(.resourceUnavailable) }
     }
 
-    func block(_ host: String, retryAfter: String?) {
+    func block(_ endpoint: URL, retryAfter: String?) {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
@@ -335,6 +468,6 @@ private actor LyricsRequestGate {
             ?? retryAfter.flatMap { formatter.date(from: $0)?.timeIntervalSinceNow } ?? 60
         let delay = max(1, seconds) * Double.random(in: 1.0...1.3)
         let until = Date().addingTimeInterval(delay)
-        blockedUntil[host] = max(blockedUntil[host] ?? .distantPast, until)
+        blockedUntil[endpoint] = max(blockedUntil[endpoint] ?? .distantPast, until)
     }
 }
