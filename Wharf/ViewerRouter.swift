@@ -120,7 +120,15 @@ enum ViewerHost {
 final class ViewerCenter: ObservableObject {
     enum Surface: Equatable { case video, nowPlaying, images, editor }
 
-    @Published var surface: Surface?
+    @Published var surface: Surface? {
+        didSet {
+            if oldValue == .nowPlaying, surface != .nowPlaying, nowPlayingShowsLyrics {
+                nowPlayingShowsLyrics = false
+            }
+        }
+    }
+    /// A full Now Playing presentation can move between its sheet and iPad column.
+    @Published var nowPlayingShowsLyrics = false
     @Published var gallery: ImageGallery?
     @Published var quickLookURL: URL?
     @Published var fetching: FetchState?

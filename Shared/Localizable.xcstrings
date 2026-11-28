@@ -645,6 +645,9 @@
     "Wharf couldn't remove “%@” from this folder afterwards. It holds an earlier version or a temporary copy, and you can delete it." : {
       "comment" : "Save succeeded but a file couldn't be removed. %@ is that file's name."
     },
+    "Wharf didn’t find lyrics in the song file or a matching lyrics file." : {
+      "comment" : "Detail in Now Playing when no lyrics are found and online lookup is off."
+    },
     "Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files." : {
       "comment" : "Settings footer under Clear Thumbnails."
     },
