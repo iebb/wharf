@@ -102,27 +102,9 @@ enum DebugMediaFixtures {
                 ])
             }
         }
-        // No tags and no artwork: use the Music fallback, or the full name in Files.
+        // No tags and no artwork: the row shows the file name exactly.
         let untagged = music.appendingPathComponent("untitled take 3.m4a")
         if missing(untagged) { try? await writeAudio(to: untagged, seconds: 19, frequency: 523, tags: []) }
-
-        // Invented lyrics keep capture runs local regardless of online consent.
-        let timed = """
-        [00:01.00]Lanterns line the landing
-        [00:04.00]A little wave comes in
-        [00:07.00]The boats begin to turn
-        [00:10.00]The quiet bells ring out
-        [00:13.00]Down by the harbour wall
-        [00:16.00]Silver on the water
-        [00:19.00]Now the sky grows light
-        [00:22.00]The ferries cross again
-        [00:25.00]The lanterns all go out
-        [00:28.00]The harbour carries on
-        """
-        for (name, lyrics) in [("01 Lantern Row.lrc", timed), ("untitled take 3.lrc", "An invented line without a timestamp.\nAnother line for the plain lyrics fixture.")] {
-            let url = music.appendingPathComponent(name)
-            if missing(url) { try? Data(lyrics.utf8).write(to: url) }
-        }
 
         let mixed = folder("Mixed Folder")
         for index in 0..<3 {
@@ -289,7 +271,7 @@ enum DebugMediaFixtures {
         try await writeAudio(to: url, seconds: 90, frequency: frequency, tags: [titleItem, artistItem])
     }
 
-    static func writeAudio(to url: URL, seconds: Int, frequency: Double, tags: [AVMetadataItem]) async throws {
+    private static func writeAudio(to url: URL, seconds: Int, frequency: Double, tags: [AVMetadataItem]) async throws {
         let raw = url.deletingPathExtension().appendingPathExtension("raw.m4a")
         try? FileManager.default.removeItem(at: raw)
         let rate = 44_100.0
