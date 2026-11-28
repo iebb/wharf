@@ -49,16 +49,6 @@ struct IconPolicyTests {
         #expect(!SiteIconRules.accepted(data: Data(repeating: 0, count: SiteIconRules.maxBytes + 1)))
     }
 
-    @Test func lyricsLookupMigratesTheOldKey() {
-        let defaults = UserDefaults(suiteName: "lyrics-migration-\(UUID().uuidString)")!
-        defaults.set(false, forKey: "lyrics.lookUpOnline")
-        #expect(LyricsPreferences.storedLookup(defaults) == false)
-        #expect(defaults.object(forKey: LyricsPreferences.lookupKey) as? Bool == false)
-        defaults.set(true, forKey: LyricsPreferences.lookupKey)
-        defaults.set(false, forKey: "lyrics.lookUpOnline")
-        #expect(LyricsPreferences.storedLookup(defaults) == true)
-    }
-
     @Test func customPhotoDownscalesAndPersists() throws {
         let source = image(size: 800, height: 400, corner: .red)
         let stored = try #require(CustomPhoto.stored(source))

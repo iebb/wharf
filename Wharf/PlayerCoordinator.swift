@@ -5,37 +5,77 @@ import Foundation
 @MainActor
 final class LyricsPreferences: ObservableObject {
     static let shared = LyricsPreferences()
-    static let changed = Notification.Name("WharfLyricsPreferencesChanged")
-    @Published var lookUpOnline: Bool {
-        didSet {
-            UserDefaults.standard.set(lookUpOnline, forKey: Self.lookupKey)
-            NotificationCenter.default.post(name: Self.changed, object: nil)
-        }
-    }
-    @Published private(set) var serverURL: URL
+    private static let consentKey = "lyrics.onlineConsent.v1"
+    private static let serverKey = "lyrics.serverURL"
 
-    private init() {
-        lookUpOnline = Self.storedLookup()
-        serverURL = UserDefaults.standard.string(forKey: "lyrics.serverURL")
+    @Published private(set) var lookUpOnline: Bool
+    @Published private(set) var serverURL: URL
+    let changes = PassthroughSubject<Void, Never>()
+
+    /// The destination shown in the alert, and the revision a lookup must still
+    /// match at the point it starts each request. Not itself a grant of consent.
+    struct Snapshot: Equatable, Sendable {
+        let serverURL: URL
+        fileprivate let revision: UUID
+    }
+
+    private let defaults: UserDefaults
+    private var revision = UUID()
+    private var activeRequests: [UUID: @MainActor () -> Void] = [:]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        // Neither legacy lookup flag represents an affirmative opt-in.
+        lookUpOnline = defaults.string(forKey: Self.consentKey) == "accepted"
+        serverURL = defaults.string(forKey: Self.serverKey)
             .flatMap(LyricsServerConfiguration.normalizedURL(from:)) ?? LyricsServerConfiguration.defaultURL
     }
 
-    /// `lyrics.lookupOnline`. A value already stored as `lyrics.lookUpOnline` moves across
-    /// once, so turning lookup off is not forgotten.
-    nonisolated static let lookupKey = "lyrics.lookupOnline"
+    var snapshot: Snapshot { Snapshot(serverURL: serverURL, revision: revision) }
 
-    nonisolated static func storedLookup(_ defaults: UserDefaults = .standard) -> Bool {
-        if defaults.object(forKey: lookupKey) == nil, let previous = defaults.object(forKey: "lyrics.lookUpOnline") as? Bool {
-            defaults.set(previous, forKey: lookupKey)
-        }
-        return defaults.object(forKey: lookupKey) as? Bool ?? true
+    func confirmEnable(_ presented: Snapshot) {
+        guard !lookUpOnline, presented == snapshot else { return }
+        invalidateRequests()
+        defaults.set("accepted", forKey: Self.consentKey)
+        lookUpOnline = true
+        changes.send()
+    }
+
+    func disable() {
+        guard lookUpOnline else { return }
+        invalidateRequests()
+        defaults.removeObject(forKey: Self.consentKey)
+        lookUpOnline = false
+        changes.send()
     }
 
     func setServer(_ url: URL) {
-        guard let normalized = LyricsServerConfiguration.normalizedURL(from: url.absoluteString) else { return }
+        guard let normalized = LyricsServerConfiguration.normalizedURL(from: url.absoluteString),
+              LyricsServerConfiguration.endpoint("get", at: normalized) != LyricsServerConfiguration.endpoint("get", at: serverURL)
+        else { return }
+        invalidateRequests()
+        defaults.set(normalized.absoluteString, forKey: Self.serverKey)
         serverURL = normalized
-        UserDefaults.standard.set(normalized.absoluteString, forKey: "lyrics.serverURL")
-        NotificationCenter.default.post(name: Self.changed, object: nil)
+        // Consent is for online lookup. Only the old endpoint's work is revoked.
+        changes.send()
+    }
+
+    func allowsLookup(_ expected: Snapshot) -> Bool {
+        lookUpOnline && expected == snapshot
+    }
+
+    func trackRequest(_ id: UUID, cancel: @escaping @MainActor () -> Void) {
+        activeRequests[id] = cancel
+    }
+
+    func cancelRequest(_ id: UUID) { activeRequests.removeValue(forKey: id)?() }
+    func finishRequest(_ id: UUID) { activeRequests.removeValue(forKey: id) }
+
+    private func invalidateRequests() {
+        revision = UUID()
+        let obsolete = activeRequests.values
+        activeRequests.removeAll()
+        for cancel in obsolete { cancel() }
     }
 }
 
@@ -49,6 +89,8 @@ final class LyricsCoordinator: ObservableObject {
     private var generation = UUID()
     private var context: Context?
     private var preferencesSubscription: AnyCancellable?
+    private let preferences: LyricsPreferences
+    private let provider: LRCLIBProvider
 
     private struct Context {
         let asset: AVURLAsset
@@ -58,8 +100,10 @@ final class LyricsCoordinator: ObservableObject {
         let offline: Bool
     }
 
-    init() {
-        preferencesSubscription = NotificationCenter.default.publisher(for: LyricsPreferences.changed).sink { [weak self] _ in
+    init(preferences: LyricsPreferences = .shared, provider: LRCLIBProvider = LRCLIBProvider()) {
+        self.preferences = preferences
+        self.provider = provider
+        preferencesSubscription = preferences.changes.sink { [weak self] in
             MainActor.assumeIsolated { self?.reload() }
         }
     }
@@ -94,8 +138,7 @@ final class LyricsCoordinator: ObservableObject {
         task?.cancel()
         guard let context else { state = .idle; return }
         state = .loading
-        let online = LyricsPreferences.shared.lookUpOnline && !context.offline
-        let server = LyricsPreferences.shared.serverURL
+        let online = preferences.lookUpOnline && !context.offline ? preferences.snapshot : nil
         task = Task { [weak self] in
             let embedded = await EmbeddedLyricsReader.read(from: context.asset)
             guard let self, !Task.isCancelled, generation == id else { return }
@@ -109,20 +152,20 @@ final class LyricsCoordinator: ObservableObject {
                 state = .loaded(TrackLyrics(contents: sidecar, source: "Lyrics file"))
                 return
             }
-            guard online else { state = .unavailable; return }
+            guard let online, preferences.allowsLookup(online) else { state = .unavailable; return }
             let metadata = context.metadata
             // Do not infer missing metadata from filenames or location labels.
             guard !metadata.title.isEmpty else { state = .unavailable; return }
             do {
-                let result = try await LRCLIBProvider(serverURL: server).lyrics(for: metadata)
-                guard !Task.isCancelled, generation == id, LyricsPreferences.shared.lookUpOnline else { return }
+                let result = try await provider.lyrics(for: metadata, preferences: preferences, snapshot: online)
+                guard !Task.isCancelled, generation == id, preferences.allowsLookup(online) else { return }
                 switch result {
                 case .lyrics(let lyrics): state = .loaded(lyrics)
                 case .instrumental: state = .instrumental
                 case .unavailable: state = .unavailable
                 }
             } catch {
-                guard !Task.isCancelled, generation == id else { return }
+                guard !Task.isCancelled, generation == id, preferences.allowsLookup(online) else { return }
                 // Never surface server errors containing request URLs or metadata.
                 state = .failed
             }

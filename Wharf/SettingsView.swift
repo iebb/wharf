@@ -7,6 +7,7 @@ struct SettingsView: View {
     @AppStorage(HomeView.key) private var savedView = HomeView.list.rawValue
     @State private var showLicences = false
     @ObservedObject private var lyricsPreferences = LyricsPreferences.shared
+    @State private var lyricsConfirmation: LyricsPreferences.Snapshot?
     @State private var sheetWidth: CGFloat = 390
 
     private var twoColumns: Bool {
@@ -51,6 +52,17 @@ struct SettingsView: View {
                 }
             }
             .sheet(isPresented: $showLicences) { LicencesView() }
+            .alert("Turn On Online Lyrics?", isPresented: showsLyricsConfirmation, presenting: lyricsConfirmation) { snapshot in
+                Button("Cancel", role: .cancel) { }
+                Button("Turn On") { lyricsPreferences.confirmEnable(snapshot) }
+            } message: { snapshot in
+                if LyricsServerConfiguration.isDefaultEndpoint(snapshot.serverURL) {
+                    Text("When lyrics aren’t in your files, Wharf sends available track details (title, artist, album and duration) to LRCLIB to look them up. LRCLIB and its hosting providers can see your IP address and that the request came from Wharf. Wharf doesn’t send audio or account details. You can turn this off in Settings under Music.")
+                } else {
+                    let host = LyricsServerConfiguration.displayHost(at: snapshot.serverURL)
+                    Text("When lyrics aren’t in your files, Wharf sends available track details (title, artist, album and duration) to \(host) to look them up. \(host) and its hosting providers can see your IP address and that the request came from Wharf. Wharf doesn’t send audio or account details. You can turn this off in Settings under Music.")
+                }
+            }
         }
         .presentationDetents([.large])
         .accessibilityIdentifier("settings-sheet")
@@ -90,11 +102,25 @@ struct SettingsView: View {
         .accessibilityIdentifier("appearance-\(value)")
     }
 
+    private var showsLyricsConfirmation: Binding<Bool> {
+        Binding(get: { lyricsConfirmation != nil }, set: { if !$0 { lyricsConfirmation = nil } })
+    }
+
+    private var lyricsToggle: Binding<Bool> {
+        Binding(get: { lyricsPreferences.lookUpOnline }, set: { enabled in
+            if enabled, !lyricsPreferences.lookUpOnline {
+                lyricsConfirmation = lyricsPreferences.snapshot
+            } else if !enabled {
+                lyricsPreferences.disable()
+            }
+        })
+    }
+
     private var musicCard: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 settingsHeader("Music")
-                Toggle(isOn: $lyricsPreferences.lookUpOnline) {
+                Toggle(isOn: lyricsToggle) {
                     Text("Look Up Lyrics Online").font(.body).fixedSize(horizontal: false, vertical: true)
                 }
                 .toggleStyle(SettingsSwitchStyle())
@@ -103,7 +129,7 @@ struct SettingsView: View {
                 .accessibilityIdentifier("lyrics-lookup")
             }
             .wharfCard()
-            Text("If lyrics aren’t in the song file or a matching lyrics file in the same folder, Wharf sends the song’s title, artist, album and duration to your selected lyrics server (LRCLIB by default). Turn this off to use only lyrics from your files.")
+            Text("Wharf uses lyrics from your files first. Online lookup is optional.")
                 .font(.footnote)
                 .foregroundStyle(SettingsColor.footer)
                 .fixedSize(horizontal: false, vertical: true)
