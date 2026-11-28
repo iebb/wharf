@@ -156,6 +156,141 @@ struct MusicPresentationTests {
         #expect(await MusicArtwork.forPlayback(embedded: nil, from: unopenedURL, cacheKey: noArt.musicCacheKey, cache: cache) == nil)
     }
 
+    @Test func remoteCoverFallbackUsesOnlyThePlayingWebDAVFLAC() throws {
+        let track = FileRef(location: .connection(UUID()), directory: "Music", name: "Song.FLAC", size: 120_000, handle: "Original.FLAC")
+        let dav = EngineSpec(kind: "webdav", root: "Start/Music")
+        let fallback = try #require(MusicArtwork.WebDAVFLAC.forPlayback(spec: dav, file: track, size: 200_000))
+        let source = try #require(fallback.source as? EngineRangeSource)
+        #expect(source.spec.root == dav.root)
+        #expect(source.name == track.openPath)
+        #expect(fallback.size == 200_000) // Use the open stream's size, not the listing's.
+        #expect(source.expectedSize == fallback.size)
+        for kind in ["local", "telegram", "smb", "sftp", "ftp", "s3"] {
+            #expect(MusicArtwork.WebDAVFLAC.forPlayback(spec: EngineSpec(kind: kind), file: track, size: 200_000) == nil)
+        }
+        for name in ["Song.mp3", "Song.m4a", "Song.mp4"] {
+            let other = FileRef(location: track.location, directory: track.directory, name: name, size: nil)
+            #expect(MusicArtwork.WebDAVFLAC.forPlayback(spec: dav, file: other, size: 200_000) == nil)
+        }
+        let unavailableSizes: [Int64?] = [nil, 0, 1]
+        for size in unavailableSizes {
+            #expect(MusicArtwork.WebDAVFLAC.forPlayback(spec: dav, file: track, size: size) == nil)
+        }
+    }
+
+    @Test @MainActor func remoteCoverRunsOnlyAfterUsableNativeAndMatchingCacheMiss() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = MediaDetailsCache(directory: root, capacity: 2 << 20)
+        let source = ArtworkPrefixSource(bytes: flacHeader(cover(.green, side: 16)), size: 400_000)
+        let fallback = MusicArtwork.WebDAVFLAC(source: source, size: 400_000)
+        let url = URL(string: "http://127.0.0.1:1/not-opened.flac")!
+        let cached = try #require(MusicArtwork.thumbnail(cover(.blue, side: 24), pixels: 192))
+        cache.store(MediaRecord(details: MediaDetails(title: "Warm"), thumbnail: cached), for: "warm")
+        cache.store(MediaRecord(details: MediaDetails(title: "No thumbnail"), thumbnail: nil), for: "negative")
+        let badImage = Data([0xff, 0xd8])
+        cache.store(MediaRecord(details: MediaDetails(title: "Bad thumbnail"), thumbnail: badImage), for: "corrupt")
+
+        let native = await MusicArtwork.forPlayback(embedded: cover(.red), from: url, cacheKey: "warm", webDAVFLAC: fallback,
+                                                    remoteOnline: { false }, cache: cache)
+        #expect(native?.cgImage?.width == 32)
+        let warm = await MusicArtwork.forPlayback(embedded: badImage, from: url, cacheKey: "warm", webDAVFLAC: fallback,
+                                                  remoteOnline: { false }, cache: cache)
+        #expect(warm?.cgImage?.width == 24)
+        let warmOnline = await MusicArtwork.forPlayback(embedded: nil, from: url, cacheKey: "warm", webDAVFLAC: fallback, cache: cache)
+        #expect(warmOnline?.cgImage?.width == 24)
+        #expect(await MusicArtwork.forPlayback(embedded: nil, from: url, cacheKey: nil, webDAVFLAC: fallback, remoteOnline: { false }, cache: cache) == nil)
+        #expect(await MusicArtwork.forPlayback(embedded: nil, from: url, cacheKey: nil, allowHeaderFallback: false, webDAVFLAC: fallback, cache: cache) == nil)
+        #expect(await source.requestedLengths.isEmpty)
+
+        for key in ["cold", "negative", "corrupt"] {
+            let art = await MusicArtwork.forPlayback(embedded: nil, from: url, cacheKey: key, webDAVFLAC: fallback, cache: cache)
+            #expect(art?.cgImage?.width == 16)
+        }
+        #expect(await source.requestedLengths == Array(repeating: MediaLimits.audioWindow, count: 3))
+        #expect(cache.record(for: "cold") == nil)
+        #expect(cache.record(for: "negative")?.details.title == "No thumbnail")
+        #expect(cache.record(for: "negative")?.thumbnail == nil)
+        #expect(cache.record(for: "corrupt")?.thumbnail == badImage)
+    }
+
+    @Test @MainActor func remoteCoverUsesOnlyOneBoundedPrefixEvenIfRangeIsIgnored() async {
+        let window = MediaLimits.audioWindow
+        let art = cover(.green, side: 16)
+        let tagged = flacHeader(art)
+        // An ignored Range may start at zero and return more; simulate a
+        // picture block crossing the bound and ensure we do not consume it.
+        let beyondWindow = flacHeader(art, padding: window)
+        let url = URL(string: "http://127.0.0.1:1/not-opened.flac")!
+        let cases: [(bytes: [UInt8], reportedSize: Int64?, streamSize: Int64, length: Int, hasArt: Bool)] = [
+            (tagged, 400_000, 400_000, window, true),
+            (beyondWindow, 400_000, 400_000, window, false),
+            (flacHeader(nil), 400_000, 400_000, window, false),
+            (tagged, 10_000, 10_000, 9_999, true),
+            (tagged, 11_000, 10_000, 9_999, false),
+            (tagged, nil, 10_000, 9_999, false),
+        ]
+        for sample in cases {
+            let source = ArtworkPrefixSource(bytes: sample.bytes, size: sample.reportedSize)
+            let fallback = MusicArtwork.WebDAVFLAC(source: source, size: sample.streamSize)
+            let result = await MusicArtwork.forPlayback(embedded: nil, from: url, cacheKey: nil, webDAVFLAC: fallback)
+            #expect((result != nil) == sample.hasArt)
+            #expect(await source.requestedLengths == [sample.length])
+        }
+    }
+
+    @Test @MainActor func cancelledRemoteCoverDoesNotReturnArtwork() async {
+        let source = ArtworkPrefixSource(bytes: flacHeader(cover(.green)), size: 400_000, cancelDuringRead: true)
+        let fallback = MusicArtwork.WebDAVFLAC(source: source, size: 400_000)
+        let url = URL(string: "http://127.0.0.1:1/not-opened.flac")!
+        let task = Task {
+            await MusicArtwork.forPlayback(embedded: nil, from: url, cacheKey: nil, webDAVFLAC: fallback)
+        }
+        #expect(await task.value == nil)
+        #expect(await source.requestedLengths == [MediaLimits.audioWindow])
+    }
+
+    /// A minimal native FLAC metadata prefix; the parser needn't see audio frames.
+    private func flacHeader(_ artwork: Data?, padding: Int = 0) -> [UInt8] {
+        var bytes = Array("fLaC".utf8)
+        func appendBlock(_ type: UInt8, _ body: [UInt8]) {
+            bytes += [type, UInt8(truncatingIfNeeded: body.count >> 16), UInt8(truncatingIfNeeded: body.count >> 8), UInt8(truncatingIfNeeded: body.count)]
+            bytes += body
+        }
+        func be32(_ n: Int) -> [UInt8] { [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: n >> $0) } }
+        appendBlock(artwork == nil ? 0x80 : 0, Array(repeating: 0, count: 34))
+        if let artwork {
+            if padding > 0 { appendBlock(1, Array(repeating: 0, count: padding)) }
+            let mime = Array("image/png".utf8)
+            var picture = be32(3) + be32(mime.count) + mime + be32(0)
+            picture += be32(16) + be32(16) + be32(24) + be32(0)
+            picture += be32(artwork.count) + Array(artwork)
+            appendBlock(0x86, picture)
+        }
+        return bytes
+    }
+
+    private actor ArtworkPrefixSource: ByteRangeSource {
+        let bytes: [UInt8]
+        let size: Int64?
+        let cancelDuringRead: Bool
+        private(set) var requestedLengths: [Int] = []
+
+        init(bytes: [UInt8], size: Int64?, cancelDuringRead: Bool = false) {
+            self.bytes = bytes
+            self.size = size
+            self.cancelDuringRead = cancelDuringRead
+        }
+
+        func read(offset: Int64, length: Int) async throws -> RangeChunk {
+            #expect(offset == 0)
+            requestedLengths.append(length)
+            // Model the bridge returning successfully despite Swift cancellation.
+            if cancelDuringRead { withUnsafeCurrentTask { $0?.cancel() } }
+            return RangeChunk(bytes: bytes, fileSize: size)
+        }
+    }
+
     @Test @MainActor func embeddedArtIsDownsampledAndMediaPlayerCanAskOffMain() async throws {
         let data = cover(.red, side: 1024)
         let url = URL(fileURLWithPath: "/nonexistent-fixture.mp3")

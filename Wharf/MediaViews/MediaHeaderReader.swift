@@ -38,10 +38,12 @@ struct EngineRangeSource: ByteRangeSource {
     /// Rooted at the file's folder, like every engine file operation.
     let spec: EngineSpec
     let name: String
+    var expectedSize: Int64? = nil
 
     func read(offset: Int64, length: Int) async throws -> RangeChunk {
         let response = try await EngineClient.call(EngineRequest(
-            op: "readRange", spec: spec, path: name, maxBytes: Int64(min(length, MediaLimits.maxRangeBytes)), offset: offset
+            op: "readRange", spec: spec, path: name, maxBytes: Int64(min(length, MediaLimits.maxRangeBytes)),
+            offset: offset, expectedSize: expectedSize
         ))
         guard let data = response.data else { throw MediaReadError.unreadable }
         let bytes = data.data.flatMap { Data(base64Encoded: $0) } ?? Data()

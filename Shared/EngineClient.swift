@@ -46,6 +46,8 @@ struct EngineRequest: Codable, Sendable {
     var limit: Int?
     /// readRange: first byte of the header span; maxBytes bounds its length.
     var offset: Int64?
+    /// readRange: if supplied, fail before opening the body if this size changed.
+    var expectedSize: Int64?
 }
 
 /// The content an editor opened, as measured by the engine.

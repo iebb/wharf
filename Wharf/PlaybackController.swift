@@ -334,13 +334,20 @@ final class PlaybackController: ObservableObject {
                 updateCommands()
                 publishNowPlaying()
                 let isVideo = hasVideo
-                let cacheKey = isVideo || spec.kind == "telegram" ? nil : file.musicCacheKey
-                // No second asset or remote read for art. Keep its decode and
-                // optional local fallback off the playback startup path.
+                // Decode off the playback startup path. The remote fallback
+                // is only for this opened track, not other files in its folder.
                 if !hasVideo || metadata.artwork != nil {
+                    let webDAVFLAC = isVideo ? nil : opened.flatMap {
+                        MusicArtwork.WebDAVFLAC.forPlayback(spec: spec, file: file, size: $0.size)
+                    }
+                    // The listing key may describe an older file than the one we opened.
+                    let sizeChanged = webDAVFLAC != nil && file.size != nil && file.size != opened?.size
+                    let cacheKey = isVideo || spec.kind == "telegram" || sizeChanged ? nil : file.musicCacheKey
+                    let remoteOnline: @MainActor @Sendable () -> Bool = { [weak model = self.model] in model?.offline == false }
                     artworkTask = Task { [weak self] in
                         let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: url, cacheKey: cacheKey,
-                                                                  allowLocalFallback: !isVideo)
+                                                                  allowHeaderFallback: !isVideo, webDAVFLAC: webDAVFLAC,
+                                                                  remoteOnline: remoteOnline)
                         guard let self, !Task.isCancelled, id == self.loadID, self.phase == .ready else { return }
                         self.artwork = cover
                         self.publishNowPlaying()
