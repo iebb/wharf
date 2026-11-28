@@ -97,6 +97,7 @@ final class PlaybackController: ObservableObject {
     private let model: AppModel
     private(set) var session: StreamSession?
     private var loadID = UUID()
+    private var artworkTask: Task<Void, Never>?
     private var timeObserver: Any?
     private var playerObservation: NSKeyValueObservation?
     private var itemObservation: NSKeyValueObservation?
@@ -108,10 +109,12 @@ final class PlaybackController: ObservableObject {
     init(model: AppModel) {
         self.model = model
         player.automaticallyWaitsToMinimizeStalling = true
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] time in
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, time.isNumeric, self.phase == .ready else { return }
-                self.elapsed = time.seconds
+                guard let self, self.phase == .ready else { return }
+                // A callback queued before a track switch must not carry its old time.
+                let time = self.player.currentTime()
+                if time.isNumeric { self.elapsed = time.seconds }
             }
         }
         playerObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
@@ -146,7 +149,10 @@ final class PlaybackController: ObservableObject {
     var current: FileRef? { index.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
     var upNext: [FileRef] { index.map { Array(queue.dropFirst($0 + 1)) } ?? [] }
     var hasNext: Bool { index.map { $0 + 1 < queue.count } ?? false }
-    var title: String { embeddedTitle ?? current?.name ?? "" }
+    var title: String {
+        guard let current else { return "" }
+        return hasVideo ? embeddedTitle ?? current.name : MusicTitle.display(metadata: embeddedTitle, filename: current.name)
+    }
     var isActive: Bool { phase != .idle && current != nil }
 
     // MARK: Queue
@@ -224,13 +230,16 @@ final class PlaybackController: ObservableObject {
         isPlaying ? pause() : play()
     }
 
-    func seek(to seconds: Double) {
-        guard seekable, phase == .ready else { return }
+    func seek(to seconds: Double, exact: Bool = false) {
+        guard seekable, phase == .ready, seconds.isFinite else { return }
         let target = max(0, min(seconds, duration ?? seconds))
         elapsed = target
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] _ in
+        let time = CMTime(seconds: target, preferredTimescale: 600)
+        let completion: @Sendable (Bool) -> Void = { [weak self] _ in
             Task { @MainActor in self?.publishNowPlaying() }
         }
+        if exact { player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: completion) }
+        else { player.seek(to: time, completionHandler: completion) }
     }
 
     func skip(by seconds: Double) {
@@ -274,7 +283,6 @@ final class PlaybackController: ObservableObject {
         duration = nil
         embeddedTitle = nil
         artist = nil
-        artwork = nil
         seekable = false
         hasVideo = ViewerRouter.route(for: file.name) == .video
         publishNowPlaying()
@@ -312,7 +320,6 @@ final class PlaybackController: ObservableObject {
                 if time.isNumeric, time.seconds > 0 { duration = time.seconds }
                 embeddedTitle = metadata.title
                 artist = metadata.artist
-                artwork = metadata.artwork.flatMap(UIImage.init(data:))
                 let item = AVPlayerItem(asset: asset)
                 observe(item, id: id)
                 player.replaceCurrentItem(with: item)
@@ -326,9 +333,20 @@ final class PlaybackController: ObservableObject {
                 play()
                 updateCommands()
                 publishNowPlaying()
-                // Audio only, for the track that is playing: never for video
-                // or for files that were merely listed. Reads the open asset
-                // and never touches the player item or AirPlay route.
+                let isVideo = hasVideo
+                let cacheKey = isVideo || spec.kind == "telegram" ? nil : file.musicCacheKey
+                // No second asset or remote read for art. Keep its decode and
+                // optional local fallback off the playback startup path.
+                if !hasVideo || metadata.artwork != nil {
+                    artworkTask = Task { [weak self] in
+                        let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: url, cacheKey: cacheKey,
+                                                                  allowLocalFallback: !isVideo)
+                        guard let self, !Task.isCancelled, id == self.loadID, self.phase == .ready else { return }
+                        self.artwork = cover
+                        self.publishNowPlaying()
+                    }
+                }
+                // Audio only and from the open asset, never from a listed file.
                 if !hasVideo {
                     lyrics.start(asset: asset, spec: spec, name: file.name,
                                  metadata: metadata.lyricsMetadata(duration: duration), offline: model.offline)
@@ -346,6 +364,7 @@ final class PlaybackController: ObservableObject {
         let failure = PlaybackText.failure(for: error, streamCode: streamCode)
         guard id == loadID else { return }
         lyrics.cancel()
+        clearArtwork()
         player.pause()
         phase = .failed(failure)
         publishNowPlaying()
@@ -370,7 +389,14 @@ final class PlaybackController: ObservableObject {
         })
     }
 
+    private func clearArtwork() {
+        artworkTask?.cancel()
+        artworkTask = nil
+        artwork = nil
+    }
+
     private func teardownItem() {
+        clearArtwork()
         player.pause()
         player.replaceCurrentItem(with: nil)
         itemObservation = nil
@@ -391,13 +417,13 @@ final class PlaybackController: ObservableObject {
     // MARK: Now Playing and remote commands
 
     private func publishNowPlaying() {
-        guard let file = current else {
+        guard current != nil else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
         var info: [String: Any] = [
             // The file or embedded title only: never a server address or path.
-            MPMediaItemPropertyTitle: embeddedTitle ?? file.name,
+            MPMediaItemPropertyTitle: title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
@@ -413,7 +439,7 @@ final class PlaybackController: ObservableObject {
 
     /// MediaPlayer asks for the image off the main thread; a handler made in
     /// this main-actor class would trap there, so it's made outside it.
-    nonisolated private static func nowPlayingArtwork(_ image: UIImage) -> MPMediaItemArtwork {
+    nonisolated static func nowPlayingArtwork(_ image: UIImage) -> MPMediaItemArtwork {
         MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in image }
     }
 

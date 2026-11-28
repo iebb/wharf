@@ -51,6 +51,22 @@ struct TrackLyrics: Equatable, Sendable {
         lines = parsed.lines
         isSynced = parsed.isSynced
     }
+
+    /// The last timestamp at or before the actual playhead. An empty timed
+    /// marker clears the text during a gap; there is no active line before
+    /// the first timestamp. Repeated timestamps keep LRC source order.
+    func activeLine(at elapsed: TimeInterval) -> LyricLine? {
+        guard isSynced, elapsed.isFinite else { return nil }
+        var start = 0
+        var end = lines.count
+        while start < end {
+            let middle = start + (end - start) / 2
+            if (lines[middle].time ?? .infinity) <= elapsed { start = middle + 1 }
+            else { end = middle }
+        }
+        return start > 0 ? lines[start - 1] : nil
+    }
+
 }
 
 enum LyricsLoadState: Equatable {

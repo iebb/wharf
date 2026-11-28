@@ -21,6 +21,24 @@ struct LyricsTests {
         #expect(Set(parsed.lines.map(\.id)).count == parsed.lines.count)
     }
 
+    @Test func activeLinesFollowThePlayheadForwardAndBackward() {
+        let timed = TrackLyrics(contents: """
+        [00:02.25]First
+        [00:03.00]Second
+        [00:03.00]Translation
+        [00:04.00]
+        [00:05.00]Final
+        """, source: "Fixture")
+        #expect(timed.activeLine(at: 2.249) == nil)
+        #expect(timed.activeLine(at: 2.25)?.text == "First")
+        #expect(timed.activeLine(at: 3)?.text == "Translation")
+        #expect(timed.activeLine(at: 4.1)?.text == "")
+        #expect(timed.activeLine(at: 5.8)?.text == "Final")
+        #expect(timed.activeLine(at: 2.8)?.text == "First")
+        #expect(timed.activeLine(at: .nan) == nil)
+        #expect(TrackLyrics(contents: "Untimed", source: "Fixture").activeLine(at: 30) == nil)
+    }
+
     @Test func plainLyricsNeverAcquireInventedTiming() {
         let parsed = LRCParser.lines(from: "[ti:Title]\r\nFirst line\r\n\r\nSecond line")
         #expect(!parsed.isSynced)
@@ -334,7 +352,6 @@ struct LyricsTests {
             let asset = AVURLAsset(url: directory.appending(path: "Synthetic.mp3"))
             let local = EngineSpec(kind: "local", root: directory.path)
             let preferences = LyricsPreferences(defaults: defaults)
-            preferences.confirmEnable(preferences.snapshot)
             let stub = StubTransport()
             let coordinator = LyricsCoordinator(preferences: preferences, provider: stub.provider)
             let states = AsyncStream<LyricsLoadState>.makeStream()
@@ -345,7 +362,19 @@ struct LyricsTests {
             var results = states.stream.makeAsyncIterator()
             coordinator.start(asset: asset, spec: local, name: "Synthetic.mp3", metadata: Self.metadata)
             #expect(await results.next() == .loaded(TrackLyrics(contents: "[00:01]Local line", source: "Lyrics file")))
+            preferences.confirmEnable(preferences.snapshot)
+            #expect(await results.next() == .loaded(TrackLyrics(contents: "[00:01]Local line", source: "Lyrics file")))
+            #expect(stub.requests.isEmpty)
+            preferences.disable()
+            #expect(await results.next() == .loaded(TrackLyrics(contents: "[00:01]Local line", source: "Lyrics file")))
+            try Data("Invented plain line".utf8).write(to: sidecar)
+            coordinator.start(asset: asset, spec: local, name: "Synthetic.mp3", metadata: Self.metadata)
+            #expect(await results.next() == .loaded(TrackLyrics(contents: "Invented plain line", source: "Lyrics file")))
             try FileManager.default.removeItem(at: sidecar)
+            coordinator.start(asset: asset, spec: local, name: "Synthetic.mp3", metadata: Self.metadata)
+            #expect(await results.next() == .unavailable)
+            #expect(stub.requests.isEmpty)
+            preferences.confirmEnable(preferences.snapshot)
             coordinator.start(asset: asset, spec: local, name: "Synthetic.mp3", metadata: Self.metadata, offline: true)
             #expect(await results.next() == .unavailable)
             #expect(stub.requests.isEmpty)
