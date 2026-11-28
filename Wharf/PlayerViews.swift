@@ -353,7 +353,7 @@ struct NowPlayingView: View {
     }
 
     private var playControl: some View {
-        let name = playback.current?.name ?? ""
+        let name = playback.title
         return control(playback.isPlaying ? "pause.fill" : "play.fill", label: playback.isPlaying ? "Pause \(name)" : "Play \(name)", size: 64) {
             playback.togglePlayPause()
         }
@@ -430,7 +430,7 @@ struct MiniPlayerBar: View {
     @State private var showQueue = false
 
     var body: some View {
-        let name = playback.current?.name ?? ""
+        let name = playback.title
         HStack(spacing: 12) {
             Button { viewer.present(playback.hasVideo ? .video : .nowPlaying) } label: {
                 HStack(spacing: 12) {
@@ -502,9 +502,9 @@ struct UpNextView: View {
 
     var body: some View {
         List {
-            if let current = playback.current {
+            if playback.current != nil {
                 Section("Now Playing") {
-                    Label(current.name, systemImage: playback.isPlaying ? "speaker.wave.2.fill" : "speaker.fill")
+                    Label(playback.title, systemImage: playback.isPlaying ? "speaker.wave.2.fill" : "speaker.fill")
                 }
             }
             Section("Up Next") {
@@ -513,8 +513,7 @@ struct UpNextView: View {
                 }
                 ForEach(playback.upNext) { file in
                     Button { playback.jump(to: file) } label: {
-                        Label(file.name, systemImage: ViewerRouter.route(for: file.name) == .video ? "film" : "waveform")
-                            .foregroundStyle(.primary)
+                        QueueTrackLabel(file: file)
                     }
                 }
                 .onDelete { playback.removeUpNext(at: $0) }
@@ -524,5 +523,28 @@ struct UpNextView: View {
         .navigationTitle("Up Next")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { EditButton() }
+    }
+}
+
+/// Use tags already found by Music, when present. Looking at the queue never
+/// opens a file or requests metadata from a connection.
+private struct QueueTrackLabel: View {
+    let file: FileRef
+    @State private var cachedTitle: String?
+
+    private var isAudio: Bool { ViewerRouter.route(for: file.name) == .audio }
+
+    var body: some View {
+        Label(isAudio ? MusicTitle.display(metadata: cachedTitle, filename: file.name) : file.name,
+              systemImage: isAudio ? "waveform" : "film")
+            .foregroundStyle(.primary)
+            .task(id: file.id) {
+                cachedTitle = nil
+                guard isAudio else { return }
+                let key = file.musicCacheKey
+                let title = await Task.detached { MediaDetailsCache.shared.details(for: key, touch: false)?.title }.value
+                guard !Task.isCancelled else { return }
+                cachedTitle = title
+            }
     }
 }

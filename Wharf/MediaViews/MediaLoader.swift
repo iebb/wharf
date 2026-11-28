@@ -243,7 +243,7 @@ enum MediaLoader {
                 case .music:
                     let tags = try await MediaHeaderReader.audio(bounded, fileExtension: source.fileExtension)
                     produced.record.details = MediaDetails(tags)
-                    produced.record.thumbnail = tags.artwork.flatMap { ThumbnailRendering.jpeg(from: $0, maxPixel: artworkPixels, embeddedOnly: false, orientation: nil) }
+                    produced.record.thumbnail = MusicArtwork.thumbnail(tags.artwork, pixels: artworkPixels)
                 case .videos:
                     break
                 }
@@ -285,7 +285,8 @@ enum MediaLoader {
             details.album = AudioTags.cleaned(metadata.album) ?? details.album
             details.duration = await duration(asset) ?? details.duration
             record.details = details
-            record.thumbnail = (metadata.artwork ?? tags.artwork).flatMap { ThumbnailRendering.jpeg(from: $0, maxPixel: artworkPixels, embeddedOnly: false, orientation: nil) }
+            record.thumbnail = MusicArtwork.thumbnail(metadata.artwork, pixels: artworkPixels)
+                ?? MusicArtwork.thumbnail(tags.artwork, pixels: artworkPixels)
         }
         return Produced(record: record)
     }
@@ -422,8 +423,9 @@ final class MediaFolderStore {
 
     private var isTelegram: Bool { model?.isTelegram(location) ?? false }
 
-    func key(for item: EngineItem) -> String {
-        MediaDetailsCache.key(location: location, path: item.path.isEmpty ? item.name : item.path,
+    func key(for item: EngineItem, kind: MediaKind = .photos) -> String {
+        if kind == .music { return FileRef(item, location: location, directory: path).musicCacheKey }
+        return MediaDetailsCache.key(location: location, path: item.path.isEmpty ? item.name : item.path,
                               size: item.hasSize ? item.size : nil, modTime: item.modTime)
     }
 
@@ -431,7 +433,7 @@ final class MediaFolderStore {
     /// order and month headers don't change under the reader.
     func prepare(_ items: [EngineItem], kind: MediaKind) async {
         guard !isTelegram else { return }
-        let pending = items.filter { MediaKind.of($0) == kind && known[$0.path] == nil }.map { ($0.path, key(for: $0)) }
+        let pending = items.filter { MediaKind.of($0) == kind && known[$0.path] == nil }.map { ($0.path, key(for: $0, kind: kind)) }
         guard !pending.isEmpty else { return }
         let found = await Task.detached(priority: .userInitiated) {
             var result: [String: MediaDetails] = [:]
@@ -473,7 +475,7 @@ final class MediaFolderStore {
         let source: MediaSourceRef = spec.kind == "local"
             ? .local(URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(item.name))
             : .remote(spec, name: item.name)
-        let result = await MediaLoader.load(kind: kind, source: source, key: key(for: item))
+        let result = await MediaLoader.load(kind: kind, source: source, key: key(for: item, kind: kind))
         meter.loadFinished(bytes: result?.bytes ?? 0, requests: result?.requests ?? 0, cacheHit: result?.cacheHit ?? false)
         guard let result else { return }
         known[item.path] = result.record.details

@@ -391,7 +391,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 Section {
                     ForEach(group.tracks) { item in trackRow(item, queue: order, albumArtist: group.artist, grouped: true, columns: false) }
                 } header: {
-                    AlbumHeader(group: group, artworkSlot: group.tracks.first.map { store.slot(for: $0) })
+                    AlbumHeader(group: group, artworkSlot: group.tracks.lazy.map { store.slot(for: $0) }.first { $0.thumbnail != nil })
                 }
             }
         } else {
@@ -402,7 +402,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
 
     private func trackRow(_ item: EngineItem, queue: [EngineItem], albumArtist: String?, grouped: Bool, columns: Bool) -> some View {
         let current = playback.current
-        let nowPlaying = current.map { $0.location == location && $0.directory == directory && $0.name == item.name } ?? false
+        let nowPlaying = current.map { $0.location == location && $0.directory == directory && $0.openPath == (item.path.split(separator: "/").last.map(String.init) ?? item.name) } ?? false
         return Button {
             if selecting { toggle(item) } else { open(item, queue) }
         } label: {
@@ -644,7 +644,7 @@ struct TrackRow: View {
     @ScaledMetric(relativeTo: .body) private var artworkSide: CGFloat = 48
 
     private var details: MediaDetails? { slot.details }
-    private var title: String { details?.title ?? item.name }
+    private var title: String { MusicTitle.display(metadata: details?.title, filename: item.name) }
     private var subtitle: String? {
         let artist = details?.artist
         if grouped { return artist == albumArtist ? nil : artist }

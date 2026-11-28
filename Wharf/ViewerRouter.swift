@@ -41,6 +41,17 @@ enum ViewerRouter {
     }
 }
 
+/// Display only: leave the original filename, paths and sort keys alone.
+enum MusicTitle {
+    static func display(metadata: String?, filename: String) -> String {
+        if let metadata, !metadata.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return metadata }
+        let name = filename as NSString
+        guard ViewerRouter.audioExtensions.contains(name.pathExtension.lowercased()) else { return filename }
+        let stem = name.deletingPathExtension
+        return stem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? filename : stem
+    }
+}
+
 /// A file in a location. Each queue entry has its own identity, so the same
 /// file can be queued twice.
 struct FileRef: Identifiable, Hashable {
@@ -49,6 +60,7 @@ struct FileRef: Identifiable, Hashable {
     let directory: String
     let name: String
     let size: Int64?
+    let modTime: String?
     /// The listing's own identity for the file when it isn't the display name
     /// (a Telegram message route). Opening by it needs no lookup by name.
     let handle: String?
@@ -57,18 +69,23 @@ struct FileRef: Identifiable, Hashable {
     /// What to pass as the path when opening the file in its directory.
     var openPath: String { handle ?? name }
 
-    init(location: LocationRef, directory: String, name: String, size: Int64?, handle: String? = nil) {
+    var musicCacheKey: String {
+        MediaDetailsCache.musicKey(location: location, directory: directory, name: openPath, size: size, modTime: modTime)
+    }
+
+    init(location: LocationRef, directory: String, name: String, size: Int64?, handle: String? = nil, modTime: String? = nil) {
         self.location = location
         self.directory = directory
         self.name = name
         self.size = size
         self.handle = handle
+        self.modTime = modTime
     }
 
     init(_ item: EngineItem, location: LocationRef, directory: String) {
         let last = item.path.split(separator: "/").last.map(String.init)
         self.init(location: location, directory: directory, name: item.name, size: item.hasSize ? item.size : nil,
-                  handle: last == item.name ? nil : last)
+                  handle: last == item.name ? nil : last, modTime: item.modTime)
     }
 }
 
