@@ -79,6 +79,16 @@ final class LyricsPreferences: ObservableObject {
     }
 }
 
+/// The exact relative names probed by the adjacent lyrics resolver, in order.
+enum LyricsSidecar {
+    static func candidates(for name: String) -> [String] {
+        let basename = (name as NSString).lastPathComponent
+        guard basename == name else { return [] }
+        let stem = (basename as NSString).deletingPathExtension
+        return [stem + ".lrc", stem + ".LRC"]
+    }
+}
+
 /// Owned by PlaybackController, independent from the player surface's lifetime.
 /// Receives its already-open asset, so lyric inspection never starts a second
 /// audio download or replaces the AVPlayer / AirPlay item.
@@ -174,12 +184,9 @@ final class LyricsCoordinator: ObservableObject {
 
     private static func sidecar(spec: EngineSpec, name: String, offline: Bool) async -> String? {
         guard !(offline && spec.kind != "local"), !Task.isCancelled else { return nil }
-        let basename = (name as NSString).lastPathComponent
-        guard basename == name else { return nil }
-        let stem = (basename as NSString).deletingPathExtension
-        for suffix in ["lrc", "LRC"] {
+        for path in LyricsSidecar.candidates(for: name) {
             guard !Task.isCancelled else { return nil }
-            let response = try? await EngineClient.call(EngineRequest(op: "readText", spec: spec, path: stem + "." + suffix, maxBytes: 1_048_576))
+            let response = try? await EngineClient.call(EngineRequest(op: "readText", spec: spec, path: path, maxBytes: 1_048_576))
             guard !Task.isCancelled else { return nil }
             guard let encoded = response?.data?.data, let data = Data(base64Encoded: encoded), data.count <= 1_048_576 else { continue }
             let text = String(data: data, encoding: .utf8)

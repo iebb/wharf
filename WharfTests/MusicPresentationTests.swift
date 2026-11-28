@@ -18,6 +18,62 @@ struct MusicPresentationTests {
         #expect(file.openPath == "A quiet take.v2.MP3")
     }
 
+    @Test func linkedLyricsUseOriginalFilenamesBeforeSearchAndSorting() {
+        let track = item("01 Lantern Row.m4a")
+        let sidecar = item("01 Lantern Row.LRC")
+        let loose = item("Lantern Row.lrc") // The metadata/display title is not the lookup name.
+        let unpaired = item("Other.m4a")
+        let listing = [unpaired, loose, sidecar, track]
+        let links = MusicLyricsLinks(listing: listing)
+        #expect(LyricsSidecar.candidates(for: track.name) == ["01 Lantern Row.lrc", sidecar.name])
+        #expect(links.hasSidecar(for: track))
+        #expect(links.hidesFile(named: sidecar.name)) // Explicit reveal can detect a hidden target.
+        #expect(!links.hidesFile(named: loose.name))
+        #expect(!links.hasSidecar(for: unpaired))
+        #expect(listing.filter(links.hides).map(\.id) == [sidecar.id])
+        let music = links.visibleItems(in: listing)
+        #expect(music.map(\.name) == [unpaired.name, loose.name, track.name])
+        #expect(music.filter { $0.name == sidecar.name }.isEmpty) // Search for only the hidden file.
+        let selectedInFiles: Set<String> = [sidecar.name, track.name]
+        #expect(music.filter { selectedInFiles.contains($0.name) }.map(\.id) == [track.id])
+        #expect(listing.filter { selectedInFiles.contains($0.name) }.map(\.id) == [sidecar.id, track.id])
+        #expect(listing.map(\.name) == ["Other.m4a", "Lantern Row.lrc", "01 Lantern Row.LRC", "01 Lantern Row.m4a"])
+    }
+
+    @Test func ambiguousOrNonExactLyricsStayVisible() {
+        let track = item("Same.mp3")
+        let sidecar = item("Same.lrc")
+        let listings = [
+            [track, item("Same.flac"), sidecar],
+            [track, sidecar, item("Same.LRC")],
+            [track, sidecar, sidecar],
+            [track, item("same.lrc"), item("Same.LrC")],
+            [track, item("Same.lrc", isDir: true)],
+            [track, item("Same.lrc", path: "Other/Same.lrc")],
+            [item("Café.m4a"), item("Cafe\u{301}.lrc")]
+        ]
+        for listing in listings {
+            let links = MusicLyricsLinks(listing: listing)
+            #expect(!links.hasSidecar(for: listing[0]))
+            #expect(!listing.contains(where: links.hides))
+        }
+    }
+
+    @Test func replacingListingDoesNotReuseLinksForSameNamedTracks() {
+        let track = item("Same.mp3") // Same identity within each directory-rooted listing.
+        let sidecar = item("Same.lrc")
+        let renamed = item("Renamed.lrc")
+        #expect(MusicLyricsLinks(listing: [track, sidecar]).hasSidecar(for: track))
+        #expect(!MusicLyricsLinks(listing: [track]).hasSidecar(for: track)) // Same name in another folder/server.
+        let refreshed = MusicLyricsLinks(listing: [track, renamed])
+        #expect(!refreshed.hasSidecar(for: track))
+        #expect(!refreshed.hides(renamed))
+    }
+
+    private func item(_ name: String, path: String? = nil, isDir: Bool = false) -> EngineItem {
+        EngineItem(name: name, path: path ?? name, isDir: isDir, size: 0, hasSize: true)
+    }
+
     @Test @MainActor func identicalListingNamesAndSizesDoNotShareCoverOrTags() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
