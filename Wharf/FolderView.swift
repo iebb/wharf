@@ -3,6 +3,12 @@ import QuickLook
 import UniformTypeIdentifiers
 
 struct FolderView: View {
+    private struct Listing {
+        let route: FolderRoute
+        let items: [EngineItem]
+        let lyricsLinks: MusicLyricsLinks
+    }
+
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @EnvironmentObject private var playback: PlaybackController
@@ -16,7 +22,8 @@ struct FolderView: View {
     @State private var batchDeleting: [EngineItem] = []
     @State private var deletingBatch = false
     @State private var operationStatus: String?
-    @State private var items: [EngineItem] = []
+    @State private var listing: Listing?
+    @State private var reloadID: UUID?
     @State private var loading = true
     @State private var failure: ListingPresentation?
     @State private var query = ""
@@ -36,12 +43,25 @@ struct FolderView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var title: String { path.isEmpty ? model.title(for: location) : (path as NSString).lastPathComponent }
+    private var route: FolderRoute { FolderRoute(location: location, path: path) }
+    private var currentListing: Listing? { listing?.route == route ? listing : nil }
+    private var items: [EngineItem] { currentListing?.items ?? [] }
+    // A transfer's explicit Show in Folder must reveal the real file. Use
+    // native List rows for that entry intent without changing the saved view.
+    private var presentedMediaKind: MediaKind? {
+        if media.mediaKind == .music, let highlightedName,
+           failure == nil, currentListing?.lyricsLinks.hidesFile(named: highlightedName) == true { return nil }
+        return media.mediaKind
+    }
+    private var musicLyricsLinks: MusicLyricsLinks? { presentedMediaKind == .music && failure == nil ? currentListing?.lyricsLinks : nil }
+    private var presentedItems: [EngineItem] { musicLyricsLinks?.visibleItems(in: items) ?? items }
     private var visible: [EngineItem] {
-        FileSort.apply(items.filter { query.isEmpty || $0.name.localizedStandardContains(query) }, key: model.sortKey, direction: model.sortDirection)
+        FileSort.apply(presentedItems.filter { query.isEmpty || $0.name.localizedStandardContains(query) }, key: model.sortKey, direction: model.sortDirection)
     }
     private var local: Bool { if case .connection = location { return false }; return true }
 
-    private var selectedItems: [EngineItem] { items.filter { selectedNames.contains($0.name) } }
+    private var selectedItems: [EngineItem] { presentedItems.filter { selectedNames.contains($0.name) } }
+    private var selectedCount: Int { presentedMediaKind == .music ? selectedItems.count : selectedNames.count }
     private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
     private var useGrid: Bool { media.current(fallback: model.layout) == .grid && !dynamicTypeSize.isAccessibilitySize }
 
@@ -104,7 +124,7 @@ struct FolderView: View {
             }
             if selecting {
                 Section {
-                    Text("\(selectedNames.count) Selected").font(.headline)
+                    Text("\(selectedCount) Selected").font(.headline)
                     Button(visible.allSatisfy { selectedNames.contains($0.name) } && !visible.isEmpty ? "Deselect All" : "Select All") {
                         let names = Set(visible.map(\.name))
                         if names.isSubset(of: selectedNames) { selectedNames.subtract(names) }
@@ -117,7 +137,7 @@ struct FolderView: View {
                 }
             }
             if let operationStatus { Text(operationStatus).font(.footnote).accessibilityAddTraits(.updatesFrequently) }
-            if let kind = media.mediaKind, !visible.isEmpty {
+            if let kind = presentedMediaKind, !visible.isEmpty {
                 mediaSections(kind, proxy: proxy)
             } else if useGrid {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
@@ -164,7 +184,7 @@ struct FolderView: View {
                 Menu {
                     if !selecting { Button("Select Files", systemImage: "checkmark.circle") { selecting = true } }
                     // Music view's Play All replaces Play Folder.
-                    if media.mediaKind != .music, visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
+                    if presentedMediaKind != .music, visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
                         Button("Play Folder", systemImage: "play.fill") { viewer.playFolder(visible, location: location, directory: path) }
                     }
                     Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true }
@@ -199,9 +219,9 @@ struct FolderView: View {
         } message: { Text("This permanently deletes the item and any contained files from “\(model.title(for: location))”.") }
         .confirmationDialog(batchDeleting.count == 1 ? "Delete “\(batchDeleting.first?.name ?? "")”?" : "Delete \(batchDeleting.count) Items?", isPresented: Binding(get: { !batchDeleting.isEmpty }, set: { if !$0 { batchDeleting = [] } }), titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
-                let targets = batchDeleting
+                let targets = musicLyricsLinks?.visibleItems(in: batchDeleting) ?? batchDeleting
                 batchDeleting = []
-                Task { await deleteSelection(targets) }
+                if !targets.isEmpty { Task { await deleteSelection(targets) } }
             }
             Button("Cancel", role: .cancel) { batchDeleting = [] }
         } message: {
@@ -238,7 +258,7 @@ struct FolderView: View {
 
     private func mediaSections(_ kind: MediaKind, proxy: ScrollViewProxy) -> some View {
         MediaFolderSections(
-            kind: kind, items: visible, location: location, directory: path,
+            kind: kind, items: visible, lyricsLinks: musicLyricsLinks ?? MusicLyricsLinks(), location: location, directory: path,
             handPicked: media.choice != .automatic, store: media.store, width: listWidth,
             sort: $media.sort, proxy: proxy, selecting: selecting,
             isSelected: { selectedNames.contains($0.name) }, toggle: toggle,
@@ -385,13 +405,20 @@ struct FolderView: View {
     }
 
     private func reload() async {
+        let request = UUID()
+        reloadID = request
         loading = true
-        failure = nil
-        defer { loading = false }
+        defer { if reloadID == request { loading = false } }
         do {
-            items = try await model.list(location: location, path: path)
+            let items = try await model.list(location: location, path: path)
+            guard reloadID == request, !Task.isCancelled else { return }
+            listing = Listing(route: route, items: items, lyricsLinks: MusicLyricsLinks(listing: items))
+            failure = nil
             await media.listed(items, fallback: model.layout)
-        } catch { failure = FileText.listing(error, name: model.title(for: location), isConnection: !local) }
+        } catch {
+            guard reloadID == request, !Task.isCancelled else { return }
+            failure = FileText.listing(error, name: model.title(for: location), isConnection: !local)
+        }
     }
 
     private func createFolder() async {

@@ -25,6 +25,47 @@ enum MediaKind: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// A presentation-only projection of one complete, directory-rooted listing.
+/// Build before searching/sorting; never cache this with track tags or artwork.
+struct MusicLyricsLinks {
+    private var sidecarByTrack: [Data: Data] = [:]
+    private var linkedSidecars: Set<Data> = []
+
+    init(listing: [EngineItem] = []) {
+        var filesByName: [Data: [EngineItem]] = [:]
+        var tracksBySidecar: [Data: [EngineItem]] = [:]
+        for item in listing where !item.isDir && item.path.utf8.elementsEqual(item.name.utf8) {
+            filesByName[Data(item.name.utf8), default: []].append(item)
+            if MediaKind.of(item) == .music {
+                for candidate in LyricsSidecar.candidates(for: item.name) {
+                    tracksBySidecar[Data(candidate.utf8), default: []].append(item)
+                }
+            }
+        }
+        // Exact bytes, not case-folded, normalized or metadata titles. A
+        // sidecar shared by two tracks, or two possible sidecars, is ambiguous.
+        for (name, tracks) in tracksBySidecar {
+            guard tracks.count == 1, let files = filesByName[name], files.count == 1 else { continue }
+            let track = tracks[0]
+            let candidates = LyricsSidecar.candidates(for: track.name)
+            let matches = candidates.reduce(0) { $0 + (filesByName[Data($1.utf8)]?.count ?? 0) }
+            guard matches == 1 else { continue }
+            let sidecarID = Data(files[0].id.utf8)
+            sidecarByTrack[Data(track.id.utf8)] = sidecarID
+            linkedSidecars.insert(sidecarID)
+        }
+    }
+
+    func hasSidecar(for track: EngineItem) -> Bool { sidecarByTrack[Data(track.id.utf8)] != nil }
+    // A confirmed sidecar's directory-relative identity is its exact name.
+    func hidesFile(named name: String) -> Bool { linkedSidecars.contains(Data(name.utf8)) }
+    func hides(_ item: EngineItem) -> Bool { !item.isDir && hidesFile(named: item.id) }
+
+    func visibleItems(in items: [EngineItem]) -> [EngineItem] {
+        linkedSidecars.isEmpty ? items : items.filter { !hides($0) }
+    }
+}
+
 /// What the View Options menu offers. Automatic is never stored.
 enum FolderViewChoice: String, CaseIterable, Identifiable, Sendable {
     case automatic, list, grid, photos, videos, music

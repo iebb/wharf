@@ -164,6 +164,9 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     let kind: MediaKind
     /// Filtered by search; folders first, in the list's sort order.
     let items: [EngineItem]
+    // Telegram's paged/filtered message listings cannot establish an exact
+    // sidecar name without the resolver's independent uniqueness search.
+    var lyricsLinks = MusicLyricsLinks()
     let location: LocationRef
     let directory: String
     /// The view was chosen by hand (an empty match gets its own message).
@@ -407,7 +410,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
             if selecting { toggle(item) } else { open(item, queue) }
         } label: {
             TrackRow(item: item, slot: store.slot(for: item), grouped: grouped, columns: columns, albumArtist: albumArtist,
-                     nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying,
+                     hasLinkedLyrics: lyricsLinks.hasSidecar(for: item), nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying,
                      selecting: selecting, selected: isSelected(item))
         }
         .buttonStyle(.plain)
@@ -631,12 +634,14 @@ private struct ArtworkTile: View {
 struct TrackRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: EngineItem
     let slot: MediaSlot
     let grouped: Bool
     let columns: Bool
     let albumArtist: String?
+    let hasLinkedLyrics: Bool
     let nowPlaying: Bool
     let playing: Bool
     let selecting: Bool
@@ -670,7 +675,37 @@ struct TrackRow: View {
     private var titleText: some View {
         Text(verbatim: title).font(.body)
             .foregroundStyle(nowPlaying ? MediaColor.accent(colorScheme) : Color.primary)
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+    }
+
+    private var lyricsBadge: some View {
+        let dark = colorScheme == .dark
+        let ink = dark ? Color(red: 229 / 255, green: 229 / 255, blue: 234 / 255)
+            : Color(red: 69 / 255, green: 70 / 255, blue: 77 / 255)
+        let background = dark ? Color(red: 44 / 255, green: 44 / 255, blue: 46 / 255)
+            : Color(red: 234 / 255, green: 237 / 255, blue: 240 / 255)
+        return Text(verbatim: "LRC").font(.caption2.weight(.semibold))
+            .foregroundStyle(contrast == .increased ? Color.primary : ink)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(background, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .fixedSize()
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var titleWithBadge: some View {
+        if hasLinkedLyrics {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    titleText.lineLimit(1).fixedSize()
+                    lyricsBadge
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    titleText.fixedSize(horizontal: false, vertical: true)
+                    lyricsBadge
+                }
+            }
+        } else {
+            titleText.lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+        }
     }
 
     var body: some View {
@@ -688,7 +723,7 @@ struct TrackRow: View {
                 ArtworkTile(slot: slot, size: columns ? 40 : (large ? 56 : artworkSide), radius: 6)
             }
             if columns {
-                titleText.frame(maxWidth: .infinity, alignment: .leading)
+                titleWithBadge.frame(maxWidth: .infinity, alignment: .leading)
                 // Leading, as the column headings: the default centres the text in its column.
                 Text(verbatim: details?.artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.22 }
@@ -697,14 +732,14 @@ struct TrackRow: View {
                 trailing.frame(width: 64, alignment: .trailing)
             } else if large {
                 VStack(alignment: .leading, spacing: 4) {
-                    titleText
+                    titleWithBadge
                     if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary) }
                     trailing
                 }
                 Spacer(minLength: 0)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
-                    titleText
+                    titleWithBadge
                     if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
                 }
                 Spacer(minLength: 8)
@@ -714,7 +749,7 @@ struct TrackRow: View {
         .frame(minHeight: 64)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: [title, details?.artist, details?.album, MediaText.spokenDuration(details?.duration)].compactMap { $0 }.joined(separator: ", ")))
+        .accessibilityLabel(Text(verbatim: [title, hasLinkedLyrics ? String(localized: "Linked lyrics") : nil, details?.artist, details?.album, MediaText.spokenDuration(details?.duration)].compactMap { $0 }.joined(separator: ", ")))
         .accessibilityValue(nowPlaying ? Text("Now Playing") : Text(verbatim: ""))
     }
 }

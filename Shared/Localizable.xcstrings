@@ -61,6 +61,9 @@
     "Try a different photo." : {
 
     },
+    "Linked lyrics" : {
+      "comment" : "Accessibility status spoken after a Music track title when it has an adjacent LRC file."
+    },
     "Look Up Lyrics Online" : {
       "comment" : "Settings Music switch for the optional online lookup feature."
     },
