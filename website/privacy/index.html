@@ -19,7 +19,7 @@
 <p class="lede">Wharf is a file explorer for iPhone and iPad, published by Kitta Ltd. This policy explains how Wharf handles information when you use the app and its Save to Wharf share extension.</p>
 
 <div class="summary">
-<p>Kitta Ltd does not collect or receive your files, passwords or usage data. Wharf has no accounts of its own, no analytics, no advertising and no tracking. Wharf talks to the servers and services you add. On its own it contacts only LRCLIB, to look up song lyrics, and you can turn that off.</p>
+<p>Kitta Ltd does not collect or receive your files, passwords or usage data. Wharf has no accounts of its own, no analytics, no advertising and no tracking. Wharf talks to the servers and services you add. On its own it contacts only LRCLIB, to look up song lyrics, and only if you turn that on.</p>
 </div>
 
 <h2>What Wharf collects</h2>
@@ -45,8 +45,8 @@
 <p>Your Telegram session is stored in the Keychain on your device and doesn't sync. Wharf keeps your account name, user ID and username with the connection, and stores chat names, chat photos and your folder list on your device so the app opens quickly. Sign Out ends the session with Telegram and deletes the session, chat names, chat photos and folder list from your device. Remove Connection also deletes the account name and ID. Telegram handles your account under the <a href="https://telegram.org/privacy">Telegram Privacy Policy</a>. Wharf is an independent app and is not affiliated with Telegram.</p>
 
 <h2>Lyrics</h2>
-<p>When you play a song, Wharf first looks for lyrics in the song file and in a lyrics file with the same name in the same folder. If neither has any, Wharf sends the song's title, artist and album, as written in the file, and its length to LRCLIB (lrclib.net), a free lyrics service. It never sends the file name, its location, your servers or your accounts. Like any website, LRCLIB can see your device's IP address. Lyrics aren't saved on your device.</p>
-<p>This lookup is on by default. To turn it off, go to Settings › Music › Look Up Lyrics Online in Wharf. LRCLIB handles requests under its own practices.</p>
+<p>If you've turned on online lyrics and play a song, Wharf first looks for lyrics in the song file and in a lyrics file with the same name in the same folder. If neither has any, Wharf sends the song's title, artist and album, as written in the file, and its length to LRCLIB (lrclib.net), a free lyrics service. It never sends the file name, its location, your servers or your accounts. LRCLIB and its hosting providers can see your device's IP address and that the request came from Wharf. Lyrics aren't saved on your device.</p>
+<p>This lookup is off unless you turn it on, in Settings › Music › Look Up Lyrics Online. Before it turns on, Wharf shows what will be sent and asks you to confirm. If you turn it off again, Wharf stops sending lookups straight away. LRCLIB handles requests under its own practices.</p>
 
 <h2>Stored on your device</h2>
 <ul>
@@ -71,7 +71,7 @@
 <ul>
 <li>the servers and storage services you add, which handle it under their owners' practices;</li>
 <li>Telegram, if you add a Telegram connection;</li>
-<li>LRCLIB, for lyrics lookups, unless you turn them off.</li>
+<li>LRCLIB, for lyrics lookups, only if you turn them on.</li>
 </ul>
 <p>Wharf includes open-source components, such as rclone for file connections and Runestone for the code editor. They run on your device and have no analytics, advertising or tracking in Wharf. Links you tap, such as Made with AirBuild, open in your browser, and the site you visit handles the request.</p>
 
