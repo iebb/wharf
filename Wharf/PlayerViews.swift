@@ -199,10 +199,17 @@ struct NowPlayingView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     var inColumn = false
     @State private var scrubbing: Double?
     @State private var showQueue = false
-    @State private var showLyrics = false
+    private var showLyrics: Bool { viewer.nowPlayingShowsLyrics }
+    private var canToggleLyrics: Bool { playback.phase == .ready && !playback.hasVideo }
+
+    private var isReading: Bool {
+        showLyrics && !playback.hasVideo && (playback.phase == .ready || playback.phase == .loading)
+    }
 
     var body: some View {
         ViewerChrome(title: String(localized: "Now Playing"), inColumn: inColumn) {
@@ -214,10 +221,6 @@ struct NowPlayingView: View {
             }
             Menu {
                 Button("Up Next", systemImage: "list.bullet") { showQueue = true }
-                // Audio that is ready to play only; video never gets a lyrics lookup.
-                if playback.phase == .ready && !playback.hasVideo {
-                    Button("Lyrics", systemImage: "quote.bubble") { showLyrics = true }
-                }
                 if let file = playback.current {
                     Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
                     Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
@@ -229,36 +232,14 @@ struct NowPlayingView: View {
             } label: { Image(systemName: "ellipsis.circle") }
             .accessibilityLabel("More")
         } content: {
-            ScrollView {
-                VStack(spacing: 20) {
-                    artworkView
-                    VStack(spacing: 4) {
-                        Text(playback.title).font(.title.weight(.semibold))
-                            .multilineTextAlignment(.center).lineLimit(nil)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let source = sourceLine { Text(source).font(.footnote).foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center).lineLimit(nil)
-                            .fixedSize(horizontal: false, vertical: true) }
-                    }
-                    switch playback.phase {
-                    case .failed(let failure): PlaybackFailureView(failure: failure)
-                    case .loading: ProgressView("Loading…")
-                    default: EmptyView()
-                    }
-                    scrubber
-                    transport
-                    if !dynamicTypeSize.isAccessibilitySize { secondaryControls }
-                    else if playback.multipleRoutes {
-                        RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay")
-                    }
-                }
-                .padding(20)
-                .frame(maxWidth: 560)
-                .frame(maxWidth: .infinity)
+            ViewThatFits(in: .vertical) {
+                pinnedPlayer
+                scrollingPlayer
             }
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .sheet(isPresented: $showQueue) { NavigationStack { UpNextView() } }
-        .sheet(isPresented: $showLyrics) { LyricsSheet(lyrics: playback.lyrics) }
         .presentationDetents([.large])
         .viewerActions(.nowPlaying)
     }
@@ -269,22 +250,118 @@ struct NowPlayingView: View {
         return playback.artist ?? location
     }
 
-    private var artworkView: some View {
-        let normalSide: CGFloat = sizeClass == .regular ? 320 : 235
-        let side = dynamicTypeSize.isAccessibilitySize ? max(120, normalSide * 0.5) : normalSide
-        return Group {
+    private var pinnedPlayer: some View {
+        VStack(spacing: 16) {
+            GeometryReader { geometry in
+                if isReading {
+                    lyricsPanel()
+                } else {
+                    let side = min(coverLimit, geometry.size.width, geometry.size.height)
+                    if side > 0 {
+                        artworkView(side: side, radius: 16, iconSize: min(72, side * 0.38))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    }
+                }
+            }
+            // State an ideal reading height for ViewThatFits, independent of the
+            // selected mode and the length or loading state of the lyrics.
+            .frame(minHeight: 144, idealHeight: 144, maxHeight: .infinity)
+            playerControls
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20)
+    }
+
+    private var scrollingPlayer: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 16) {
+                    // In the single-scroll fallback, don't put a whole song
+                    // between the top of the screen and the playback controls.
+                    playerControls.id(PlayerScrollAnchor.controls)
+                    if isReading {
+                        lyricsPanel(sharesPlayerScroll: true)
+                    } else {
+                        GeometryReader { geometry in
+                            let side = min(coverLimit, geometry.size.width, geometry.size.height)
+                            artworkView(side: side, radius: 16, iconSize: min(72, side * 0.38))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        .frame(height: dynamicTypeSize.isAccessibilitySize ? 120 : 144)
+                    }
+                }
+                .padding(20)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isReading { LyricsPanel.DocumentTools(lyrics: playback.lyrics, proxy: proxy) }
+            }
+            .onChange(of: playback.current?.id) { _, _ in
+                if isReading && !voiceOver { proxy.scrollTo(PlayerScrollAnchor.controls, anchor: .top) }
+            }
+        }
+    }
+
+    private enum PlayerScrollAnchor: Hashable { case controls }
+
+    private func lyricsPanel(sharesPlayerScroll: Bool = false) -> some View {
+        LyricsPanel(lyrics: playback.lyrics, sharesPlayerScroll: sharesPlayerScroll)
+            .id(playback.current?.id)
+    }
+
+    private var playerControls: some View {
+        VStack(spacing: 16) {
+            identity
+            switch playback.phase {
+            case .failed(let failure): PlaybackFailureView(failure: failure)
+            case .loading: ProgressView("Loading…")
+            default: EmptyView()
+            }
+            scrubber
+            transport
+            secondaryControls
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var identity: some View {
+        let largeText = dynamicTypeSize.isAccessibilitySize
+        return HStack(spacing: 12) {
+            // Reserve the same width in both modes so long titles wrap the same
+            // way and changing modes does not move the position or transport.
+            if isReading {
+                artworkView(side: 48, radius: 8, iconSize: 22)
+            } else {
+                Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
+            }
+            VStack(alignment: largeText ? .leading : .center, spacing: 4) {
+                Text(playback.title).font(.title.weight(.semibold))
+                if let source = sourceLine { Text(source).font(.footnote).foregroundStyle(.secondary) }
+            }
+            .multilineTextAlignment(largeText ? .leading : .center)
+            .fixedSize(horizontal: false, vertical: true)
+            if !largeText {
+                Color.clear.frame(width: 48, height: 1).accessibilityHidden(true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: largeText ? .leading : .center)
+    }
+
+    private var coverLimit: CGFloat { sizeClass == .regular ? 320 : 235 }
+
+    private func artworkView(side: CGFloat, radius: CGFloat, iconSize: CGFloat) -> some View {
+        Group {
             if let artwork = playback.artwork {
                 Image(uiImage: artwork).resizable().scaledToFill()
             } else {
                 Image(systemName: "waveform")
-                    .font(.system(size: 72, weight: .regular))
+                    .font(.system(size: iconSize))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(.secondarySystemBackground))
             }
         }
         .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .clipShape(RoundedRectangle(cornerRadius: radius))
         .accessibilityHidden(true)
     }
 
@@ -322,27 +399,33 @@ struct NowPlayingView: View {
     @ViewBuilder
     private var transport: some View {
         if dynamicTypeSize.isAccessibilitySize {
-            VStack(spacing: 16) {
-                HStack(spacing: 24) {
+            twoRowTransport
+                // Titles, source and times keep the user's full text size.
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    backControl
                     previousControl
                     playControl
                     nextControl
-                }
-                HStack(spacing: 24) {
-                    backControl
-                    speedControl
                     forwardControl
                 }
+                twoRowTransport
             }
-            // Limit only the control glyphs. Titles, source and times keep
-            // the user's full text size, and scroll rather than compress.
-            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-        } else {
-            HStack(spacing: 12) {
-                backControl
+        }
+    }
+
+    private var twoRowTransport: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 24) {
                 previousControl
                 playControl
                 nextControl
+            }
+            HStack(spacing: 24) {
+                backControl
+                if dynamicTypeSize.isAccessibilitySize { speedControl }
                 forwardControl
             }
         }
@@ -401,9 +484,49 @@ struct NowPlayingView: View {
         .accessibilityLabel("Playback Speed")
     }
 
+    private var lyricsToggle: some View {
+        let accent = MediaColor.accent(colorScheme)
+        return Button {
+            viewer.nowPlayingShowsLyrics.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                Text("Lyrics")
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .foregroundStyle(showLyrics ? accent : Color.primary)
+            .background(showLyrics ? accent.opacity(0.14) : Color(.secondarySystemBackground), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(showLyrics ? [.isSelected] : [])
+    }
+
+    @ViewBuilder
     private var secondaryControls: some View {
-        HStack(spacing: 20) {
-            speedControl
+        if canToggleLyrics || !dynamicTypeSize.isAccessibilitySize || playback.multipleRoutes {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) {
+                    if canToggleLyrics { lyricsToggle }
+                    if !dynamicTypeSize.isAccessibilitySize || playback.multipleRoutes { auxiliaryControls }
+                }
+                VStack(spacing: 8) {
+                    if canToggleLyrics { lyricsToggle }
+                    if !dynamicTypeSize.isAccessibilitySize || playback.multipleRoutes { auxiliaryControls }
+                }
+            }
+        }
+    }
+
+    private var auxiliaryControls: some View {
+        HStack(spacing: 16) {
+            if !dynamicTypeSize.isAccessibilitySize { speedControl }
             // Only when there is somewhere else to play; no dead AirPlay control.
             if playback.multipleRoutes {
                 RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay")

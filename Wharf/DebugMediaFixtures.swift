@@ -106,6 +106,38 @@ enum DebugMediaFixtures {
         let untagged = music.appendingPathComponent("untitled take 3.m4a")
         if missing(untagged) { try? await writeAudio(to: untagged, seconds: 19, frequency: 523, tags: []) }
 
+        let lyrics = folder("Player Lyrics Check")
+        let timedTrack = lyrics.appendingPathComponent("Lantern Row.m4a")
+        if missing(timedTrack) {
+            let artwork = albumArt(title: "Harbour Lights", hue: 0.58)
+            try? await writeAudio(to: timedTrack, seconds: 72, frequency: 440, tags: [
+                tag(.commonIdentifierTitle, "Lantern Row" as NSString),
+                tag(.commonIdentifierArtist, "Wharf Test Tones" as NSString),
+                tag(.commonIdentifierArtwork, artwork as NSData, dataType: kCMMetadataBaseDataType_JPEG as String),
+            ])
+        }
+        let timedLyrics = lyrics.appendingPathComponent("Lantern Row.lrc")
+        if missing(timedLyrics) {
+            try? Data("""
+            [00:00.00]Harbour lights are coming on
+            [00:05.00]First rope against the rail
+            [00:10.00]Last feet on the gangway
+            [00:15.00]A bell above the water
+            [00:20.00]Mist crosses the first light
+            [00:25.00]The tide turns in the dark
+            [00:30.00]A boat clears the point
+            [00:35.00]Blue lantern at thirty-five
+            [00:40.00]A quiet stretch of water
+            [00:45.00]Amber beacon at forty-five
+            [00:50.00]Another light above the pier
+            [00:55.00]The last line drifts away
+            [01:00.00]Waves settle under the quay
+            [01:05.00]The harbour falls quiet
+            """.utf8).write(to: timedLyrics, options: .atomic)
+        }
+        let noLyricsTrack = lyrics.appendingPathComponent("Untitled Test Tone.m4a")
+        if missing(noLyricsTrack) { try? await writeAudio(to: noLyricsTrack, seconds: 30, frequency: 330, tags: []) }
+
         let mixed = folder("Mixed Folder")
         for index in 0..<3 {
             let url = mixed.appendingPathComponent("Snapshot \(index + 1).jpg")
