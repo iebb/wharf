@@ -193,6 +193,13 @@ struct PlaybackFailureView: View {
 
 // MARK: - Audio
 
+enum NowPlayingTextStyle {
+    static func detail(_ colorScheme: ColorScheme) -> AnyShapeStyle {
+        if colorScheme == .dark { return AnyShapeStyle(HierarchicalShapeStyle.secondary) }
+        return AnyShapeStyle(Color(WharfColor.hex(0x636366)))
+    }
+}
+
 struct NowPlayingView: View {
     @EnvironmentObject private var playback: PlaybackController
     @EnvironmentObject private var viewer: ViewerCenter
@@ -335,7 +342,9 @@ struct NowPlayingView: View {
             }
             VStack(alignment: largeText ? .leading : .center, spacing: 4) {
                 Text(playback.title).font(.title.weight(.semibold))
-                if let source = sourceLine { Text(source).font(.footnote).foregroundStyle(.secondary) }
+                if let source = sourceLine {
+                    Text(source).font(.footnote).foregroundStyle(NowPlayingTextStyle.detail(colorScheme))
+                }
             }
             .multilineTextAlignment(largeText ? .leading : .center)
             .fixedSize(horizontal: false, vertical: true)
@@ -388,7 +397,7 @@ struct NowPlayingView: View {
                 if total > 0 { Text("-\(PlaybackText.time(total - value))") }
             }
             .font(.footnote.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(NowPlayingTextStyle.detail(colorScheme))
             .accessibilityHidden(true)
             if playback.phase == .ready && !playback.seekable {
                 Text("Seeking isn't available for this file.").font(.footnote).foregroundStyle(.secondary)
