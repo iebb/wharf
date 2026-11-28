@@ -49,7 +49,8 @@ struct LyricsPanel: View {
             switch lyrics.state {
             case .idle:
                 if playback.phase == .loading {
-                    Text("Lyrics will appear when the song is ready.").foregroundStyle(.secondary)
+                    Text("Lyrics will appear when the song is ready.")
+                        .foregroundStyle(NowPlayingTextStyle.detail(colorScheme))
                 } else {
                     ProgressView("Finding lyrics…")
                 }
@@ -74,7 +75,9 @@ struct LyricsPanel: View {
     private func status(_ title: LocalizedStringKey, symbol: String, detail: LocalizedStringKey?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(title, systemImage: symbol).font(.subheadline.weight(.semibold))
-            if let detail { Text(detail).font(.footnote).foregroundStyle(.secondary) }
+            if let detail {
+                Text(detail).font(.footnote).foregroundStyle(NowPlayingTextStyle.detail(colorScheme))
+            }
         }
     }
 
@@ -167,7 +170,8 @@ struct LyricsPanel: View {
                     .accessibilityAddTraits(isActive ? [.isSelected] : [])
                     .id(Anchor.line(line.id))
             }
-            Text("Lyrics · \(value.source)").font(.caption).foregroundStyle(.secondary).padding(.top, 12)
+            Text("Lyrics · \(value.source)").font(.caption)
+                .foregroundStyle(NowPlayingTextStyle.detail(colorScheme)).padding(.top, 12)
         }
         .padding(16)
     }
