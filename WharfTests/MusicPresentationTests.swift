@@ -59,6 +59,51 @@ struct MusicPresentationTests {
         }
     }
 
+    @Test func differentlyCasedTracksCanShareOneSidecarOnAFoldingSource() {
+        // Both audio files can coexist because their extensions differ. Model
+        // case-insensitive lookup: both resolver candidate sets can open one LRC.
+        let tracks = [item("Lantern.m4a"), item("lantern.flac")]
+        let sidecar = item("Lantern.lrc")
+        let listing = tracks + [sidecar]
+        for track in tracks {
+            let probes = LyricsSidecar.candidates(for: track.name)
+            #expect(probes.contains { $0.caseInsensitiveCompare(sidecar.name) == .orderedSame })
+            #expect(probes.contains(sidecar.name) == (track.id == tracks[0].id))
+        }
+
+        for source in [MusicLyricsLinks.Source.local, .connection] {
+            let links = MusicLyricsLinks(listing: listing, source: source)
+            #expect(!tracks.contains(where: links.hasSidecar))
+            #expect(links.visibleItems(in: listing).map(\.id) == listing.map(\.id))
+            #expect(!links.hidesFile(named: sidecar.name))
+        }
+    }
+
+    @Test func uncertainConnectionsKeepEvenApparentlyUniqueSidecarsVisible() {
+        let track = item("Lantern.m4a")
+        let sidecar = item("Lantern.lrc")
+        let listing = [track, sidecar]
+        let links = MusicLyricsLinks(listing: listing, source: .connection)
+        #expect(!links.hasSidecar(for: track))
+        #expect(links.visibleItems(in: listing).map(\.id) == listing.map(\.id))
+        #expect(!links.hidesFile(named: sidecar.name))
+    }
+
+    @Test func foldingOnlyVetoesLinksAndNeverCreatesThem() {
+        let track = item("Lantern.m4a")
+        let exact = item("Lantern.LRC")
+        let alias = item("lantern.LrC")
+        let unique = MusicLyricsLinks(listing: [track, exact])
+        #expect(unique.hasSidecar(for: track))
+        #expect(unique.hides(exact))
+
+        for listing in [[track, alias], [track, exact, alias]] {
+            let links = MusicLyricsLinks(listing: listing)
+            #expect(!links.hasSidecar(for: track))
+            #expect(links.visibleItems(in: listing).map(\.id) == listing.map(\.id))
+        }
+    }
+
     @Test func replacingListingDoesNotReuseLinksForSameNamedTracks() {
         let track = item("Same.mp3") // Same identity within each directory-rooted listing.
         let sidecar = item("Same.lrc")

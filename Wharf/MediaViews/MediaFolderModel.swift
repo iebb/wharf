@@ -31,24 +31,39 @@ struct MusicLyricsLinks {
     private var sidecarByTrack: [Data: Data] = [:]
     private var linkedSidecars: Set<Data> = []
 
-    init(listing: [EngineItem] = []) {
+    enum Source {
+        case local, connection
+    }
+
+    init(listing: [EngineItem] = [], source: Source = .local) {
+        // The listing doesn't expose remote case rules. Until verified,
+        // leave remote sidecars visible rather than assuming ownership.
+        guard case .local = source else { return }
+
+        // Local volumes can fold case too; use this key only for ambiguity.
+        let locale = Locale(identifier: "en_US_POSIX")
+        func lookupKey(_ name: String) -> Data {
+            Data(name.folding(options: .caseInsensitive, locale: locale).utf8)
+        }
+
         var filesByName: [Data: [EngineItem]] = [:]
         var tracksBySidecar: [Data: [EngineItem]] = [:]
         for item in listing where !item.isDir && item.path.utf8.elementsEqual(item.name.utf8) {
-            filesByName[Data(item.name.utf8), default: []].append(item)
+            filesByName[lookupKey(item.name), default: []].append(item)
             if MediaKind.of(item) == .music {
-                for candidate in LyricsSidecar.candidates(for: item.name) {
-                    tracksBySidecar[Data(candidate.utf8), default: []].append(item)
+                // The .lrc and .LRC probes have the same key on folding sources.
+                for key in Set(LyricsSidecar.candidates(for: item.name).map(lookupKey)) {
+                    tracksBySidecar[key, default: []].append(item)
                 }
             }
         }
-        // Exact bytes, not case-folded, normalized or metadata titles. A
-        // sidecar shared by two tracks, or two possible sidecars, is ambiguous.
         for (name, tracks) in tracksBySidecar {
             guard tracks.count == 1, let files = filesByName[name], files.count == 1 else { continue }
             let track = tracks[0]
             let candidates = LyricsSidecar.candidates(for: track.name)
-            let matches = candidates.reduce(0) { $0 + (filesByName[Data($1.utf8)]?.count ?? 0) }
+            // Folding can reject ambiguity, never establish a positive match.
+            guard candidates.contains(where: { $0.utf8.elementsEqual(files[0].name.utf8) }) else { continue }
+            let matches = Set(candidates.map(lookupKey)).reduce(0) { $0 + (filesByName[$1]?.count ?? 0) }
             guard matches == 1 else { continue }
             let sidecarID = Data(files[0].id.utf8)
             sidecarByTrack[Data(track.id.utf8)] = sidecarID

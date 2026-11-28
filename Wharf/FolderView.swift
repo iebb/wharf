@@ -412,7 +412,8 @@ struct FolderView: View {
         do {
             let items = try await model.list(location: location, path: path)
             guard reloadID == request, !Task.isCancelled else { return }
-            listing = Listing(route: route, items: items, lyricsLinks: MusicLyricsLinks(listing: items))
+            let lyricsLinks = MusicLyricsLinks(listing: items, source: local ? .local : .connection)
+            listing = Listing(route: route, items: items, lyricsLinks: lyricsLinks)
             failure = nil
             await media.listed(items, fallback: model.layout)
         } catch {
