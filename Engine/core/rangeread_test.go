@@ -23,9 +23,14 @@ type rangeResult struct {
 
 func callReadRange(t *testing.T, dir, name string, offset, maxBytes int64) (rangeResult, []byte) {
 	t.Helper()
+	return callReadRangeWithExpectedSize(t, dir, name, offset, maxBytes, nil)
+}
+
+func callReadRangeWithExpectedSize(t *testing.T, dir, name string, offset, maxBytes int64, expectedSize *int64) (rangeResult, []byte) {
+	t.Helper()
 	body, _ := json.Marshal(map[string]any{
 		"op": "readRange", "spec": map[string]any{"kind": "local", "root": dir},
-		"path": name, "offset": offset, "maxBytes": maxBytes,
+		"path": name, "offset": offset, "maxBytes": maxBytes, "expectedSize": expectedSize,
 	})
 	var result rangeResult
 	if err := json.Unmarshal([]byte(Call(string(body))), &result); err != nil {
@@ -71,6 +76,22 @@ func TestReadRangeStopsAtTheEnd(t *testing.T) {
 	result, data = callReadRange(t, dir, "photo one.jpg", 1000, 10)
 	if !result.OK || len(data) != 0 || result.Data.Size != 1000 {
 		t.Fatalf("read past the end must be empty: %+v", result)
+	}
+}
+
+func TestReadRangeRejectsChangedObjectSize(t *testing.T) {
+	dir, payload := rangeFixture(t, 100)
+	// With no precondition the old 999-byte prefix would clamp to, and
+	// consume, the whole shorter replacement.
+	expectedSize := int64(1000)
+	result, data := callReadRangeWithExpectedSize(t, dir, "photo one.jpg", 0, 999, &expectedSize)
+	if result.OK || result.Code != "changed" || len(data) != 0 {
+		t.Fatalf("expected a size mismatch with no data, got %+v", result)
+	}
+	expectedSize = 100
+	result, data = callReadRangeWithExpectedSize(t, dir, "photo one.jpg", 0, 99, &expectedSize)
+	if !result.OK || !bytes.Equal(data, payload[:99]) {
+		t.Fatalf("matching size should return the requested span, got %+v", result)
 	}
 }
 

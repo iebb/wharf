@@ -107,7 +107,8 @@ type request struct {
 	CreateOnly bool         `json:"createOnly"`
 
 	// Header reads for thumbnails and track details (rangeread.go).
-	Offset int64 `json:"offset"`
+	Offset       int64  `json:"offset"`
+	ExpectedSize *int64 `json:"expectedSize"`
 }
 
 // fileVersion identifies the content an editor opened. SHA-256 is computed

@@ -102,7 +102,8 @@ func rangeFs(s spec, timeout time.Duration) (fs.Fs, []string, error) {
 
 // readRange returns at most maxBytes (capped at maxRangeBytes) starting at
 // offset, plus the file's size so the caller can plan a second header read.
-// Reading past the end returns no data.
+// Reading past the end returns no data. An optional size precondition is
+// checked against the existing object lookup before opening its body.
 func readRange(req request) string {
 	if req.Spec == nil {
 		return fail("other", "missing location", nil)
@@ -131,6 +132,9 @@ func readRange(req request) string {
 		return fail(code, msg, nil)
 	}
 	size := obj.Size()
+	if req.ExpectedSize != nil && (size < 0 || size != *req.ExpectedSize) {
+		return fail("changed", "The file size changed.", nil)
+	}
 	result := map[string]any{"size": size, "hasSize": size >= 0, "bytes": int64(0), "data": ""}
 	if size >= 0 && req.Offset >= size {
 		return okData(result)
