@@ -271,7 +271,7 @@ enum DebugMediaFixtures {
         try await writeAudio(to: url, seconds: 90, frequency: frequency, tags: [titleItem, artistItem])
     }
 
-    private static func writeAudio(to url: URL, seconds: Int, frequency: Double, tags: [AVMetadataItem]) async throws {
+    static func writeAudio(to url: URL, seconds: Int, frequency: Double, tags: [AVMetadataItem]) async throws {
         let raw = url.deletingPathExtension().appendingPathExtension("raw.m4a")
         try? FileManager.default.removeItem(at: raw)
         let rate = 44_100.0
