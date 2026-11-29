@@ -14,10 +14,10 @@ enum PlaybackFailure: Equatable {
 enum PlaybackText {
     static func readMessage(code: String) -> String {
         switch code {
-        case "auth": String(localized: "Check the sign-in details for this connection.")
-        case "offline": String(localized: "Connect to a network, then try again.")
+        case "auth", "email_auth": String(localized: "Check the sign-in details for this connection.")
+        case "offline", "email_offline": String(localized: "Connect to a network, then try again.")
         case "timeout": String(localized: "The server didn't respond. Check that you can reach it from this network.")
-        case "notfound": String(localized: "It may have been moved or deleted.")
+        case "notfound", "email_gone": String(localized: "It may have been moved or deleted.")
         case "denied": String(localized: "You don't have permission to open this file.")
         default: String(localized: "Check the connection and try again.")
         }
@@ -152,6 +152,13 @@ final class PlaybackController: ObservableObject {
     private(set) var videoPresentation: VideoPlaybackPresentation?
     private var scenePhase: ScenePhase = .active
     private var continuingThroughBuffering = false
+    private var stagedEmail: (fileID: UUID, preview: EmailPreviewFile)?
+    var isPlayingEmail: Bool { stagedEmail != nil }
+
+    func emailPreview(for file: FileRef) -> EmailPreviewFile? {
+        stagedEmail?.fileID == file.id ? stagedEmail?.preview : nil
+    }
+
     private var artworkTask: Task<Void, Never>?
     private var timeObserver: Any?
     private var playerObservation: NSKeyValueObservation?
@@ -276,18 +283,29 @@ final class PlaybackController: ObservableObject {
     // MARK: Queue
 
     func start(_ files: [FileRef], at start: Int) {
-        guard !files.isEmpty else { return }
+        guard !files.isEmpty, !files.contains(where: { model.isEmail($0.location) }) else { return }
+        // Take the old AVPlayerItem down before releasing its staged file.
+        if stagedEmail != nil { close() }
         queue = files
         load(min(max(0, start), files.count - 1))
     }
 
+    func startEmail(_ file: FileRef, preview: EmailPreviewFile) {
+        close()
+        stagedEmail = (file.id, preview)
+        queue = [file]
+        load(0)
+    }
+
     func playNext(_ file: FileRef) {
+        guard stagedEmail == nil, !model.isEmail(file.location) else { return }
         guard let index else { start([file], at: 0); return }
         queue.insert(file, at: index + 1)
         updateCommands()
     }
 
     func addToQueue(_ file: FileRef) {
+        guard stagedEmail == nil, !model.isEmail(file.location) else { return }
         guard index != nil else { start([file], at: 0); return }
         queue.append(file)
         updateCommands()
@@ -387,6 +405,7 @@ final class PlaybackController: ObservableObject {
         itemID = UUID()
         lyrics.cancel()
         teardownItem()
+        stagedEmail = nil
         queue = []
         index = nil
         phase = .idle
@@ -407,6 +426,7 @@ final class PlaybackController: ObservableObject {
         teardownItem()
         index = position
         let file = queue[position]
+        let email = emailPreview(for: file)
         phase = .loading
         elapsed = resumeAt
         duration = nil
@@ -419,10 +439,15 @@ final class PlaybackController: ObservableObject {
         publishNowPlaying()
         Task {
             do {
-                let spec = try model.spec(for: file.location, directory: file.directory)
+                let spec = if email != nil { EngineSpec(kind: "email") }
+                    else { try model.spec(for: file.location, directory: file.directory) }
                 let url: URL
                 var opened: StreamSession?
-                if spec.kind == "local" {
+                if let email {
+                    url = email.url
+                } else if spec.kind == "email" {
+                    throw EngineFailure(code: "denied", message: "", data: nil)
+                } else if spec.kind == "local" {
                     url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
                 } else {
                     let stream = try await StreamSession.open(spec: spec, path: file.openPath)
@@ -434,8 +459,10 @@ final class PlaybackController: ObservableObject {
                 seekable = opened?.seekable ?? true
                 // An AirPlay receiver can't reach this device's loopback bridge,
                 // so remote video plays here and only its audio may be routed.
-                player.allowsExternalPlayback = opened == nil
-                let asset = AVURLAsset(url: url)
+                player.allowsExternalPlayback = opened == nil && email == nil
+                let asset = AVURLAsset(url: url, options: email == nil ? nil : [
+                    AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+                ])
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
                 guard id == itemID else { return }
                 guard playable else {
@@ -475,11 +502,11 @@ final class PlaybackController: ObservableObject {
                     }
                     // The listing key may describe an older file than the one we opened.
                     let sizeChanged = webDAVFLAC != nil && file.size != nil && file.size != opened?.size
-                    let cacheKey = isVideo || spec.kind == "telegram" || sizeChanged ? nil : file.musicCacheKey
+                    let cacheKey = isVideo || email != nil || spec.kind == "telegram" || sizeChanged ? nil : file.musicCacheKey
                     let remoteOnline: @MainActor @Sendable () -> Bool = { [weak model = self.model] in model?.offline == false }
                     artworkTask = Task { [weak self] in
                         let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: url, cacheKey: cacheKey,
-                                                                  allowHeaderFallback: !isVideo, webDAVFLAC: webDAVFLAC,
+                                                                  allowHeaderFallback: !isVideo && email == nil, webDAVFLAC: webDAVFLAC,
                                                                   remoteOnline: remoteOnline)
                         guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
                         self.artwork = cover
@@ -487,7 +514,7 @@ final class PlaybackController: ObservableObject {
                     }
                 }
                 // Audio only and from the open asset, never from a listed file.
-                if !hasVideo {
+                if !hasVideo && email == nil {
                     lyrics.start(asset: asset, spec: spec, name: file.name,
                                  metadata: metadata.lyricsMetadata(duration: duration), offline: model.offline)
                 }

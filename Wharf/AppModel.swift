@@ -299,6 +299,7 @@ final class AppModel: ObservableObject {
 
     func load() {
         connections = read([Connection].self, name: "connections.json") ?? []
+        for connection in connections where connection.service == .email { EmailEngine.register(connection) }
         pickedFolders = read([PickedFolder].self, name: "folders.json") ?? []
         transfers = read([TransferJob].self, name: "transfers.json") ?? []
         for i in transfers.indices where ["waiting", "copying", "moving"].contains(transfers[i].state) {
@@ -326,7 +327,7 @@ final class AppModel: ObservableObject {
     func publishSharedPlaces() {
         guard publishesSharedPlaces else { return }
         var places = SharedPlaces()
-        places.connections = connections.map { connection in
+        places.connections = connections.filter { $0.service != .email }.map { connection in
             var needsApp = connection.service == .sftp && connection.hostKey.isEmpty
             if connection.service != .telegram {
                 for account in KeychainStore.accounts(connection.id) where KeychainStore.get(account: account) != nil {
@@ -340,7 +341,14 @@ final class AppModel: ObservableObject {
         places.save()
     }
 
-    func remove(_ connection: Connection) {
+    @discardableResult
+    func remove(_ connection: Connection) -> Bool {
+        if connection.service == .email {
+            // Leave the connection available for a retry if its saved sign-in
+            // could not be removed. Do not report a partial removal as success.
+            guard case .success = EmailCredentials.delete(connection.id) else { return false }
+            EmailEngine.forget(connection.id)
+        }
         KeychainStore.delete(account: KeychainStore.accessKeyAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.passwordAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.keyAccount(connection.id))
@@ -349,13 +357,27 @@ final class AppModel: ObservableObject {
         connections.removeAll { $0.id == connection.id }
         failedConnections.remove(connection.id)
         saveConnections()
+        return true
     }
 
-    func upsert(_ connection: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
-        if let accessKey { try KeychainStore.set(accessKey, account: KeychainStore.accessKeyAccount(connection.id)) }
-        if let password {
+    func upsert(_ proposed: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
+        var connection = proposed
+        if connection.service == .email {
+            guard EmailEngine.enabled, connection.address == "127.0.0.1" else { throw EmailEngine.failure("email_unavailable") }
+            let previous = connections.first { $0.id == connection.id && $0.service == .email }
+            if let password { try EmailCredentials.set(password, for: connection.id) }
+            // Bind stored attachment references to the same account configuration.
+            // Even an overlapping mailbox UID must never retarget on an edit.
+            if password != nil || previous?.address != connection.address || previous?.port != connection.port || previous?.user != connection.user || previous?.fingerprint.isEmpty != false {
+                connection.fingerprint = UUID().uuidString
+            } else if let previous {
+                connection.fingerprint = previous.fingerprint
+            }
+            EmailEngine.register(connection)
+        } else if let password {
             try KeychainStore.set(password, account: KeychainStore.passwordAccount(connection.id))
         }
+        if let accessKey { try KeychainStore.set(accessKey, account: KeychainStore.accessKeyAccount(connection.id)) }
         if let keyPEM {
             try KeychainStore.set(keyPEM, account: KeychainStore.keyAccount(connection.id))
         }
@@ -463,18 +485,21 @@ final class AppModel: ObservableObject {
     }
 
     func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil) async throws {
-        guard !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
+        let emailSource = isEmail(source)
+        guard !isEmail(destination), !emailSource || (action == "copy" && sourcePath?.isEmpty == false && !isTelegram(destination)),
+              !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
         }
-        let actualDirectory = sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory
+        let actualDirectory = emailSource ? "" : (sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory)
         let src = try spec(for: source, directory: actualDirectory == "." ? "" : actualDirectory)
         let dst = try spec(for: destination, directory: destinationDirectory)
         let response = try await EngineClient.call(EngineRequest(
             op: "transferStart",
+            path: emailSource ? name : nil,
             action: action,
             src: src,
             dst: dst,
-            srcPath: sourcePath.map { ($0 as NSString).lastPathComponent } ?? name,
+            srcPath: emailSource ? sourcePath : (sourcePath.map { ($0 as NSString).lastPathComponent } ?? name),
             dstPath: destinationName ?? name,
             replace: replace
         ))
@@ -554,6 +579,8 @@ final class AppModel: ObservableObject {
     }
 
     func retry(_ job: TransferJob) async {
+        // Mail Retry reopens the picker so it can re-check the exact name and conflict.
+        guard !isEmail(job.source) else { return }
         let directory = (job.sourcePath as NSString).deletingLastPathComponent
         let sourceDirectory = directory == "." ? "" : directory
         try? await startTransfer(
@@ -575,6 +602,11 @@ final class AppModel: ObservableObject {
         write(transfers, name: "transfers.json")
     }
 
+    func isEmail(_ location: LocationRef) -> Bool {
+        guard case .connection(let id) = location else { return false }
+        return connections.contains { $0.id == id && $0.service == .email }
+    }
+
     func spec(for location: LocationRef, directory: String) throws -> EngineSpec {
         switch location {
         case .local:
@@ -594,6 +626,9 @@ final class AppModel: ObservableObject {
             }
             let relative = joined(connection.startFolder, directory)
             switch connection.service {
+            case .email:
+                guard EmailEngine.enabled else { throw EmailEngine.failure("email_unavailable") }
+                return EngineSpec(kind: "email", user: id.uuidString)
             case .telegram:
                 // New operations stop as soon as sign-out begins.
                 guard !telegramCache.closing.contains(id) else { throw EngineFailure(code: "auth", message: "", data: nil) }

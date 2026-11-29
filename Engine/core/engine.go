@@ -209,6 +209,10 @@ func Call(raw string) string {
 		return streamClose(req.ID)
 	case "readRange":
 		return readRange(req)
+	case "emailTest", "emailMailboxes", "emailAttachments", "emailMaterialize":
+		return callEmail(req)
+	case "emailCancel":
+		return cancelEmail(req.ID)
 	default:
 		return fail("other", "unknown operation", nil)
 	}

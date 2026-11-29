@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build the Wharf rclone c-archive for the iOS simulator and device.
 # Only the verified local, SFTP, SMB, WebDAV, S3 and FTP backends are imported.
+# Read-only IMAP is a separate bridge transport, not an rclone filesystem.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
@@ -74,7 +75,21 @@ for replacement in control.get('Replace', []):
     if not local.is_dir() or root/'Engine/third_party' not in local.parents:
         raise SystemExit('Wharf replacement must live inside Engine/third_party')
     subprocess.check_call(['go','mod','edit','-replace='+old['Path']+'='+str(local)], cwd=src)
+# Merge the checked-in checksums without allowing a conflicting entry in
+# either source. Preserve rclone's pinned checksums as well as Wharf's pins.
+sums = {}
+for sums_file in (src/'go.sum', root/'Engine/go.sum'):
+    for line in sums_file.read_text().splitlines():
+        mod, ver, checksum = line.split()
+        if sums.setdefault((mod, ver), checksum) != checksum:
+            raise SystemExit(f'Conflicting module checksum: {mod} {ver}')
+(src/'go.sum').write_text(''.join(f'{m} {v} {sums[m, v]}\n' for m, v in sorted(sums)))
 PY
+
+# Resolve only from the checked-in graph; do not mutate dependency controls
+# or accept overrides from a workspace configuration.
+export GOWORK=off
+export GOFLAGS=-mod=readonly
 
 rm -rf "$SRC/wharfbridge" "$SRC/wharfverify"
 mkdir -p "$SRC/wharfbridge/engine" "$SRC/wharfverify"
@@ -121,6 +136,10 @@ python3 - "$ROOT" "$SRC" <<'PY'
 import hashlib, json, os, pathlib, subprocess, sys
 root, src = map(pathlib.Path, sys.argv[1:]); fork = (root/'Engine/third_party/go-smb2').resolve()
 result = {'slices': {}, 'excludedModule': 'github.com/cloudsoda/sddl'}
+control = json.loads(subprocess.check_output(['go','mod','edit','-json'], cwd=root/'Engine'))
+email_pins = {r['Path']: r['Version'] for r in control['Require'] if r['Path'] in {
+    'github.com/emersion/go-imap/v2', 'github.com/emersion/go-message', 'github.com/emersion/go-sasl'}}
+if len(email_pins) != 3: raise SystemExit('Expected all read-only IMAP module pins')
 for slice_name in ('iphoneos', 'iphonesimulator'):
     env = dict(os.environ, GOOS='ios', GOARCH='arm64', CGO_ENABLED='1', CC=str(root/'Engine/out'/('cc-'+slice_name)))
     raw = subprocess.check_output(['go','list','-deps','-json','./wharfbridge'], cwd=src, env=env).decode()
@@ -133,13 +152,18 @@ for slice_name in ('iphoneos', 'iphonesimulator'):
     if any('github.com/cloudsoda/sddl' in p['ImportPath'] for p in packages): raise SystemExit('SDDL remains in compiled dependency graph')
     smb=[p for p in packages if p['ImportPath']=='github.com/cloudsoda/go-smb2']
     if len(smb)!=1 or pathlib.Path(smb[0]['Dir']).resolve()!=fork: raise SystemExit('SMB local replacement is not active')
+    imap_packages = [p for p in packages if p['ImportPath'].startswith('github.com/emersion/go-imap/v2/')]
+    if not any(p['ImportPath']=='github.com/emersion/go-imap/v2/imapclient' for p in imap_packages): raise SystemExit('IMAP client missing from compiled dependency graph')
+    if any(p['ImportPath'].startswith('github.com/emersion/go-imap/v2/imapserver') for p in imap_packages): raise SystemExit('IMAP server or fixture code in compiled dependency graph')
+    email_modules = {p.get('Module', {}).get('Path'): p['Module'] for p in packages if p.get('Module', {}).get('Path') in email_pins}
+    if any(email_modules.get(m, {}).get('Version') != v or 'Replace' in email_modules[m] for m, v in email_pins.items()): raise SystemExit('IMAP module pin missing, superseded, or replaced')
     archive=root/'Engine/out'/slice_name/'libwharf.a'
     strings=subprocess.check_output(['strings',str(archive)])
     matches=[line.decode(errors='replace') for line in strings.splitlines() if b'cloudsoda/sddl' in line or b'sddl.' in line]
     if matches: raise SystemExit('SDDL symbols/code metadata retained in '+slice_name+': '+str(matches[:10]))
-    result['slices'][slice_name]={'compiledPackages':len(packages),'localSMBDirectory':str(fork),'module':smb[0]['Module'],'sddlInDependencyGraph':False,'sddlArchiveStringMatches':matches,'archiveSHA256':hashlib.sha256(archive.read_bytes()).hexdigest()}
+    result['slices'][slice_name]={'compiledPackages':len(packages),'localSMBDirectory':str(fork),'module':smb[0]['Module'],'sddlInDependencyGraph':False,'sddlArchiveStringMatches':matches,'emailModules':email_pins,'imapServerInDependencyGraph':False,'archiveSHA256':hashlib.sha256(archive.read_bytes()).hexdigest()}
 (root/'Engine/out/fork-verification.json').write_text(json.dumps(result,indent=2)+'\n')
-print('Verified local SMB fork; no SDDL packages or code/symbol metadata in either iOS archive')
+print('Verified local SMB fork, read-only IMAP module pins, and no SDDL packages or code/symbol metadata in either iOS archive')
 PY
 
 printf '%s\n' "$STAMP" > Engine/out/STAMP

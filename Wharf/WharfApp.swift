@@ -78,6 +78,17 @@ struct RootView: View {
         .tint(.blue)
         .viewerRoot()
         .onChange(of: sizeClass, initial: true) { _, size in viewer.regularWidth = size == .regular }
+        .onChange(of: emailRevisions) { old, current in
+            for (id, revision) in old where current[id] != revision {
+                viewer.closeEmail(connectionID: id)
+                if current[id] == nil {
+                    let location = LocationRef.connection(id)
+                    phonePath.removeAll { $0.location == location }
+                    padPath.removeAll { $0.location == location }
+                    if selected == location { selected = nil }
+                }
+            }
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             viewer.playback.updateScenePhase(phase)
             // Telegram sends Save to Wharf handed over.
@@ -89,6 +100,12 @@ struct RootView: View {
                 await model.refreshTransfers()
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
+        }
+    }
+
+    private var emailRevisions: [UUID: String] {
+        model.connections.reduce(into: [:]) { result, connection in
+            if connection.service == .email { result[connection.id] = connection.fingerprint }
         }
     }
 
