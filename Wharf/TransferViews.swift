@@ -679,6 +679,7 @@ struct DestinationPicker: View {
         guard !emailSource || directory.isEmpty || directory.split(separator: "/", omittingEmptySubsequences: false)
             .allSatisfy({ EmailCopyAdapter.isSafeLeaf(String($0)) }) else { return }
         let targetDirectory = directory
+        let sampleDownload = downloading && sampleSource
         // Remove only the finished position, not all entries with the same name.
         remainingFiles = choices.map(\.file)
         for choice in choices {
@@ -693,6 +694,8 @@ struct DestinationPicker: View {
                                               destinationChat: telegram ? destinationTitle : nil, intent: plan.intent)
                 guard batchID == id else { return }
                 remainingFiles?.removeFirst()
+            } catch is CancellationError where sampleDownload {
+                return
             } catch let issue as DropboxSampleDownloadIssue {
                 guard batchID == id else { return }
                 // The file may already be present. End this picker rather than
@@ -702,7 +705,13 @@ struct DestinationPicker: View {
             } catch {
                 // Refresh before a retry so newly created conflicts get a fresh decision.
                 if downloading {
+                    if sampleDownload {
+                        guard showingPicker, batchID == id, !Task.isCancelled, validSource else { return }
+                    }
                     await load()
+                    if sampleDownload {
+                        guard showingPicker, batchID == id, !Task.isCancelled, validSource else { return }
+                    }
                     showDownloadStartFailure(choice.file.name, error: error)
                 } else {
                     message = "“\(choice.file.name)” couldn't start. Previously started files remain in Transfers. Try again for the remaining files, or cancel and keep your selection."

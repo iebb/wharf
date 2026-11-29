@@ -271,8 +271,8 @@ struct FolderView: View {
         .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
-        .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { Task { await reload() } }
-        .onChange(of: viewer.editorClosures) { Task { await reload() } }
+        .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { Task { await reloadAfterMutation() } }
+        .onChange(of: viewer.editorClosures) { Task { await reloadAfterMutation() } }
         .alert("Rename", isPresented: Binding(get: { renameItem != nil }, set: { if !$0 { renameItem = nil } })) {
             TextField("Name", text: $renameText)
             Button("Rename") { let item = renameItem; renameItem = nil; if let item { Task { await rename(item) } } }
@@ -517,6 +517,17 @@ struct FolderView: View {
             let change = FileText.Change.deleteFailure(failed) ?? .deleteItems(failed.count)
             operationError = OperationProblem(change, "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. \(reason)")
         }
+    }
+
+    private func reloadAfterMutation() async {
+        await Self.reloadAfterMutation(service: model.sampleService(for: location)) { await reload() }
+    }
+
+    @MainActor static func reloadAfterMutation(service: Service?, reload: () async -> Void) async {
+        // This fixture cannot be a destination or be edited. Unrelated mutations
+        // must not reset its active listing or replace a failed continuation.
+        guard service != .oneDriveSample else { return }
+        await reload()
     }
 
     private func reload() async {
