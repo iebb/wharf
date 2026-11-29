@@ -28,6 +28,7 @@ struct EmailConnectionView: View {
                 }
             } footer: {
                 Text("Choose a name for this connection.")
+                    .foregroundStyle(WharfColor.mutedForeground)
             }
             Section {
                 labeled("IMAP Server") {
@@ -49,6 +50,7 @@ struct EmailConnectionView: View {
                 }
             } footer: {
                 Text("Enter the user name your mail provider gave you.")
+                    .foregroundStyle(WharfColor.mutedForeground)
             }
             Section {
                 labeled("App Password") {
@@ -63,6 +65,7 @@ struct EmailConnectionView: View {
                         Text("Leave blank to keep your saved app password.")
                     }
                 }
+                .foregroundStyle(WharfColor.mutedForeground)
             }
             Section {
                 Button { submit(save: false) } label: {
@@ -71,10 +74,12 @@ struct EmailConnectionView: View {
                         if attempt != nil { Spacer(); ProgressView() }
                     }
                 }
-                .disabled(attempt != nil)
+                .tint(WharfColor.accent)
+                .disabled(attempt != nil || missingRequiredInput)
                 .accessibilityIdentifier("test-connection")
                 if attempt != nil {
                     Button("Cancel Test", action: cancelAttempt)
+                        .tint(WharfColor.accent)
                 } else if verified {
                     Label("Connection Successful", systemImage: "checkmark.circle")
                         .font(.footnote)
@@ -103,7 +108,8 @@ struct EmailConnectionView: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") { submit(save: true) }
-                    .disabled(attempt != nil)
+                    .tint(WharfColor.accent)
+                    .disabled(attempt != nil || missingRequiredInput)
                     .accessibilityIdentifier("save-connection")
             }
         }
@@ -120,9 +126,17 @@ struct EmailConnectionView: View {
 
     private var dirty: Bool { form != Fields(existing) }
 
+    private var missingRequiredInput: Bool {
+        let settings = form.settings
+        if settings.cleanHost.isEmpty || settings.cleanUser.isEmpty { return true }
+        if settings.password.isEmpty && hasSavedPassword && canReusePassword(for: settings) { return false }
+        // Name is optional and a blank port defaults to 993. Leave nonempty malformed input to submit().
+        return settings.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func labeled<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.footnote).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(title).font(.footnote).foregroundStyle(WharfColor.mutedForeground).accessibilityHidden(true)
             content().accessibilityLabel(Text(title))
         }
         .padding(.vertical, 3)
