@@ -78,8 +78,9 @@ struct RootView: View {
         .tint(.blue)
         .viewerRoot()
         .onChange(of: sizeClass, initial: true) { _, size in viewer.regularWidth = size == .regular }
-        // Telegram sends Save to Wharf handed over.
         .onChange(of: scenePhase, initial: true) { _, phase in
+            viewer.playback.updateScenePhase(phase)
+            // Telegram sends Save to Wharf handed over.
             if phase == .active { Task { await ShareInbox.process(model) } }
         }
         .preferredColorScheme(scheme)
