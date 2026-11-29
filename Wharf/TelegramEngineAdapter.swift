@@ -379,6 +379,12 @@ actor TelegramEngineAdapter {
         guard jobs[id]?.canceled == false else { throw CancellationError() }
     }
 
+    nonisolated static func copyDestinationPath(_ explicitPath: String?, originalName: String) -> String {
+        // An explicit destination is the name chosen for the collision decision,
+        // not a Telegram route, even when it looks like one.
+        explicitPath ?? originalName
+    }
+
     private func runTransfer(_ request: EngineRequest, id: String) async {
         var staging: URL?
         do {
@@ -488,7 +494,7 @@ actor TelegramEngineAdapter {
                 jobs[id]?.data.newNames = [sent.fileName]
                 jobs[id]?.data.bytes = size
             } else {
-                let target = destinationPath.hasPrefix("tg1-") || destinationPath.contains("/tg1-") ? originalName : destinationPath
+                let target = Self.copyDestinationPath(request.dstPath, originalName: originalName)
                 try await goStage(EngineRequest(op: "transferStart", action: "copy", src: local, dst: dst,
                                                 srcPath: "payload", dstPath: target, replace: request.replace), id: id)
             }
@@ -560,11 +566,9 @@ actor TelegramEngineAdapter {
             switch status?.state {
             case "completed":
                 jobs[id]?.goID = nil
-                if cancellationSent { throw CancellationError() }
-                if !isStaging {
-                    jobs[id]?.data.destinationExists = status?.destinationExists
-                    jobs[id]?.data.destinationBytes = status?.destinationBytes
-                }
+                // A confirmed destination copy stands even if cancel raced it.
+                // A staged payload is not a send; recheck before proceeding.
+                if isStaging { try checkJob(id) }
                 return
             case "failed", "canceled":
                 jobs[id]?.goID = nil

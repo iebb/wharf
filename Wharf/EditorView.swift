@@ -204,6 +204,13 @@ struct EditorView: View {
         } description: {
             Text(message)
         } actions: {
+            if viewer.canDownload(from: documentID.location) {
+                Button("Download…", systemImage: "arrow.down.to.line") {
+                    guard viewer.canDownload(from: documentID.location) else { return }
+                    copyPlan = TransferPlan(action: "copy", name: documentID.name, source: documentID.location,
+                                            sourceDirectory: documentID.directory, intent: .download)
+                }
+            }
             Button("Copy To…") {
                 copyPlan = TransferPlan(action: "copy", name: documentID.name, source: documentID.location, sourceDirectory: documentID.directory)
             }

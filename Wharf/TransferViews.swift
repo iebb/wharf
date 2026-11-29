@@ -9,7 +9,35 @@ struct TransferPlan: Identifiable {
     let sourceDirectory: String
     var additionalNames: [String] = []
     var sourcePaths: [String: String] = [:]
+    /// Maps unique lookup keys to their exact filenames (e.g. duplicate Telegram names).
+    var sourceFileNames: [String: String] = [:]
+    var retryDirectory: String? = nil
+    var retryName: String? = nil
+    var intent: TransferIntent? = nil
     var names: [String] { [name] + additionalNames }
+
+    struct File: Equatable {
+        let name: String
+        let path: String?
+        let suggestedName: String
+    }
+
+    var files: [File] {
+        names.enumerated().map { index, key in
+            let actualName = intent == .download ? sourceFileNames[key] ?? key : key
+            return File(name: actualName, path: sourcePaths[key],
+                        suggestedName: intent == .download && index == 0 ? retryName ?? actualName : actualName)
+        }
+    }
+
+    static func retrying(_ job: TransferJob) -> TransferPlan {
+        let parent = (job.sourcePath as NSString).deletingLastPathComponent
+        let isDownload = job.intent == .download
+        return TransferPlan(action: job.action, name: job.name, source: job.source, sourceDirectory: parent == "." ? "" : parent,
+                            sourcePaths: isDownload ? [job.name: job.sourcePath] : [:],
+                            retryDirectory: isDownload ? job.destinationDirectory : nil,
+                            retryName: isDownload ? job.destinationName : nil, intent: job.intent)
+    }
 }
 
 /// Whether a destination folder accepts new files, as far as Wharf knows.
@@ -50,7 +78,8 @@ struct DestinationPicker: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let plan: TransferPlan
     @State private var location: LocationRef?
-    @State private var directory = ""
+    @State private var directory: String
+    @AccessibilityFocusState private var destinationFocused: Bool
     @State private var items: [EngineItem] = []
     @State private var loading = false
     @State private var loaded = false
@@ -59,10 +88,12 @@ struct DestinationPicker: View {
     @State private var continueDecisions = false
     @State private var cancelBatch = false
     @State private var starting = false
-    @State private var remainingNames: [String]?
+    @State private var remainingFiles: [TransferPlan.File]?
     @State private var choices: [TransferChoice] = []
     @State private var decisionIndex = 0
     @State private var reservedNames: Set<String> = []
+    @State private var selectedNames: Set<String> = []
+    @State private var caseSensitiveNames = true
     @State private var showNewFolder = false
     @State private var newFolderName = ""
     @State private var creationError: String?
@@ -75,6 +106,13 @@ struct DestinationPicker: View {
     @State private var directoryView = FolderMediaState()
     @State private var visible = VisibleChats()
     @State private var viewportHeight: CGFloat = 0
+    init(plan: TransferPlan) {
+        self.plan = plan
+        _location = State(initialValue: plan.intent == .download ? .local : nil)
+        _directory = State(initialValue: plan.intent == .download ? plan.retryDirectory ?? "" : "")
+    }
+
+    private var downloading: Bool { plan.intent == .download }
     private var telegram: Bool { location.map(model.isTelegram) ?? false }
     private var destinationTitle: String {
         guard let location else { return "" }
@@ -97,30 +135,42 @@ struct DestinationPicker: View {
     }
     private var primary: DestinationPrimaryState {
         // Send Here only inside a chat or topic.
-        let valid = location != nil && loaded && !loading && !starting && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        let valid = location != nil && (!downloading || location == .local) && loaded && !loading && !starting && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
         return .resolve(valid: valid, writability: writability)
     }
     private var sendTitle: String {
-        pendingNames.count == 1 ? String(localized: "Send “\(pendingNames.first ?? plan.name)” to “\(destinationTitle)”?") : String(localized: "Send \(pendingNames.count) Files to “\(destinationTitle)”?")
+        pendingFiles.count == 1 ? String(localized: "Send “\(pendingFiles.first?.name ?? plan.name)” to “\(destinationTitle)”?") : String(localized: "Send \(pendingFiles.count) Files to “\(destinationTitle)”?")
     }
 
     private struct ConflictDecision: Identifiable {
         let id = UUID()
-        let sourceName: String
+        let name: String
         let proposedName: String
         let canReplace: Bool
         let index: Int
     }
 
     private struct TransferChoice {
-        var sourceName: String
+        var file: TransferPlan.File
         var destinationName: String
         var replace: Bool
     }
-    private var pendingNames: [String] { remainingNames ?? plan.names }
+    private var pendingFiles: [TransferPlan.File] { remainingFiles ?? plan.files }
     private var pickerTitle: String {
+        if downloading { return String(localized: "Download To") }
         let verb = plan.action == "move" ? "Move" : "Copy"
         return plan.names.count == 1 ? "\(verb) “\(plan.name)” To" : "\(verb) \(plan.names.count) Items To"
+    }
+
+    private var primaryTitle: LocalizedStringKey {
+        if downloading { return "Download Here" }
+        return telegram ? "Send Here" : (plan.action == "move" ? "Move Here" : "Copy Here")
+    }
+
+    private var primaryHint: Text {
+        if primary.showsReadOnlyLine { return Text(DestinationPrimaryState.readOnlyLine) }
+        if downloading { return directory.isEmpty ? Text(model.deviceName) : Text("\(model.deviceName) / \(directory)") }
+        return Text(verbatim: "")
     }
 
     private var sameParent: Bool { location == plan.source && directory == plan.sourceDirectory }
@@ -128,8 +178,8 @@ struct DestinationPicker: View {
     var body: some View {
         NavigationStack {
             pickerContents
-            .navigationTitle(pickerTitle)
             .disabled(starting || loading)
+            .navigationTitle(pickerTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(starting) }
@@ -156,18 +206,19 @@ struct DestinationPicker: View {
                     Button {
                         if telegram { confirmSend = true } else { prepareDecisions() }
                     } label: {
-                        Text(telegram ? "Send Here" : (plan.action == "move" ? "Move Here" : "Copy Here"))
-                            .frame(maxWidth: .infinity)
+                        Text(primaryTitle)
+                            .frame(maxWidth: .infinity, minHeight: downloading ? 44 : nil)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!primary.enabled)
-                    .accessibilityHint(primary.showsReadOnlyLine ? Text(DestinationPrimaryState.readOnlyLine) : Text(verbatim: ""))
+                    .accessibilityHint(primaryHint)
                 }
                 .padding().frame(maxWidth: .infinity).background(.bar)
             }
             .confirmationDialog(sendTitle, isPresented: $confirmSend, titleVisibility: .visible) {
-                Button(pendingNames.count == 1 ? "Send File" : "Send \(pendingNames.count) Files") {
-                    choices = pendingNames.map { TransferChoice(sourceName: $0, destinationName: $0, replace: false) }
+                Button(pendingFiles.count == 1 ? "Send File" : "Send \(pendingFiles.count) Files") {
+                    choices = pendingFiles.map { TransferChoice(file: $0, destinationName: $0.name, replace: false) }
+                    starting = true
                     Task { await startBatch() }
                 }
                 Button("Cancel", role: .cancel) { }
@@ -177,13 +228,16 @@ struct DestinationPicker: View {
                     : "This sends the selected files as documents in “\(destinationTitle)”. People who can read this chat can access them.")
             }
             .interactiveDismissDisabled(starting)
+            .task {
+                if downloading && !loaded && !loading { await load() }
+            }
             .sheet(item: $conflict, onDismiss: {
                 if cancelBatch { dismiss() }
                 else if continueDecisions { continueDecisions = false; advanceDecisions() }
             }) { decision in
-                FileConflictSheet(name: decision.sourceName, proposedName: decision.proposedName, canReplace: decision.canReplace) { answer in
+                FileConflictSheet(name: decision.name, proposedName: decision.proposedName, canReplace: decision.canReplace) { answer in
                     switch answer {
-                    case .replace: decide(decision, name: decision.sourceName, replace: true)
+                    case .replace: decide(decision, name: decision.name, replace: true)
                     case .keepBoth: decide(decision, name: decision.proposedName, replace: false)
                     case .skip: skip(decision)
                     case .cancel: choices = []; cancelBatch = true; conflict = nil
@@ -241,48 +295,97 @@ struct DestinationPicker: View {
 
     @ViewBuilder
     private var pickerRows: some View {
-                if let location {
-                    Section {
-                        Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }
-                        if !telegram && !primary.showsReadOnlyLine { Button("New Folder", systemImage: "folder.badge.plus") { newFolderName = ""; showNewFolder = true } }
-                        Text(model.title(for: location)).font(.headline)
-                        if telegram {
-                            if !directory.isEmpty {
-                                Text(verbatim: destinationTitle).font(.footnote).foregroundStyle(.secondary)
-                                Button("Go Up") { directory = telegramStack.popLast() ?? ""; Task { await load() } }
-                            }
-                        } else if !directory.isEmpty {
-                            Text(directory).font(.footnote).foregroundStyle(.secondary)
-                            Button("Go Up") { directory = parent(directory); Task { await load() } }
-                        }
-                    }
-                    if loading { ProgressView("Loading Files…") }
-                    if let message {
-                        Text(message).foregroundStyle(.red)
-                        Button("Try Again") { Task { await load() } }
-                    }
-                    if telegram {
-                        telegramDestinations
-                    } else {
-                        ForEach(items.filter(\.isDir)) { item in
-                            Button { directory = joined(directory, item.name); Task { await load() } } label: {
-                                Label(item.name, systemImage: "folder")
-                            }
-                        }
-                        if loaded && items.filter(\.isDir).isEmpty { Text("No Folders").foregroundStyle(.secondary) }
-                    }
-                    if sameParent {
-                        Text(plan.action == "move" ? "Choose a different folder. Moving files to their current folder makes no change." : "Keep Both creates a second copy here. Replacing the source file with itself isn't available.").font(.footnote)
-                    }
+        if let location {
+            Section {
+                if downloading {
+                    downloadSummary
+                    if !primary.showsReadOnlyLine { newFolderButton }
+                    if !directory.isEmpty { Button("Go Up", systemImage: "chevron.up") { openLocalFolder(parent(directory)) } }
                 } else {
-                    Section("Locations") {
-                        Button(model.deviceName) { choose(.local) }
-                        ForEach(model.pickedFolders) { folder in Button(folder.name) { choose(.folder(folder.id)) } }
-                    }
-                    Section("Connections") {
-                        ForEach(model.connections.filter { plan.action != "move" || $0.service != .telegram }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
+                    Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }
+                    if !telegram && !primary.showsReadOnlyLine { newFolderButton }
+                    Text(model.title(for: location)).font(.headline)
+                    if telegram {
+                        if !directory.isEmpty {
+                            Text(verbatim: destinationTitle).font(.footnote).foregroundStyle(.secondary)
+                            Button("Go Up") { directory = telegramStack.popLast() ?? ""; Task { await load() } }
+                        }
+                    } else if !directory.isEmpty {
+                        Text(directory).font(.footnote).foregroundStyle(.secondary)
+                        Button("Go Up") { directory = parent(directory); Task { await load() } }
                     }
                 }
+            }
+            if loading { ProgressView("Loading Files…") }
+            if let message {
+                Text(message).foregroundStyle(.red)
+                if !downloading || !loaded { Button("Try Again") { Task { await load() } } }
+            }
+            if telegram {
+                telegramDestinations
+            } else {
+                ForEach(items.filter(\.isDir)) { item in
+                    Button {
+                        let path = joined(directory, item.name)
+                        if downloading { openLocalFolder(path) } else { directory = path; Task { await load() } }
+                    } label: {
+                        if downloading {
+                            HStack {
+                                Label(item.name, systemImage: "folder").frame(maxWidth: .infinity, alignment: .leading)
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                            }
+                        } else { Label(item.name, systemImage: "folder") }
+                    }
+                }
+                if loaded && items.filter(\.isDir).isEmpty { Text("No Folders").foregroundStyle(.secondary) }
+            }
+            if sameParent && !downloading {
+                Text(plan.action == "move" ? "Choose a different folder. Moving files to their current folder makes no change." : "Keep Both creates a second copy here. Replacing the source file with itself isn't available.").font(.footnote)
+            }
+        } else if !downloading {
+            Section("Locations") {
+                Button(model.deviceName) { choose(.local) }
+                ForEach(model.pickedFolders) { folder in Button(folder.name) { choose(.folder(folder.id)) } }
+            }
+            Section("Connections") {
+                ForEach(model.connections.filter { plan.action != "move" || $0.service != .telegram }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
+            }
+        }
+    }
+
+    private var newFolderButton: some View {
+        Button("New Folder", systemImage: "folder.badge.plus") { newFolderName = ""; showNewFolder = true }
+    }
+
+    private var downloadSummary: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.deviceName).font(.headline).accessibilityAddTraits(.isHeader)
+                if !directory.isEmpty { Text(verbatim: directory).font(.subheadline).foregroundStyle(.secondary) }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityFocused($destinationFocused)
+            if pendingFiles.count == 1 {
+                Text("Wharf saves a copy on this device. The original stays where it is.").font(.footnote).foregroundStyle(.secondary)
+                Text(verbatim: pendingFiles[0].name).font(.subheadline)
+                if let retryName = plan.retryName, retryName != pendingFiles[0].name {
+                    Text("Save as “\(retryName)”.").font(.subheadline).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Wharf saves copies on this device. The originals stay where they are.").font(.footnote).foregroundStyle(.secondary)
+                Text("\(pendingFiles.count) files").font(.subheadline)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func openLocalFolder(_ path: String) {
+        directory = path
+        items = []; loaded = false; loading = true; message = nil
+        Task {
+            await load()
+            destinationFocused = true
+        }
     }
 
     private func choose(_ target: LocationRef) {
@@ -376,6 +479,12 @@ struct DestinationPicker: View {
                 loaded = true
                 return
             }
+            if downloading {
+                guard location == .local, let folder = DownloadDestination.directoryURL(root: model.localRoot, path: requestedDirectory) else {
+                    throw EngineFailure(code: "notfound", message: "", data: nil)
+                }
+                caseSensitiveNames = (try? folder.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) != false
+            }
             let result = try await model.list(location: location, path: requestedDirectory)
             guard loadID == requestID else { return }
             items = FileSort.apply(result, key: .name, direction: .ascending)
@@ -383,41 +492,86 @@ struct DestinationPicker: View {
         } catch {
             guard loadID == requestID else { return }
             items = []; telegramRows = []; telegramNext = nil
-            message = model.isTelegram(location) ? TelegramProblem.from(error).message() : FileText.listing(error, name: model.title(for: location), isConnection: true).message
+            message = model.isTelegram(location) ? TelegramProblem.from(error).message() : FileText.listing(error, name: model.title(for: location), isConnection: !downloading).message
         }
     }
 
+    private func nameKey(_ name: String) -> String {
+        if downloading && !caseSensitiveNames {
+            return name.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        }
+        return name
+    }
+
     private func prepareDecisions() {
+        guard primary.enabled else { return }
+        if downloading {
+            // Validate the complete planned selection before deciding conflicts;
+            // known blocked items must not be silently omitted from a batch.
+            for file in pendingFiles {
+                do { try model.validateDownloadFile(source: plan.source, directory: plan.sourceDirectory, name: file.name, sourcePath: file.path) }
+                catch { showDownloadStartFailure(file.name, error: error); return }
+            }
+        }
+        message = nil
         choices = []; decisionIndex = 0
         continueDecisions = false; cancelBatch = false
-        reservedNames = Set(items.map(\.name))
+        reservedNames = Set(items.map { nameKey($0.name) })
+        if downloading, let folder = DownloadDestination.directoryURL(root: model.localRoot, path: directory),
+           let entries = try? FileManager.default.contentsOfDirectory(atPath: folder.path) {
+            reservedNames.formUnion(entries.map(nameKey))
+        }
+        selectedNames = []
         advanceDecisions()
     }
 
     private func advanceDecisions() {
-        while decisionIndex < pendingNames.count {
-            let name = pendingNames[decisionIndex]
-            if reservedNames.contains(name) {
+        while decisionIndex < pendingFiles.count {
+            let file = pendingFiles[decisionIndex]
+            let name = file.suggestedName
+            let key = nameKey(name)
+            if reservedNames.contains(key) {
+                let canReplace: Bool
+                if downloading {
+                    canReplace = !selectedNames.contains(key) && model.canReplaceDownloadFile(named: name, directory: directory)
+                } else {
+                    let existing = items.first { nameKey($0.name) == key }
+                    canReplace = !sameParent && existing?.isDir == false
+                }
                 conflict = ConflictDecision(
-                    sourceName: name,
-                    proposedName: NameRules.keepBothName(original: name, existing: reservedNames),
-                    canReplace: !sameParent && items.first(where: { $0.name == name })?.isDir == false,
+                    name: name,
+                    proposedName: keepBothName(name),
+                    canReplace: canReplace,
                     index: decisionIndex
                 )
                 return
             }
-            choices.append(TransferChoice(sourceName: name, destinationName: name, replace: false))
-            reservedNames.insert(name)
+            choices.append(TransferChoice(file: file, destinationName: name, replace: false))
+            reservedNames.insert(key)
+            selectedNames.insert(key)
             decisionIndex += 1
         }
         starting = true
         Task { await startBatch() }
     }
 
+    private func keepBothName(_ name: String) -> String {
+        if !downloading || caseSensitiveNames { return NameRules.keepBothName(original: name, existing: reservedNames) }
+        // Match the volume's name lookup but keep the original case in the new filename.
+        var existing = reservedNames
+        var candidate = NameRules.keepBothName(original: name, existing: existing)
+        while existing.contains(nameKey(candidate)), existing.insert(candidate).inserted {
+            candidate = NameRules.keepBothName(original: name, existing: existing)
+        }
+        return candidate
+    }
+
     private func decide(_ decision: ConflictDecision, name: String, replace: Bool) {
         guard conflict?.id == decision.id, decisionIndex == decision.index else { return }
-        choices.append(TransferChoice(sourceName: decision.sourceName, destinationName: name, replace: replace))
-        reservedNames.insert(name)
+        choices.append(TransferChoice(file: pendingFiles[decision.index], destinationName: name, replace: replace))
+        let key = nameKey(name)
+        reservedNames.insert(key)
+        selectedNames.insert(key)
         finishDecision(decision)
     }
 
@@ -433,23 +587,38 @@ struct DestinationPicker: View {
     }
 
     private func startBatch() async {
-        guard let location else { return }
-        starting = true
         defer { starting = false }
-        // Keep only unstarted files after a partial start failure; retry never duplicates queued jobs.
-        remainingNames = choices.map(\.sourceName)
+        guard let location else { return }
+        let targetDirectory = directory
+        // Remove only the finished position, not all entries with the same name.
+        remainingFiles = choices.map(\.file)
         for choice in choices {
             do {
-                try await model.startTransfer(action: plan.action, name: choice.sourceName, source: plan.source, sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: directory, replace: choice.replace, destinationName: choice.destinationName, sourcePath: plan.sourcePaths[choice.sourceName], destinationChat: telegram ? destinationTitle : nil)
-                remainingNames?.removeAll { $0 == choice.sourceName }
+                try await model.startTransfer(action: plan.action, name: choice.file.name, source: plan.source,
+                                              sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: targetDirectory,
+                                              replace: choice.replace, destinationName: choice.destinationName, sourcePath: choice.file.path,
+                                              destinationChat: telegram ? destinationTitle : nil, intent: plan.intent)
+                remainingFiles?.removeFirst()
             } catch {
-                message = "“\(choice.sourceName)” couldn't start. Previously started files remain in Transfers. Try again for the remaining files, or cancel and keep your selection."
                 // Refresh before a retry so newly created conflicts get a fresh decision.
-                if let refreshed = try? await model.list(location: location, path: directory) { items = refreshed }
+                if downloading {
+                    await load()
+                    showDownloadStartFailure(choice.file.name, error: error)
+                } else {
+                    message = "“\(choice.file.name)” couldn't start. Previously started files remain in Transfers. Try again for the remaining files, or cancel and keep your selection."
+                    if let refreshed = try? await model.list(location: location, path: targetDirectory) { items = refreshed }
+                }
                 return
             }
         }
         dismiss()
+    }
+
+    private func showDownloadStartFailure(_ filename: String, error: Error) {
+        let failure = error as? EngineFailure
+        let reason = FileText.downloadFailure(code: failure?.code ?? "", message: failure?.message ?? "")
+            ?? String(localized: "Try again for the remaining files, or cancel and keep your selection.")
+        message = String(localized: "Couldn’t Download “\(filename)”\n\(reason)")
     }
 
     private func createFolder() async {
@@ -457,11 +626,16 @@ struct DestinationPicker: View {
         let name = newFolderName
         let destinationDirectory = directory
         if let problem = NameRules.problem(for: name) { creationError = problem; return }
+        if downloading && (location != .local || DownloadDestination.directoryURL(root: model.localRoot, path: destinationDirectory) == nil) {
+            creationError = String(localized: "Choose a folder on this device and try again.")
+            return
+        }
         loading = true
         do {
             try await model.mutate(op: "mkdir", location: location, path: joined(destinationDirectory, name), isDir: true)
             directory = joined(destinationDirectory, name)
             await load()
+            if downloading { destinationFocused = true }
         } catch {
             loading = false
             creationError = FileText.change(error, fallback: "The folder couldn't be created. Check the name and your access to this location.")
@@ -495,7 +669,11 @@ struct TransfersView: View {
                 ForEach(orderedJobs) { job in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(job.name).font(.headline)
-                        Text(model.isTelegram(job.destination) ? "Sending “\(job.name)”" : (job.action == "move" ? "Move" : "Copy")).font(.subheadline)
+                        if job.intent == .download {
+                            if isActive(job) { Text("Downloading “\(job.name)”").font(.subheadline) }
+                        } else {
+                            Text(model.isTelegram(job.destination) ? "Sending “\(job.name)”" : (job.action == "move" ? "Move" : "Copy")).font(.subheadline)
+                        }
                         Text(verbatim: sourceLine(job)).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Text(verbatim: destinationLine(job)).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Label(model.isTelegram(job.destination) && job.state == "completed" ? "Sent" : label(job.state), systemImage: stateSymbol(job.state))
@@ -509,14 +687,15 @@ struct TransfersView: View {
                                     .frame(minHeight: 44).accessibilityLabel("Cancel Transfer for \(job.name)")
                             } else { Text("Copy confirmed. Removing the original…").font(.footnote) }
                         }
-                        if job.state == "completed" || job.code == "source-delete" {
-                            NavigationLink(value: CompletedFileRoute(folder: FolderRoute(location: job.destination, path: job.destinationDirectory), name: job.destinationName)) {
+                        if canShowInFolder(job) {
+                            NavigationLink(value: CompletedFileRoute(folder: FolderRoute(location: job.destination, path: job.destinationDirectory),
+                                                                     name: job.destinationName, downloadJobID: job.intent == .download ? job.id : nil)) {
                                 Label("Show in Folder", systemImage: "folder").frame(minHeight: 44)
                             }
                         }
                         if job.code == "source-delete" {
                             Text("Copied to “\(job.destinationLabel)”, but the original couldn't be deleted.").font(.footnote)
-                        } else if let reason = FileText.transferFailure(code: job.code, message: job.message, toTelegram: model.isTelegram(job.destination)) {
+                        } else if let reason = transferFailure(job) {
                             Text(reason).font(.footnote)
                         }
                         if job.state == "canceled" {
@@ -524,10 +703,7 @@ struct TransfersView: View {
                             if job.destinationExists == true { Text("A file remains at the destination. Check it before retrying.").font(.footnote) }
                         }
                         if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" && !model.isTelegram(job.destination) {
-                            Button("Retry") {
-                                let parent = (job.sourcePath as NSString).deletingLastPathComponent
-                                retryPlan = TransferPlan(action: job.action, name: job.name, source: job.source, sourceDirectory: parent == "." ? "" : parent)
-                            }
+                            Button("Retry") { retryPlan = .retrying(job) }
                         }
                     }.padding(.vertical, 6)
                 }
@@ -538,7 +714,14 @@ struct TransfersView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .navigationDestination(for: CompletedFileRoute.self) { route in
-                FolderView(location: route.folder.location, path: route.folder.path, highlightedName: route.name)
+                if let id = route.downloadJobID {
+                    // Recheck on navigation as well; the file can change after the link was rendered.
+                    let reveal = model.transfers.first(where: { $0.id == id }).map { canShowInFolder($0) } ?? false
+                    FolderView(location: route.folder.location, path: route.folder.path,
+                               highlightedName: reveal ? route.name : nil, revealDownloadedFile: reveal)
+                } else {
+                    FolderView(location: route.folder.location, path: route.folder.path, highlightedName: route.name)
+                }
             }
             .navigationDestination(for: FolderRoute.self) { route in
                 FolderView(location: route.location, path: route.path)
@@ -548,11 +731,31 @@ struct TransfersView: View {
         .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
     }
 
+    private func canShowInFolder(_ job: TransferJob) -> Bool {
+        if job.intent == .download { return DownloadDestination.completedFile(job, root: model.localRoot) != nil }
+        return job.state == "completed" || job.code == "source-delete"
+    }
+
+    private func transferFailure(_ job: TransferJob) -> String? {
+        if job.intent == .download {
+            return FileText.downloadFailure(code: job.code, message: job.message)
+                ?? (job.state == "failed" ? String(localized: "Try again.") : nil)
+        }
+        return FileText.transferFailure(code: job.code, message: job.message, toTelegram: model.isTelegram(job.destination))
+    }
+
     private func sourceLine(_ job: TransferJob) -> String {
         if job.source == .shareInbox { return String(localized: "From Save to Wharf") }
         let parent = (job.sourcePath as NSString).deletingLastPathComponent
         let directory = parent == "." ? "" : parent
-        let chat = model.isTelegram(job.source) ? model.telegramDestinationSummary(location: job.source, path: directory) : nil
+        let chat: String?
+        if model.isTelegram(job.source) {
+            chat = model.telegramDestinationSummary(location: job.source, path: directory)
+        } else if job.intent == .download, (try? TelegramRoute.decode(job.sourcePath))?.media != nil {
+            chat = job.sourceLabel
+        } else {
+            chat = nil
+        }
         return TransferText.source(label: job.sourceLabel, directory: directory, chat: chat)
     }
 
@@ -586,4 +789,5 @@ struct TransfersView: View {
 private struct CompletedFileRoute: Hashable {
     var folder: FolderRoute
     var name: String
+    var downloadJobID: String?
 }
