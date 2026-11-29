@@ -150,6 +150,9 @@ struct FileActionsMenu: View {
         Menu {
             if let showQueue { Button("Up Next", systemImage: "list.bullet", action: showQueue) }
             if showsShare { Button("Share", systemImage: "square.and.arrow.up") { viewer.share(file) } }
+            if viewer.canDownload(from: file.location) {
+                Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }
+            }
             Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
             Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
             if let videoItemID {
@@ -196,6 +199,9 @@ struct PlaybackFailureView: View {
             if let file = playback.current {
                 switch failure {
                 case .unsupported:
+                    if viewer.canDownload(from: file.location) {
+                        Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }.frame(minHeight: 44)
+                    }
                     Button("Copy To…") { viewer.copy(file) }.frame(minHeight: 44)
                 case .read:
                     Button("Try Again") { playback.retry() }.buttonStyle(.borderedProminent).frame(minHeight: 44)
@@ -257,6 +263,9 @@ struct NowPlayingView: View {
             Menu {
                 Button("Up Next", systemImage: "list.bullet") { showQueue = true }
                 if let file = playback.current {
+                    if viewer.canDownload(from: file.location) {
+                        Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }
+                    }
                     Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
                     Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
                 }
