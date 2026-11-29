@@ -267,10 +267,16 @@ enum TelegramOrdering {
 
 /// A connection UUID can be reused for a new account or login. An old
 /// request may only publish into the identity and login it started with.
-struct TelegramBrowseSession: Hashable {
+struct TelegramBrowseSession: Hashable, Sendable {
     let connection: UUID
     let account: String
     let generation: UInt64
+}
+
+struct TelegramMusicCoverID: Hashable {
+    let session: TelegramBrowseSession
+    let handle: String
+    let artworkKey: String
 }
 
 /// In-memory Telegram state the UI derives. Everything is per connection and
@@ -282,6 +288,11 @@ final class TelegramCache {
     var titles: [String: String] = [:]
     var chats: [String: TelegramChat] = [:]
     var thumbnails: [UUID: [String: UIImage]] = [:]
+    var musicCovers: [TelegramMusicCoverID: UIImage] = [:]
+    /// Failures have no image data. Keep them for this browse session/revision
+    /// so an expired or corrupt cover does not hammer the transport on scroll.
+    var failedMusicCovers: Set<TelegramMusicCoverID> = []
+    static let musicCoverSlots = AsyncLimiter(2)
     /// Small chat photos by connection, then peer and photo ID.
     var photos: [UUID: [String: UIImage]] = [:]
     var imageGeneration = UUID()
@@ -330,6 +341,8 @@ final class TelegramCache {
     func invalidateFolderSession(_ id: UUID) {
         browseGenerations[id, default: 0] &+= 1
         folders[id] = nil
+        musicCovers = musicCovers.filter { $0.key.session.connection != id }
+        failedMusicCovers = failedMusicCovers.filter { $0.session.connection != id }
         TelegramFolderStore.remove(id)
     }
     /// Chats and topics listed this session, in list order, for Save to
@@ -368,6 +381,8 @@ final class TelegramCache {
     func clearImages() {
         imageGeneration = UUID()
         thumbnails = [:]
+        musicCovers = [:]
+        failedMusicCovers = []
         photos = [:]
         NotificationCenter.default.post(name: .wharfTelegramImagesCleared, object: nil)
     }
@@ -742,6 +757,71 @@ extension AppModel {
         if cache.count >= 400, let evicted = cache.keys.first { cache[evicted] = nil }
         cache[item.path] = image
         telegramCache.thumbnails[id] = cache
+        return image
+    }
+
+    private func telegramMusicCoverID(location: LocationRef, path: String, artworkKey: String?) -> TelegramMusicCoverID? {
+        guard let artworkKey, let session = telegramBrowseSession(location),
+              let handle = path.split(separator: "/").last, handle.hasPrefix("tg1-") else { return nil }
+        return TelegramMusicCoverID(session: session, handle: String(handle), artworkKey: artworkKey)
+    }
+
+    /// Now Playing can consult the same in-memory image without another read.
+    func cachedTelegramMusicCover(location: LocationRef, path: String, artworkKey: String?) -> UIImage? {
+        guard let key = telegramMusicCoverID(location: location, path: path, artworkKey: artworkKey) else { return nil }
+        return telegramCache.musicCovers[key]
+    }
+
+    /// Only listing-advertised covers enter the two-slot queue. Photos and
+    /// videos keep their existing, separate thumbnail policy.
+    func telegramMusicCover(location: LocationRef, directory: String, item: EngineItem, session: TelegramBrowseSession,
+                            network: MediaNetwork = .system,
+                            fetch: @Sendable (EngineSpec, String, String, String, Bool) async throws -> Data? = {
+                                try await TelegramEngineAdapter.shared.musicArtwork(spec: $0, path: $1, key: $2, account: $3, allowsRemote: $4)
+                            }) async -> UIImage? {
+        guard !Task.isCancelled, !item.isDir,
+              let key = telegramMusicCoverID(location: location, path: item.path, artworkKey: item.audio?.artworkKey),
+              key.session == session else { return nil }
+        if let cached = telegramCache.musicCovers[key] { return cached }
+        guard !telegramCache.failedMusicCovers.contains(key) else { return nil }
+        let epoch = telegramCache.imageGeneration
+        let limiter = TelegramCache.musicCoverSlots
+        guard await limiter.acquire() else { return nil }
+        let image = await loadTelegramMusicCover(key, item: item, location: location, directory: directory,
+                                                  epoch: epoch, network: network, fetch: fetch)
+        await limiter.release()
+        guard !Task.isCancelled, telegramBrowseSession(location) == session, telegramCache.imageGeneration == epoch else { return nil }
+        return image
+    }
+
+    private func loadTelegramMusicCover(_ key: TelegramMusicCoverID, item: EngineItem, location: LocationRef, directory: String,
+                                        epoch: UUID, network: MediaNetwork,
+                                        fetch: @Sendable (EngineSpec, String, String, String, Bool) async throws -> Data?) async -> UIImage? {
+        guard !Task.isCancelled, telegramBrowseSession(location) == key.session, telegramCache.imageGeneration == epoch else { return nil }
+        if let cached = telegramCache.musicCovers[key] { return cached }
+        guard !telegramCache.failedMusicCovers.contains(key), let spec = try? spec(for: location, directory: directory) else { return nil }
+        let allowsRemote = !offline && network.allowsWholePhotos()
+        let data: Data?
+        do { data = try await fetch(spec, item.path, key.artworkKey, key.session.account, allowsRemote) }
+        catch is CancellationError { return nil }
+        catch { data = nil }
+        guard !Task.isCancelled else { return nil }
+        let image: UIImage?
+        if let data {
+            image = await Task.detached { ImageDecoding.downsample(data, maxPixel: MediaLoader.artworkPixels) }.value
+        } else {
+            image = nil
+        }
+        guard !Task.isCancelled, telegramBrowseSession(location) == key.session,
+              telegramCache.imageGeneration == epoch else { return nil }
+        if let image {
+            if telegramCache.musicCovers.count >= 200, let evicted = telegramCache.musicCovers.keys.first { telegramCache.musicCovers[evicted] = nil }
+            telegramCache.musicCovers[key] = image
+        } else if allowsRemote || data != nil {
+            // An inline/decode failure is real even offline. A miss purely
+            // because remote reads were disallowed must not suppress later use.
+            telegramCache.failedMusicCovers.insert(key)
+        }
         return image
     }
 

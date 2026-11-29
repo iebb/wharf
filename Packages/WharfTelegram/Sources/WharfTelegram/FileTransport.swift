@@ -7,7 +7,8 @@ import MTProtoClientKit
 extension TelegramService {
     /// Reads only requested bytes. Arbitrary byte ranges are aligned internally
     /// to 512 KiB upload.getFile blocks; no plaintext full-file cache is made.
-    public func read(_ id: TelegramMediaID, offset: Int64, length: Int, purpose: TelegramReadPurpose) async throws -> Data {
+    public func read(_ id: TelegramMediaID, offset: Int64, length: Int, purpose: TelegramReadPurpose,
+                     expectedAudioRevision: String? = nil) async throws -> Data {
         try await perform {
             guard offset >= 0, length >= 0, length <= 64 * 1024 * 1024 else { throw TelegramError.mediaUnavailable }
             var reference: MediaReference
@@ -16,6 +17,7 @@ extension TelegramService {
                 _ = try await self.refreshChat(id.folder.peer)
                 reference = try await self.refreshReference(id)
             } else { reference = try await self.cachedReference(id) }
+            try Self.checkAudioRevision(reference.item, expected: expectedAudioRevision)
             guard purpose != .export || !reference.item.isProtected else { throw TelegramError.protectedContent }
             guard offset < reference.item.size, length > 0 else { return Data() }
             let end = offset + min(Int64(length), reference.item.size - offset)
@@ -31,6 +33,7 @@ extension TelegramService {
                 do { bytes = try await self.fileChunk(reference.location, dc: reference.dc, offset: aligned) }
                 catch let error as MTProtoRPCError where Self.expiredReference(error.message) && !refreshed {
                     reference = try await self.refreshReference(id)
+                    try Self.checkAudioRevision(reference.item, expected: expectedAudioRevision)
                     guard purpose != .export || !reference.item.isProtected else { throw TelegramError.protectedContent }
                     refreshed = true
                     continue
@@ -44,6 +47,12 @@ extension TelegramService {
                 position += Int64(amount)
             }
             return output
+        }
+    }
+
+    static func checkAudioRevision(_ item: TelegramMediaItem, expected: String?) throws {
+        guard expected == nil || item.audio?.revisionKey == expected else {
+            throw TelegramError.telegram("FILE_REVISION_CHANGED")
         }
     }
 
@@ -63,11 +72,7 @@ extension TelegramService {
             try Task.checkCancellation()
             do {
                 let api = try await fileConnection(activeDC)
-                let result = try await api.upload.getFile(precise: false, cdnSupported: false, location: location, offset: offset, limit: 524_288)
-                switch result {
-                case let .file(file): return file.bytes
-                case .fileCdnRedirect: throw TelegramError.telegram("Unexpected CDN redirect")
-                }
+                return try await Self.getFile(location, using: api, offset: offset, limit: 524_288)
             } catch let e as MTProtoRPCError {
                 if let migration = Self.migration(e.message), migrations < 2 { activeDC = migration; migrations += 1; continue }
                 throw e // No retry on flood, permission, or reference errors.
@@ -78,6 +83,57 @@ extension TelegramService {
             }
         }
         throw TelegramError.network
+    }
+
+    private static func getFile(_ location: TL.InputFileLocationType, using api: TLClient, offset: Int64, limit: Int32) async throws -> Data {
+        let result = try await api.upload.getFile(precise: false, cdnSupported: false, location: location, offset: offset, limit: limit)
+        switch result {
+        case let .file(file): return file.bytes
+        case .fileCdnRedirect: throw TelegramError.telegram("Unexpected CDN redirect")
+        }
+    }
+
+    static let musicArtworkByteLimit: Int64 = 256 * 1024
+
+    /// Music browsing is cache-only for message/file references. A missing or
+    /// expired reference is a placeholder, not a reason to refresh the message.
+    public func musicArtwork(_ id: TelegramMediaID, matching key: String, account: Int64, allowsRemote: Bool) async throws -> Data? {
+        guard state.account?.userID == account else { return nil }
+        let epoch = generation
+        return try await loadMusicArtwork(id, matching: key, allowsRemote: allowsRemote) { location, dc, limit in
+            try await self.fetchMusicArtwork(location, dc: dc, limit: limit, id: id, key: key, epoch: epoch)
+        }
+    }
+
+    private func fetchMusicArtwork(_ location: TL.InputFileLocationType, dc: Int32, limit: Int32,
+                                   id: TelegramMediaID, key: String, epoch: UInt64) async throws -> Data {
+        let api = try await fileConnection(dc)
+        try check(epoch)
+        guard mediaCache[id]?.item.audio?.artworkKey == key else { throw CancellationError() }
+        return try await Self.getFile(location, using: api, offset: 0, limit: limit)
+    }
+
+    // The injected one-shot transport only sees the selected cover, never the song location.
+    func loadMusicArtwork(_ id: TelegramMediaID, matching key: String, allowsRemote: Bool,
+                          fetch: @Sendable (TL.InputFileLocationType, Int32, Int32) async throws -> Data) async throws -> Data? {
+        try await perform {
+            let epoch = self.generation
+            try self.check(epoch)
+            guard let reference = self.mediaCache[id], reference.item.kind == .audio,
+                  reference.item.audio?.artworkKey == key, let size = reference.thumbnailSize,
+                  size > 0, size <= Self.musicArtworkByteLimit else { return nil }
+            if let bytes = reference.thumbnailBytes { return bytes.count == size ? bytes : nil }
+            guard allowsRemote, case let .inputDocumentFileLocation(cover)? = reference.thumbnailLocation,
+                  !cover.thumbSize.isEmpty else { return nil }
+            // Non-precise getFile limits must divide 1 MiB and be a multiple of 4 KiB.
+            var limit: Int32 = 4096
+            while limit < size { limit *= 2 }
+            let bytes = try await fetch(.inputDocumentFileLocation(cover), reference.dc, limit)
+            try self.check(epoch)
+            guard self.mediaCache[id]?.item.audio?.artworkKey == key,
+                  bytes.count >= size, bytes.count <= limit else { return nil }
+            return Data(bytes.prefix(Int(size)))
+        }
     }
 
     public func thumbnail(_ id: TelegramMediaID) async throws -> Data? {

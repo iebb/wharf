@@ -58,6 +58,32 @@ struct TelegramAdapterTests {
         #expect(throws: (any Error).self) { try TelegramRoute.decode("display name.mp4") }
     }
 
+    @Test func listingAudioProjectionDoesNotRenameOrReaddressTheFile() throws {
+        let folder = TelegramFolder(peer: TelegramPeer(kind: .channel, id: 7, accessHash: 8), topicID: 9)
+        let id = TelegramMediaID(folder: folder, messageID: 10)
+        let root = try TelegramRoute.folder(folder).component()
+        let media = TelegramMediaItem(id: id, kind: .audio, fileName: "Take 03.flac", originalName: "Take 03.flac",
+                                     size: 6_255_418, mimeType: "audio/flac", date: Date(timeIntervalSince1970: 0),
+                                     duration: 132, hasThumbnail: true, isProtected: true,
+                                     audio: TelegramAudioMetadata(title: "Invented Title", artist: "Invented Artist", artworkKey: "fixture-cover"))
+        let projected = try TelegramEngineAdapter.engineItem(media, root: root)
+        #expect(projected.name == media.fileName)
+        #expect(projected.id == projected.path)
+        #expect(projected.size == media.size && projected.hasSize)
+        #expect(projected.modTime == "1970-01-01T00:00:00Z")
+        #expect(try TelegramRoute.decode(projected.path)?.media == id)
+        #expect(projected.audio == EngineAudioMetadata(title: "Invented Title", artist: "Invented Artist", duration: 132, artworkKey: "fixture-cover"))
+        let bytes = try JSONEncoder().encode(projected)
+        #expect(try JSONDecoder().decode(EngineItem.self, from: bytes) == projected)
+        var voice = media
+        voice.kind = .voice
+        #expect(try TelegramEngineAdapter.engineItem(voice, root: root).audio == nil)
+        let oldListing = Data(#"{"name":"Old.flac","path":"Old.flac","isDir":false,"size":42,"hasSize":true}"#.utf8)
+        let old = try JSONDecoder().decode(EngineItem.self, from: oldListing)
+        #expect(old.audio == nil)
+        #expect(try JSONDecoder().decode(EngineItem.self, from: JSONEncoder().encode(old)) == old)
+    }
+
     @Test func onlyNativeRequestsAreIntercepted() {
         #expect(TelegramEngineAdapter.handles(EngineRequest(op: "list", spec: EngineSpec(kind: "telegram"))))
         #expect(TelegramEngineAdapter.handles(EngineRequest(op: "transferStart", dst: EngineSpec(kind: "telegram"))))
