@@ -96,7 +96,18 @@ func (c *cacheJobs) call(raw string) string {
 	}
 
 	u, valid := cacheSource(req)
-	if !valid || req.Dst == nil || *req.Dst != (spec{Kind: "local", Root: req.Dst.Root}) ||
+	if !valid {
+		return fail("invalid", "", nil)
+	}
+	return c.start(req, id, u, cacheWriteGET)
+}
+
+type cacheExchange func(context.Context, net.Conn, *http.Request) (net.Conn, string)
+
+// Both workers share admission to the app-owned stage and the same job lock.
+// The exchange is the only transport-specific part; it cannot publish a file.
+func (c *cacheJobs) start(req cacheRequest, id string, u *url.URL, exchange cacheExchange) string {
+	if req.Dst == nil || *req.Dst != (spec{Kind: "local", Root: req.Dst.Root}) ||
 		len(req.Dst.Root) > 2048 || !filepath.IsAbs(req.Dst.Root) || filepath.Clean(req.Dst.Root) != req.Dst.Root {
 		return fail("invalid", "", nil)
 	}
@@ -135,7 +146,7 @@ func (c *cacheJobs) call(raw string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), cacheDeadline)
 	job := &cacheJob{data: cacheSnapshot{State: "waiting", Total: req.Expected.Size}, cancel: cancel}
 	c.jobs[id] = job
-	go c.run(ctx, job, u, base, stageName, *req.Expected)
+	go c.run(ctx, job, u, base, stageName, *req.Expected, exchange)
 	return okData(job.data)
 }
 
@@ -177,31 +188,40 @@ func cacheUUID(s string) bool {
 func cacheSource(req cacheRequest) (*url.URL, bool) {
 	if req.Spec == nil || *req.Spec != (spec{Kind: "webdav", URL: req.Spec.URL}) ||
 		req.Expected == nil || req.Expected.ModTime != "" || req.Expected.Size <= 0 ||
-		req.MaxBytes < req.Expected.Size || req.MaxBytes > cacheByteLimit {
+		req.MaxBytes < req.Expected.Size || req.MaxBytes > cacheByteLimit || !cacheValidDigest(req.Expected.SHA256) {
 		return nil, false
 	}
-	digest := req.Expected.SHA256
+	return cacheFixtureURL(req.Spec.URL, req.Path, "http")
+}
+
+func cacheValidDigest(digest string) bool {
 	if len(digest) != 64 || digest != strings.ToLower(digest) {
-		return nil, false
+		return false
 	}
-	if _, err := hex.DecodeString(digest); err != nil {
-		return nil, false
-	}
+	_, err := hex.DecodeString(digest)
+	return err == nil
+}
+
+func cacheFixtureHost(origin, scheme string) (string, bool) {
 	// Compare the whole original value. No empty queries, slash, credentials,
 	// alternate host spellings, default ports or parser normalization.
-	origin := req.Spec.URL
-	const prefix = "http://127.0.0.1:"
+	prefix := scheme + "://127.0.0.1:"
 	if !strings.HasPrefix(origin, prefix) || len(origin) > len(prefix)+5 {
-		return nil, false
+		return "", false
 	}
 	port, err := strconv.ParseUint(origin[len(prefix):], 10, 16)
 	if err != nil || port == 0 || origin != prefix+strconv.FormatUint(port, 10) {
+		return "", false
+	}
+	return origin[len(scheme)+3:], true
+}
+
+func cacheFixtureURL(origin, relativePath, scheme string) (*url.URL, bool) {
+	host, valid := cacheFixtureHost(origin, scheme)
+	if !valid || len(relativePath) > 512 {
 		return nil, false
 	}
-	if len(req.Path) > 512 {
-		return nil, false
-	}
-	for _, component := range strings.Split(req.Path, "/") {
+	for _, component := range strings.Split(relativePath, "/") {
 		if len(component) == 0 || len(component) > 255 || component[0] == '.' || component[0] == ' ' ||
 			component[len(component)-1] == ' ' || component[len(component)-1] == '.' {
 			return nil, false
@@ -212,11 +232,11 @@ func cacheSource(req cacheRequest) (*url.URL, bool) {
 			}
 		}
 	}
-	ext := strings.ToLower(path.Ext(req.Path))
+	ext := strings.ToLower(path.Ext(relativePath))
 	if ext != ".m4a" && ext != ".mp4" {
 		return nil, false
 	}
-	return &url.URL{Scheme: "http", Host: origin[len("http://"):], Path: "/" + req.Path}, true
+	return &url.URL{Scheme: scheme, Host: host, Path: "/" + relativePath}, true
 }
 
 // The app creates the UUID stage in its private cache. Walk from a trusted
@@ -253,7 +273,7 @@ func cacheOpenStage(base, name string) (int, error) {
 	return fd, nil
 }
 
-func (c *cacheJobs) run(ctx context.Context, job *cacheJob, u *url.URL, base, stageName string, expected fileVersion) {
+func (c *cacheJobs) run(ctx context.Context, job *cacheJob, u *url.URL, base, stageName string, expected fileVersion, exchange cacheExchange) {
 	fd, err := cacheOpenStage(base, stageName)
 	created, code := false, "stage"
 	if err == nil && ctx.Err() == nil {
@@ -262,7 +282,7 @@ func (c *cacheJobs) run(ctx context.Context, job *cacheJob, u *url.URL, base, st
 			job.data.State = "copying"
 			job.data.Bytes += n
 			c.mu.Unlock()
-		})
+		}, exchange)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -292,11 +312,17 @@ func (c *cacheJobs) run(ctx context.Context, job *cacheJob, u *url.URL, base, st
 	job.finished, job.cancel = time.Now(), nil
 }
 
-// One HTTP/1.1 exchange on a fresh, literal TCP4 connection. There is no
-// proxy, redirect, cookie, auth, retry, automatic decompression or connection
-// reuse. Checking EOF on the socket after the framed body also rejects surplus
-// octets that a normal HTTP transport can hide after Content-Length.
-func cacheCopy(ctx context.Context, fd int, u *url.URL, expected fileVersion, progress func(int64)) (created bool, code string) {
+func cacheWriteGET(_ context.Context, conn net.Conn, req *http.Request) (net.Conn, string) {
+	if req.Write(conn) != nil {
+		return nil, "network"
+	}
+	return conn, ""
+}
+
+// One HTTP/1.1 exchange on a fresh, literal TCP4 connection. There is no proxy,
+// redirect, cookie, retry, decompression or reuse. The EOF check also rejects
+// surplus plaintext that a normal HTTP transport can hide after Content-Length.
+func cacheCopy(ctx context.Context, fd int, u *url.URL, expected fileVersion, progress func(int64), exchange cacheExchange) (created bool, code string) {
 	dialer := net.Dialer{Timeout: 10 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp4", u.Host)
 	if err != nil {
@@ -310,10 +336,11 @@ func cacheCopy(ctx context.Context, fd int, u *url.URL, expected fileVersion, pr
 		return false, "network"
 	}
 	req := &http.Request{Method: http.MethodGet, URL: u, Close: true, Header: http.Header{"Accept-Encoding": {"identity"}}}
-	if req.Write(conn) != nil {
-		return false, "network"
+	stream, code := exchange(ctx, conn, req)
+	if code != "" {
+		return false, code
 	}
-	br, valid := cacheReadHead(conn)
+	br, valid := cacheReadHead(stream)
 	if !valid {
 		return false, "response"
 	}
@@ -326,6 +353,9 @@ func cacheCopy(ctx context.Context, fd int, u *url.URL, expected fileVersion, pr
 		conn.Close()
 		res.Body.Close()
 	}()
+	if u.Scheme == "https" && res.ProtoMajor == 1 && res.ProtoMinor == 1 && res.StatusCode == http.StatusUnauthorized {
+		return false, "auth"
+	}
 	enc := res.Header.Values("Content-Encoding")
 	if res.ProtoMajor != 1 || res.ProtoMinor != 1 || res.StatusCode != http.StatusOK ||
 		len(res.TransferEncoding) != 0 || len(res.Header.Values("Content-Range")) != 0 ||

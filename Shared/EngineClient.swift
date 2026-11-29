@@ -139,6 +139,7 @@ enum EngineClient {
     }
 
     static func callGo(_ request: EngineRequest) async throws -> EngineResponse {
+        guard request.op != "cacheHTTPSFixtureStart" else { throw EngineFailure(code: "denied", message: "", data: nil) }
         if ["cacheStart", "cacheStatus", "cacheCancel"].contains(request.op) {
             #if DEBUG && !WHARF_SHARE_EXTENSION && targetEnvironment(simulator)
             guard OfflinePlaybackPilot.enabled else { throw EngineFailure(code: "denied", message: "", data: nil) }
@@ -157,7 +158,38 @@ enum EngineClient {
         }
     }
 
-    private static func callSync(_ request: EngineRequest) throws -> EngineResponse {
+    #if DEBUG && targetEnvironment(simulator) && WHARF_OFFLINE_HTTPS_QA && !WHARF_SHARE_EXTENSION
+    private struct HTTPSFixtureStart: Encodable, Sendable {
+        let op = "cacheHTTPSFixtureStart"
+        let id: String
+        let origin: String
+        let path: String
+        let stage: String
+        let maxBytes: Int64
+        let expected: FileVersion
+        let password: String
+    }
+
+    static func startHTTPSFixture(id: UUID, origin: String, fixture: OfflinePlaybackPilot.Fixture,
+                                  stage: String, maxBytes: Int64, password: String) async throws -> EngineResponse {
+        guard let catalog = OfflinePlaybackHTTPSFixture.catalog, catalog.origin == origin, catalog.files.contains(fixture) else {
+            throw EngineFailure(code: "denied", message: "", data: nil)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    continuation.resume(returning: try callSync(HTTPSFixtureStart(
+                        id: id.uuidString, origin: origin, path: fixture.path, stage: stage, maxBytes: maxBytes,
+                        expected: FileVersion(size: fixture.bytes, modTime: nil, sha256: fixture.sha256), password: password)))
+                } catch {
+                    continuation.resume(throwing: EngineFailure(code: (error as? EngineFailure)?.code ?? "other", message: "", data: nil))
+                }
+            }
+        }
+    }
+    #endif
+
+    private static func callSync(_ request: some Encodable) throws -> EngineResponse {
         let data = try JSONEncoder().encode(request)
         let text = String(decoding: data, as: UTF8.self)
         let response = text.withCString { pointer -> String in

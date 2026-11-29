@@ -39,7 +39,12 @@ enum OfflinePlaybackPilot {
         #endif
     }()
 
-    static let manifest = enabled ? Manifest.parse(ProcessInfo.processInfo.environment["WHARF_OFFLINE_PLAYBACK_FIXTURE_MANIFEST"]) : nil
+    static let manifest: Manifest? = {
+        #if DEBUG && targetEnvironment(simulator) && WHARF_OFFLINE_HTTPS_QA && !WHARF_SHARE_EXTENSION
+        guard !OfflinePlaybackHTTPSFixture.fillLaunch else { return nil }
+        #endif
+        return enabled ? Manifest.parse(ProcessInfo.processInfo.environment["WHARF_OFFLINE_PLAYBACK_FIXTURE_MANIFEST"]) : nil
+    }()
 
     static func canonicalOrigin(_ raw: String) -> String? {
         guard raw.utf8.count <= 64,
@@ -104,7 +109,8 @@ struct OfflineCacheIssue: Identifiable {
 struct OfflineCacheJob: Identifiable {
     enum State { case waiting, copying, checking, completed, canceled, failed }
     let id: UUID
-    let file: FileRef
+    let file: FileRef? // HTTPS fixture jobs have no provider file reference.
+    let name: String
     let scope: String
     let fixture: OfflinePlaybackPilot.Fixture
     var state: State = .waiting
@@ -117,7 +123,7 @@ struct OfflineCacheJob: Identifiable {
 
 extension AppModel {
     private struct PilotSource {
-        let connection: Connection
+        let connection: Connection?
         let origin: String
         let fixture: OfflinePlaybackPilot.Fixture
         let mediaKind: OfflinePlaybackMediaKind
@@ -153,16 +159,40 @@ extension AppModel {
                 _ = try await EngineClient.callGo(EngineRequest(op: "cacheStatus", id: UUID().uuidString))
                 offlineCacheIssue = .make("other", limit: offlinePlayback.limitBytes)
             } catch let failure as EngineFailure where failure.code == "notfound" {
-                beginOfflineFill(file)
+                guard canCacheForOffline(file), let source = pilotSource(file) else { return }
+                beginOfflineFill(file: file, name: file.name, from: source)
             } catch {
                 offlineCacheIssue = .make("other", limit: offlinePlayback.limitBytes)
             }
         }
     }
 
-    private func beginOfflineFill(_ file: FileRef) {
-        guard UIApplication.shared.applicationState == .active,
-              canCacheForOffline(file), let source = pilotSource(file) else { return }
+    #if DEBUG && targetEnvironment(simulator) && WHARF_OFFLINE_HTTPS_QA && !WHARF_SHARE_EXTENSION
+    /// QA UI calls this only on an explicit fill action. The fixture is not a Connection.
+    func cacheHTTPSFixtureForOffline(path: String) {
+        guard let catalog = OfflinePlaybackHTTPSFixture.catalog,
+              let fixture = catalog.files.first(where: { $0.path == path }),
+              let mediaKind = OfflinePlaybackPilot.mediaKind(fixture.path) else { return }
+        let identity = "https-fixture\n\(catalog.origin)\n\(fixture.path)"
+        let scope = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard !offlinePlayback.contains(scope: scope, revision: fixture.sha256) else { return }
+        beginOfflineFill(file: nil, name: (fixture.path as NSString).lastPathComponent,
+                         from: PilotSource(connection: nil, origin: catalog.origin, fixture: fixture, mediaKind: mediaKind, scope: scope))
+    }
+    #endif
+
+    private func pilotSourceIsCurrent(_ source: PilotSource) -> Bool {
+        if let connection = source.connection { return connections.contains(connection) }
+        #if DEBUG && targetEnvironment(simulator) && WHARF_OFFLINE_HTTPS_QA && !WHARF_SHARE_EXTENSION
+        guard let catalog = OfflinePlaybackHTTPSFixture.catalog else { return false }
+        return catalog.origin == source.origin && catalog.files.contains(source.fixture)
+        #else
+        return false
+        #endif
+    }
+
+    private func beginOfflineFill(file: FileRef?, name: String, from source: PilotSource) {
+        guard UIApplication.shared.applicationState == .active else { return }
         guard offlineCacheJob?.active != true else {
             offlineCacheIssue = OfflineCacheIssue(title: String(localized: "Cache Transfer in Progress"),
                                                    message: String(localized: "Wait for the current file to finish, then try again."))
@@ -173,14 +203,15 @@ extension AppModel {
             return
         }
         // This sample never forwards credentials to an anonymous HTTP reader.
-        guard (KeychainStore.get(account: KeychainStore.passwordAccount(source.connection.id)) ?? "").isEmpty else {
+        if let connection = source.connection,
+           !(KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? "").isEmpty {
             offlineCacheIssue = .make("denied", limit: offlinePlayback.limitBytes)
             return
         }
         do {
-            let reservation = try offlinePlayback.begin(name: file.name, mediaKind: source.mediaKind, scope: source.scope,
+            let reservation = try offlinePlayback.begin(name: name, mediaKind: source.mediaKind, scope: source.scope,
                                                         revision: source.fixture.sha256, expectedBytes: source.fixture.bytes)
-            offlineCacheJob = OfflineCacheJob(id: reservation.id, file: file, scope: source.scope, fixture: source.fixture)
+            offlineCacheJob = OfflineCacheJob(id: reservation.id, file: file, name: name, scope: source.scope, fixture: source.fixture)
             Task { await runOfflineFill(reservation, from: source) }
         } catch {
             offlineCacheIssue = .make(offlineCacheErrorCode(error), limit: offlinePlayback.limitBytes)
@@ -195,25 +226,44 @@ extension AppModel {
 
     func retryOfflineFill(_ job: OfflineCacheJob) {
         guard job.id == offlineCacheJob?.id, !job.active, job.failure != "status-unknown",
-              canCacheForOffline(job.file) else { return }
-        cacheForOffline(job.file)
+              let file = job.file, canCacheForOffline(file) else { return }
+        cacheForOffline(file)
+    }
+
+    private func startOfflineJob(_ reservation: OfflinePlaybackReservation, from source: PilotSource) async throws {
+        if source.connection == nil {
+            #if DEBUG && targetEnvironment(simulator) && WHARF_OFFLINE_HTTPS_QA && !WHARF_SHARE_EXTENSION
+            guard UIApplication.shared.applicationState == .active else {
+                throw EngineFailure(code: "denied", message: "", data: nil)
+            }
+            guard let password = OfflinePlaybackHTTPSCredential.read() else {
+                throw EngineFailure(code: "credential-missing", message: "", data: nil)
+            }
+            _ = try await EngineClient.startHTTPSFixture(id: reservation.id, origin: source.origin, fixture: source.fixture,
+                                                         stage: reservation.directory.path, maxBytes: reservation.allowance, password: password)
+            return
+            #else
+            throw EngineFailure(code: "denied", message: "", data: nil)
+            #endif
+        }
+        let command = EngineRequest(op: "cacheStart", spec: EngineSpec(kind: "webdav", url: source.origin),
+                                    path: source.fixture.path, dst: EngineSpec(kind: "local", root: reservation.directory.path),
+                                    id: reservation.id.uuidString, maxBytes: reservation.allowance,
+                                    expected: FileVersion(size: source.fixture.bytes, modTime: nil, sha256: source.fixture.sha256))
+        _ = try await EngineClient.callGo(command)
     }
 
     private func runOfflineFill(_ reservation: OfflinePlaybackReservation, from source: PilotSource) async {
         let id = reservation.id
         let key = id.uuidString
         // A clear may run after admission but before this MainActor task starts.
-        guard offlinePlayback.isAdmitted(id), connections.contains(source.connection) else {
+        guard offlinePlayback.isAdmitted(id), pilotSourceIsCurrent(source) else {
             offlinePlayback.abort(id)
             offlineCacheJob?.state = .canceled
             return
         }
-        let command = EngineRequest(op: "cacheStart", spec: EngineSpec(kind: "webdav", url: source.origin),
-                                    path: source.fixture.path, dst: EngineSpec(kind: "local", root: reservation.directory.path),
-                                    id: key, maxBytes: reservation.allowance,
-                                    expected: FileVersion(size: source.fixture.bytes, modTime: nil, sha256: source.fixture.sha256))
         var startFailure: String?
-        do { _ = try await EngineClient.callGo(command) }
+        do { try await startOfflineJob(reservation, from: source) }
         catch {
             // A malformed reply must not make us delete a directory still owned by the writer.
             startFailure = (error as? EngineFailure)?.code ?? "other"
@@ -230,7 +280,7 @@ extension AppModel {
                 offlineCacheJob?.state = .failed
                 return
             }
-            let stillAdmitted = offlinePlayback.isAdmitted(id) && connections.contains(source.connection)
+            let stillAdmitted = offlinePlayback.isAdmitted(id) && pilotSourceIsCurrent(source)
             if !stillAdmitted {
                 offlineCacheJob?.canceling = true
                 if !sentCancel {
@@ -254,7 +304,7 @@ extension AppModel {
                 case "staged":
                     // Reevaluate after the suspension: neither connection edits nor a local Clear
                     // may let an old receipt republish an entry. Stage status means the worker is done.
-                    guard offlinePlayback.isAdmitted(id), connections.contains(source.connection) else {
+                    guard offlinePlayback.isAdmitted(id), pilotSourceIsCurrent(source) else {
                         offlinePlayback.abort(id)
                         offlineCacheJob?.state = .canceled
                         return

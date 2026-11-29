@@ -759,11 +759,11 @@ struct TransfersView: View {
     private func cacheRow(_ job: OfflineCacheJob) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if job.active {
-                Text("Caching “\(job.file.name)”").font(.headline)
+                Text("Caching “\(job.name)”").font(.headline)
             } else if job.state == .failed {
-                Text("Couldn’t Cache “\(job.file.name)”").font(.headline)
+                Text("Couldn’t Cache “\(job.name)”").font(.headline)
             } else {
-                Text(verbatim: job.file.name).font(.headline)
+                Text(verbatim: job.name).font(.headline)
             }
             Text("Offline Playback").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
             if job.active {
@@ -773,7 +773,7 @@ struct TransfersView: View {
                     Text("\(FileText.bytes(job.copied)) of \(FileText.bytes(job.fixture.bytes))").font(.caption)
                 } else { ProgressView() }
                 Button("Cancel Transfer", role: .destructive) { model.suspendOfflineFill() }
-                    .frame(minHeight: 44).disabled(job.canceling).accessibilityLabel("Cancel Transfer for \(job.file.name)")
+                    .frame(minHeight: 44).disabled(job.canceling).accessibilityLabel("Cancel Transfer for \(job.name)")
             } else if job.state == .completed {
                 if model.offlinePlayback.contains(scope: job.scope, revision: job.fixture.sha256) {
                     Label("Ready to Play Offline", systemImage: "checkmark.circle")
@@ -784,7 +784,7 @@ struct TransfersView: View {
                     Text(verbatim: OfflineCacheIssue.make(failure, limit: model.offlinePlayback.limitBytes).message)
                         .font(.footnote)
                 }
-                if job.failure != "status-unknown", model.canCacheForOffline(job.file) {
+                if job.failure != "status-unknown", let file = job.file, model.canCacheForOffline(file) {
                     Button("Retry") { model.retryOfflineFill(job) }.frame(minHeight: 44)
                 }
             }

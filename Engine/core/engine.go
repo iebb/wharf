@@ -211,6 +211,8 @@ func Call(raw string) string {
 		return readRange(req)
 	case "cacheStart", "cacheStatus", "cacheCancel":
 		return offlinePlayback.call(raw)
+	case "cacheHTTPSFixtureStart":
+		return offlinePlayback.callHTTPSFixture(raw)
 	default:
 		return fail("other", "unknown operation", nil)
 	}

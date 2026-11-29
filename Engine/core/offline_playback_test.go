@@ -370,7 +370,7 @@ func TestCacheTimeoutAndRecordPruning(t *testing.T) {
 	if len(c.jobs) != cacheRecords-1 || c.jobs[strings.ToLower(cacheTestID)] != job || c.jobs[strconv.Itoa(cacheRecords-2)] != nil {
 		t.Fatal("prune did not evict only the oldest terminal record")
 	}
-	go c.run(ctx, job, u, base, cacheTestID, *req.Expected)
+	go c.run(ctx, job, u, base, cacheTestID, *req.Expected, cacheWriteGET)
 	if got := cacheTestStatus(t, c, true); got.State != "failed" || got.Code != "timeout" || got.SHA256 != "" {
 		t.Fatalf("timeout status = %+v", got)
 	}
