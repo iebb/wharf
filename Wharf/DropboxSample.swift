@@ -115,23 +115,55 @@ struct DropboxSample {
     }
 }
 
+/// Failure after the local publish point: the picker must not offer a retry.
+enum DropboxSampleDownloadIssue: Error, Equatable {
+    case unconfirmed(String)
+    case historyUnavailable(String)
+
+    var title: String {
+        switch self {
+        case .unconfirmed: String(localized: "Couldn’t Confirm Download")
+        case .historyUnavailable: String(localized: "Download History Not Saved")
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .unconfirmed(let path):
+            String(localized: "Wharf couldn’t confirm the saved file. Check “\(path)” before downloading again.")
+        case .historyUnavailable(let path):
+            String(localized: "Wharf saved the file at “\(path)” but couldn’t record it in Transfers. You don’t need to download it again.")
+        }
+    }
+}
+
 extension DownloadDestination {
-    /// Install tiny, explicit fixture bytes as a normal local file. The final
-    /// publish is atomic; an unconfirmed collision cannot replace an entry.
-    static func installDropboxSample(_ bytes: Data, in folder: URL, name: String, replacing expected: DownloadFileIdentity?) throws {
+    /// Atomically add a new name only. After link succeeds, a missing/mismatched
+    /// target is unconfirmed, not a start failure. Hold the staged inode open
+    /// through verification so an unrelated replacement cannot reuse its inode.
+    static func installDropboxSample(_ bytes: Data, in folder: URL, name: String) throws -> DownloadFileIdentity? {
         guard DropboxSample.enabled, isComponent(name) else { throw DropboxSample.unavailable() }
         let target = folder.appending(path: name, directoryHint: .notDirectory)
         let staging = folder.appending(path: ".wharf-sample-\(UUID().uuidString)", directoryHint: .notDirectory)
         try bytes.write(to: staging, options: .withoutOverwriting)
-        defer { try? FileManager.default.removeItem(at: staging) }
-        if let expected, replacementIdentity(named: name, in: folder) != expected {
-            throw EngineFailure(code: "exists", message: "", data: nil)
+        var removedStaging = false
+        defer { if !removedStaging { try? FileManager.default.removeItem(at: staging) } }
+        let descriptor: Int32 = staging.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW)
         }
+        guard descriptor >= 0 else { throw DropboxSample.unavailable() }
+        defer { _ = Darwin.close(descriptor) }
+        let size = Int64(bytes.count)
+        var staged = stat()
+        guard Darwin.fstat(descriptor, &staged) == 0, (staged.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), staged.st_size == size else {
+            throw DropboxSample.unavailable()
+        }
+        try Task.checkCancellation()
         let status = staging.withUnsafeFileSystemRepresentation { src in
             target.withUnsafeFileSystemRepresentation { dst in
                 guard let src, let dst else { return EINVAL }
-                let result = expected != nil ? Darwin.rename(src, dst) : Darwin.link(src, dst)
-                return result == 0 ? 0 : errno
+                return Darwin.link(src, dst) == 0 ? 0 : errno
             }
         }
         guard status == 0 else {
@@ -144,5 +176,9 @@ extension DownloadDestination {
             }
             throw EngineFailure(code: code, message: "", data: nil)
         }
+        // Unlink before reading the final signature: link count changes ctime.
+        do { try FileManager.default.removeItem(at: staging); removedStaging = true }
+        catch { return nil }
+        return installedSampleIdentity(at: target, stagedDevice: staged.st_dev, stagedInode: staged.st_ino, size: size)
     }
 }

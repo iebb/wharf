@@ -89,6 +89,7 @@ struct DestinationPicker: View {
     @State private var loading = false
     @State private var loaded = false
     @State private var message: String?
+    @State private var terminalDownloadIssue: DropboxSampleDownloadIssue?
     @State private var conflict: ConflictDecision?
     @State private var continueDecisions = false
     @State private var cancelBatch = false
@@ -157,7 +158,7 @@ struct DestinationPicker: View {
     }
     private var primary: DestinationPrimaryState {
         // Send Here only inside a chat or topic.
-        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting && terminalDownloadIssue == nil && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
         return .resolve(valid: valid, writability: writability)
     }
     private var sendTitle: String {
@@ -170,14 +171,12 @@ struct DestinationPicker: View {
         let proposedName: String
         let canReplace: Bool
         let index: Int
-        let sampleReplacement: DownloadFileIdentity?
     }
 
     private struct TransferChoice {
         var file: TransferPlan.File
         var destinationName: String
         var replace: Bool
-        var sampleReplacement: DownloadFileIdentity? = nil
     }
     private var pendingFiles: [TransferPlan.File] { remainingFiles ?? plan.files }
     private var pickerTitle: String {
@@ -308,6 +307,13 @@ struct DestinationPicker: View {
                     }
                 }
             }
+            .alert(terminalDownloadIssue?.title ?? "", isPresented: Binding(
+                get: { terminalDownloadIssue != nil }, set: { if !$0 { terminalDownloadIssue = nil; dismiss() } }
+            ), presenting: terminalDownloadIssue) { _ in
+                Button("Done") { dismiss() }
+            } message: { issue in
+                Text(issue.message)
+            }
             .alert("New Folder", isPresented: $showNewFolder) {
                 TextField("Name", text: $newFolderName)
                 Button("Create") { Task { await createFolder() } }
@@ -363,11 +369,11 @@ struct DestinationPicker: View {
             Section {
                 if downloading {
                     downloadSummary
-                    if !primary.showsReadOnlyLine { newFolderButton }
+                    if !sampleSource && !primary.showsReadOnlyLine { newFolderButton }
                     if !directory.isEmpty { Button("Go Up", systemImage: "chevron.up") { openLocalFolder(parent(directory)) } }
                 } else {
                     Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }
-                    if !telegram && !primary.showsReadOnlyLine { newFolderButton }
+                    if !sampleSource && !telegram && !primary.showsReadOnlyLine { newFolderButton }
                     Text(model.title(for: location)).font(.headline)
                     if telegram {
                         if !directory.isEmpty {
@@ -602,27 +608,15 @@ struct DestinationPicker: View {
             let key = nameKey(name)
             if reservedNames.contains(key) {
                 let canReplace: Bool
-                let sampleReplacement: DownloadFileIdentity?
                 if sampleSource {
-                    sampleReplacement = selectedNames.contains(key) ? nil :
-                        DownloadDestination.directoryURL(root: model.localRoot, path: directory)
-                        .flatMap { DownloadDestination.replacementIdentity(named: name, in: $0) }
-                    canReplace = sampleReplacement != nil
+                    canReplace = false
                 } else if downloading {
-                    sampleReplacement = nil
                     canReplace = !selectedNames.contains(key) && model.canReplaceDownloadFile(named: name, directory: directory)
                 } else {
-                    sampleReplacement = nil
                     let existing = items.first { nameKey($0.name) == key }
                     canReplace = !sameParent && existing?.isDir == false
                 }
-                conflict = ConflictDecision(
-                    name: name,
-                    proposedName: keepBothName(name),
-                    canReplace: canReplace,
-                    index: decisionIndex,
-                    sampleReplacement: sampleReplacement
-                )
+                conflict = ConflictDecision(name: name, proposedName: keepBothName(name), canReplace: canReplace, index: decisionIndex)
                 return
             }
             choices.append(TransferChoice(file: file, destinationName: name, replace: false))
@@ -654,9 +648,8 @@ struct DestinationPicker: View {
 
     private func decide(_ decision: ConflictDecision, name: String, replace: Bool) {
         guard conflict?.id == decision.id, decisionIndex == decision.index, validSource,
-              pendingFiles.indices.contains(decision.index), !replace || decision.canReplace else { return }
-        choices.append(TransferChoice(file: pendingFiles[decision.index], destinationName: name, replace: replace,
-                                      sampleReplacement: replace ? decision.sampleReplacement : nil))
+              pendingFiles.indices.contains(decision.index), !replace || (!sampleSource && decision.canReplace) else { return }
+        choices.append(TransferChoice(file: pendingFiles[decision.index], destinationName: name, replace: replace))
         let key = nameKey(name)
         reservedNames.insert(key)
         selectedNames.insert(key)
@@ -693,10 +686,15 @@ struct DestinationPicker: View {
                 try await model.startTransfer(action: plan.action, name: choice.file.name, source: plan.source,
                                               sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: targetDirectory,
                                               replace: choice.replace, destinationName: choice.destinationName, sourcePath: choice.file.path,
-                                              destinationChat: telegram ? destinationTitle : nil, intent: plan.intent,
-                                              sampleReplacement: choice.sampleReplacement)
+                                              destinationChat: telegram ? destinationTitle : nil, intent: plan.intent)
                 guard batchID == id else { return }
                 remainingFiles?.removeFirst()
+            } catch let issue as DropboxSampleDownloadIssue {
+                guard batchID == id else { return }
+                // The file may already be present. End this picker rather than
+                // feeding the committed item back into the conflict/retry flow.
+                terminalDownloadIssue = issue
+                return
             } catch {
                 // Refresh before a retry so newly created conflicts get a fresh decision.
                 if downloading {
@@ -720,7 +718,7 @@ struct DestinationPicker: View {
     }
 
     private func createFolder() async {
-        guard validSource, let location else { return }
+        guard validSource, !sampleSource, let location else { return }
         let name = newFolderName
         let destinationDirectory = directory
         if let problem = NameRules.problem(for: name) { creationError = problem; return }
@@ -803,7 +801,7 @@ struct TransfersView: View {
                         }
                         if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" && !model.isTelegram(job.destination)
                             && (!EmailCopyAdapter.owns(job.id) || model.isEmail(job.source))
-                            && (!job.id.hasPrefix(DropboxSample.downloadPrefix) || model.dropboxConnection(for: job.source) != nil) {
+                            && !job.id.hasPrefix(DropboxSample.downloadPrefix) {
                             Button("Retry") { retryPlan = .retrying(job) }
                         }
                     }.padding(.vertical, 6)
