@@ -753,7 +753,7 @@ private extension PlaybackController {
     // There are no offline queue entries. Dismiss a previously open browser
     // queue too if the source changes while that sheet is being presented.
     func queueSheet(_ presented: Binding<Bool>) -> Binding<Bool> {
-        Binding(get: { !isOfflinePlayback && presented.wrappedValue }, set: { presented.wrappedValue = $0 })
+        Binding(get: { !self.isOfflinePlayback && presented.wrappedValue }, set: { presented.wrappedValue = $0 })
     }
 }
 
