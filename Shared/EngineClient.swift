@@ -57,6 +57,15 @@ struct FileVersion: Codable, Hashable, Sendable {
     var sha256: String
 }
 
+/// Display-only audio fields already advertised by a listing, not file identity.
+struct EngineAudioMetadata: Codable, Hashable, Sendable {
+    var title: String?
+    var artist: String?
+    var duration: TimeInterval?
+    var artworkKey: String?
+    var revisionKey: String? = nil
+}
+
 struct EngineItem: Codable, Identifiable, Hashable, Sendable {
     var name: String
     var path: String
@@ -65,6 +74,7 @@ struct EngineItem: Codable, Identifiable, Hashable, Sendable {
     var hasSize: Bool
     var modTime: String?
     var count: Int64?
+    var audio: EngineAudioMetadata? = nil
     var id: String { path }
 }
 
@@ -107,6 +117,7 @@ struct EngineData: Codable, Sendable {
     var retained: Bool?
     var leftover: String?
     var nextCursor: String?
+    var openedAudio: EngineAudioMetadata?
 }
 
 struct EngineResponse: Codable, Sendable {
@@ -174,13 +185,15 @@ struct StreamSession: Sendable {
     let url: URL
     let size: Int64?
     let seekable: Bool
+    var openedAudio: EngineAudioMetadata? = nil
 
     static func open(spec: EngineSpec, path: String) async throws -> StreamSession {
         let data = try await EngineClient.call(EngineRequest(op: "streamOpen", spec: spec, path: path)).data
         guard let data, let id = data.id, let raw = data.url, let url = URL(string: raw) else {
             throw EngineFailure(code: "other", message: "", data: nil)
         }
-        return StreamSession(id: id, url: url, size: data.hasSize == true ? data.size : nil, seekable: data.seekable ?? false)
+        return StreamSession(id: id, url: url, size: data.hasSize == true ? data.size : nil, seekable: data.seekable ?? false,
+                             openedAudio: data.openedAudio)
     }
 
     /// Bytes fetched from the remote so far, plus the last remote read error.

@@ -394,11 +394,20 @@ final class MediaSlot {
     @ObservationIgnored var loading = false
 }
 
+struct TelegramMusicArtworkTaskID: Hashable {
+    let session: TelegramBrowseSession
+    let path: String
+    let artworkKey: String
+    let revision: Int
+}
+
 /// Thumbnails and details for the folder on screen. Cells load their own
 /// slot as they appear; nothing is read for cells that never show.
 @MainActor @Observable
 final class MediaFolderStore {
     @ObservationIgnored private var slots: [String: MediaSlot] = [:]
+    @ObservationIgnored private var browseSession: TelegramBrowseSession?
+    private var musicArtworkRevision = 0
     /// Details known so far by item path, for sorting and month headers.
     @ObservationIgnored private(set) var known: [String: MediaDetails] = [:]
     @ObservationIgnored let meter = MediaReadMeter()
@@ -415,6 +424,11 @@ final class MediaFolderStore {
             known = [:]
             cancelFill()
         }
+        let session = model.telegramBrowseSession(location)
+        if self.location != location || self.path != path || browseSession != session {
+            clearTelegramMusicArtwork()
+        }
+        browseSession = session
         self.model = model
         self.location = location
         self.path = path
@@ -453,19 +467,38 @@ final class MediaFolderStore {
         return slot
     }
 
+    func telegramMusicArtworkTaskID(for item: EngineItem) -> TelegramMusicArtworkTaskID? {
+        guard let browseSession, let artworkKey = item.audio?.artworkKey else { return nil }
+        return TelegramMusicArtworkTaskID(session: browseSession, path: item.path, artworkKey: artworkKey, revision: musicArtworkRevision)
+    }
+
+    func clearTelegramMusicArtwork() {
+        musicArtworkRevision += 1
+    }
+
+    func loadTelegramMusicArtwork(_ item: EngineItem, id: TelegramMusicArtworkTaskID) async -> UIImage? {
+        guard let model, telegramMusicArtworkTaskID(for: item) == id else { return nil }
+        let image = await model.telegramMusicCover(location: location, directory: path, item: item, session: id.session)
+        guard !Task.isCancelled, telegramMusicArtworkTaskID(for: item) == id,
+              model.telegramBrowseSession(location) == id.session else { return nil }
+        return image
+    }
+
     func load(_ item: EngineItem, kind: MediaKind) async {
         guard let model else { return }
+        // Telegram Music takes its tags from the row and has an independent,
+        // visibility-scoped cover task; never fall through to a track reader.
+        if isTelegram && kind == .music { return }
         let slot = slot(for: item)
         guard !slot.finished, !slot.loading else { return }
         slot.loading = true
         defer { slot.loading = false }
         meter.loadStarted()
         if isTelegram {
-            // Telegram's own thumbnails; music has none.
-            let image = kind == .music ? nil : await model.telegramThumbnail(location: location, directory: path, item: item)
+            let image = await model.telegramThumbnail(location: location, directory: path, item: item)
             meter.loadFinished(bytes: 0, requests: 0, cacheHit: false)
             if let image { slot.thumbnail = image }
-            slot.finished = image != nil || kind == .music
+            slot.finished = image != nil
             return
         }
         guard let spec = try? model.spec(for: location, directory: path) else {

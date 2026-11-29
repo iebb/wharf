@@ -214,6 +214,25 @@ final class PlaybackController: ObservableObject {
     }
     var isActive: Bool { phase != .idle && current != nil }
 
+    /// Same-revision display details from ordinary playback, with no new read.
+    func musicPresentation(for file: FileRef) -> (title: String?, artist: String?, duration: Double?, artwork: UIImage?)? {
+        guard phase == .ready, !hasVideo, !isRoutedVideo, let current, current.matchesMusicItem(file) else { return nil }
+        if model.isTelegram(file.location) {
+            guard let liveRevision = session?.openedAudio?.revisionKey, liveRevision == file.audio?.revisionKey else { return nil }
+        }
+        return (embeddedTitle, artist, duration, artwork)
+    }
+
+    /// A visible Music row may receive its cover after playback has started.
+    /// Reuse it only for the current revision, and never replace embedded art.
+    func useAvailableMusicCover(for file: FileRef) {
+        guard artwork == nil, musicPresentation(for: file) != nil,
+              let cover = model.cachedTelegramMusicCover(location: file.location, path: file.openPath,
+                                                         artworkKey: file.audio?.artworkKey) else { return }
+        artwork = cover
+        publishNowPlaying()
+    }
+
     // MARK: Video continuation
 
     /// The same route that owns the video viewer (including UTType movie
@@ -448,8 +467,11 @@ final class PlaybackController: ObservableObject {
                 guard id == itemID else { return }
                 hasVideo = !visual.isEmpty
                 if time.isNumeric, time.seconds > 0 { duration = time.seconds }
-                embeddedTitle = metadata.title
-                artist = metadata.artist
+                // The listing may be stale. Only use Telegram fields returned
+                // by the open, bound to the document served by its range bridge.
+                let verifiedAudio = opened?.openedAudio.flatMap { $0.revisionKey != nil ? $0 : nil }
+                embeddedTitle = AudioTags.cleaned(verifiedAudio?.title) ?? metadata.title
+                artist = AudioTags.cleaned(verifiedAudio?.artist) ?? metadata.artist
                 let item = AVPlayerItem(asset: asset)
                 observe(item, id: id)
                 player.replaceCurrentItem(with: item)
@@ -482,8 +504,15 @@ final class PlaybackController: ObservableObject {
                                                                   allowHeaderFallback: !isVideo, webDAVFLAC: webDAVFLAC,
                                                                   remoteOnline: remoteOnline)
                         guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
-                        self.artwork = cover
-                        self.publishNowPlaying()
+                        if let cover {
+                            self.artwork = cover
+                            self.publishNowPlaying()
+                        } else if !isVideo, self.artwork == nil,
+                                  let cached = self.model.cachedTelegramMusicCover(location: file.location, path: file.openPath,
+                                                                                   artworkKey: verifiedAudio?.artworkKey) {
+                            self.artwork = cached
+                            self.publishNowPlaying()
+                        }
                     }
                 }
                 // Audio only and from the open asset, never from a listed file.

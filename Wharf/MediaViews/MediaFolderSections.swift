@@ -403,22 +403,44 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
         }
     }
 
+    @ViewBuilder
     private func trackRow(_ item: EngineItem, queue: [EngineItem], albumArtist: String?, grouped: Bool, columns: Bool) -> some View {
+        if keepsIncomingOrder, let id = store.telegramMusicArtworkTaskID(for: item) {
+            VisibleMusicArtwork(id: id) {
+                let image = await store.loadTelegramMusicArtwork(item, id: id)
+                if image != nil && !Task.isCancelled {
+                    playback.useAvailableMusicCover(for: FileRef(item, location: location, directory: directory))
+                }
+                return image
+            } content: { cover in
+                trackButton(item, queue: queue, albumArtist: albumArtist, grouped: grouped, columns: columns, cover: cover)
+            }
+        } else if keepsIncomingOrder {
+            trackButton(item, queue: queue, albumArtist: albumArtist, grouped: grouped, columns: columns)
+        } else {
+            trackButton(item, queue: queue, albumArtist: albumArtist, grouped: grouped, columns: columns)
+                .task(id: item.path) { await store.load(item, kind: .music) }
+        }
+    }
+
+    private func trackButton(_ item: EngineItem, queue: [EngineItem], albumArtist: String?, grouped: Bool, columns: Bool,
+                             cover: UIImage? = nil) -> some View {
         let current = playback.current
         let nowPlaying = current.map { $0.location == location && $0.directory == directory && $0.openPath == (item.path.split(separator: "/").last.map(String.init) ?? item.name) } ?? false
+        let active = keepsIncomingOrder && nowPlaying ? playback.musicPresentation(for: FileRef(item, location: location, directory: directory)) : nil
         return Button {
             if selecting { toggle(item) } else { open(item, queue) }
         } label: {
-            TrackRow(item: item, slot: store.slot(for: item), grouped: grouped, columns: columns, albumArtist: albumArtist,
-                     hasLinkedLyrics: lyricsLinks.hasSidecar(for: item), nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying,
-                     selecting: selecting, selected: isSelected(item))
+            TrackRow(item: item, slot: keepsIncomingOrder ? nil : store.slot(for: item), grouped: grouped, columns: columns, albumArtist: albumArtist,
+                     telegram: keepsIncomingOrder, activeMetadata: active.map { EngineAudioMetadata(title: $0.title, artist: $0.artist, duration: $0.duration, artworkKey: nil) },
+                     cover: cover ?? active?.artwork, hasLinkedLyrics: lyricsLinks.hasSidecar(for: item),
+                     nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying, selecting: selecting, selected: isSelected(item))
         }
         .buttonStyle(.plain)
         .contextMenu { actions(item) }
         .accessibilityAddTraits(isSelected(item) ? [.isSelected] : [])
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
         .alignmentGuide(.listRowSeparatorLeading) { _ in grouped ? 40 : 60 }
-        .task(id: item.path) { await store.load(item, kind: .music) }
     }
 
     // MARK: Other Items and empty match
@@ -460,6 +482,27 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
 }
 
 // MARK: - Cells
+
+private struct VisibleMusicArtwork<Content: View>: View {
+    let id: TelegramMusicArtworkTaskID
+    let load: @MainActor () async -> UIImage?
+    @ViewBuilder let content: (UIImage?) -> Content
+    @State private var visible = false
+    @State private var cover: (TelegramMusicArtworkTaskID, UIImage)? = nil
+
+    var body: some View {
+        content(visible && cover?.0 == id ? cover?.1 : nil)
+            .onScrollVisibilityChange(threshold: 0.01) { isVisible in
+                visible = isVisible
+                if !isVisible { cover = nil }
+            }
+            .onDisappear { cover = nil }
+            .task(id: visible ? id : nil) {
+                guard visible, let image = await load(), !Task.isCancelled, visible else { return }
+                cover = (id, image)
+            }
+    }
+}
 
 private struct SelectionBadge: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -612,13 +655,14 @@ struct MusicHeader: View {
 
 private struct ArtworkTile: View {
     let slot: MediaSlot?
+    var fallback: UIImage? = nil
     let size: CGFloat
     let radius: CGFloat
 
     var body: some View {
         ZStack {
             MediaColor.placeholder
-            if let image = slot?.thumbnail {
+            if let image = slot?.thumbnail ?? fallback {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 Image(systemName: "music.note").font(.system(size: size * 0.42)).foregroundStyle(.secondary)
@@ -631,16 +675,46 @@ private struct ArtworkTile: View {
     }
 }
 
+/// Pure display projection: listing data wins, and missing fields do not
+/// create placeholder text or separators. Never feeds folder ordering.
+struct TelegramTrackPresentation {
+    let title: String
+    let artist: String?
+    let duration: Double?
+
+    init(item: EngineItem, active: EngineAudioMetadata? = nil) {
+        func text(_ value: String?) -> String? {
+            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+            return value
+        }
+        func validDuration(_ value: Double?) -> Double? {
+            guard let value, value.isFinite, value > 0 else { return nil }
+            return value
+        }
+        title = MusicTitle.display(metadata: text(item.audio?.title) ?? text(active?.title), filename: item.name)
+        artist = text(item.audio?.artist) ?? text(active?.artist)
+        duration = validDuration(item.audio?.duration) ?? validDuration(active?.duration)
+    }
+
+    var subtitle: String? {
+        let fields = [artist, MediaText.duration(duration)].compactMap { $0 }
+        return fields.isEmpty ? nil : fields.joined(separator: " · ")
+    }
+}
+
 struct TrackRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: EngineItem
-    let slot: MediaSlot
+    let slot: MediaSlot?
     let grouped: Bool
     let columns: Bool
     let albumArtist: String?
+    let telegram: Bool
+    let activeMetadata: EngineAudioMetadata?
+    let cover: UIImage?
     let hasLinkedLyrics: Bool
     let nowPlaying: Bool
     let playing: Bool
@@ -648,9 +722,13 @@ struct TrackRow: View {
     let selected: Bool
     @ScaledMetric(relativeTo: .body) private var artworkSide: CGFloat = 48
 
-    private var details: MediaDetails? { slot.details }
-    private var title: String { MusicTitle.display(metadata: details?.title, filename: item.name) }
+    private var details: MediaDetails? { slot?.details }
+    private var presentation: TelegramTrackPresentation { TelegramTrackPresentation(item: item, active: activeMetadata) }
+    private var title: String { telegram ? presentation.title : MusicTitle.display(metadata: details?.title, filename: item.name) }
+    private var duration: Double? { telegram ? presentation.duration : details?.duration }
+    private var artist: String? { telegram ? presentation.artist : details?.artist }
     private var subtitle: String? {
+        if telegram { return presentation.subtitle }
         let artist = details?.artist
         if grouped { return artist == albumArtist ? nil : artist }
         let parts = [artist, details?.album].compactMap { $0 }
@@ -667,7 +745,7 @@ struct TrackRow: View {
                 }
             }
             .foregroundStyle(MediaColor.accent(colorScheme))
-        } else if let text = MediaText.duration(details?.duration) {
+        } else if (!telegram || columns), let text = MediaText.duration(duration) {
             Text(verbatim: text).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
         }
     }
@@ -720,12 +798,12 @@ struct TrackRow: View {
                 Text(verbatim: details?.track.map(String.init) ?? "").font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
             } else {
-                ArtworkTile(slot: slot, size: columns ? 40 : (large ? 56 : artworkSide), radius: 6)
+                ArtworkTile(slot: slot, fallback: cover, size: columns ? 40 : (large ? 56 : artworkSide), radius: 6)
             }
             if columns {
                 titleWithBadge.frame(maxWidth: .infinity, alignment: .leading)
                 // Leading, as the column headings: the default centres the text in its column.
-                Text(verbatim: details?.artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.22 }
                 Text(verbatim: details?.album ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.26 }
@@ -749,7 +827,7 @@ struct TrackRow: View {
         .frame(minHeight: 64)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: [title, hasLinkedLyrics ? String(localized: "Linked lyrics") : nil, details?.artist, details?.album, MediaText.spokenDuration(details?.duration)].compactMap { $0 }.joined(separator: ", ")))
+        .accessibilityLabel(Text(verbatim: [title, hasLinkedLyrics ? String(localized: "Linked lyrics") : nil, artist, details?.album, MediaText.spokenDuration(duration)].compactMap { $0 }.joined(separator: ", ")))
         .accessibilityValue(nowPlaying ? Text("Now Playing") : Text(verbatim: ""))
     }
 }

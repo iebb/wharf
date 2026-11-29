@@ -25,6 +25,10 @@ struct TelegramFolderView: View {
     }
 
     @State private var rows: [TelegramRow] = []
+    @State private var rowsQuery = ""
+    /// Retain only Music rows from the accepted unfiltered pages while the
+    /// existing server search replaces the visible listing.
+    @State private var listedMusic: [TelegramRow] = []
     @State private var next: TelegramCursor?
     @State private var loading = true
     @State private var paging = false
@@ -88,8 +92,11 @@ struct TelegramFolderView: View {
     }
     private var displayed: [TelegramRow] {
         if isChat {
-            let sorted = FileSort.apply(rows.map(\.item), key: sortKey, direction: sortDirection)
-            let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let candidates = media.mediaKind == .music && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? TelegramMusicSearch.merge(server: rowsQuery == query ? rows : [], listed: listedMusic, query: query)
+                : rows
+            let sorted = FileSort.apply(candidates.map(\.item), key: sortKey, direction: sortDirection)
+            let byID = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             return sorted.compactMap { byID[$0.path] }
         }
         let filtered = TelegramFolderTabs.search(rows, query: query)
@@ -191,6 +198,9 @@ struct TelegramFolderView: View {
             if let id = notification.object as? UUID, model.telegramConnectionID(location) == id {
                 clear(); problem = .init(kind: .signIn)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramImagesCleared)) { _ in
+            if isChat { media.store.clearTelegramMusicArtwork() }
         }
         .toolbar {
             // View Options, then Select (folders only), then More.
@@ -686,6 +696,8 @@ struct TelegramFolderView: View {
     private func clear() {
         rows = []; next = nil; problem = nil; pageProblem = nil; selection = []; loading = false; paging = false
         tabRows = [:]; folders = []; tab = .all; readOnly = false
+        rowsQuery = ""; listedMusic = []
+        if isChat { media.store.clearTelegramMusicArtwork() }
         requestID = UUID()
     }
 
@@ -709,6 +721,8 @@ struct TelegramFolderView: View {
             try Task.checkCancellation()
             guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             if rows != page.rows { rows = page.rows }
+            rowsQuery = request.serverQuery ?? ""
+            if isChat, rowsQuery.isEmpty { listedMusic = page.rows.filter(TelegramMusicSearch.isTrack) }
             next = page.next
             if scope == .root, tabRows[request.tab] != page.rows { tabRows[request.tab] = page.rows }
             if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
@@ -728,6 +742,7 @@ struct TelegramFolderView: View {
     private func loadMore() async {
         guard let cursor = next, !paging, !loading, let session = model.telegramBrowseSession(location) else { return }
         let request = listingRequest()
+        guard !isChat || request.serverQuery == rowsQuery else { return }
         paging = true; pageProblem = nil
         defer { if requestID == request.id { paging = false } }
         do {
@@ -735,7 +750,9 @@ struct TelegramFolderView: View {
             try Task.checkCancellation()
             guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             var existing = Set(rows.map(\.id))
-            rows.append(contentsOf: page.rows.filter { existing.insert($0.id).inserted })
+            let additions = page.rows.filter { existing.insert($0.id).inserted }
+            rows.append(contentsOf: additions)
+            if isChat, rowsQuery.isEmpty { listedMusic.append(contentsOf: additions.filter(TelegramMusicSearch.isTrack)) }
             next = page.next
             if scope == .root { tabRows[request.tab] = rows }
             if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
@@ -770,6 +787,24 @@ private struct RootDirectoryClip: ViewModifier {
 
     func body(content: Content) -> some View {
         if enabled { content.clipped() } else { content }
+    }
+}
+
+/// Add matches already listed in Music without another Telegram query or
+/// changing matching/ordering in Files or any other view.
+enum TelegramMusicSearch {
+    static func isTrack(_ row: TelegramRow) -> Bool { MediaKind.of(row.item) == .music }
+
+    static func merge(server: [TelegramRow], listed: [TelegramRow], query: String) -> [TelegramRow] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return server }
+        var seen = Set(server.map(\.id))
+        return server + listed.filter { row in
+            guard isTrack(row) else { return false }
+            let presentation = TelegramTrackPresentation(item: row.item)
+            let fields: [String?] = [row.item.name, presentation.title, presentation.artist]
+            return fields.contains { $0?.localizedStandardContains(text) == true } && seen.insert(row.id).inserted
+        }
     }
 }
 

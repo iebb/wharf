@@ -64,6 +64,8 @@ struct FileRef: Identifiable, Hashable {
     /// The listing's own identity for the file when it isn't the display name
     /// (a Telegram message route). Opening by it needs no lookup by name.
     let handle: String?
+    /// Display-only listing metadata. The route and original filename stay authoritative.
+    let audio: EngineAudioMetadata?
 
     var path: String { directory.isEmpty ? name : directory + "/" + name }
     /// What to pass as the path when opening the file in its directory.
@@ -73,19 +75,27 @@ struct FileRef: Identifiable, Hashable {
         MediaDetailsCache.musicKey(location: location, directory: directory, name: openPath, size: size, modTime: modTime)
     }
 
-    init(location: LocationRef, directory: String, name: String, size: Int64?, handle: String? = nil, modTime: String? = nil) {
+    /// The same item revision, independent of the queue entry's UUID.
+    func matchesMusicItem(_ other: FileRef) -> Bool {
+        location == other.location && directory == other.directory && openPath == other.openPath
+            && size == other.size && modTime == other.modTime && audio == other.audio
+    }
+
+    init(location: LocationRef, directory: String, name: String, size: Int64?, handle: String? = nil, modTime: String? = nil,
+         audio: EngineAudioMetadata? = nil) {
         self.location = location
         self.directory = directory
         self.name = name
         self.size = size
         self.handle = handle
         self.modTime = modTime
+        self.audio = audio
     }
 
     init(_ item: EngineItem, location: LocationRef, directory: String) {
         let last = item.path.split(separator: "/").last.map(String.init)
         self.init(location: location, directory: directory, name: item.name, size: item.hasSize ? item.size : nil,
-                  handle: last == item.name ? nil : last, modTime: item.modTime)
+                  handle: last == item.name ? nil : last, modTime: item.modTime, audio: item.audio)
     }
 }
 

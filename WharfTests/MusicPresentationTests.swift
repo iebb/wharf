@@ -3,6 +3,7 @@ import Foundation
 import MediaPlayer
 import Testing
 import UIKit
+import WharfTelegram
 @testable import Wharf
 
 @Suite(.timeLimit(.minutes(1)))
@@ -16,6 +17,141 @@ struct MusicPresentationTests {
         #expect(MusicTitle.display(metadata: nil, filename: ".mp3") == ".mp3")
         #expect(file.path == "Synthetic/A quiet take.v2.MP3")
         #expect(file.openPath == "A quiet take.v2.MP3")
+    }
+
+    @Test func telegramRowUsesTitleArtistAndKnownDurationWithoutArtwork() {
+        var track = item("01 Demo.v2.MP3")
+        track.audio = EngineAudioMetadata(title: " Real title.mp3 ", artist: " Synthetic artist ", duration: 193, artworkKey: nil)
+        let active = EngineAudioMetadata(title: "Embedded title", artist: "Embedded artist", duration: 202, artworkKey: nil)
+        let tagged = TelegramTrackPresentation(item: track, active: active)
+        #expect(tagged.title == "Real title.mp3")
+        #expect(tagged.artist == "Synthetic artist")
+        #expect(tagged.duration == 193)
+        #expect(tagged.subtitle == "Synthetic artist · " + (MediaText.duration(193) ?? ""))
+        #expect(track.name == "01 Demo.v2.MP3")
+
+        track.audio = EngineAudioMetadata(title: "  ", artist: "  ", duration: .infinity, artworkKey: nil)
+        let fallback = TelegramTrackPresentation(item: track)
+        #expect(fallback.title == "01 Demo.v2")
+        #expect(fallback.subtitle == nil)
+        let matchingPlayback = TelegramTrackPresentation(item: track, active: active)
+        #expect(matchingPlayback.title == "Embedded title")
+        #expect(matchingPlayback.artist == "Embedded artist")
+        #expect(matchingPlayback.duration == 202)
+
+        track.audio?.artist = "Solo"
+        #expect(TelegramTrackPresentation(item: track).subtitle == "Solo")
+        track.audio?.artist = nil
+        track.audio?.duration = 51
+        #expect(TelegramTrackPresentation(item: track).subtitle == MediaText.duration(51))
+    }
+
+    @Test func telegramMusicSearchCombinesLoadedDisplayTagsWithExistingSearchHits() {
+        var title = item("A.mp3", path: "route-a")
+        title.audio = EngineAudioMetadata(title: "Café Song", artist: nil, duration: nil, artworkKey: nil)
+        var artist = item("B.mp3", path: "route-b")
+        artist.audio = EngineAudioMetadata(title: nil, artist: "Café Artist", duration: nil, artworkKey: nil)
+        let filename = item("CAFE demo.ogg", path: "route-c")
+        let other = item("Cafe.txt", path: "route-d")
+        let loaded = [title, artist, filename, other].map { TelegramRow(item: $0, kind: .file) }
+        var changed = title
+        changed.audio?.title = "Edited title"
+        let authoritative = TelegramRow(item: changed, kind: .file)
+        let captionHit = TelegramRow(item: item("Server result.mp3", path: "route-e"), kind: .file)
+        let server = [captionHit, authoritative]
+        #expect(TelegramMusicSearch.merge(server: server, listed: loaded, query: " cafe  ").map(\.item) == [captionHit.item, changed, artist, filename])
+        #expect(TelegramMusicSearch.merge(server: [], listed: loaded, query: "artist").map(\.item) == [artist])
+        #expect(TelegramMusicSearch.merge(server: server, listed: loaded, query: " ") == server)
+
+    }
+
+    @Test @MainActor func telegramRowCoversAreBoundedAndNeverPublishAcrossBrowseSessions() async throws {
+        let model = AppModel()
+        let connection = UUID()
+        model.connections = [Connection(id: connection, name: "Fixture", service: .telegram, address: "Fixture", port: nil,
+                                        user: "42", share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
+        let location = LocationRef.connection(connection)
+        let folder = TelegramFolder(peer: TelegramPeer(kind: .basicGroup, id: 9))
+        let directory = try TelegramRoute.folder(folder).component()
+        let session = try #require(model.telegramBrowseSession(location))
+        func track(_ id: Int32, artworkKey: String?) throws -> EngineItem {
+            let path = try TelegramRoute.media(TelegramMediaID(folder: folder, messageID: id)).appending(to: directory)
+            var result = item("Same.mp3", path: path)
+            result.audio = EngineAudioMetadata(title: "Fixture", artist: nil, duration: nil, artworkKey: artworkKey)
+            return result
+        }
+        let noCover = try track(1, artworkKey: nil)
+        let absent = await model.telegramMusicCover(location: location, directory: directory, item: noCover, session: session, network: .unmetered) { _, _, _, _, _ in
+            Issue.record("A row without advertised artwork should not request a cover")
+            return nil
+        }
+        #expect(absent == nil)
+
+        let data = cover(.orange)
+        let gate = TelegramCoverGate()
+        let items = try (2...5).map { try track(Int32($0), artworkKey: "cover-\($0)") }
+        let fetch: @Sendable (EngineSpec, String, String, String, Bool) async throws -> Data? = { _, path, _, account, _ in
+            #expect(account == "42")
+            await gate.hold(path)
+            return data
+        }
+        let tasks = items.map { item in
+            Task { await model.telegramMusicCover(location: location, directory: directory, item: item, session: session, network: .unmetered, fetch: fetch) }
+        }
+        for _ in 0..<200 {
+            if await gate.calls.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await gate.calls.count == 2)
+        // All four use one shared limit. Cancel a queued cell and replace the
+        // session before releasing the two already dispatched.
+        let started = await gate.calls
+        if let waiting = items.firstIndex(where: { !started.contains($0.path) }) { tasks[waiting].cancel() }
+        model.telegramCache.invalidateFolderSession(connection)
+        await gate.open()
+        for task in tasks { #expect(await task.value == nil) }
+        #expect(await gate.calls.count == 2)
+        #expect(model.telegramCache.musicCovers.isEmpty)
+        let next = try #require(model.telegramBrowseSession(location))
+        #expect(next != session)
+        let invalid = try track(6, artworkKey: "invalid-cover")
+        let miss = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .metered) { _, _, _, _, allowsRemote in
+            #expect(!allowsRemote)
+            return nil
+        }
+        #expect(miss == nil)
+        #expect(model.telegramCache.failedMusicCovers.isEmpty)
+        let cancelled = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .unmetered) { _, _, _, _, _ in
+            throw CancellationError()
+        }
+        #expect(cancelled == nil)
+        #expect(model.telegramCache.failedMusicCovers.isEmpty)
+        let corrupt = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .metered) { _, _, _, _, _ in
+            Data([0, 1, 2])
+        }
+        #expect(corrupt == nil)
+        #expect(model.telegramCache.failedMusicCovers.count == 1)
+        let repeated = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .unmetered) { _, _, _, _, _ in
+            Issue.record("Corrupt art should not retry on scroll")
+            return data
+        }
+        #expect(repeated == nil)
+
+        let edited = try track(2, artworkKey: "edited-cover")
+        let image = await model.telegramMusicCover(location: location, directory: directory, item: edited, session: next, network: .metered) { _, path, key, _, allowsRemote in
+            // Metered networks may use inline/cached data, but must disallow RPC.
+            #expect(!allowsRemote)
+            #expect(path == edited.path && key == "edited-cover")
+            return data
+        }
+        #expect(image != nil)
+        let handle = try #require(edited.path.split(separator: "/").last.map(String.init))
+        #expect(model.cachedTelegramMusicCover(location: location, path: handle, artworkKey: "edited-cover") === image)
+        #expect(model.cachedTelegramMusicCover(location: location, path: handle, artworkKey: "cover-2") == nil)
+        #expect(model.cachedTelegramMusicCover(location: location, path: items[1].path, artworkKey: "edited-cover") == nil)
+        model.telegramCache.clearImages()
+        #expect(model.telegramCache.failedMusicCovers.isEmpty)
+        #expect(model.cachedTelegramMusicCover(location: location, path: handle, artworkKey: "edited-cover") == nil)
     }
 
     @Test func linkedLyricsUseOriginalFilenamesBeforeSearchAndSorting() {
@@ -375,5 +511,22 @@ struct MusicPresentationTests {
             color.setFill()
             context.fill(CGRect(x: 0, y: 0, width: side, height: side))
         }
+    }
+}
+
+private actor TelegramCoverGate {
+    private(set) var calls: [String] = []
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+
+    func hold(_ path: String) async {
+        calls.append(path)
+        if !released { await withCheckedContinuation { waiters.append($0) } }
+    }
+
+    func open() {
+        released = true
+        for waiter in waiters { waiter.resume() }
+        waiters = []
     }
 }

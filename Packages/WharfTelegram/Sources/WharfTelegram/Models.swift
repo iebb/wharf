@@ -181,6 +181,23 @@ public struct TelegramPage<Item: Sendable>: Sendable {
 
 // MARK: - Media
 
+/// Non-voice audio tags and a bounded cover hint from the message listing.
+public struct TelegramAudioMetadata: Sendable, Hashable {
+    public var title: String?
+    public var artist: String?
+    /// An opaque cover version; never a Telegram file reference or a file path.
+    public var artworkKey: String?
+    /// The document ID and message edit revision that own the audio and tags.
+    public var revisionKey: String?
+
+    public init(title: String? = nil, artist: String? = nil, artworkKey: String? = nil, revisionKey: String? = nil) {
+        self.title = title
+        self.artist = artist
+        self.artworkKey = artworkKey
+        self.revisionKey = revisionKey
+    }
+}
+
 public struct TelegramMediaItem: Sendable, Hashable, Identifiable {
     public enum Kind: String, Sendable, Codable { case photo, video, audio, voice, roundVideo, gif, document }
 
@@ -194,10 +211,11 @@ public struct TelegramMediaItem: Sendable, Hashable, Identifiable {
     public var date: Date
     public var duration: TimeInterval?
     public var hasThumbnail: Bool
+    public var audio: TelegramAudioMetadata?
     /// Protected chat or message: preview/stream only; `read(.export)` throws.
     public var isProtected: Bool
 
-    public init(id: TelegramMediaID, kind: Kind, fileName: String, originalName: String? = nil, size: Int64, mimeType: String, date: Date, duration: TimeInterval? = nil, hasThumbnail: Bool, isProtected: Bool) {
+    public init(id: TelegramMediaID, kind: Kind, fileName: String, originalName: String? = nil, size: Int64, mimeType: String, date: Date, duration: TimeInterval? = nil, hasThumbnail: Bool, isProtected: Bool, audio: TelegramAudioMetadata? = nil) {
         self.id = id
         self.kind = kind
         self.fileName = fileName
@@ -207,6 +225,7 @@ public struct TelegramMediaItem: Sendable, Hashable, Identifiable {
         self.date = date
         self.duration = duration
         self.hasThumbnail = hasThumbnail
+        self.audio = audio
         self.isProtected = isProtected
     }
 }

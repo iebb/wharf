@@ -93,7 +93,7 @@ actor TelegramRangeServer {
         components.path = "/\(token)/\(URL(fileURLWithPath: item.fileName).lastPathComponent)"
         guard let url = components.url else { throw URLError(.badURL) }
         return EngineData(id: id, size: item.size, hasSize: true, url: url.absoluteString,
-                          seekable: item.size > 0, contentType: safeContentType)
+                          seekable: item.size > 0, contentType: safeContentType, openedAudio: TelegramEngineAdapter.audioMetadata(for: item))
     }
 
     private func listenerChanged(_ state: NWListener.State) {
@@ -287,7 +287,8 @@ actor TelegramRangeServer {
     private func read(offset: Int64, length: Int) async throws -> Data {
         try Task.checkCancellation()
         guard !closed, Self.validRead(offset: offset, length: length, size: item.size) else { throw TelegramHTTPRange.InvalidRange() }
-        let data = try await service.read(item.id, offset: offset, length: length, purpose: .preview)
+        let data = try await service.read(item.id, offset: offset, length: length, purpose: .preview,
+                                          expectedAudioRevision: item.audio?.revisionKey)
         bytes += Int64(data.count)
         try Task.checkCancellation()
         guard data.count <= length else { throw Self.incompleteRead }

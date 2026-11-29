@@ -226,7 +226,7 @@ actor TelegramEngineAdapter {
                 throw EngineFailure(code: "unsupported", message: "Open a chat or topic to search its files.", data: nil)
             }
             let page = try await service.search(query, in: folder, filter: filter, after: cursor, limit: limit)
-            items = try page.items.map { try engineItem($0, root: root) }
+            items = try page.items.map { try Self.engineItem($0, root: root) }
             next = page.next
         } else if let route, let folder = route.folder {
             if route.topics {
@@ -238,7 +238,7 @@ actor TelegramEngineAdapter {
                 next = page.next
             } else {
                 let page = try await service.media(in: folder, filter: filter, after: cursor, limit: limit)
-                items = try page.items.map { try engineItem($0, root: root) }
+                items = try page.items.map { try Self.engineItem($0, root: root) }
                 next = page.next
             }
         } else {
@@ -252,9 +252,25 @@ actor TelegramEngineAdapter {
         return success(EngineData(items: items, nextCursor: try next.map { try JSONEncoder().encode($0).base64EncodedString() }))
     }
 
-    private func engineItem(_ item: TelegramMediaItem, root: String) throws -> EngineItem {
+    nonisolated static func engineItem(_ item: TelegramMediaItem, root: String) throws -> EngineItem {
         EngineItem(name: item.fileName, path: try TelegramRoute.media(item.id).appending(to: root), isDir: false,
-                   size: max(0, item.size), hasSize: item.size > 0, modTime: timestamp(item.date))
+                   size: max(0, item.size), hasSize: item.size > 0, modTime: ISO8601DateFormatter().string(from: item.date),
+                   audio: audioMetadata(for: item))
+    }
+
+    nonisolated static func audioMetadata(for item: TelegramMediaItem) -> EngineAudioMetadata? {
+        guard item.kind == .audio, let audio = item.audio else { return nil }
+        return EngineAudioMetadata(title: audio.title, artist: audio.artist, duration: item.duration, artworkKey: audio.artworkKey,
+                                   revisionKey: audio.revisionKey)
+    }
+
+    /// A Music cover must address a listed message directly, never resolve a
+    /// filename or fetch a message to reconstruct an expired listing reference.
+    func musicArtwork(spec: EngineSpec, path: String, key: String, account: String, allowsRemote: Bool) async throws -> Data? {
+        guard let account = Int64(account), let id = try TelegramRoute.decode(path)?.media else { return nil }
+        try Task.checkCancellation()
+        let service = try await telegramService(spec)
+        return try await service.musicArtwork(id, matching: key, account: account, allowsRemote: allowsRemote)
     }
     private func folderItem(_ name: String, route: TelegramRoute, root: String) throws -> EngineItem {
         EngineItem(name: name, path: try route.appending(to: root), isDir: true, size: 0, hasSize: false)
@@ -290,7 +306,7 @@ actor TelegramEngineAdapter {
             repeat {
                 try Task.checkCancellation()
                 let page = try await service.search(path, in: folder, filter: .all, after: cursor, limit: 100)
-                let items = try page.items.filter { $0.fileName == path }.map { try engineItem($0, root: root) }
+                let items = try page.items.filter { $0.fileName == path }.map { try Self.engineItem($0, root: root) }
                 cache(items, spec: spec, root: root)
                 matches.formUnion(items.map(\.path))
                 if matches.count > 1 { break }

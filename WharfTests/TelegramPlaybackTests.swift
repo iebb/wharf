@@ -21,6 +21,36 @@ struct TelegramPlaybackTests {
         #expect(try TelegramRoute.decode(file.openPath)?.media == media)
     }
 
+    @Test func musicPresentationBelongsToOneMessageRevisionNotTheFilename() throws {
+        let directory = try TelegramRoute.folder(folder).component()
+        let connection = LocationRef.connection(UUID())
+        let timestamp = "2026-11-29T05:00:00Z"
+        let audio = EngineAudioMetadata(title: "Fixture song", artist: "Fixture artist", duration: 193, artworkKey: "revision-a")
+        func file(_ message: Int32 = 1234, location: LocationRef? = nil, modTime: String? = nil,
+                  metadata: EngineAudioMetadata? = nil) throws -> FileRef {
+            let path = try TelegramRoute.media(TelegramMediaID(folder: folder, messageID: message)).appending(to: directory)
+            let listing = EngineItem(name: name, path: path, isDir: false, size: 31_000_000,
+                                     hasSize: true, modTime: modTime ?? timestamp, audio: metadata ?? audio)
+            return FileRef(listing, location: location ?? connection, directory: directory)
+        }
+        let original = try file()
+        let anotherQueueEntry = try file()
+        let anotherMessage = try file(1235)
+        let anotherAccount = try file(location: .connection(UUID()))
+        let anotherTimestamp = try file(modTime: "2026-11-29T06:00:00Z")
+        var changedAudio = audio
+        changedAudio.artworkKey = "revision-b"
+        let anotherCover = try file(metadata: changedAudio)
+        #expect(original.name == name)
+        #expect(original.audio?.title == "Fixture song")
+        #expect(original.id != anotherQueueEntry.id)
+        #expect(original.matchesMusicItem(anotherQueueEntry))
+        #expect(!original.matchesMusicItem(anotherMessage))
+        #expect(!original.matchesMusicItem(anotherAccount))
+        #expect(!original.matchesMusicItem(anotherTimestamp))
+        #expect(!original.matchesMusicItem(anotherCover))
+    }
+
     @Test func otherLocationsStillOpenByName() {
         let item = EngineItem(name: name, path: "Music/" + name, isDir: false, size: 1, hasSize: true)
         let file = FileRef(item, location: .local, directory: "Music")
