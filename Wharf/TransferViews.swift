@@ -74,6 +74,7 @@ enum TransferText {
 struct DestinationPicker: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let plan: TransferPlan
@@ -173,6 +174,26 @@ struct DestinationPicker: View {
         return Text(verbatim: "")
     }
 
+    private var usesDownloadActionColors: Bool { downloading && primary.enabled }
+
+    private var primaryButton: some View {
+        Button {
+            if telegram { confirmSend = true } else { prepareDecisions() }
+        } label: {
+            Group {
+                if usesDownloadActionColors {
+                    Text(primaryTitle).foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
+                } else {
+                    Text(primaryTitle)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: downloading ? 44 : nil)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!primary.enabled)
+        .accessibilityHint(primaryHint)
+    }
+
     private var sameParent: Bool { location == plan.source && directory == plan.sourceDirectory }
 
     var body: some View {
@@ -203,15 +224,11 @@ struct DestinationPicker: View {
                         // Read once, as the primary's hint.
                         .accessibilityHidden(true)
                     }
-                    Button {
-                        if telegram { confirmSend = true } else { prepareDecisions() }
-                    } label: {
-                        Text(primaryTitle)
-                            .frame(maxWidth: .infinity, minHeight: downloading ? 44 : nil)
+                    if usesDownloadActionColors {
+                        primaryButton.tint(colorScheme == .dark ? WharfColor.accent : WharfColor.primaryAction)
+                    } else {
+                        primaryButton
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!primary.enabled)
-                    .accessibilityHint(primaryHint)
                 }
                 .padding().frame(maxWidth: .infinity).background(.bar)
             }
@@ -337,7 +354,10 @@ struct DestinationPicker: View {
                         } else { Label(item.name, systemImage: "folder") }
                     }
                 }
-                if loaded && items.filter(\.isDir).isEmpty { Text("No Folders").foregroundStyle(.secondary) }
+                if loaded && items.filter(\.isDir).isEmpty {
+                    if downloading { Text("No Folders").foregroundStyle(WharfColor.mutedForeground) }
+                    else { Text("No Folders").foregroundStyle(.secondary) }
+                }
             }
             if sameParent && !downloading {
                 Text(plan.action == "move" ? "Choose a different folder. Moving files to their current folder makes no change." : "Keep Both creates a second copy here. Replacing the source file with itself isn't available.").font(.footnote)
@@ -361,18 +381,18 @@ struct DestinationPicker: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(model.deviceName).font(.headline).accessibilityAddTraits(.isHeader)
-                if !directory.isEmpty { Text(verbatim: directory).font(.subheadline).foregroundStyle(.secondary) }
+                if !directory.isEmpty { Text(verbatim: directory).font(.subheadline).foregroundStyle(WharfColor.mutedForeground) }
             }
             .accessibilityElement(children: .combine)
             .accessibilityFocused($destinationFocused)
             if pendingFiles.count == 1 {
-                Text("Wharf saves a copy on this device. The original stays where it is.").font(.footnote).foregroundStyle(.secondary)
+                Text("Wharf saves a copy on this device. The original stays where it is.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                 Text(verbatim: pendingFiles[0].name).font(.subheadline)
                 if let retryName = plan.retryName, retryName != pendingFiles[0].name {
-                    Text("Save as “\(retryName)”.").font(.subheadline).foregroundStyle(.secondary)
+                    Text("Save as “\(retryName)”.").font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
                 }
             } else {
-                Text("Wharf saves copies on this device. The originals stay where they are.").font(.footnote).foregroundStyle(.secondary)
+                Text("Wharf saves copies on this device. The originals stay where they are.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                 Text("\(pendingFiles.count) files").font(.subheadline)
             }
         }
