@@ -13,21 +13,31 @@ struct SampleConnectionSetup: View {
     init(service: Service, onConnected: @escaping () -> Void) {
         self.service = service
         self.onConnected = onConnected
-        _name = State(initialValue: service == .oneDriveSample ? OneDriveSample.defaultName : "Dropbox")
+        _name = State(initialValue: Self.defaultName(for: service))
     }
 
     private var isOneDrive: Bool { service == .oneDriveSample }
-    private var enabled: Bool { isOneDrive ? OneDriveSample.enabled : DropboxSample.enabled }
-    private var defaultName: String { isOneDrive ? OneDriveSample.defaultName : "Dropbox" }
-    private var sampleTitle: String { isOneDrive ? String(localized: "OneDrive Sample") : String(localized: "Dropbox Sample") }
-    private var identifier: String { isOneDrive ? "onedrive-sample" : "dropbox-sample" }
+    private var isGoogleDrive: Bool { service == .googleDriveSample }
+    private var enabled: Bool { isGoogleDrive ? GoogleDriveSample.enabled : (isOneDrive ? OneDriveSample.enabled : DropboxSample.enabled) }
+    private static func defaultName(for service: Service) -> String {
+        switch service {
+        case .googleDriveSample: GoogleDriveSample.defaultName
+        case .oneDriveSample: OneDriveSample.defaultName
+        default: "Dropbox"
+        }
+    }
+    private var defaultName: String { Self.defaultName(for: service) }
+    private var sampleTitle: String { isGoogleDrive ? GoogleDriveSample.defaultName : (isOneDrive ? String(localized: "OneDrive Sample") : String(localized: "Dropbox Sample")) }
+    private var identifier: String { isGoogleDrive ? "google-drive-sample" : (isOneDrive ? "onedrive-sample" : "dropbox-sample") }
     private var dirty: Bool { name != defaultName }
 
     var body: some View {
         if enabled {
             Form {
                 Section {
-                    if isOneDrive {
+                    if isGoogleDrive {
+                        Text("Browse sample files without signing in to Google.")
+                    } else if isOneDrive {
                         Text("Browse sample files without signing in to Microsoft.")
                     } else {
                         Text("Browse sample files without signing in to Dropbox.")
@@ -46,7 +56,7 @@ struct SampleConnectionSetup: View {
                 Section {
                     if failed {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(isOneDrive ? OneDriveSample.listingTitle : DropboxSample.errorTitle).font(.headline)
+                            Text(isGoogleDrive ? GoogleDriveSample.listingTitle : (isOneDrive ? OneDriveSample.listingTitle : DropboxSample.errorTitle)).font(.headline)
                             Text(DropboxSample.errorDetail).foregroundStyle(WharfColor.mutedForeground)
                         }
                         .accessibilityElement(children: .combine)
@@ -99,7 +109,8 @@ struct SampleConnectionSetup: View {
     @MainActor private func connect(_ id: UUID, name: String) {
         guard attempt == id, !Task.isCancelled else { return }
         do {
-            if isOneDrive { try model.connectOneDriveSample(name: name) }
+            if isGoogleDrive { try model.connectGoogleDriveSample(name: name) }
+            else if isOneDrive { try model.connectOneDriveSample(name: name) }
             else { try model.connectDropboxSample(name: name) }
             onConnected()
         } catch is CancellationError {

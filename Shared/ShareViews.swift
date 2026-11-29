@@ -621,6 +621,7 @@ struct FileConflictSheet: View {
     let name: String
     let proposedName: String
     let canReplace: Bool
+    var keepBothOrCancel = false
     let answer: (Answer) -> Void
 
     var body: some View {
@@ -631,14 +632,14 @@ struct FileConflictSheet: View {
                     Text("Choose what to do with the item already in this folder. Each conflict is decided separately.")
                 }
                 Section {
-                    if canReplace {
+                    if canReplace && !keepBothOrCancel {
                         Button("Replace", role: .destructive) { answer(.replace) }
                         Text("Replace permanently overwrites the existing file.").font(.footnote)
                     }
                     Button("Keep Both") { answer(.keepBoth) }
                     Text("Save as “\(proposedName)”.").font(.footnote)
-                    Button("Skip") { answer(.skip) }
-                    Button("Cancel Transfer", role: .cancel) { answer(.cancel) }
+                    if !keepBothOrCancel { Button("Skip") { answer(.skip) } }
+                    Button(keepBothOrCancel ? "Cancel" : "Cancel Transfer", role: .cancel) { answer(.cancel) }
                 }
             }
             .navigationTitle("File Conflict")

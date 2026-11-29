@@ -89,7 +89,7 @@ struct AddConnectionView: View {
 }
 
 enum SampleConnectionCatalogue {
-    static var services: [Service] { DropboxSample.catalogue + (OneDriveSample.enabled ? [.oneDriveSample] : []) }
+    static var services: [Service] { DropboxSample.catalogue + (OneDriveSample.enabled ? [.oneDriveSample] : []) + (GoogleDriveSample.enabled ? [.googleDriveSample] : []) }
 }
 
 /// "Choose where your files live." under the title (iOS 26).
@@ -120,7 +120,7 @@ struct ConnectionEditor: View {
     var onSampleConnected: (() -> Void)? = nil
 
     var body: some View {
-        if !EmailEngine.permits(service) || !DropboxSample.permits(service) || (service == .oneDriveSample && !OneDriveSample.enabled) {
+        if !EmailEngine.permits(service) || !DropboxSample.permits(service) || (service == .oneDriveSample && !OneDriveSample.enabled) || (service == .googleDriveSample && !GoogleDriveSample.enabled) {
             ContentUnavailableView("Connection Unavailable", systemImage: "folder")
         } else if service.isSampleFixture {
             if existing == nil, let onSampleConnected {

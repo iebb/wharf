@@ -31,6 +31,7 @@ struct FolderView: View {
     @State private var failure: ListingPresentation?
     @State private var nextSamplePage: URL?
     @State private var samplePageFailed = false
+    @State private var googlePager: GoogleDriveSample.Pager?
     @State private var query = ""
     @State private var showNewFolder = false
     @State private var newName = ""
@@ -50,6 +51,9 @@ struct FolderView: View {
 
     private var title: String {
         if path.isEmpty { return model.title(for: location) }
+        if googleDriveSample, let connection = model.sampleConnection(for: location) {
+            return GoogleDriveSample.folderName(in: connection, directory: path) ?? GoogleDriveSample.defaultName
+        }
         if oneDriveSample { return OneDriveSample.folderName(path: path) ?? OneDriveSample.defaultName }
         return (path as NSString).lastPathComponent
     }
@@ -58,8 +62,14 @@ struct FolderView: View {
     private var items: [EngineItem] { currentListing?.items ?? [] }
     private var sample: Bool { model.isSampleFixture(location) }
     private var oneDriveSample: Bool { model.sampleService(for: location) == .oneDriveSample }
+    private var googleDriveSample: Bool { model.sampleService(for: location) == .googleDriveSample }
+    private func isGoogleDoc(_ item: EngineItem) -> Bool {
+        googleDriveSample && model.googleDriveFile(location: location, directory: path, path: item.path)?.kind == .document
+    }
+    private func rowKey(_ item: EngineItem) -> String { googleDriveSample ? item.path : item.name }
     private func canPreviewSample(_ item: EngineItem) -> Bool {
-        oneDriveSample ? OneDriveSample.canPreview(path: item.path) : DropboxSample.canPreview(path: item.path)
+        if googleDriveSample { return model.googleDriveFile(location: location, directory: path, path: item.path) != nil }
+        return oneDriveSample ? OneDriveSample.canPreview(path: item.path) : DropboxSample.canPreview(path: item.path)
     }
     private var presentedMediaKind: MediaKind? {
         // Show in Folder for a Download uses name-addressable native rows,
@@ -77,13 +87,17 @@ struct FolderView: View {
     }
     private var local: Bool { if case .connection = location { return false }; return true }
 
-    private var selectedItems: [EngineItem] { presentedItems.filter { selectedNames.contains($0.name) } }
+    private var selectedItems: [EngineItem] { presentedItems.filter { selectedNames.contains(rowKey($0)) } }
     private var selectedCount: Int { presentedMediaKind == .music ? selectedItems.count : selectedNames.count }
+    private var selectableVisible: [EngineItem] { googleDriveSample ? visible.filter { !$0.isDir && !isGoogleDoc($0) } : visible }
+    private func showsSelection(_ item: EngineItem) -> Bool {
+        selecting && (!googleDriveSample || (!item.isDir && !isGoogleDoc(item)))
+    }
     private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
     private var offersDownload: Bool { viewer.canDownload(from: location) }
     private var canDownloadSelection: Bool {
         offersDownload && !loading && failure == nil && !deletingBatch && !selectedNames.isEmpty &&
-            selectedItems.count == selectedNames.count && selectedItems.allSatisfy { !$0.isDir }
+            selectedItems.count == selectedNames.count && selectedItems.allSatisfy { !$0.isDir && !isGoogleDoc($0) }
     }
     private var useGrid: Bool {
         !revealDownloadedFile && media.current(fallback: model.layout) == .grid && !dynamicTypeSize.isAccessibilitySize
@@ -175,19 +189,19 @@ struct FolderView: View {
                     }
                 }
             }
-            if oneDriveSample, failure == nil, currentListing != nil {
+            if (oneDriveSample || googleDriveSample), failure == nil, currentListing != nil {
                 Text("You can’t save files to this location.")
                     .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
             }
             if selecting {
                 Section {
                     Text("\(selectedCount) Selected").font(.headline)
-                    Button(visible.allSatisfy { selectedNames.contains($0.name) } && !visible.isEmpty ? "Deselect All" : "Select All") {
-                        let names = Set(visible.map(\.name))
+                    Button(selectableVisible.allSatisfy { selectedNames.contains(rowKey($0)) } && !selectableVisible.isEmpty ? "Deselect All" : "Select All") {
+                        let names = Set(selectableVisible.map(rowKey))
                         if names.isSubset(of: selectedNames) { selectedNames.subtract(names) }
                         else { selectedNames.formUnion(names) }
                     }
-                    .disabled(visible.isEmpty)
+                    .disabled(selectableVisible.isEmpty)
                     if !sample && selectedItems.contains(where: \.isDir) {
                         Text("Copy and move apply to selected files only. Selected folders can be deleted; folder copies and moves aren't available.").font(.footnote).foregroundStyle(.secondary)
                     }
@@ -198,18 +212,24 @@ struct FolderView: View {
                 mediaSections(kind, proxy: proxy)
             } else if useGrid {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
-                    ForEach(visible) { item in itemControl(item, grid: true).id(item.name) }
+                    ForEach(visible) { item in itemControl(item, grid: true).id(rowKey(item)) }
                 }
                 .padding(.vertical, 12)
                 .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                 .listRowSeparator(.hidden)
             } else {
-                ForEach(visible) { item in itemControl(item, grid: false).id(item.name) }
+                ForEach(visible) { item in itemControl(item, grid: false).id(rowKey(item)) }
             }
             if currentListing != nil && samplePageFailed {
                 Section {
-                    Text(OneDriveSample.listingTitle).font(.headline)
-                    Button("Try Again") { retrySamplePage() }
+                    Text(googleDriveSample ? GoogleDriveSample.listingTitle : OneDriveSample.listingTitle).font(.headline)
+                    if googleDriveSample {
+                        Text(DropboxSample.errorDetail).foregroundStyle(WharfColor.mutedForeground)
+                        Button("Try Again") { Task { await retryGooglePages() } }
+                            .accessibilityIdentifier("google-drive-sample-list-retry")
+                    } else {
+                        Button("Try Again") { retrySamplePage() }
+                    }
                 }
             }
         }
@@ -267,7 +287,10 @@ struct FolderView: View {
         .alert(operationError?.title ?? "", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
             Button("OK") { operationError = nil }
         } message: { Text(operationError?.message ?? "") }
-        .sheet(item: $samplePreviewItem) { item in SampleFilePreview(location: location, item: item) }
+        .sheet(item: $samplePreviewItem) { item in
+            if googleDriveSample { GoogleDriveSamplePreview(location: location, directory: path, item: item) }
+            else { SampleFilePreview(location: location, item: item) }
+        }
         .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
@@ -326,7 +349,7 @@ struct FolderView: View {
             kind: kind, items: visible, lyricsLinks: musicLyricsLinks ?? MusicLyricsLinks(), location: location, directory: path,
             handPicked: media.choice != .automatic, store: media.store, width: listWidth,
             sort: $media.sort, proxy: proxy, selecting: selecting,
-            isSelected: { selectedNames.contains($0.name) }, toggle: toggle,
+            isSelected: { selectedNames.contains(rowKey($0)) }, toggle: toggle,
             open: { item, queue in viewer.open(item, location: location, directory: path, siblings: queue) },
             play: { viewer.playFolder($0, location: location, directory: path) },
             actions: { itemActions($0) },
@@ -340,7 +363,14 @@ struct FolderView: View {
         if sample {
             if !item.isDir, failure == nil {
                 if canPreviewSample(item) { Button("Open") { open(item) }.disabled(loading) }
-                if offersDownload {
+                if googleDriveSample {
+                    let pdf = isGoogleDoc(item)
+                    Button(pdf ? "Export PDF…" : "Download…", systemImage: pdf ? "arrow.down.doc" : "arrow.down.to.line") {
+                        guard offersDownload, !loading, failure == nil, items.contains(item) else { return }
+                        transferPlan = TransferPlan.googleDriveFile(item, source: location, directory: path, pdf: pdf)
+                    }
+                    .disabled(loading || !offersDownload)
+                } else if offersDownload {
                     Button("Download…", systemImage: "arrow.down.to.line") {
                         guard offersDownload, !loading, failure == nil, items.contains(item) else { return }
                         var plan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path, intent: .download)
@@ -401,13 +431,13 @@ struct FolderView: View {
     @ViewBuilder
     private func itemControl(_ item: EngineItem, grid: Bool) -> some View {
         HStack(spacing: 0) {
-            if selecting {
+            if showsSelection(item) {
                 Button { toggle(item) } label: { itemLabel(item, grid: grid) }
                     .buttonStyle(.plain)
-                    .accessibilityAddTraits(selectedNames.contains(item.name) ? [.isSelected] : [])
+                    .accessibilityAddTraits(selectedNames.contains(rowKey(item)) ? [.isSelected] : [])
                     .accessibilityHint("Double-tap to toggle selection")
             } else if item.isDir {
-                NavigationLink(value: FolderRoute(location: location, path: oneDriveSample ? item.path : joined(item.name))) { itemLabel(item, grid: grid) }
+                NavigationLink(value: FolderRoute(location: location, path: (oneDriveSample || googleDriveSample) ? item.path : joined(item.name))) { itemLabel(item, grid: grid) }
                     .contextMenu { itemActions(item) }
             } else {
                 let openButton = Button { open(item) } label: { itemLabel(item, grid: grid) }
@@ -430,8 +460,8 @@ struct FolderView: View {
                 }
             }
         }
-        .listRowBackground((selectedNames.contains(item.name) || highlightedName == item.name) ? Color.accentColor.opacity(0.09) : Color.clear)
-        .background(grid && (selectedNames.contains(item.name) || highlightedName == item.name) ? Color.accentColor.opacity(0.09) : Color.clear)
+        .listRowBackground((selectedNames.contains(rowKey(item)) || highlightedName == item.name) ? Color.accentColor.opacity(0.09) : Color.clear)
+        .background(grid && (selectedNames.contains(rowKey(item)) || highlightedName == item.name) ? Color.accentColor.opacity(0.09) : Color.clear)
         .disabled(deletingBatch)
     }
 
@@ -439,24 +469,25 @@ struct FolderView: View {
         VStack(spacing: 4) {
             if grid {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: FileText.symbol(for: item))
+                    Image(systemName: isGoogleDoc(item) ? "doc.text" : FileText.symbol(for: item))
                         .font(.largeTitle).foregroundStyle(item.isDir ? Color.blue : Color.secondary)
                         .frame(maxWidth: .infinity).frame(height: 80)
                         .accessibilityHidden(true)
-                    if selecting { selectionMark(item) }
+                    if showsSelection(item) { selectionMark(item) }
                 }
                 Text(item.name).font(.footnote).lineLimit(2).truncationMode(.middle).foregroundStyle(.primary)
+                if isGoogleDoc(item) { Text("Google Doc").font(.caption).foregroundStyle(.secondary) }
             } else {
                 HStack(spacing: 12) {
-                    if selecting { selectionMark(item) }
-                    Image(systemName: FileText.symbol(for: item))
+                    if showsSelection(item) { selectionMark(item) }
+                    Image(systemName: isGoogleDoc(item) ? "doc.text" : FileText.symbol(for: item))
                         .font(.title2).frame(width: 32)
                         .foregroundStyle(item.isDir ? Color.blue : Color.secondary)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.name).font(.body).foregroundStyle(.primary)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
-                        let metadata = FileText.metadata(for: item)
+                        let metadata = isGoogleDoc(item) ? String(localized: "Google Doc") : FileText.metadata(for: item)
                         if !metadata.isEmpty { Text(metadata).font(.footnote).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1) }
                     }
                     Spacer(minLength: 0)
@@ -468,24 +499,32 @@ struct FolderView: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(item.name)
-        .accessibilityValue("\(FileSort.kind(item)), \(FileText.metadata(for: item))")
+        .accessibilityValue(isGoogleDoc(item) ? String(localized: "Google Doc") : "\(FileSort.kind(item)), \(FileText.metadata(for: item))")
+        .accessibilityIdentifier("google-drive-sample-item-\(item.path.split(separator: "/").last.map(String.init) ?? "")", isEnabled: googleDriveSample)
     }
 
     private func selectionMark(_ item: EngineItem) -> some View {
-        Image(systemName: selectedNames.contains(item.name) ? "checkmark.circle.fill" : "circle")
-            .foregroundStyle(selectedNames.contains(item.name) ? Color.accentColor : Color.secondary)
+        Image(systemName: selectedNames.contains(rowKey(item)) ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(selectedNames.contains(rowKey(item)) ? Color.accentColor : Color.secondary)
             .frame(width: 44, height: 44).accessibilityHidden(true)
     }
 
     private func toggle(_ item: EngineItem) {
-        if selectedNames.contains(item.name) { selectedNames.remove(item.name) }
-        else { selectedNames.insert(item.name) }
+        if selectedNames.contains(rowKey(item)) { selectedNames.remove(rowKey(item)) }
+        else { selectedNames.insert(rowKey(item)) }
     }
 
     private func planSelection(action: String, intent: TransferIntent? = nil) {
         guard !sample || (intent == .download && canDownloadSelection) else { return }
         let files = selectedFiles
         guard let first = files.first else { return }
+        if googleDriveSample {
+            transferPlan = TransferPlan(action: action, name: first.path, source: location, sourceDirectory: path,
+                                        additionalNames: files.dropFirst().map(\.path),
+                                        sourcePaths: Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.path) }),
+                                        sourceFileNames: Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.name) }), intent: intent)
+            return
+        }
         var plan = TransferPlan(action: action, name: first.name, source: location, sourceDirectory: path,
                                 additionalNames: files.dropFirst().map(\.name), intent: intent)
         if oneDriveSample {
@@ -503,7 +542,7 @@ struct FolderView: View {
         for item in targets {
             do {
                 try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir)
-                selectedNames.remove(item.name)
+                selectedNames.remove(rowKey(item))
                 count += 1
             } catch {
                 failed.append(item.name)
@@ -526,7 +565,7 @@ struct FolderView: View {
     @MainActor static func reloadAfterMutation(service: Service?, reload: () async -> Void) async {
         // This fixture cannot be a destination or be edited. Unrelated mutations
         // must not reset its active listing or replace a failed continuation.
-        guard service != .oneDriveSample else { return }
+        guard service != .oneDriveSample, service != .googleDriveSample else { return }
         await reload()
     }
 
@@ -537,6 +576,12 @@ struct FolderView: View {
         defer { if reloadID == request { loading = false } }
         nextSamplePage = nil
         samplePageFailed = false
+        if googleDriveSample {
+            googlePager = GoogleDriveSample.Pager()
+            failure = nil
+            await loadGooglePages(request: request)
+            return
+        }
         do {
             if oneDriveSample {
                 let page = try model.oneDriveChildren(location: location, path: path, nextLink: nil)
@@ -562,6 +607,40 @@ struct FolderView: View {
                 ? ListingPresentation(title: oneDriveSample ? OneDriveSample.listingTitle : DropboxSample.errorTitle, message: DropboxSample.errorDetail,
                                       offerEdit: false, offerGoUp: false, offerRetry: true, detail: nil)
                 : FileText.listing(error, name: model.title(for: location), isConnection: !local)
+        }
+    }
+
+    @MainActor private func retryGooglePages() async {
+        guard googleDriveSample, !loading, samplePageFailed, model.allowsFolderRoute(location) else { return }
+        if googlePager?.stopped != false { await reload(); return }
+        let request = UUID()
+        reloadID = request
+        loading = true
+        defer { if reloadID == request { loading = false } }
+        await loadGooglePages(request: request)
+    }
+
+    @MainActor private func loadGooglePages(request: UUID) async {
+        guard var pager = googlePager else { return }
+        while !pager.finished {
+            guard reloadID == request, !Task.isCancelled, model.allowsFolderRoute(location) else { return }
+            do {
+                try pager.advance { try model.googleDrivePage(location: location, directory: path, token: $0) }
+                googlePager = pager
+                let items = pager.items
+                listing = Listing(route: route, items: items, lyricsLinks: MusicLyricsLinks(listing: items, source: .connection))
+                samplePageFailed = false
+                if !pager.finished { await Task.yield() }
+            } catch is CancellationError {
+                return
+            } catch {
+                googlePager = pager
+                if currentListing == nil {
+                    listing = Listing(route: route, items: [], lyricsLinks: MusicLyricsLinks(listing: [], source: .connection))
+                }
+                samplePageFailed = true
+                return
+            }
         }
     }
 
