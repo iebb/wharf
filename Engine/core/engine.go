@@ -213,6 +213,10 @@ func Call(raw string) string {
 		return offlinePlayback.call(raw)
 	case "cacheStart", "cacheHTTPSFixtureStart":
 		return fail("denied", "", nil)
+	case "emailTest", "emailMailboxes", "emailAttachments", "emailMaterialize":
+		return callEmail(req)
+	case "emailCancel":
+		return cancelEmail(req.ID)
 	default:
 		return fail("other", "unknown operation", nil)
 	}

@@ -52,6 +52,28 @@ struct OfflinePlaybackRoutingTests {
         #expect(!FileManager.default.fileExists(atPath: localURL.path))
     }
 
+    @Test func openingOfflineRetiresPendingEmailPreviewButStaleCacheDoesNot() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let entry = try fixture.publish(name: "Track.wav", kind: .audio, bytes: Self.wave())
+        let connectionID = UUID()
+        fixture.viewer.model.connections = [Connection(id: connectionID, name: "Fixture", service: .email,
+            address: "127.0.0.1", port: 993, user: "sample", share: "", startFolder: "", guest: false,
+            usesPrivateKey: false, hostKey: "", fingerprint: UUID().uuidString)]
+        let attachment = FileRef(location: .connection(connectionID), directory: "", name: "note.txt",
+                                 size: nil, handle: "\(UUID().uuidString).opaque")
+        // Stay on MainActor: the fetch task has not performed any I/O.
+        fixture.viewer.openEmail(attachment, mimeType: "text/plain")
+        try #require(fixture.viewer.fetching != nil)
+        #expect(throws: OfflinePlaybackStoreError.notCached) { try fixture.viewer.openOffline(UUID()) }
+        #expect(fixture.viewer.fetching != nil)
+        try fixture.viewer.openOffline(entry.id)
+        #expect(fixture.viewer.fetching == nil)
+        #expect(fixture.viewer.emailDocument == nil)
+        #expect(fixture.playback.offlineEntryID == entry.id)
+        #expect(fixture.viewer.surface == .nowPlaying)
+    }
+
     @Test func typedVideoFailureDoesNotMarkPlayedOrOpenAFileRoute() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

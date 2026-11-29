@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct LocationsView: View {
     @State private var telegramSignOut: Connection?
     @State private var telegramError: String?
+    @State private var showRemovalError = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -15,6 +16,7 @@ struct LocationsView: View {
     @Binding var phonePath: NavigationPath
     @Binding var padPath: [FolderRoute]
     @Binding var selected: HomeDestination?
+    @Binding var compactLocation: LocationRef?
 
     @State private var query = ""
     @State private var showAdd = false
@@ -71,7 +73,7 @@ struct LocationsView: View {
     }
 
     private var connectionPlaces: [Place] {
-        model.connections.filter { matches($0.name) || matches(PlaceText.connectionDetail($0)) }.map { connection in
+        model.visibleConnections.filter { matches($0.name) || matches(PlaceText.connectionDetail($0)) }.map { connection in
             let failed = model.failedConnections.contains(connection.id)
             return Place(id: .location(.connection(connection.id)), name: connection.name, kind: PlaceKind(connection.service),
                          detail: failed ? String(localized: "Can't Connect") : PlaceText.connectionDetail(connection),
@@ -79,7 +81,7 @@ struct LocationsView: View {
         }
     }
 
-    private var showsEmptyConnections: Bool { model.connections.isEmpty && query.isEmpty }
+    private var showsEmptyConnections: Bool { model.visibleConnections.isEmpty && query.isEmpty }
 
     private func activate(_ place: Place) {
         switch place.id {
@@ -103,6 +105,7 @@ struct LocationsView: View {
         guard selected != .offlinePlayback else { return }
         // Keep the app-only route selected through compact/wide transitions.
         // Don't revive a provider's old compact stack when resizing this screen.
+        compactLocation = nil
         phonePath = NavigationPath([OfflinePlaybackRoute()])
         padPath = []
         selected = .offlinePlayback
@@ -555,13 +558,16 @@ struct LocationsView: View {
             titleVisibility: .visible
         ) {
             Button("Remove Connection", role: .destructive) {
-                if let pendingRemoval { model.remove(pendingRemoval) }
+                if let pendingRemoval, !model.remove(pendingRemoval) { showRemovalError = true }
                 pendingRemoval = nil
             }
             Button("Cancel", role: .cancel) { pendingRemoval = nil }
         } message: {
             Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
         }
+        .alert("Couldn’t Remove Connection", isPresented: $showRemovalError) {
+            Button("OK", role: .cancel) { }
+        } message: { Text("The saved sign-in details couldn’t be removed. Try again.") }
         .alert(
             "Remove from Locations",
             isPresented: Binding(get: { pendingFolderRemoval != nil }, set: { if !$0 { pendingFolderRemoval = nil } })
@@ -587,7 +593,9 @@ struct LocationsView: View {
     }
 
     private func open(_ location: LocationRef) {
+        guard !model.isEmail(location) || model.emailConnection(for: location) != nil else { return }
         if !isSidebar && !isPane {
+            compactLocation = location
             phonePath.append(FolderRoute(location: location, path: ""))
         } else {
             // The highlight moves only once an open viewer has closed, so
