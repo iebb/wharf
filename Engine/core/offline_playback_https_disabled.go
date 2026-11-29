@@ -2,6 +2,6 @@
 
 package engine
 
-func (*cacheJobs) callHTTPSFixture(string) string {
+func (*cacheJobs) callHTTPSFixture(string, func() bool) string {
 	return fail("denied", "", nil)
 }

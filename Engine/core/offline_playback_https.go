@@ -111,7 +111,7 @@ func (catalog *cacheHTTPSCatalog) admit(req cacheHTTPSRequest) (*url.URL, bool) 
 	return nil, false
 }
 
-func (c *cacheJobs) callHTTPSFixture(raw string) string {
+func (c *cacheJobs) callHTTPSFixture(raw string, permit func() bool) string {
 	catalog := cacheHTTPSLaunchCatalog()
 	if catalog == nil {
 		return fail("denied", "", nil)
@@ -127,7 +127,7 @@ func (c *cacheJobs) callHTTPSFixture(raw string) string {
 	return c.start(cacheRequest{
 		Dst: &spec{Kind: "local", Root: req.Stage},
 		Expected: &fileVersion{Size: req.Expected.Size, SHA256: req.Expected.SHA256},
-	}, strings.ToLower(req.ID), u, cacheHTTPSExchange(req.Password, nil))
+	}, strings.ToLower(req.ID), u, cacheHTTPSExchange(req.Password, nil), permit)
 }
 
 // Production passes nil RootCAs, delegating to the platform trust store.

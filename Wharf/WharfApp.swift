@@ -124,12 +124,14 @@ struct RootView: View {
             if sizeClass == .compact, isEmpty, selected == .offlinePlayback { selected = nil }
         }
         .onChange(of: sizeClass, initial: true) { _, size in viewer.regularWidth = size == .regular }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            // UIKit posts this on the main thread before SwiftUI updates scenePhase.
+            if OfflinePlaybackPilot.enabled { model.suspendOfflineFill() }
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            if OfflinePlaybackPilot.enabled, phase == .background { model.suspendOfflineFill() }
             viewer.playback.updateScenePhase(phase)
-            if OfflinePlaybackPilot.enabled {
-                if phase == .active { model.offlinePlayback.reconcile() }
-                if phase == .background { model.suspendOfflineFill() }
-            }
+            if OfflinePlaybackPilot.enabled, phase == .active { model.offlinePlayback.reconcile() }
             // Telegram sends Save to Wharf handed over.
             if phase == .active { Task { await ShareInbox.process(model) } }
         }

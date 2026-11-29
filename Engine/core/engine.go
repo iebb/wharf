@@ -209,10 +209,10 @@ func Call(raw string) string {
 		return streamClose(req.ID)
 	case "readRange":
 		return readRange(req)
-	case "cacheStart", "cacheStatus", "cacheCancel":
+	case "cacheStatus", "cacheCancel":
 		return offlinePlayback.call(raw)
-	case "cacheHTTPSFixtureStart":
-		return offlinePlayback.callHTTPSFixture(raw)
+	case "cacheStart", "cacheHTTPSFixtureStart":
+		return fail("denied", "", nil)
 	default:
 		return fail("other", "unknown operation", nil)
 	}

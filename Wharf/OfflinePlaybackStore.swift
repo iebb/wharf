@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Observation
+import Synchronization
 
 enum OfflinePlaybackMediaKind: String, Codable, Sendable {
     case audio, video
@@ -17,11 +18,75 @@ struct OfflinePlaybackEntry: Codable, Identifiable, Equatable, Sendable {
     fileprivate(set) var lastPlayedAt: Date?
 }
 
+/// One-shot start permit shared by the store and the serial fixture bridge.
+/// Neither bridge calls nor storage/network I/O run while the lock is held.
+final class OfflineCacheDispatchGate: Sendable {
+    private enum State: Sendable {
+        case open
+        case dispatched(cancel: @Sendable () -> Void, release: @Sendable () -> Void)
+        case closed(dispatched: Bool)
+    }
+
+    private let state = Mutex<State>(.open)
+
+    var isOpen: Bool {
+        state.withLock { if case .open = $0 { return true }; return false }
+    }
+
+    var allowsWorkerDispatch: Bool {
+        state.withLock { if case .dispatched = $0 { return true }; return false }
+    }
+
+    func claimDispatch(release: @escaping @Sendable () -> Void = {}, cancel: @escaping @Sendable () -> Void) -> Bool {
+        state.withLock {
+            guard case .open = $0 else { return false }
+            $0 = .dispatched(cancel: cancel, release: release)
+            return true
+        }
+    }
+
+    /// True only if no start could have reached Go, even after repeated fences.
+    @discardableResult
+    func close() -> Bool {
+        let old = state.withLock { value -> State in
+            let old = value
+            switch old {
+            case .open: value = .closed(dispatched: false)
+            case .dispatched: value = .closed(dispatched: true)
+            case .closed: break
+            }
+            return old
+        }
+        switch old {
+        case .open: return true
+        case .closed(let dispatched): return !dispatched
+        case .dispatched(let cancel, let release):
+            release()
+            cancel()
+            return false
+        }
+    }
+
+    /// Only after no worker can still own the stage. Do not cancel terminal jobs.
+    func retire() {
+        let release = state.withLock { value -> (@Sendable () -> Void)? in
+            if case .dispatched(_, let release) = value {
+                value = .closed(dispatched: true)
+                return release
+            }
+            if case .open = value { value = .closed(dispatched: false) }
+            return nil
+        }
+        release?()
+    }
+}
+
 struct OfflinePlaybackReservation: Sendable {
     let id: UUID
     let directory: URL
     let file: URL
     let allowance: Int64
+    let dispatch = OfflineCacheDispatchGate()
 }
 
 enum OfflinePlaybackStoreError: Error, Equatable {
@@ -89,6 +154,7 @@ final class OfflinePlaybackStore {
         let scope: String
         let revision: String
         let expectedBytes: Int64?
+        let onUnclaimedFence: ((UUID) -> Void)?
         var admitted = true
         var written: Int64 = 0
         var progressInvalid = false
@@ -143,14 +209,14 @@ final class OfflinePlaybackStore {
 
     func setLimit(_ bytes: Int64) {
         let newLimit = Self.clampedLimit(bytes)
-        if newLimit < limitBytes || newLimit == 0 { active?.admitted = false }
+        if newLimit < limitBytes || newLimit == 0 { fenceWriter() }
         limitBytes = newLimit
         defaults.set(newLimit, forKey: Self.limitKey)
         reconcile()
     }
 
     func clear() {
-        active?.admitted = false
+        fenceWriter()
         clearRequested = true
         reconcile()
     }
@@ -175,7 +241,19 @@ final class OfflinePlaybackStore {
 
     /// Fence immediately, but leave the stage alone until the worker is terminal.
     func cancel(_ id: UUID) {
-        if active?.reservation.id == id { active?.admitted = false }
+        if active?.reservation.id == id { fenceWriter() }
+    }
+
+    private func fenceWriter() {
+        guard let writer = active else { return }
+        let unclaimed = writer.reservation.dispatch.close()
+        active?.admitted = false
+        if unclaimed, let notify = writer.onUnclaimedFence {
+            // Production owns the lifecycle through the permit. An unclaimed
+            // start cannot touch disk, even if bridge preparation is hung.
+            endWriter(writer, reconcileAfter: false)
+            notify(writer.reservation.id)
+        }
     }
 
     /// Cumulative bytes successfully written, not estimated bytes or the reservation allowance.
@@ -183,7 +261,7 @@ final class OfflinePlaybackStore {
     func reportWritten(_ bytes: Int64, for id: UUID) {
         guard let writer = active, writer.reservation.id == id, bytes >= writer.written else { return }
         guard bytes <= writer.reservation.allowance else {
-            active?.admitted = false
+            fenceWriter()
             active?.progressInvalid = true
             return
         }
@@ -191,7 +269,7 @@ final class OfflinePlaybackStore {
     }
 
     func begin(name: String, mediaKind: OfflinePlaybackMediaKind, scope: String, revision: String,
-               expectedBytes: Int64?) throws -> OfflinePlaybackReservation {
+               expectedBytes: Int64?, onUnclaimedFence: ((UUID) -> Void)? = nil) throws -> OfflinePlaybackReservation {
         guard active == nil else { throw OfflinePlaybackStoreError.busy }
         guard limitBytes > 0 else { throw OfflinePlaybackStoreError.disabled }
         guard Self.validName(name), Self.validScope(scope), Self.validRevision(revision),
@@ -241,7 +319,7 @@ final class OfflinePlaybackStore {
             throw OfflinePlaybackStoreError.storageUnavailable
         }
         active = Writer(reservation: reservation, stageIdentity: stageIdentity, name: name, mediaKind: mediaKind,
-                        scope: scope, revision: revision, expectedBytes: expectedBytes)
+                        scope: scope, revision: revision, expectedBytes: expectedBytes, onUnclaimedFence: onUnclaimedFence)
         return reservation
     }
 
@@ -301,6 +379,7 @@ final class OfflinePlaybackStore {
         entries.removeAll { evicted.contains($0.id) }
         entries.append(entry)
         sortEntries()
+        writer.reservation.dispatch.retire()
         active = nil
         var cleanupFailed = false
         for victim in victims {
@@ -393,7 +472,8 @@ final class OfflinePlaybackStore {
         if deleting.contains(id) || clearRequested || loadFailed { reconcile() }
     }
 
-    private func endWriter(_ writer: Writer, failure: Bool = false) {
+    private func endWriter(_ writer: Writer, failure: Bool = false, reconcileAfter: Bool = true) {
+        writer.reservation.dispatch.retire()
         active = nil
         do {
             // A purge may already have removed the entire stage hierarchy.
@@ -411,7 +491,7 @@ final class OfflinePlaybackStore {
             // In particular a destination collision must not be treated as a successful publication.
             completedBytes = nil
             loadFailed = true
-        } else {
+        } else if reconcileAfter {
             // Honor existing pending removals, but do not start fresh cap eviction from an abort.
             refresh(trim: false)
         }
@@ -454,7 +534,7 @@ final class OfflinePlaybackStore {
             try ensureDirectory(root, requirePrivate: ownedParent != nil)
             try ensureDirectory(published)
             // Never traverse the active stage, including after fencing or a reconcile on foregrounding.
-            if active != nil, try node(at: staging) == nil { active?.admitted = false }
+            if active != nil, try node(at: staging) == nil { fenceWriter() }
             try ensureDirectory(staging, requirePrivate: true)
             for directory in try children(of: staging) {
                 if let writer = active, UUID(uuidString: directory.lastPathComponent) == writer.reservation.id { continue }
@@ -510,9 +590,9 @@ final class OfflinePlaybackStore {
         entries = visible.filter { !deleting.contains($0.id) && !evicted.contains($0.id) }
         completedBytes = failed ? nil : total
         loadFailed = failed
-        if failed { active?.admitted = false }
+        if failed { fenceWriter() }
         if let writer = active, writer.expectedBytes == nil, total > limitBytes - writer.reservation.allowance {
-            active?.admitted = false
+            fenceWriter()
         }
     }
 

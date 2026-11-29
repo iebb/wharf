@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 struct EngineSpec: Codable, Sendable {
     var kind: String
@@ -139,16 +140,23 @@ enum EngineClient {
     }
 
     static func callGo(_ request: EngineRequest) async throws -> EngineResponse {
-        guard request.op != "cacheHTTPSFixtureStart" else { throw EngineFailure(code: "denied", message: "", data: nil) }
-        if ["cacheStart", "cacheStatus", "cacheCancel"].contains(request.op) {
+        let dispatchQueue: DispatchQueue
+        switch request.op {
+        case "cacheStart", "cacheHTTPSFixtureStart":
+            // Fixture starts must carry the one-shot dispatch permit.
+            throw EngineFailure(code: "denied", message: "", data: nil)
+        case "cacheStatus", "cacheCancel":
             #if DEBUG && !WHARF_SHARE_EXTENSION && targetEnvironment(simulator)
             guard OfflinePlaybackPilot.enabled else { throw EngineFailure(code: "denied", message: "", data: nil) }
+            dispatchQueue = offlineCacheQueue
             #else
             throw EngineFailure(code: "denied", message: "", data: nil)
             #endif
+        default:
+            dispatchQueue = request.op == "readRange" ? readQueue : queue
         }
         return try await withCheckedThrowingContinuation { continuation in
-            (request.op == "readRange" ? readQueue : queue).async {
+            dispatchQueue.async {
                 do {
                     continuation.resume(returning: try callSync(request))
                 } catch {
@@ -158,7 +166,39 @@ enum EngineClient {
         }
     }
 
-    #if DEBUG && targetEnvironment(simulator) && WHARF_OFFLINE_HTTPS_QA && !WHARF_SHARE_EXTENSION
+    #if DEBUG && targetEnvironment(simulator) && !WHARF_SHARE_EXTENSION
+    // Unlike ordinary provider operations, these bridge calls only register or
+    // inspect a job. Their worker owns all transport I/O, on its own goroutine.
+    static let offlineCacheQueue = DispatchQueue(label: "ad.neko.wharf.engine.offline-cache")
+
+    // Pass only a number through C. Go can ask after Swift's start returns;
+    // retired/closed identifiers are denied, never dereferenced as pointers.
+    private static let cachePermits = Mutex((next: UInt64(0), jobs: [UInt64: OfflineCacheDispatchGate]()))
+    private static let cachePermit: @convention(c) (UInt64) -> Int32 = { token in
+        let gate = cachePermits.withLock { $0.jobs[token] }
+        return gate?.allowsWorkerDispatch == true ? 1 : 0
+    }
+
+    private static func registerCachePermit(_ gate: OfflineCacheDispatchGate) -> UInt64 {
+        cachePermits.withLock {
+            $0.next += 1
+            $0.jobs[$0.next] = gate
+            return $0.next
+        }
+    }
+
+    private static func releaseCachePermit(_ token: UInt64) {
+        cachePermits.withLock { $0.jobs[token] = nil }
+    }
+
+    enum OfflineCacheStart: Sendable {
+        case anonymous(connectionID: UUID)
+        #if WHARF_OFFLINE_HTTPS_QA
+        case authenticated
+        #endif
+    }
+
+    #if WHARF_OFFLINE_HTTPS_QA
     private struct HTTPSFixtureStart: Encodable, Sendable {
         let op = "cacheHTTPSFixtureStart"
         let id: String
@@ -169,31 +209,78 @@ enum EngineClient {
         let expected: FileVersion
         let password: String
     }
+    #endif
 
-    static func startHTTPSFixture(id: UUID, origin: String, fixture: OfflinePlaybackPilot.Fixture,
-                                  stage: String, maxBytes: Int64, password: String) async throws -> EngineResponse {
-        guard let catalog = OfflinePlaybackHTTPSFixture.catalog, catalog.origin == origin, catalog.files.contains(fixture) else {
-            throw EngineFailure(code: "denied", message: "", data: nil)
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                do {
-                    continuation.resume(returning: try callSync(HTTPSFixtureStart(
-                        id: id.uuidString, origin: origin, path: fixture.path, stage: stage, maxBytes: maxBytes,
-                        expected: FileVersion(size: fixture.bytes, modTime: nil, sha256: fixture.sha256), password: password)))
-                } catch {
-                    continuation.resume(throwing: EngineFailure(code: (error as? EngineFailure)?.code ?? "other", message: "", data: nil))
+    /// Enqueue synchronously so every deliberate action is covered by its store
+    /// reservation even before the bridge begins preparing its request.
+    /// A false result proves no start reached Go. Throws require status to be checked.
+    static func enqueueOfflineCacheStart(_ kind: OfflineCacheStart, origin: String,
+                                         fixture: OfflinePlaybackPilot.Fixture, reservation: OfflinePlaybackReservation,
+                                         completion: @escaping @Sendable (Result<Bool, EngineFailure>) -> Void) {
+        offlineCacheQueue.async {
+            guard reservation.dispatch.isOpen else { completion(.success(false)); return }
+            let key = reservation.id.uuidString
+            let expected = FileVersion(size: fixture.bytes, modTime: nil, sha256: fixture.sha256)
+            do {
+                let text: String
+                switch kind {
+                case .anonymous(let connectionID):
+                    guard let manifest = OfflinePlaybackPilot.manifest, manifest.origin == origin, manifest.files.contains(fixture),
+                          (KeychainStore.get(account: KeychainStore.passwordAccount(connectionID)) ?? "").isEmpty else {
+                        throw EngineFailure(code: "denied", message: "", data: nil)
+                    }
+                    text = try encode(EngineRequest(op: "cacheStart", spec: EngineSpec(kind: "webdav", url: origin),
+                        path: fixture.path, dst: EngineSpec(kind: "local", root: reservation.directory.path),
+                        id: key, maxBytes: reservation.allowance, expected: expected))
+                #if WHARF_OFFLINE_HTTPS_QA
+                case .authenticated:
+                    guard let catalog = OfflinePlaybackHTTPSFixture.catalog, catalog.origin == origin, catalog.files.contains(fixture) else {
+                        throw EngineFailure(code: "denied", message: "", data: nil)
+                    }
+                    guard let password = OfflinePlaybackHTTPSCredential.read() else {
+                        throw EngineFailure(code: "credential-missing", message: "", data: nil)
+                    }
+                    text = try encode(HTTPSFixtureStart(id: key, origin: origin, path: fixture.path, stage: reservation.directory.path,
+                                                        maxBytes: reservation.allowance, expected: expected, password: password))
+                #endif
                 }
+                let token = registerCachePermit(reservation.dispatch)
+                guard reservation.dispatch.claimDispatch(release: { releaseCachePermit(token) }, cancel: {
+                    // A close can race with start inside this queue, but cancel
+                    // cannot run until that start returns, even on a bad reply.
+                    offlineCacheQueue.async { _ = try? callSync(EngineRequest(op: "cacheCancel", id: key)) }
+                }) else {
+                    releaseCachePermit(token)
+                    completion(.success(false))
+                    return
+                }
+                _ = try dispatch(text, permitToken: token)
+                completion(.success(true))
+            } catch {
+                completion(.failure(EngineFailure(code: (error as? EngineFailure)?.code ?? "other", message: "", data: nil)))
             }
         }
     }
     #endif
 
     private static func callSync(_ request: some Encodable) throws -> EngineResponse {
-        let data = try JSONEncoder().encode(request)
-        let text = String(decoding: data, as: UTF8.self)
+        try dispatch(encode(request))
+    }
+
+    private static func encode(_ request: some Encodable) throws -> String {
+        String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+    }
+
+    private static func dispatch(_ text: String, permitToken: UInt64? = nil) throws -> EngineResponse {
         let response = text.withCString { pointer -> String in
-            guard let raw = WharfCall(pointer) else { return "{\"ok\":false,\"code\":\"other\"}" }
+            #if DEBUG && targetEnvironment(simulator) && !WHARF_SHARE_EXTENSION
+            let result: UnsafeMutablePointer<CChar>?
+            if let permitToken { result = WharfCacheStart(pointer, permitToken, cachePermit) }
+            else { result = WharfCall(pointer) }
+            #else
+            let result = WharfCall(pointer)
+            #endif
+            guard let raw = result else { return "{\"ok\":false,\"code\":\"other\"}" }
             defer { WharfFree(raw) }
             return String(cString: raw)
         }

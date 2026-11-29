@@ -6,6 +6,12 @@
 char *WharfCall(const char *request);
 void WharfFree(char *value);
 
+#include <stdint.h>
+// Only the controlled fixture start uses this bridge. The callback must be
+// thread-safe and return immediately; the worker can ask after the call returns.
+typedef int32_t (*WharfCachePermit)(uint64_t job);
+char *WharfCacheStart(const char *request, uint64_t job, WharfCachePermit permit);
+
 #include <mach/mach.h>
 
 // Physical memory footprint of this process, as Xcode's memory gauge shows it.

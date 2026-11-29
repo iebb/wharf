@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,6 +111,73 @@ func TestCacheDispatchMissingJob(t *testing.T) {
 		if got := cacheTestDecode(t, reply); got.OK || got.Code != "notfound" {
 			t.Fatalf("%s missing job: %+v", op, got)
 		}
+	}
+}
+
+func TestCacheAnonymousWorkerFencesBeforeDialAndGET(t *testing.T) {
+	cacheTestWorkerFence(t, func(s *httptest.Server) cacheExchange {
+		s.Start()
+		return cacheWriteGET
+	})
+}
+
+// The engine start is acknowledged, but the worker is held at the actual
+// transport boundary. Closing the Swift-equivalent permit alone must work:
+// intentionally do not call cacheCancel until after the assertions, if at all.
+func cacheTestWorkerFence(t *testing.T, startServer func(*httptest.Server) cacheExchange) {
+	t.Helper()
+	for _, tc := range []struct {
+		name        string
+		check       int32
+		connections int32
+	}{{"dial", 2, 0}, {"GET", 3, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var accepted, gets, checks atomic.Int32
+			s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gets.Add(1)
+				http.Error(w, "unexpected GET", 400)
+			}))
+			s.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					accepted.Add(1)
+				}
+			}
+			exchange := startServer(s)
+			defer s.Close()
+			c, stage, req := cacheTestPrepare(t, s.URL)
+			u, ok := cacheFixtureURL(s.URL, req.Path, strings.Split(s.URL, ":")[0])
+			if !ok {
+				t.Fatal("invalid synthetic fixture URL")
+			}
+			var fenced atomic.Bool
+			atBoundary, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			permit := func() bool {
+				if checks.Add(1) == tc.check {
+					close(atBoundary)
+					<-release
+				}
+				return !fenced.Load()
+			}
+			reply := cacheTestDecode(t, c.start(req, strings.ToLower(req.ID), u, exchange, permit))
+			if !reply.OK {
+				t.Fatalf("start: %+v", reply)
+			}
+			select {
+			case <-atBoundary:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not reach dispatch boundary")
+			}
+			fenced.Store(true)
+			unblock()
+			got := cacheTestStatus(t, c, true)
+			s.Close()
+			if got.State != "canceled" || got.Bytes != 0 || got.SHA256 != "" || gets.Load() != 0 || accepted.Load() != tc.connections {
+				t.Fatalf("fenced worker status=%+v connections=%d GETs=%d", got, accepted.Load(), gets.Load())
+			}
+			cacheTestNoPayload(t, stage)
+		})
 	}
 }
 
