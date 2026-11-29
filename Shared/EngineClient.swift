@@ -146,7 +146,14 @@ enum EngineClient {
     private static let emailControlQueue = DispatchQueue(label: "ad.neko.wharf.email.control")
     #endif
 
+    /// Dropbox Sample has no engine spec, including in the opted-in app.
+    static func rejectsDropboxSample(_ request: EngineRequest) -> Bool {
+        [request.spec, request.src, request.dst].contains { $0?.kind == "dropboxSample" }
+            || request.id?.hasPrefix("dropbox-sample-") == true
+    }
+
     static func call(_ request: EngineRequest) async throws -> EngineResponse {
+        guard !rejectsDropboxSample(request) else { throw EngineFailure(code: "denied", message: "", data: nil) }
         // Mail is an app-only source, not a destination or a generic Go filesystem.
         if request.dst?.kind == "email" || request.spec?.kind == "email" {
             throw EngineFailure(code: "denied", message: "", data: nil)
@@ -169,7 +176,7 @@ enum EngineClient {
     }
 
     static func callGo(_ request: EngineRequest) async throws -> EngineResponse {
-        guard !request.op.hasPrefix("email"), request.spec?.kind != "imap", request.src?.kind != "imap", request.dst?.kind != "imap" else {
+        guard !rejectsDropboxSample(request), !request.op.hasPrefix("email"), request.spec?.kind != "imap", request.src?.kind != "imap", request.dst?.kind != "imap" else {
             throw EngineFailure(code: "denied", message: "", data: nil)
         }
         let dispatchQueue: DispatchQueue
@@ -192,7 +199,7 @@ enum EngineClient {
 
     #if !WHARF_SHARE_EXTENSION
     static func callEmailGo(_ request: EngineRequest, shouldRun: @escaping @Sendable () -> Bool = { true }) async throws -> EngineResponse {
-        guard EmailEngine.enabled else { throw EngineFailure(code: "denied", message: "", data: nil) }
+        guard !rejectsDropboxSample(request), EmailEngine.enabled else { throw EngineFailure(code: "denied", message: "", data: nil) }
         return try await run(request, on: request.op == "emailCancel" ? emailControlQueue : emailQueue, shouldRun: shouldRun)
     }
     #endif

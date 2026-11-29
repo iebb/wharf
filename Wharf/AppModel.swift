@@ -142,6 +142,11 @@ enum DownloadDestination {
                                     changedSeconds: Int64(info.st_ctimespec.tv_sec), changedNanoseconds: Int64(info.st_ctimespec.tv_nsec))
     }
 
+    static func replacementIdentity(named name: String, in folder: URL) -> DownloadFileIdentity? {
+        guard hasExactRegularFile(named: name, in: folder) else { return nil }
+        return identity(at: folder.appending(path: name, directoryHint: .notDirectory), size: nil)
+    }
+
     static func confirmedFileIdentity(_ job: TransferJob, root: URL) -> DownloadFileIdentity? {
         guard let file = completionTarget(job, root: root) else { return nil }
         return identity(at: file, size: job.total)
@@ -357,6 +362,7 @@ final class AppModel: ObservableObject {
     @Published var layout: BrowserLayout = .list
     @Published private(set) var offline = false
 
+    private let dropboxSample: DropboxSample
     let localRoot: URL
     private let support: URL
     private let monitor = NWPathMonitor()
@@ -370,7 +376,17 @@ final class AppModel: ObservableObject {
     /// Connections whose automatic icon has been asked for this launch.
     var iconFetches: Set<UUID> = []
 
-    init() {
+    init(isolatedRoot: URL? = nil, dropboxSample: DropboxSample = DropboxSample()) {
+        self.dropboxSample = dropboxSample
+        if let isolatedRoot {
+            self.localRoot = isolatedRoot.appendingPathComponent("Files", isDirectory: true)
+            self.support = isolatedRoot.appendingPathComponent("Support", isDirectory: true)
+            publishesSharedPlaces = false
+            try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            load()
+            return
+        }
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // On My iPhone lives in the App Group so Save to Wharf can save there.
         localRoot = SharedContainer.appLocalRoot(legacy: documents.appendingPathComponent("Wharf", isDirectory: true))
@@ -409,7 +425,7 @@ final class AppModel: ObservableObject {
     }
 
     var activeTransferCount: Int {
-        transfers.filter { ["waiting", "copying", "moving"].contains($0.state) }.count + (offlineCacheJob?.active == true ? 1 : 0)
+        visibleTransfers.filter { ["waiting", "copying", "moving"].contains($0.state) }.count + (offlineCacheJob?.active == true ? 1 : 0)
     }
 
     func title(for location: LocationRef) -> String {
@@ -451,7 +467,7 @@ final class AppModel: ObservableObject {
     func publishSharedPlaces() {
         guard publishesSharedPlaces else { return }
         var places = SharedPlaces()
-        places.connections = connections.filter { $0.service != .email }.map { connection in
+        places.connections = shareConnections.map { connection in
             var needsApp = connection.service == .sftp && connection.hostKey.isEmpty
             if connection.service != .telegram {
                 for account in KeychainStore.accounts(connection.id) where KeychainStore.get(account: account) != nil {
@@ -465,8 +481,37 @@ final class AppModel: ObservableObject {
         places.save()
     }
 
+    var shareConnections: [Connection] { connections.filter { $0.service.isWritableDestination } }
+
+    /// Validate root metadata before publishing a persisted connection. No
+    /// credential, alternate origin, or partial row is saved on failure.
+    func connectDropboxSample(name: String) throws {
+        let connection = DropboxSample.connection(name: name)
+        guard DropboxSample.admits(connection), !connections.contains(where: { $0.id == connection.id }) else {
+            throw DropboxSample.unavailable()
+        }
+        try Task.checkCancellation()
+        _ = try dropboxSample.list(path: "")
+        try Task.checkCancellation()
+        try persistDropboxSampleChange(connections + [connection])
+    }
+
+    private func persistDropboxSampleChange(_ updated: [Connection]) throws {
+        try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("connections.json"), options: .atomic)
+        connections = updated
+        publishSharedPlaces()
+    }
+
     @discardableResult
     func remove(_ connection: Connection) -> Bool {
+        if connection.service == .dropboxSample || isDropboxSample(.connection(connection.id)) {
+            guard let saved = dropboxConnection(for: .connection(connection.id)), saved == connection else { return false }
+            do {
+                try persistDropboxSampleChange(connections.filter { $0.id != connection.id })
+                PlaceIconStore.remove(connection.id)
+                return true
+            } catch { return false }
+        }
         if connection.service == .email {
             // Leave the connection available for a retry if its saved sign-in
             // could not be removed. Do not report a partial removal as success.
@@ -486,6 +531,9 @@ final class AppModel: ObservableObject {
     }
 
     func upsert(_ proposed: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
+        guard proposed.service != .dropboxSample, !isDropboxSample(.connection(proposed.id)) else {
+            throw DropboxSample.unavailable()
+        }
         var connection = proposed
         if offlineFillConnectionID == connection.id, password != nil || connections.first(where: { $0.id == connection.id }) != connection {
             suspendOfflineFill()
@@ -559,6 +607,11 @@ final class AppModel: ObservableObject {
     }
 
     func list(location: LocationRef, path: String) async throws -> [EngineItem] {
+        if isDropboxSample(location) {
+            guard dropboxConnection(for: location) != nil else { throw DropboxSample.unavailable() }
+            try Task.checkCancellation()
+            return try dropboxSample.list(path: path)
+        }
         if offline, case .connection = location {
             throw EngineFailure(code: "offline", message: "", data: nil)
         }
@@ -579,7 +632,7 @@ final class AppModel: ObservableObject {
     }
 
     func mutate(op: String, location: LocationRef, path: String, newPath: String? = nil, isDir: Bool = false) async throws {
-        guard !isTelegram(location) else { throw EngineFailure(code: "denied", message: "Read Only", data: nil) }
+        guard !isTelegram(location), !isDropboxSample(location) else { throw EngineFailure(code: "denied", message: "Read Only", data: nil) }
         let directory = (path as NSString).deletingLastPathComponent
         let spec = try spec(for: location, directory: directory == "." ? "" : directory)
         let name = (path as NSString).lastPathComponent
@@ -606,7 +659,8 @@ final class AppModel: ObservableObject {
     }
 
     func trust(_ connectionID: UUID, hostKey: String, fingerprint: String) {
-        guard let index = connections.firstIndex(where: { $0.id == connectionID }) else { return }
+        guard let index = connections.firstIndex(where: { $0.id == connectionID }),
+              connections[index].service != .dropboxSample else { return }
         connections[index].hostKey = hostKey
         connections[index].fingerprint = fingerprint
         saveConnections()
@@ -622,6 +676,12 @@ final class AppModel: ObservableObject {
     func validateDownloadSource(_ source: LocationRef, path: String?) throws {
         guard case .connection(let id) = source, let connection = connections.first(where: { $0.id == id }) else {
             throw EngineFailure(code: "notfound", message: String(localized: "That connection is no longer available."), data: nil)
+        }
+        if connection.service == .dropboxSample {
+            guard DropboxSample.admits(connection), path.map(dropboxSample.containsFile(path:)) ?? true else {
+                throw DropboxSample.unavailable()
+            }
+            return
         }
         // Email uses an opaque handle and an asynchronous staging step; keep it on Copy.
         guard connection.service != .email else {
@@ -647,6 +707,12 @@ final class AppModel: ObservableObject {
         guard DownloadDestination.isComponent(name) else {
             throw EngineFailure(code: "notfound", message: String(localized: "Open this file from its folder again."), data: nil)
         }
+        if isDropboxSample(source) {
+            let exact = directory.isEmpty ? name : directory + "/" + name
+            guard sourcePath == nil || sourcePath == exact else { throw DropboxSample.unavailable() }
+            try validateDownloadSource(source, path: exact)
+            return
+        }
         let fallbackPath: String? = isTelegram(source) ? nil : joined(directory, name)
         try validateDownloadSource(source, path: sourcePath ?? fallbackPath)
     }
@@ -661,9 +727,11 @@ final class AppModel: ObservableObject {
         return DownloadDestination.hasExactRegularFile(named: name, in: folder)
     }
 
-    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil) async throws {
+    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil, sampleReplacement: DownloadFileIdentity? = nil) async throws {
         let emailSource = isEmail(source)
-        guard !isEmail(destination), !emailSource || (action == "copy" && sourcePath?.isEmpty == false && !isTelegram(destination)),
+        let sampleSource = isDropboxSample(source)
+        guard !isDropboxSample(destination), !sampleSource || (intent == .download && action == "copy" && destination == .local),
+              !isEmail(destination), !emailSource || (action == "copy" && sourcePath?.isEmpty == false && !isTelegram(destination)),
               !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
         }
@@ -683,24 +751,47 @@ final class AppModel: ObservableObject {
         } else {
             downloadDestination = nil
         }
-        let actualDirectory = emailSource ? "" : (sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory)
-        let src = try spec(for: source, directory: actualDirectory == "." ? "" : actualDirectory)
-        let destinationSpec = try downloadDestination ?? spec(for: destination, directory: destinationDirectory)
-        let response = try await EngineClient.call(EngineRequest(
-            op: "transferStart",
-            path: emailSource ? name : nil,
-            action: action,
-            src: src,
-            dst: destinationSpec,
-            srcPath: emailSource ? sourcePath : (sourcePath.map { ($0 as NSString).lastPathComponent } ?? name),
-            dstPath: actualName,
-            replace: replace
-        ))
-        guard let id = response.data?.id else {
-            if intent == .download { throw EngineFailure(code: "other", message: "", data: nil) }
-            return
+        let id: String
+        let sampleBytes: Int64?
+        if sampleSource, let downloadDestination {
+            // No suspension from final validation through local commit and
+            // history publication. Removal cannot interleave or resurrect a job.
+            try Task.checkCancellation()
+            let folder = URL(fileURLWithPath: downloadDestination.root, isDirectory: true)
+            if replace {
+                guard let sampleReplacement, DownloadDestination.replacementIdentity(named: actualName, in: folder) == sampleReplacement else {
+                    throw EngineFailure(code: "exists", message: "", data: nil)
+                }
+            }
+            let filePath = sourceDirectory.isEmpty ? name : sourceDirectory + "/" + name
+            let bytes = try dropboxSample.content(path: filePath)
+            try Task.checkCancellation()
+            try DownloadDestination.installDropboxSample(bytes, in: folder, name: actualName,
+                                                         replacing: replace ? sampleReplacement : nil)
+            id = DropboxSample.downloadPrefix + UUID().uuidString
+            sampleBytes = Int64(bytes.count)
+        } else {
+            let actualDirectory = emailSource ? "" : (sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory)
+            let src = try spec(for: source, directory: actualDirectory == "." ? "" : actualDirectory)
+            let destinationSpec = try downloadDestination ?? spec(for: destination, directory: destinationDirectory)
+            let response = try await EngineClient.call(EngineRequest(
+                op: "transferStart",
+                path: emailSource ? name : nil,
+                action: action,
+                src: src,
+                dst: destinationSpec,
+                srcPath: emailSource ? sourcePath : (sourcePath.map { ($0 as NSString).lastPathComponent } ?? name),
+                dstPath: actualName,
+                replace: replace
+            ))
+            guard let startedID = response.data?.id else {
+                if intent == .download { throw EngineFailure(code: "other", message: "", data: nil) }
+                return
+            }
+            id = startedID
+            sampleBytes = nil
         }
-        transfers.insert(TransferJob(
+        var job = TransferJob(
             id: id,
             action: action,
             name: name,
@@ -711,9 +802,9 @@ final class AppModel: ObservableObject {
             destinationDirectory: destinationDirectory,
             destinationName: actualName,
             destinationLabel: title(for: destination),
-            state: "waiting",
-            bytes: 0,
-            total: nil,
+            state: sampleBytes == nil ? "waiting" : "completed",
+            bytes: sampleBytes ?? 0,
+            total: sampleBytes,
             message: "",
             code: "",
             sourcePresent: nil,
@@ -722,13 +813,24 @@ final class AppModel: ObservableObject {
             replace: replace,
             destinationChat: destinationChat,
             intent: intent
-        ), at: 0)
+        )
+        if sampleBytes != nil {
+            if let identity = DownloadDestination.confirmedFileIdentity(job, root: localRoot) {
+                job.savedFileIdentity = identity
+            } else {
+                job.state = "failed"
+                job.code = "download-unconfirmed"
+                job.message = String(localized: "Wharf couldn’t confirm the local copy. Check the destination before retrying.")
+            }
+        }
+        transfers.insert(job, at: 0)
         write(transfers, name: "transfers.json")
     }
 
     func refreshTransfers() async {
         for id in transfers.map(\.id) {
-            guard let beforeIndex = transfers.firstIndex(where: { $0.id == id }) else { continue }
+            guard let beforeIndex = transfers.firstIndex(where: { $0.id == id }),
+                  !isSampleHistory(transfers[beforeIndex]) else { continue }
             let state = transfers[beforeIndex].state
             guard state == "waiting" || state == "copying" || state == "moving" else { continue }
             guard let data = try? await EngineClient.call(EngineRequest(op: "transferStatus", id: id)).data,
@@ -782,13 +884,15 @@ final class AppModel: ObservableObject {
     }
 
     func cancel(_ job: TransferJob) async {
+        guard !isSampleHistory(job) else { return }
         _ = try? await EngineClient.call(EngineRequest(op: "transferCancel", id: job.id))
         await refreshTransfers()
     }
 
     func retry(_ job: TransferJob) async {
         // Download and Email Copy must return to the picker to resolve conflicts again.
-        guard job.intent != .download, !EmailCopyAdapter.owns(job.id), !isEmail(job.source) else { return }
+        guard job.intent != .download, !EmailCopyAdapter.owns(job.id), !isEmail(job.source),
+              !isDropboxSample(job.source), !isDropboxSample(job.destination), !job.id.hasPrefix(DropboxSample.downloadPrefix) else { return }
         let directory = (job.sourcePath as NSString).deletingLastPathComponent
         let sourceDirectory = directory == "." ? "" : directory
         try? await startTransfer(
@@ -807,13 +911,53 @@ final class AppModel: ObservableObject {
 
     func clearFinished() {
         if offlineCacheJob?.active != true { offlineCacheJob = nil }
-        transfers.removeAll { !["waiting", "copying", "moving"].contains($0.state) }
+        transfers.removeAll { (DropboxSample.enabled || !isSampleHistory($0)) && !["waiting", "copying", "moving"].contains($0.state) }
         write(transfers, name: "transfers.json")
     }
 
     // The pilot controls presentation, not persistence. Keep the saved record
     // and private credential untouched across ordinary launches.
-    var visibleConnections: [Connection] { connections.filter { EmailEngine.permits($0.service) } }
+    var visibleConnections: [Connection] {
+        connections.filter { EmailEngine.permits($0.service) && ($0.service != .dropboxSample || DropboxSample.admits($0)) }
+    }
+
+    var visibleTransfers: [TransferJob] {
+        transfers.filter { DropboxSample.enabled || !isSampleHistory($0) }
+    }
+
+    private func isSampleHistory(_ job: TransferJob) -> Bool {
+        job.id.hasPrefix(DropboxSample.downloadPrefix) || isDropboxSample(job.source) || isDropboxSample(job.destination)
+    }
+
+    func isDropboxSample(_ location: LocationRef) -> Bool {
+        guard case .connection(let id) = location else { return false }
+        return connections.contains { $0.id == id && $0.service == .dropboxSample }
+    }
+
+    func dropboxConnection(for location: LocationRef) -> Connection? {
+        guard case .connection(let id) = location, let connection = connections.first(where: { $0.id == id }),
+              DropboxSample.admits(connection) else { return nil }
+        return connection
+    }
+
+    func dropboxPreview(location: LocationRef, path: String) throws -> String {
+        try Task.checkCancellation()
+        guard dropboxConnection(for: location) != nil, DropboxSample.canPreview(path: path),
+              let text = String(data: try dropboxSample.content(path: path), encoding: .utf8) else {
+            throw DropboxSample.unavailable()
+        }
+        return text
+    }
+
+    func allowsFolderRoute(_ location: LocationRef) -> Bool {
+        guard case .connection(let id) = location else { return true }
+        return visibleConnections.contains { $0.id == id }
+    }
+
+    func isWritableDestination(_ location: LocationRef) -> Bool {
+        guard case .connection(let id) = location else { return true }
+        return visibleConnections.contains { $0.id == id && $0.service.isWritableDestination }
+    }
 
     func emailConnection(for location: LocationRef) -> Connection? {
         guard EmailEngine.enabled, case .connection(let id) = location else { return nil }
@@ -844,6 +988,8 @@ final class AppModel: ObservableObject {
             }
             let relative = joined(connection.startFolder, directory)
             switch connection.service {
+            case .dropboxSample:
+                throw DropboxSample.unavailable()
             case .email:
                 guard EmailEngine.enabled else { throw EmailEngine.failure("email_unavailable") }
                 return EngineSpec(kind: "email", user: id.uuidString)
