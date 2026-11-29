@@ -43,6 +43,25 @@ struct OfflinePlaybackStoreTests {
         }
     }
 
+    @Test func clearFencesDispatchAndRejectsLateVerifiedPayload() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        _ = try f.save(store, "retained", 4)
+        let reservation = try f.begin(store, "new", 4)
+        let cancels = DispatchSemaphore(value: 0)
+        #expect(reservation.dispatch.claimDispatch { cancels.signal() })
+        store.clear()
+        store.clear()
+        #expect(cancels.wait(timeout: .now()) == .success)
+        #expect(cancels.wait(timeout: .now()) == .timedOut)
+        try Data(repeating: 91, count: 4).write(to: reservation.file)
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try store.finish(reservation.id, verifiedBytes: 4) }
+        #expect(!FileManager.default.fileExists(atPath: reservation.directory.path))
+        #expect(store.entries.isEmpty)
+        #expect(f.store().entries.isEmpty)
+    }
+
     @Test func exactKnownFitUsageAndReload() throws {
         let f = try Fixture()
         defer { f.cleanUp() }

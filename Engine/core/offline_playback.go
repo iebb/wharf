@@ -70,7 +70,26 @@ type cacheJobs struct {
 
 var offlinePlayback = cacheJobs{cacheDir: os.UserCacheDir}
 
-func (c *cacheJobs) call(raw string) string {
+// CallCacheStart is the only app entry for a fixture start. The permit remains
+// live for the worker, even if a start reply is held or malformed.
+func CallCacheStart(raw string, permit func() bool) string {
+	var header struct{ Op string }
+	if permit == nil || len(raw) > 8<<10 || json.Unmarshal([]byte(raw), &header) != nil {
+		return fail("invalid", "", nil)
+	}
+	switch header.Op {
+	case "cacheStart":
+		return offlinePlayback.callWithPermit(raw, permit)
+	case "cacheHTTPSFixtureStart":
+		return offlinePlayback.callHTTPSFixture(raw, permit)
+	default:
+		return fail("denied", "", nil)
+	}
+}
+
+func (c *cacheJobs) call(raw string) string { return c.callWithPermit(raw, nil) }
+
+func (c *cacheJobs) callWithPermit(raw string, permit func() bool) string {
 	var req cacheRequest
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -99,14 +118,17 @@ func (c *cacheJobs) call(raw string) string {
 	if !valid {
 		return fail("invalid", "", nil)
 	}
-	return c.start(req, id, u, cacheWriteGET)
+	return c.start(req, id, u, cacheWriteGET, permit)
 }
 
 type cacheExchange func(context.Context, net.Conn, *http.Request) (net.Conn, string)
 
 // Both workers share admission to the app-owned stage and the same job lock.
 // The exchange is the only transport-specific part; it cannot publish a file.
-func (c *cacheJobs) start(req cacheRequest, id string, u *url.URL, exchange cacheExchange) string {
+func (c *cacheJobs) start(req cacheRequest, id string, u *url.URL, exchange cacheExchange, permit func() bool) string {
+	if permit != nil && !permit() {
+		return fail("canceled", "", nil)
+	}
 	if req.Dst == nil || *req.Dst != (spec{Kind: "local", Root: req.Dst.Root}) ||
 		len(req.Dst.Root) > 2048 || !filepath.IsAbs(req.Dst.Root) || filepath.Clean(req.Dst.Root) != req.Dst.Root {
 		return fail("invalid", "", nil)
@@ -146,7 +168,11 @@ func (c *cacheJobs) start(req cacheRequest, id string, u *url.URL, exchange cach
 	ctx, cancel := context.WithTimeout(context.Background(), cacheDeadline)
 	job := &cacheJob{data: cacheSnapshot{State: "waiting", Total: req.Expected.Size}, cancel: cancel}
 	c.jobs[id] = job
-	go c.run(ctx, job, u, base, stageName, *req.Expected, exchange)
+	var workerContext context.Context = ctx
+	if permit != nil {
+		workerContext = context.WithValue(ctx, cachePermitKey{}, permit)
+	}
+	go c.run(workerContext, job, u, base, stageName, *req.Expected, exchange)
 	return okData(job.data)
 }
 
@@ -284,13 +310,12 @@ func (c *cacheJobs) run(ctx context.Context, job *cacheJob, u *url.URL, base, st
 			c.mu.Unlock()
 		}, exchange)
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	// Only the worker clears job.cancel; a concurrent cancel just calls it.
 	defer job.cancel()
 	state := "failed"
 	deadline, _ := ctx.Deadline()
 	switch {
-	case ctx.Err() == context.Canceled:
+	case ctx.Err() == context.Canceled || !cachePermitAllows(ctx):
 		state, code = "canceled", ""
 	case ctx.Err() == context.DeadlineExceeded || !time.Now().Before(deadline):
 		code = "timeout"
@@ -305,6 +330,11 @@ func (c *cacheJobs) run(ctx context.Context, job *cacheJob, u *url.URL, base, st
 		}
 		unix.Close(fd)
 	}
+	// Stage I/O is complete before advertising a terminal result. A cancel
+	// after cleanup/verification may still see "staged"; only Swift may publish
+	// it, and there the reservation has already been fenced.
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	job.data.State, job.data.Code = state, code
 	if state == "staged" {
 		job.data.SHA256 = expected.SHA256
@@ -312,8 +342,15 @@ func (c *cacheJobs) run(ctx context.Context, job *cacheJob, u *url.URL, base, st
 	job.finished, job.cancel = time.Now(), nil
 }
 
-func cacheWriteGET(_ context.Context, conn net.Conn, req *http.Request) (net.Conn, string) {
-	if req.Write(conn) != nil {
+type cachePermitKey struct{}
+
+func cachePermitAllows(ctx context.Context) bool {
+	permit, _ := ctx.Value(cachePermitKey{}).(func() bool)
+	return permit == nil || permit()
+}
+
+func cacheWriteGET(ctx context.Context, conn net.Conn, req *http.Request) (net.Conn, string) {
+	if ctx.Err() != nil || !cachePermitAllows(ctx) || req.Write(conn) != nil {
 		return nil, "network"
 	}
 	return conn, ""
@@ -324,6 +361,9 @@ func cacheWriteGET(_ context.Context, conn net.Conn, req *http.Request) (net.Con
 // surplus plaintext that a normal HTTP transport can hide after Content-Length.
 func cacheCopy(ctx context.Context, fd int, u *url.URL, expected fileVersion, progress func(int64), exchange cacheExchange) (created bool, code string) {
 	dialer := net.Dialer{Timeout: 10 * time.Second}
+	if ctx.Err() != nil || !cachePermitAllows(ctx) {
+		return false, "network"
+	}
 	conn, err := dialer.DialContext(ctx, "tcp4", u.Host)
 	if err != nil {
 		return false, "network"

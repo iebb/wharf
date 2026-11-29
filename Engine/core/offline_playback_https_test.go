@@ -119,6 +119,15 @@ func cacheHTTPSUnitCertificate(t *testing.T, san net.IP) (tls.Certificate, *x509
 	return tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}, roots
 }
 
+func TestCacheHTTPSWorkerFencesBeforeDialAndGET(t *testing.T) {
+	cacheTestWorkerFence(t, func(s *httptest.Server) cacheExchange {
+		cert, roots := cacheHTTPSUnitCertificate(t, net.ParseIP(cacheHTTPSHost))
+		s.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		s.StartTLS()
+		return cacheHTTPSExchange(rand.Text(), roots)
+	})
+}
+
 func TestCacheHTTPSVerifiedSingleGETAndFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name, code   string
@@ -184,7 +193,7 @@ func TestCacheHTTPSVerifiedSingleGETAndFailures(t *testing.T) {
 			if !ok {
 				t.Fatal("fixture did not admit")
 			}
-			if got := cacheTestDecode(t, c.start(legacy, strings.ToLower(legacy.ID), u, cacheHTTPSExchange(supplied, roots))); !got.OK {
+			if got := cacheTestDecode(t, c.start(legacy, strings.ToLower(legacy.ID), u, cacheHTTPSExchange(supplied, roots), nil)); !got.OK {
 				t.Fatalf("staging job did not start: %+v", got)
 			}
 			got := cacheTestStatus(t, c, true)

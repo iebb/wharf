@@ -152,19 +152,8 @@ extension AppModel {
 
     func cacheForOffline(_ file: FileRef) {
         guard canCacheForOffline(file) else { return }
-        Task {
-            // A valid missing-record reply cheaply verifies the bridge before we
-            // reserve space or evict anything. This command performs no file/network I/O.
-            do {
-                _ = try await EngineClient.callGo(EngineRequest(op: "cacheStatus", id: UUID().uuidString))
-                offlineCacheIssue = .make("other", limit: offlinePlayback.limitBytes)
-            } catch let failure as EngineFailure where failure.code == "notfound" {
-                guard canCacheForOffline(file), let source = pilotSource(file) else { return }
-                beginOfflineFill(file: file, name: file.name, from: source)
-            } catch {
-                offlineCacheIssue = .make("other", limit: offlinePlayback.limitBytes)
-            }
-        }
+        guard let source = pilotSource(file) else { return }
+        beginOfflineFill(file: file, name: file.name, from: source)
     }
 
     #if DEBUG && targetEnvironment(simulator) && WHARF_OFFLINE_HTTPS_QA && !WHARF_SHARE_EXTENSION
@@ -192,6 +181,7 @@ extension AppModel {
     }
 
     private func beginOfflineFill(file: FileRef?, name: String, from source: PilotSource) {
+        #if DEBUG && targetEnvironment(simulator) && !WHARF_SHARE_EXTENSION
         guard UIApplication.shared.applicationState == .active else { return }
         guard offlineCacheJob?.active != true else {
             offlineCacheIssue = OfflineCacheIssue(title: String(localized: "Cache Transfer in Progress"),
@@ -202,26 +192,53 @@ extension AppModel {
             offlineCacheIssue = .make(offlinePlayback.limitBytes == 0 ? "off" : "offline", limit: offlinePlayback.limitBytes)
             return
         }
-        // This sample never forwards credentials to an anonymous HTTP reader.
-        if let connection = source.connection,
-           !(KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? "").isEmpty {
-            offlineCacheIssue = .make("denied", limit: offlinePlayback.limitBytes)
+        let start: EngineClient.OfflineCacheStart
+        if let connection = source.connection {
+            start = .anonymous(connectionID: connection.id)
+        } else {
+            #if WHARF_OFFLINE_HTTPS_QA
+            start = .authenticated
+            #else
             return
+            #endif
         }
         do {
             let reservation = try offlinePlayback.begin(name: name, mediaKind: source.mediaKind, scope: source.scope,
-                                                        revision: source.fixture.sha256, expectedBytes: source.fixture.bytes)
+                                                        revision: source.fixture.sha256, expectedBytes: source.fixture.bytes,
+                                                        onUnclaimedFence: { [weak self] id in self?.offlineStartPrevented(id) })
             offlineCacheJob = OfflineCacheJob(id: reservation.id, file: file, name: name, scope: source.scope, fixture: source.fixture)
-            Task { await runOfflineFill(reservation, from: source) }
+            let deadline = ContinuousClock.now + .seconds(315)
+            offlineCacheDeadline?.cancel()
+            offlineCacheDeadline = Task { [weak self] in
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return }
+                guard let self, self.offlineCacheJob?.id == reservation.id, self.offlineCacheJob?.active == true else { return }
+                self.offlinePlayback.cancel(reservation.id)
+                guard self.offlineCacheJob?.active == true else { return }
+                // A claimed bridge could still have a writer. Leave the stage
+                // quarantined; only a terminal receipt or the next process can clean it.
+                self.offlineCacheJob?.failure = "status-unknown"
+                self.offlineCacheJob?.state = .failed
+            }
+            EngineClient.enqueueOfflineCacheStart(start, origin: source.origin, fixture: source.fixture, reservation: reservation) { result in
+                Task { @MainActor in await self.runOfflineFill(reservation, from: source, start: result) }
+            }
         } catch {
             offlineCacheIssue = .make(offlineCacheErrorCode(error), limit: offlinePlayback.limitBytes)
         }
+        #endif
     }
 
     func suspendOfflineFill() {
         guard let job = offlineCacheJob, job.active else { return }
         offlinePlayback.cancel(job.id)
-        offlineCacheJob?.canceling = true
+        if offlineCacheJob?.active == true { offlineCacheJob?.canceling = true }
+    }
+
+    private func offlineStartPrevented(_ id: UUID) {
+        guard offlineCacheJob?.id == id, offlineCacheJob?.active == true else { return }
+        offlineCacheDeadline?.cancel()
+        offlineCacheJob?.state = .canceled
     }
 
     func retryOfflineFill(_ job: OfflineCacheJob) {
@@ -230,71 +247,34 @@ extension AppModel {
         cacheForOffline(file)
     }
 
-    private func startOfflineJob(_ reservation: OfflinePlaybackReservation, from source: PilotSource) async throws {
-        if source.connection == nil {
-            #if DEBUG && targetEnvironment(simulator) && WHARF_OFFLINE_HTTPS_QA && !WHARF_SHARE_EXTENSION
-            guard UIApplication.shared.applicationState == .active else {
-                throw EngineFailure(code: "denied", message: "", data: nil)
-            }
-            guard let password = OfflinePlaybackHTTPSCredential.read() else {
-                throw EngineFailure(code: "credential-missing", message: "", data: nil)
-            }
-            _ = try await EngineClient.startHTTPSFixture(id: reservation.id, origin: source.origin, fixture: source.fixture,
-                                                         stage: reservation.directory.path, maxBytes: reservation.allowance, password: password)
-            return
-            #else
-            throw EngineFailure(code: "denied", message: "", data: nil)
-            #endif
-        }
-        let command = EngineRequest(op: "cacheStart", spec: EngineSpec(kind: "webdav", url: source.origin),
-                                    path: source.fixture.path, dst: EngineSpec(kind: "local", root: reservation.directory.path),
-                                    id: reservation.id.uuidString, maxBytes: reservation.allowance,
-                                    expected: FileVersion(size: source.fixture.bytes, modTime: nil, sha256: source.fixture.sha256))
-        _ = try await EngineClient.callGo(command)
-    }
-
-    private func runOfflineFill(_ reservation: OfflinePlaybackReservation, from source: PilotSource) async {
+    private func runOfflineFill(_ reservation: OfflinePlaybackReservation, from source: PilotSource,
+                                start: Result<Bool, EngineFailure>) async {
         let id = reservation.id
+        guard offlineCacheJob?.id == id, offlineCacheJob?.active == true else { return }
+        defer { if offlineCacheJob?.id == id { offlineCacheDeadline?.cancel() } }
         let key = id.uuidString
-        // A clear may run after admission but before this MainActor task starts.
-        guard offlinePlayback.isAdmitted(id), pilotSourceIsCurrent(source) else {
+        let startFailure: String?
+        switch start {
+        case .success(false):
+            // No bridge call was made; there is no writer to wait for.
             offlinePlayback.abort(id)
             offlineCacheJob?.state = .canceled
             return
-        }
-        var startFailure: String?
-        do { try await startOfflineJob(reservation, from: source) }
-        catch {
+        case .success(true):
+            startFailure = nil
+        case .failure(let failure):
             // A malformed reply must not make us delete a directory still owned by the writer.
-            startFailure = (error as? EngineFailure)?.code ?? "other"
+            startFailure = failure.code
         }
-        var sentCancel = false
-        let horizon = ContinuousClock.now + .seconds(315)
-        while offlineCacheJob?.id == id {
-            if ContinuousClock.now >= horizon {
-                // No acknowledged terminal result: fence the writer and retain the
-                // owned stage. A subsequent process can safely reconcile it on launch.
-                offlinePlayback.cancel(id)
-                _ = try? await EngineClient.callGo(EngineRequest(op: "cacheCancel", id: key))
-                offlineCacheJob?.failure = "status-unknown"
-                offlineCacheJob?.state = .failed
-                return
-            }
-            let stillAdmitted = offlinePlayback.isAdmitted(id) && pilotSourceIsCurrent(source)
-            if !stillAdmitted {
-                offlineCacheJob?.canceling = true
-                if !sentCancel {
-                    do {
-                        _ = try await EngineClient.callGo(EngineRequest(op: "cacheCancel", id: key))
-                        sentCancel = true
-                    } catch { /* Only a terminal status is permission to delete the stage. */ }
-                }
-            }
+        while offlineCacheJob?.id == id, offlineCacheJob?.active == true {
+            if !pilotSourceIsCurrent(source) { offlinePlayback.cancel(id) }
+            if !offlinePlayback.isAdmitted(id) { offlineCacheJob?.canceling = true }
             do {
                 guard let data = try await EngineClient.callGo(EngineRequest(op: "cacheStatus", id: key)).data else {
                     try? await Task.sleep(for: .milliseconds(200))
                     continue
                 }
+                guard offlineCacheJob?.id == id, offlineCacheJob?.active == true else { return }
                 let copied = max(0, min(data.bytes ?? 0, reservation.allowance))
                 offlinePlayback.reportWritten(copied, for: id)
                 offlineCacheJob?.copied = copied
@@ -304,7 +284,8 @@ extension AppModel {
                 case "staged":
                     // Reevaluate after the suspension: neither connection edits nor a local Clear
                     // may let an old receipt republish an entry. Stage status means the worker is done.
-                    guard offlinePlayback.isAdmitted(id), pilotSourceIsCurrent(source) else {
+                    guard offlinePlayback.isAdmitted(id), pilotSourceIsCurrent(source),
+                          UIApplication.shared.applicationState == .active else {
                         offlinePlayback.abort(id)
                         offlineCacheJob?.state = .canceled
                         return
@@ -322,18 +303,21 @@ extension AppModel {
                     }
                     return
                 case "failed", "canceled":
+                    let canceled = data.state == "canceled" || !offlinePlayback.isAdmitted(id) || !pilotSourceIsCurrent(source)
                     offlinePlayback.abort(id)
-                    offlineCacheJob?.failure = data.code
-                    offlineCacheJob?.state = data.state == "canceled" ? .canceled : .failed
+                    offlineCacheJob?.failure = canceled ? nil : data.code
+                    offlineCacheJob?.state = canceled ? .canceled : .failed
                     return
                 default:
                     break
                 }
             } catch let failure as EngineFailure where failure.code == "notfound" {
                 // The serial bridge has returned from start; only this explicit absence allows cleanup.
+                guard offlineCacheJob?.id == id, offlineCacheJob?.active == true else { return }
+                let admitted = offlinePlayback.isAdmitted(id) && pilotSourceIsCurrent(source)
                 offlinePlayback.abort(id)
-                offlineCacheJob?.failure = startFailure ?? failure.code
-                offlineCacheJob?.state = stillAdmitted ? .failed : .canceled
+                offlineCacheJob?.failure = admitted ? (startFailure ?? failure.code) : nil
+                offlineCacheJob?.state = admitted ? .failed : .canceled
                 return
             } catch { /* Keep the stage fenced until the next status proves a terminal result. */ }
             try? await Task.sleep(for: .milliseconds(200))

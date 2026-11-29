@@ -330,7 +330,18 @@ enum FileText {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var connections: [Connection] = []
+    @Published var connections: [Connection] = [] {
+        willSet {
+            if let id = offlineFillConnectionID, connections.first(where: { $0.id == id }) != newValue.first(where: { $0.id == id }) {
+                suspendOfflineFill()
+            }
+        }
+    }
+
+    private var offlineFillConnectionID: UUID? {
+        guard let job = offlineCacheJob, job.active, case .connection(let id)? = job.file?.location else { return nil }
+        return id
+    }
     @Published var savedConnectionID: UUID?
     @Published var pickedFolders: [PickedFolder] = []
     @Published var failedConnections: Set<UUID> = []
@@ -339,6 +350,7 @@ final class AppModel: ObservableObject {
     // destination in the Share extension. Ready state comes from the store.
     @Published var offlineCacheJob: OfflineCacheJob?
     @Published var offlineCacheIssue: OfflineCacheIssue?
+    var offlineCacheDeadline: Task<Void, Never>?
     lazy var offlinePlayback = OfflinePlaybackStore()
     @Published var sortKey: SortKey = .name
     @Published var sortDirection: SortDirection = .ascending
@@ -453,6 +465,7 @@ final class AppModel: ObservableObject {
     }
 
     func remove(_ connection: Connection) {
+        if offlineFillConnectionID == connection.id { suspendOfflineFill() }
         KeychainStore.delete(account: KeychainStore.accessKeyAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.passwordAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.keyAccount(connection.id))
@@ -464,6 +477,9 @@ final class AppModel: ObservableObject {
     }
 
     func upsert(_ connection: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
+        if offlineFillConnectionID == connection.id, password != nil || connections.first(where: { $0.id == connection.id }) != connection {
+            suspendOfflineFill()
+        }
         if let accessKey { try KeychainStore.set(accessKey, account: KeychainStore.accessKeyAccount(connection.id)) }
         if let password {
             try KeychainStore.set(password, account: KeychainStore.passwordAccount(connection.id))
