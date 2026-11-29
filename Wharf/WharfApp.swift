@@ -20,6 +20,10 @@ struct WharfApp: App {
                 .environmentObject(model)
                 .environmentObject(playback)
                 .environmentObject(viewer)
+                #if DEBUG
+                .modifier(SampleWidthModifier())
+                .modifier(SampleShareHost())
+                #endif
         }
     }
 }
@@ -28,10 +32,12 @@ struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("appearance") private var appearance = "system"
     @State private var phonePath: [FolderRoute] = []
     @State private var padPath: [FolderRoute] = []
-    @State private var selected: LocationRef? = .local
+    /// iPad starts on Home in the content pane; choosing a place selects it.
+    @State private var selected: LocationRef?
 
     var body: some View {
         Group {
@@ -60,6 +66,8 @@ struct RootView: View {
                                     .navigationDestination(for: FolderRoute.self) { child in
                                         FolderView(location: child.location, path: child.path)
                                     }
+                            } else {
+                                LocationsView(isPane: true, phonePath: $phonePath, padPath: $padPath, selected: $selected)
                             }
                         }
                     }
@@ -70,6 +78,10 @@ struct RootView: View {
         .tint(.blue)
         .viewerRoot()
         .onChange(of: sizeClass, initial: true) { _, size in viewer.regularWidth = size == .regular }
+        // Telegram sends Save to Wharf handed over.
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { Task { await ShareInbox.process(model) } }
+        }
         .preferredColorScheme(scheme)
         .task {
             while !Task.isCancelled {

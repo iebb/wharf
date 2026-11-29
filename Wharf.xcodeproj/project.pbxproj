@@ -13,6 +13,8 @@
 		E0D1A0000000000000000103 /* TreeSitterJSONRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000203 /* TreeSitterJSONRunestone */; };
 		E0D1A0000000000000000104 /* TreeSitterMarkdownRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000204 /* TreeSitterMarkdownRunestone */; };
 		E0D1A0000000000000000105 /* TreeSitterMarkdownInlineRunestone in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000205 /* TreeSitterMarkdownInlineRunestone */; };
+		E0D1A0000000000000000106 /* WharfTelegram in Frameworks */ = {isa = PBXBuildFile; productRef = E0D1A0000000000000000206 /* WharfTelegram */; };
+		C3D4E5F6000000000000000C /* WharfShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C3D4E5F60000000000000001 /* WharfShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -23,11 +25,41 @@
 			remoteGlobalIDString = 2E69B1330A3161295C9DCB01;
 			remoteInfo = Wharf;
 		};
+		C3D4E5F6000000000000000D /* Share extension proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8238217991C4C82D1BCE751B /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C3D4E5F60000000000000004;
+			remoteInfo = WharfShare;
+		};
+		C3D4E5F60000000000000016 /* App proxy for captures */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8238217991C4C82D1BCE751B /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2E69B1330A3161295C9DCB01;
+			remoteInfo = Wharf;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C3D4E5F6000000000000000B /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				C3D4E5F6000000000000000C /* WharfShare.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A1B2C3D40000000000000002 /* WharfTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WharfTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		E1D1C645818EB0816572F68E /* Wharf.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Wharf.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C3D4E5F60000000000000001 /* WharfShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = WharfShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		C3D4E5F6000000000000000F /* HomeShareCaptures.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = HomeShareCaptures.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -45,6 +77,21 @@
 			path = Wharf;
 			sourceTree = "<group>";
 		};
+		C3D4E5F60000000000000003 /* Shared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		C3D4E5F60000000000000002 /* ShareExtension */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ShareExtension;
+			sourceTree = "<group>";
+		};
+		C3D4E5F60000000000000010 /* HomeShareCaptures */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = HomeShareCaptures;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -52,12 +99,20 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E0D1A0000000000000000106 /* WharfTelegram in Frameworks */,
 				E0D1A0000000000000000100 /* Runestone in Frameworks */,
 				E0D1A0000000000000000101 /* TreeSitterSwiftRunestone in Frameworks */,
 				E0D1A0000000000000000102 /* TreeSitterPythonRunestone in Frameworks */,
 				E0D1A0000000000000000103 /* TreeSitterJSONRunestone in Frameworks */,
 				E0D1A0000000000000000104 /* TreeSitterMarkdownRunestone in Frameworks */,
 				E0D1A0000000000000000105 /* TreeSitterMarkdownInlineRunestone in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C3D4E5F60000000000000007 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -68,7 +123,10 @@
 			isa = PBXGroup;
 			children = (
 				32FA6C0B59B4A7B42DDCEA33 /* Wharf */,
+				C3D4E5F60000000000000003 /* Shared */,
+				C3D4E5F60000000000000002 /* ShareExtension */,
 				A1B2C3D40000000000000003 /* WharfTests */,
+				C3D4E5F60000000000000010 /* HomeShareCaptures */,
 				A0906AD77C76E090572F0E63 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -78,6 +136,8 @@
 			children = (
 				E1D1C645818EB0816572F68E /* Wharf.app */,
 				A1B2C3D40000000000000002 /* WharfTests.xctest */,
+				C3D4E5F60000000000000001 /* WharfShare.appex */,
+				C3D4E5F6000000000000000F /* HomeShareCaptures.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -104,16 +164,20 @@
 				485B7BB5562F3ABD154D4B35 /* Sources */,
 				E0D1A0000000000000000003 /* Frameworks */,
 				64723A455F920BBCE48BF909 /* Resources */,
+				C3D4E5F6000000000000000B /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				C3D4E5F6000000000000000E /* Share extension dependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				32FA6C0B59B4A7B42DDCEA33 /* Wharf */,
+				C3D4E5F60000000000000003 /* Shared */,
 			);
 			name = Wharf;
 			packageProductDependencies = (
+				E0D1A0000000000000000206 /* WharfTelegram */,
 				E0D1A0000000000000000200 /* Runestone */,
 				E0D1A0000000000000000201 /* TreeSitterSwiftRunestone */,
 				E0D1A0000000000000000202 /* TreeSitterPythonRunestone */,
@@ -124,6 +188,39 @@
 			productName = Wharf;
 			productReference = E1D1C645818EB0816572F68E /* Wharf.app */;
 			productType = "com.apple.product-type.application";
+		};
+		C3D4E5F60000000000000004 /* WharfShare */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C3D4E5F60000000000000005 /* Build configuration list for PBXNativeTarget "WharfShare" */;
+			buildPhases = (
+				C3D4E5F60000000000000006 /* Sources */,
+				C3D4E5F60000000000000007 /* Frameworks */,
+				C3D4E5F60000000000000008 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				C3D4E5F60000000000000002 /* ShareExtension */,
+				C3D4E5F60000000000000003 /* Shared */,
+			);
+			name = WharfShare;
+			productName = WharfShare;
+			productReference = C3D4E5F60000000000000001 /* WharfShare.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		C3D4E5F60000000000000011 /* HomeShareCaptures */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C3D4E5F60000000000000012;
+			buildPhases = (C3D4E5F60000000000000013 /* Sources */,);
+			buildRules = ();
+			dependencies = (C3D4E5F60000000000000017 /* App dependency */,);
+			fileSystemSynchronizedGroups = (C3D4E5F60000000000000010 /* HomeShareCaptures */,);
+			name = HomeShareCaptures;
+			productName = HomeShareCaptures;
+			productReference = C3D4E5F6000000000000000F /* HomeShareCaptures.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
 		};
 /* End PBXNativeTarget section */
 
@@ -140,6 +237,12 @@
 					2E69B1330A3161295C9DCB01 = {
 						ProvisioningStyle = Automatic;
 					};
+					C3D4E5F60000000000000004 = {
+						ProvisioningStyle = Automatic;
+					};
+					C3D4E5F60000000000000011 = {
+						TestTargetID = 2E69B1330A3161295C9DCB01;
+					};
 				};
 			};
 			buildConfigurationList = 5075F2191BCB6FFD9AB675B1 /* Build configuration list for PBXProject "Wharf" */;
@@ -152,6 +255,7 @@
 			mainGroup = 4B2A5E79F7D5BFD1F7DCE292;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				E0D1A0000000000000000004 /* XCLocalSwiftPackageReference "Packages/WharfTelegram" */,
 				E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */,
 				E0D1A0000000000000000002 /* XCRemoteSwiftPackageReference "TreeSitterLanguages" */,
 			);
@@ -162,12 +266,21 @@
 			targets = (
 				2E69B1330A3161295C9DCB01 /* Wharf */,
 				A1B2C3D40000000000000004 /* WharfTests */,
+				C3D4E5F60000000000000004 /* WharfShare */,
+				C3D4E5F60000000000000011 /* HomeShareCaptures */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		64723A455F920BBCE48BF909 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C3D4E5F60000000000000008 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -190,6 +303,19 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C3D4E5F60000000000000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C3D4E5F60000000000000013 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -197,6 +323,16 @@
 			isa = PBXTargetDependency;
 			target = 2E69B1330A3161295C9DCB01 /* Wharf */;
 			targetProxy = A1B2C3D40000000000000001 /* App proxy */;
+		};
+		C3D4E5F6000000000000000E /* Share extension dependency */ = {
+			isa = PBXTargetDependency;
+			target = C3D4E5F60000000000000004 /* WharfShare */;
+			targetProxy = C3D4E5F6000000000000000D /* Share extension proxy */;
+		};
+		C3D4E5F60000000000000017 /* App dependency */ = {
+			isa = PBXTargetDependency;
+			target = 2E69B1330A3161295C9DCB01 /* Wharf */;
+			targetProxy = C3D4E5F60000000000000016 /* App proxy for captures */;
 		};
 /* End PBXTargetDependency section */
 
@@ -282,6 +418,8 @@
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 6.0;
+				WHARF_APP_GROUP = group.ad.neko.wharf;
+				WHARF_KEYCHAIN_GROUP = ad.neko.wharf.shared;
 			};
 			name = Debug;
 		};
@@ -289,12 +427,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Support/Wharf.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 8;
 				INFOPLIST_FILE = "Support/Wharf-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
-				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Wharf uses your local network to find and connect to file servers you choose.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -378,6 +516,8 @@
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;
+				WHARF_APP_GROUP = group.ad.neko.wharf;
+				WHARF_KEYCHAIN_GROUP = ad.neko.wharf.shared;
 			};
 			name = Release;
 		};
@@ -385,12 +525,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Support/Wharf.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 8;
 				INFOPLIST_FILE = "Support/Wharf-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
-				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Wharf uses your local network to find and connect to file servers you choose.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -417,6 +557,110 @@
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C3D4E5F60000000000000009 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Support/ShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 8;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Support/ShareExtension-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-force_load",
+					"$(SRCROOT)/Engine/out/$(PLATFORM_NAME)/libwharf.a",
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf.share;
+				PRODUCT_NAME = WharfShare;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG WHARF_SHARE_EXTENSION";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = Bridge/WharfBridge.h;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		C3D4E5F6000000000000000A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Support/ShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 8;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Support/ShareExtension-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = Wharf;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-force_load",
+					"$(SRCROOT)/Engine/out/$(PLATFORM_NAME)/libwharf.a",
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf.share;
+				PRODUCT_NAME = WharfShare;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) WHARF_SHARE_EXTENSION";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = Bridge/WharfBridge.h;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C3D4E5F60000000000000014 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGNING_ALLOWED = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf.homesharecaptures;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Wharf;
+			};
+			name = Debug;
+		};
+		C3D4E5F60000000000000015 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGNING_ALLOWED = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf.homesharecaptures;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Wharf;
 			};
 			name = Release;
 		};
@@ -450,7 +694,31 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		C3D4E5F60000000000000005 /* Build configuration list for PBXNativeTarget "WharfShare" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C3D4E5F60000000000000009 /* Debug */,
+				C3D4E5F6000000000000000A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C3D4E5F60000000000000012 /* Build configuration list for PBXNativeTarget "HomeShareCaptures" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C3D4E5F60000000000000014 /* Debug */,
+				C3D4E5F60000000000000015 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 /* End XCConfigurationList section */
+/* Begin XCLocalSwiftPackageReference section */
+        E0D1A0000000000000000004 /* XCLocalSwiftPackageReference "Packages/WharfTelegram" */ = {
+            isa = XCLocalSwiftPackageReference;
+            relativePath = Packages/WharfTelegram;
+        };
+/* End XCLocalSwiftPackageReference section */
 /* Begin XCRemoteSwiftPackageReference section */
 		E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -471,6 +739,10 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+        E0D1A0000000000000000206 /* WharfTelegram */ = {
+            isa = XCSwiftPackageProductDependency;
+            productName = WharfTelegram;
+        };
 		E0D1A0000000000000000200 /* Runestone */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = E0D1A0000000000000000001 /* XCRemoteSwiftPackageReference "Runestone" */;

@@ -1,0 +1,29 @@
+{
+  "name": "Wharf sample location",
+  "owner": "Kitta Ltd",
+  "readOnly": true,
+  "protocol": "WebDAV",
+  "folders": {
+    "Photos": {
+      "files": 10,
+      "months": [
+        "2026-09",
+        "2026-10",
+        "2026-11"
+      ]
+    },
+    "Videos": {
+      "files": 4,
+      "codec": "H.264",
+      "seconds": 6
+    },
+    "Music": {
+      "files": 4,
+      "lyrics": "01 Dusty Lamp Hours.lrc"
+    },
+    "Documents": {
+      "files": 4
+    }
+  },
+  "content": "Original to Kitta Ltd; images and music AI-generated with AirBuild tools."
+}

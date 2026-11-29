@@ -1,0 +1,16 @@
+About this sample location
+
+This read-only WebDAV location holds sample files for trying Wharf, a file
+manager for iPhone and iPad. Every file here was made by Kitta Ltd or
+generated with AirBuild's AI tools for Kitta Ltd; none of it comes from anyone
+else.
+
+Things to try in Wharf:
+- Open Photos to see pictures grouped by the month they were taken.
+- Play a video in Videos and drag the scrubber to seek.
+- Play "01 Dusty Lamp Hours" in Music to see its lyrics.
+- Open the PDF and the Markdown file in Documents.
+- Copy any file to On My iPhone.
+
+This location is read-only, so adding, renaming or deleting files here is
+refused by the server.

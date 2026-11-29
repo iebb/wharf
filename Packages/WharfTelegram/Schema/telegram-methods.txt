@@ -1,0 +1,45 @@
+# Allowlist for mtproto-gen-swift. The generator emits these methods and every
+# type they reach. Keep in step with TelegramService.layer.
+
+# Session bootstrap and user authorization
+invokeWithLayer
+initConnection
+help.getConfig
+auth.sendCode
+auth.resendCode
+auth.cancelCode
+auth.signIn
+auth.exportLoginToken
+auth.importLoginToken
+account.getPassword
+auth.checkPassword
+auth.logOut
+users.getUsers
+
+# Cross-DC authorization and file reads
+auth.exportAuthorization
+auth.importAuthorization
+upload.getFile
+
+# Chats, topics and media
+messages.getDialogs
+messages.getPeerDialogs
+messages.getSavedDialogs
+messages.getHistory
+messages.getReplies
+messages.search
+messages.getMessages
+channels.getMessages
+channels.getChannels
+channels.getFullChannel
+messages.getFullChat
+messages.getForumTopics
+messages.getForumTopicsByID
+
+# Chat folders (read-only)
+messages.getDialogFilters
+
+# Sending files
+upload.saveFilePart
+upload.saveBigFilePart
+messages.sendMedia

@@ -1,0 +1,228 @@
+// Transport adapted from Telisten (BSD 3-Clause, Copyright (c) 2026 Kitta Ltd).
+// See LICENSE-Telisten.
+import Foundation
+import TelegramAPI
+import MTProtoClientKit
+import NIOMTProtoEncryption
+import TLCoding
+
+public actor TelegramService {
+    static let layer: Int32 = 225
+    static let rsaModuli = [
+        "e8bb3305c0b52c6cf2afdf7637313489e63e05268e5badb601af417786472e5f93b85438968e20e6729a301c0afc121bf7151f834436f7fda680847a66bf64accec78ee21c0b316f0edafe2f41908da7bd1f4a5107638eeb67040ace472a14f90d9f7c2b7def99688ba3073adb5750bb02964902a359fe745d8170e36876d4fd8a5d41b2a76cbff9a13267eb9580b2d06d10357448d20d9da2191cb5d8c93982961cdfdeda629e37f1fb09a0722027696032fe61ed663db7a37f6f263d370f69db53a0dc0a1748bdaaff6209d5645485e6e001d1953255757e4b8e42813347b11da6ab500fd0ace7e6dfa3736199ccaf9397ed0745a427dcfa6cd67bcb1acff3",
+        "c8c11d635691fac091dd9489aedced2932aa8a0bcefef05fa800892d9b52ed03200865c9e97211cb2ee6c7ae96d3fb0e15aeffd66019b44a08a240cfdd2868a85e1f54d6fa5deaa041f6941ddf302690d61dc476385c2fa655142353cb4e4b59f6e5b6584db76fe8b1370263246c010c93d011014113ebdf987d093f9d37c2be48352d69a1683f8f6e6c2167983c761e3ab169fde5daaa12123fa1beab621e4da5935e9c198f82f35eae583a99386d8110ea6bd1abb0f568759f62694419ea5f69847c43462abef858b4cb5edc84e7b9226cd7bd7e183aa974a712c079dde85b9dc063b8a5c08e8f859c0ee5dcd824c7807f20153361a7f63cfd2a433a1be7f5"
+    ]
+
+    struct Transport: TLClientTransport {
+        let client: MTProtoClient
+        func send(_ body: Data) async throws -> Data { try await client.invokeRaw(body) }
+    }
+    struct Connection: Sendable {
+        var mtproto: MTProtoClient
+        var api: TLClient
+    }
+    struct Endpoint: Sendable { var host: String; var port: Int }
+    static let seeds: [Int32: Endpoint] = [
+        1: Endpoint(host: "149.154.175.53", port: 443),
+        2: Endpoint(host: "149.154.167.51", port: 443),
+        3: Endpoint(host: "149.154.175.100", port: 443),
+        4: Endpoint(host: "149.154.167.91", port: 443),
+        5: Endpoint(host: "91.108.56.130", port: 443)
+    ]
+    let keychain: SessionKeychain
+    var credentials: TelegramAPICredentials?
+    var state: SessionKeychain.Snapshot
+    var generation: UInt64 = 0
+    var connections: [Int32: Connection] = [:]
+    var connecting: [Int32: Task<Connection, Error>] = [:]
+    var endpoints: [Int32: [Endpoint]] = [:]
+    var authorized: Set<Int32> = []
+    var phoneNumber = ""
+    var phoneCodeHash = ""
+    var emailCode = false
+    var chatCache: [String: TelegramChat] = [:]
+    var mediaCache: [TelegramMediaID: MediaReference] = [:]
+    var namedItems: [TelegramFolder: [String: TelegramMediaID]] = [:]
+
+    public init(store: TelegramSessionStore) {
+        keychain = SessionKeychain(store)
+        state = keychain.snapshot()
+    }
+
+    public func configure(_ credentials: TelegramAPICredentials) throws {
+        guard credentials.apiID > 0, credentials.apiHash.count == 32,
+              credentials.apiHash.allSatisfy({ $0.isHexDigit }) else { throw TelegramError.invalidCredentials }
+        self.credentials = credentials
+    }
+
+    /// Offline-safe cached state. Use restoreSession to verify with Telegram;
+    /// network failures retain keys and are errors rather than a false sign-out.
+    public func authorizationState() async -> TelegramAuthorizationState {
+        guard credentials != nil else { return .notConfigured }
+        return state.account.map(TelegramAuthorizationState.signedIn) ?? .signedOut
+    }
+
+    @discardableResult
+    public func restoreSession() async throws -> TelegramAccount {
+        try await perform {
+            let epoch = self.generation
+            guard self.state.account != nil else { throw TelegramError.notSignedIn }
+            let api = try await self.primary()
+            let users = try await api.users.getUsers(id: [.inputUserSelf(TL.InputUserSelf())])
+            try self.check(epoch)
+            guard let user = users.first else { throw TelegramError.notSignedIn }
+            let account = try self.account(user)
+            try self.persistAccount(account, epoch: epoch)
+            return account
+        }
+    }
+
+    func persistAccount(_ account: TelegramAccount, epoch: UInt64) throws {
+        try check(epoch)
+        var snapshot = state
+        snapshot.account = account
+        try keychain.saveSnapshot(snapshot)
+        state = snapshot
+    }
+
+    func check(_ expected: UInt64) throws {
+        try Task.checkCancellation()
+        guard generation == expected else { throw CancellationError() }
+    }
+
+    func perform<T: Sendable>(checkAfter: Bool = true, _ operation: () async throws -> T) async throws -> T {
+        let epoch = generation
+        do {
+            let result = try await operation()
+            if checkAfter { try check(epoch) }
+            return result
+        } catch {
+            let mapped = TelegramError.map(error)
+            if mapped as? TelegramError == .notSignedIn, epoch == generation {
+                try? await forgetSession()
+            }
+            throw mapped
+        }
+    }
+
+    func primary() async throws -> TLClient {
+        guard state.account != nil else { throw TelegramError.notSignedIn }
+        let epoch = generation
+        let api = try await connection(state.primaryDC).api
+        try check(epoch)
+        return api
+    }
+
+    func connection(_ dc: Int32) async throws -> Connection {
+        if let cached = connections[dc] { return cached }
+        if let pending = connecting[dc] { return try await pending.value }
+        guard let credentials else { throw TelegramError.notConfigured }
+        guard let fallback = Self.seeds[dc] else { throw TelegramError.network }
+        let epoch = generation
+        let store = keychain
+        let saveEpoch = store.epoch()
+        let resume = store.session(dc)
+        let candidates = endpoints[dc] ?? [fallback]
+        let task = Task<Connection, Error> {
+            var lastError: Error = TelegramError.network
+            for endpoint in candidates {
+                for modulus in Self.rsaModuli {
+                    try Task.checkCancellation()
+                    guard let rsa = RSAPublicKey(modulusHex: modulus, publicExponentHex: "010001") else { continue }
+                    let client = MTProtoClient(host: endpoint.host, port: endpoint.port,
+                        configuration: MTProtoClientConfiguration(
+                            rsaPublicKey: rsa, dcID: dc, resumeSession: resume,
+                            requestTimeout: .seconds(45), connectTimeout: .seconds(30),
+                            onSessionEstablished: { keys in store.saveSession(keys, dc: dc, epoch: saveEpoch) }
+                        ))
+                    do {
+                        try await client.connect()
+                        let config = try await client.invoke(TL.InvokeWithLayer(layer: Self.layer, query: TL.InitConnection(
+                            apiId: credentials.apiID, deviceModel: "Wharf", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                            appVersion: "1.0", systemLangCode: Locale.current.language.languageCode?.identifier ?? "en",
+                            langPack: "", langCode: Locale.current.language.languageCode?.identifier ?? "en", query: TL.Help.GetConfig())))
+                        try self.check(epoch)
+                        for option in config.dcOptions where !option.ipv6 && !option.cdn && !option.mediaOnly && !option.tcpoOnly {
+                            let endpoint = Endpoint(host: option.ipAddress, port: Int(option.port))
+                            if self.endpoints[option.id]?.contains(where: { $0.host == endpoint.host && $0.port == endpoint.port }) != true {
+                                self.endpoints[option.id, default: []].append(endpoint)
+                            }
+                        }
+                        return Connection(mtproto: client, api: TLClient(transport: Transport(client: client)))
+                    } catch {
+                        try? await client.disconnect()
+                        if error is CancellationError { throw error }
+                        lastError = error
+                        if resume != nil { throw error } // Never destroy a session because the network is down.
+                    }
+                }
+            }
+            throw lastError
+        }
+        connecting[dc] = task
+        do {
+            let value = try await task.value
+            guard generation == epoch else {
+                try? await value.mtproto.disconnect()
+                throw CancellationError()
+            }
+            // Cache the shared connection even if this individual caller was
+            // cancelled. Other readers may still need it; dropping it here
+            // would orphan a connected channel.
+            connections[dc] = value
+            connecting[dc] = nil
+            try Task.checkCancellation()
+            return value
+        } catch {
+            if generation == epoch { connecting[dc] = nil }
+            throw error
+        }
+    }
+
+    func fileConnection(_ dc: Int32) async throws -> TLClient {
+        let epoch = generation
+        let target = try await connection(dc)
+        guard state.account != nil else { throw TelegramError.notSignedIn }
+        if dc == state.primaryDC || authorized.contains(dc) { return target.api }
+        let source = try await primary()
+        let exported = try await source.auth.exportAuthorization(dcId: dc)
+        _ = try await target.api.auth.importAuthorization(id: exported.id, bytes: exported.bytes)
+        try check(epoch)
+        authorized.insert(dc)
+        return target.api
+    }
+
+    func invalidateConnection(_ dc: Int32) async {
+        let old = connections.removeValue(forKey: dc)
+        authorized.remove(dc)
+        try? await old?.mtproto.disconnect()
+    }
+
+    static func migration(_ message: String) -> Int32? {
+        for prefix in ["PHONE_MIGRATE_", "NETWORK_MIGRATE_", "USER_MIGRATE_", "FILE_MIGRATE_"] where message.hasPrefix(prefix) {
+            if let dc = Int32(message.dropFirst(prefix.count)), seeds[dc] != nil { return dc }
+        }
+        return nil
+    }
+
+    /// Removes this connection's session locally even if Telegram is offline.
+    /// Throws if Keychain deletion failed; callers must not show sign-out success.
+    public func logOut() async throws {
+        if state.account != nil, let api = try? await primary() { _ = try? await api.auth.logOut() }
+        try await forgetSession()
+    }
+
+    func forgetSession() async throws {
+        generation &+= 1
+        for task in connecting.values { task.cancel() }
+        connecting.removeAll()
+        let old = Array(connections.values)
+        connections.removeAll()
+        authorized.removeAll()
+        chatCache.removeAll(); mediaCache.removeAll(); namedItems.removeAll()
+        phoneNumber = ""; phoneCodeHash = ""
+        state = SessionKeychain.Snapshot()
+        try keychain.clear()
+        for value in old { try? await value.mtproto.disconnect() }
+    }
+}

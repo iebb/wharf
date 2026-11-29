@@ -3,9 +3,15 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct LocationsView: View {
+    @State private var telegramSignOut: Connection?
+    @State private var telegramError: String?
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var isSidebar = false
+    /// Home as the iPad content pane: opening a place selects it in the sidebar.
+    var isPane = false
     @Binding var phonePath: [FolderRoute]
     @Binding var padPath: [FolderRoute]
     @Binding var selected: LocationRef?
@@ -20,41 +26,388 @@ struct LocationsView: View {
     @State private var reauthorizeFolder: PickedFolder?
     @State private var folderError = false
     @State private var showTransfers = false
+    /// Home's List or Grid, per device (design rev. 2 §2).
+    @AppStorage(HomeView.key) private var savedView = HomeView.list.rawValue
+    @State private var gridWidth: CGFloat = 361
+    @State private var iconEdit: IconEdit?
 
+    // Split so each modifier chain type-checks in reasonable time.
     var body: some View {
+        if isSidebar {
+            withSheets(withTelegramDialogs(withSidebarChrome(sidebarList)))
+        } else {
+            withSheets(withTelegramDialogs(withHomeChrome(home)))
+        }
+    }
+
+    // MARK: Places
+
+    private struct Place: Identifiable {
+        enum Target { case location(LocationRef), staleFolder(PickedFolder) }
+        var id: LocationRef
+        var name: String
+        var kind: PlaceKind
+        var detail: String?
+        var detailIsError = false
+        var target: Target
+        var folder: PickedFolder?
+        var connection: Connection?
+    }
+
+    private var locationPlaces: [Place] {
+        var places: [Place] = []
+        if matches(model.deviceName) {
+            places.append(Place(id: .local, name: model.deviceName, kind: .device, target: .location(.local)))
+        }
+        for folder in model.pickedFolders where matches(folder.name) {
+            let stale = model.resolvedFolder(folder) == nil
+            places.append(Place(id: .folder(folder.id), name: folder.name, kind: .files,
+                                detail: stale ? String(localized: "Access Needed") : String(localized: "From Files"),
+                                detailIsError: stale, target: stale ? .staleFolder(folder) : .location(.folder(folder.id)), folder: folder))
+        }
+        return places
+    }
+
+    private var connectionPlaces: [Place] {
+        model.connections.filter { matches($0.name) || matches(PlaceText.connectionDetail($0)) }.map { connection in
+            let failed = model.failedConnections.contains(connection.id)
+            return Place(id: .connection(connection.id), name: connection.name, kind: PlaceKind(connection.service),
+                         detail: failed ? String(localized: "Can't Connect") : PlaceText.connectionDetail(connection),
+                         detailIsError: failed, target: .location(.connection(connection.id)), connection: connection)
+        }
+    }
+
+    private var showsEmptyConnections: Bool { model.connections.isEmpty && query.isEmpty }
+
+    private func activate(_ place: Place) {
+        switch place.target {
+        case .location(let location): open(location)
+        case .staleFolder(let folder): reauthorizeFolder = folder; importFolder = true
+        }
+    }
+
+    @ViewBuilder
+    private func placeMenu(_ place: Place) -> some View {
+        if let folder = place.folder {
+            Button("Choose Folder Again") { reauthorizeFolder = folder; importFolder = true }
+            Button("Change Icon") { iconEdit = makeIconEdit(place) }
+            Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
+        } else if let connection = place.connection {
+            Button("Edit Connection") { editing = connection }
+            Button("Change Icon") { iconEdit = makeIconEdit(place) }
+            if connection.service == .telegram {
+                Button("Sign Out", role: .destructive) { telegramSignOut = connection }
+            } else {
+                Button("Remove Connection", role: .destructive) { pendingRemoval = connection }
+            }
+        } else if place.id == .local {
+            Button("Change Icon") { iconEdit = makeIconEdit(place) }
+        }
+    }
+
+    private func icon(for place: Place) -> PlaceIcon {
+        if let connection = place.connection { return model.placeIcon(connection: connection) }
+        if let folder = place.folder { return model.placeIcon(folder: folder.id) }
+        if place.id == .local { return model.deviceIcon() }
+        return .kind
+    }
+
+    private func makeIconEdit(_ place: Place) -> IconEdit {
+        let id: UUID
+        let automatic: PlaceIcon
+        let detail: String?
+        if let connection = place.connection {
+            id = connection.id
+            var choice = PlaceIconStore.load(id)
+            choice.photo = nil
+            choice.symbol = nil
+            let account = ChatIconCache.picture(connection: id, path: "account")
+            automatic = IconPolicy.resolved(choice: choice, automatic: IconPolicy.automatic(service: connection.service, site: choice.site, accountPhoto: account), kind: place.kind)
+            if connection.service == .telegram, case .chat = automatic {
+                detail = String(localized: "Profile Photo")
+            } else if case .site = automatic {
+                detail = String(localized: "Icon from \(PlaceText.host(from: connection.address))")
+            } else {
+                detail = nil
+            }
+        } else if let folder = place.folder {
+            id = folder.id
+            automatic = .kind
+            detail = nil
+        } else {
+            id = IconChoice.deviceID
+            automatic = .kind
+            detail = nil
+        }
+        return IconEdit(id: id, name: place.name, kind: place.kind, automatic: automatic, automaticDetail: detail, existing: PlaceIconStore.load(id))
+    }
+
+    private func identifier(_ place: Place) -> String {
+        switch place.id {
+        case .local: "on-my-device"
+        case .folder: "folder-\(place.name)"
+        case .connection: "connection-\(place.name)"
+        case .shareInbox: "share-inbox"
+        }
+    }
+
+    // MARK: Home (List and Grid)
+
+    private var effectiveView: HomeView {
+        HomeView.effective(saved: HomeView(rawValue: savedView) ?? .list, accessibilitySize: dynamicTypeSize.isAccessibilitySize)
+    }
+
+    private var home: some View {
+        ScrollView {
+            ZStack(alignment: .top) {
+                if effectiveView == .grid {
+                    gridContent.transition(.opacity)
+                } else {
+                    listContent.transition(.opacity)
+                }
+            }
+            .padding(.top, 14)
+            .padding(.bottom, 16)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: effectiveView)
+        }
+        .background(WharfColor.page.ignoresSafeArea())
+    }
+
+    private var addFolderButton: some View {
+        HeaderAddButton(label: "Add Folder from Files", identifier: "add-folder") { reauthorizeFolder = nil; importFolder = true }
+    }
+
+    private var addConnectionButton: some View {
+        HeaderAddButton(label: "Add Connection", identifier: "add-connection") { showAdd = true }
+    }
+
+    private var noResults: Bool { !query.isEmpty && locationPlaces.isEmpty && connectionPlaces.isEmpty }
+
+    private var listContent: some View {
+        let locations = locationPlaces
+        let connections = connectionPlaces
+        return VStack(spacing: 14) {
+            if !locations.isEmpty {
+                listCard(title: "Locations", add: addFolderButton) {
+                    listRows(locations)
+                }
+            }
+            if showsEmptyConnections {
+                listCard(title: "Connections", add: nil as EmptyView?) { emptyConnections }
+            } else if !connections.isEmpty {
+                listCard(title: "Connections", add: addConnectionButton) { listRows(connections) }
+            } else {
+                // No connection matches the search: Add Connection stays reachable.
+                listCard(title: "Connections", add: addConnectionButton) { EmptyView() }
+            }
+            if noResults { noResultsView }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func listCard<Add: View, Content: View>(title: LocalizedStringKey, add: Add?, @ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                CardTitle(title: title)
+                Spacer(minLength: 8)
+                if let add { add.padding(.trailing, -10) }
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 16)
+            .frame(minHeight: 48)
+            content()
+        }
+        .padding(.bottom, 4)
+        .wharfCard()
+    }
+
+    @ViewBuilder
+    private func listRows(_ places: [Place]) -> some View {
+        ForEach(Array(places.enumerated()), id: \.element.id) { index, place in
+            if index > 0 { CardSeparator(leading: 62) }
+            Button { activate(place) } label: { HomeListRow(name: place.name, kind: place.kind, icon: icon(for: place), detail: place.detail, detailIsError: place.detailIsError) }
+                .buttonStyle(HomePressStyle())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: place.name))
+                .accessibilityValue(Text(verbatim: place.detail ?? ""))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityIdentifier(identifier(place))
+                .contextMenu { placeMenu(place) }
+        }
+    }
+
+    /// Adaptive columns, at least 136 pt wide with 12 pt gaps: 2 at 320 pt (review 1).
+    private var gridColumnCount: Int { max(1, Int((gridWidth + 12) / (136 + 12))) }
+
+    private var gridContent: some View {
+        let locations = locationPlaces
+        let connections = connectionPlaces
+        return VStack(alignment: .leading, spacing: 0) {
+            if !locations.isEmpty {
+                gridHeader(title: "Locations", add: addFolderButton)
+                gridTiles(locations)
+            }
+            gridHeader(title: "Connections", add: showsEmptyConnections ? nil : addConnectionButton)
+                .padding(.top, locations.isEmpty ? 0 : 14)
+            if showsEmptyConnections {
+                emptyConnections.wharfCard()
+            } else {
+                gridTiles(connections)
+            }
+            if noResults { noResultsView }
+        }
+        .padding(.horizontal, 16)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width - 32 } action: { gridWidth = $0 }
+    }
+
+    private func gridHeader<Add: View>(title: LocalizedStringKey, add: Add?) -> some View {
+        HStack(spacing: 0) {
+            CardTitle(title: title)
+            Spacer(minLength: 8)
+            if let add { add.padding(.trailing, -10) }
+        }
+        .padding(.leading, 4)
+        .frame(minHeight: 44)
+    }
+
+    /// Tiles in a row share the tallest height and grow with their text.
+    private func gridTiles(_ places: [Place]) -> some View {
+        let count = gridColumnCount
+        let rows = stride(from: 0, to: places.count, by: count).map { Array(places[$0..<min($0 + count, places.count)]) }
+        return Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+            ForEach(rows, id: \.first?.id) { row in
+                GridRow {
+                    ForEach(row) { place in
+                        Button { activate(place) } label: { HomeGridTile(name: place.name, kind: place.kind, icon: icon(for: place), detail: place.detail, detailIsError: place.detailIsError) }
+                            .buttonStyle(HomePressStyle())
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(Text(verbatim: place.name))
+                            .accessibilityValue(Text(verbatim: place.detail ?? ""))
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityIdentifier(identifier(place))
+                            .contextMenu { placeMenu(place) }
+                    }
+                    ForEach(row.count..<count, id: \.self) { _ in Color.clear.frame(maxWidth: .infinity, maxHeight: 0).accessibilityHidden(true) }
+                }
+            }
+        }
+    }
+
+    private var emptyConnections: some View {
+        VStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(WharfColor.accent.opacity(0.13))
+                .frame(width: 52, height: 52)
+                .overlay {
+                    Image(systemName: "server.rack").font(.system(size: 24, weight: .medium)).foregroundStyle(WharfColor.accent)
+                }
+                .accessibilityHidden(true)
+                .padding(.bottom, 8)
+            Text("Add Your First Connection")
+                .font(.system(size: 17, weight: .semibold))
+                .multilineTextAlignment(.center)
+            Text("Browse files on your NAS, servers and cloud storage.")
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button { showAdd = true } label: {
+                Label { Text("Add Connection") } icon: { Image(systemName: "plus").frame(width: 28) }
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .frame(minHeight: 44)
+                    .background(WharfColor.primaryAction, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 12)
+            .accessibilityIdentifier("add-connection-empty")
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 20)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var noResultsView: some View {
+        Text("No Results")
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 48)
+    }
+
+    private func withHomeChrome(_ content: some View) -> some View {
+        content
+        .navigationTitle("Wharf")
+        .navigationBarTitleDisplayMode(.large)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            BrowserDock(query: $query, prompt: String(localized: "Find a Location"), showTransfers: $showTransfers, background: WharfColor.page)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                homeViewOptions
+                Button { showSettings = true } label: {
+                    Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Settings")
+                .accessibilityIdentifier("settings")
+            }
+        }
+    }
+
+    /// The same native Menu + inline Picker folders use: List and Grid.
+    private var homeViewOptions: some View {
+        let large = dynamicTypeSize.isAccessibilitySize
+        let saved = HomeView(rawValue: savedView) ?? .list
+        let shown = effectiveView
+        let note = HomeView.forcedListNote(saved: saved, accessibilitySize: large)
+        return Menu {
+            Picker(selection: Binding(get: { shown }, set: { savedView = $0.rawValue })) {
+                ForEach(HomeView.allCases) { choice in Label(choice.label, systemImage: choice.symbol).tag(choice) }
+            } label: { Text("View Options") }
+            .pickerStyle(.inline)
+            if let note { Section { Text(verbatim: note) } }
+        } label: {
+            Image(systemName: shown.symbol).frame(minWidth: 44, minHeight: 44)
+        }
+        .accessibilityLabel("View Options")
+        .accessibilityValue(Text(shown.label))
+        .accessibilityHint(note.map { Text(verbatim: $0) } ?? Text(verbatim: ""))
+        .accessibilityIdentifier("home-view-options")
+    }
+
+    // MARK: iPad sidebar
+
+    private var sidebarList: some View {
         List {
+            Section {
+                Button {
+                    viewer.chooseHome {
+                        selected = nil
+                        padPath = []
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SymbolSquare(fill: WharfColor.accent, symbol: "house.fill", size: 28)
+                        Text("Home").foregroundStyle(.primary)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: 52)
+                }
+                .listRowBackground(selected == nil ? Color.accentColor.opacity(0.12) : Color.clear)
+                .accessibilityIdentifier("sidebar-home")
+            }
             Section("Locations") {
-                if matches(model.deviceName) {
-                    locationButton(.local, title: model.deviceName, symbol: UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")
-                        .accessibilityIdentifier("on-my-device")
+                ForEach(locationPlaces) { place in sidebarRow(place) }
+                Button { reauthorizeFolder = nil; importFolder = true } label: {
+                    Label { Text("Add Folder from Files") } icon: { Image(systemName: "plus").frame(width: 28) }
                 }
-                ForEach(model.pickedFolders.filter { matches($0.name) }) { folder in
-                    let needsAccess = model.resolvedFolder(folder) == nil
-                    Button {
-                        if needsAccess { reauthorizeFolder = folder; importFolder = true }
-                        else { open(.folder(folder.id)) }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "folder").frame(width: 32).foregroundStyle(.blue).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(folder.name).foregroundStyle(.primary)
-                                if needsAccess { Text("Access Needed").font(.footnote).foregroundStyle(.secondary) }
-                            }
-                        }.frame(minHeight: 64)
-                    }
-                    .tag(LocationRef.folder(folder.id))
-                    .listRowBackground(isSidebar && selected == .folder(folder.id) ? Color.accentColor.opacity(0.12) : Color.clear)
-                    .accessibilityAddTraits(selected == .folder(folder.id) ? [.isSelected] : [])
-                    .contextMenu {
-                        Button("Choose Folder Again") { reauthorizeFolder = folder; importFolder = true }
-                        Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
-                    }
-                }
-                Button("Add Folder from Files") { reauthorizeFolder = nil; importFolder = true }
-                    .accessibilityIdentifier("add-folder")
+                .foregroundStyle(WharfColor.accent)
+                .accessibilityIdentifier("add-folder")
             }
             Section("Connections") {
-                if model.connections.isEmpty && query.isEmpty {
+                if showsEmptyConnections {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Add Your First Connection")
                             .font(.headline)
@@ -69,25 +422,52 @@ struct LocationsView: View {
                     .padding(.vertical, 8)
                     .accessibilityElement(children: .contain)
                 }
-                ForEach(model.connections.filter { matches($0.name) || matches($0.address) }) { connection in
-                    connectionRow(connection)
-                }
-                if !model.connections.isEmpty || !query.isEmpty {
-                    Button("Add Connection") { showAdd = true }.accessibilityIdentifier("add-connection")
+                ForEach(connectionPlaces) { place in sidebarRow(place) }
+                if !showsEmptyConnections {
+                    Button { showAdd = true } label: {
+                        Label { Text("Add Connection") } icon: { Image(systemName: "plus").frame(width: 28) }
+                    }
+                    .foregroundStyle(WharfColor.accent)
+                    .accessibilityIdentifier("add-connection")
                 }
             }
         }
+    }
+
+    private func sidebarRow(_ place: Place) -> some View {
+        let isSelected = selected == place.id
+        return Button { activate(place) } label: {
+            HStack(spacing: 12) {
+                PlaceIconView(icon: icon(for: place), kind: place.kind, size: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: place.name).foregroundStyle(.primary)
+                    if let detail = place.detail {
+                        Text(verbatim: detail).font(.footnote)
+                            .foregroundStyle(place.detailIsError ? WharfColor.error : Color.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        .listRowBackground(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        .tag(place.id)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: place.name))
+        .accessibilityValue(Text(verbatim: place.detail ?? ""))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityIdentifier(identifier(place))
+        .contextMenu { placeMenu(place) }
+    }
+
+    private func withSidebarChrome(_ content: some View) -> some View {
+        content
         .navigationTitle("Wharf")
-        .modifier(MiniPlayerUnlessSidebar(isSidebar: isSidebar))
+        .listStyle(.sidebar)
         .searchable(text: $query, prompt: "Find a Location")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if !isSidebar {
-                    Button { showTransfers = true } label: { Image(systemName: "arrow.left.arrow.right") }
-                        .accessibilityLabel("Transfers")
-                        .accessibilityValue("\(model.activeTransferCount) active")
-                }
-            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showSettings = true } label: {
                     Image(systemName: "gearshape")
@@ -96,10 +476,39 @@ struct LocationsView: View {
                 .accessibilityIdentifier("settings")
             }
         }
+    }
+
+    private func withTelegramDialogs(_ content: some View) -> some View {
+        content
+        .confirmationDialog("Sign Out of Telegram?", isPresented: Binding(get: { telegramSignOut != nil }, set: { if !$0 { telegramSignOut = nil } }), titleVisibility: .visible) {
+            Button("Sign Out", role: .destructive) {
+                guard let connection = telegramSignOut else { return }
+                telegramSignOut = nil
+                Task {
+                    do { viewer.forget(.connection(connection.id)); try await model.signOutTelegram(connection, removing: false) }
+                    catch { telegramError = "Couldn't sign out of Telegram. Try again." }
+                }
+            }
+            Button("Cancel", role: .cancel) { telegramSignOut = nil }
+        } message: {
+            Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
+        }
+        .alert("Couldn't Sign Out", isPresented: Binding(get: { telegramError != nil }, set: { if !$0 { telegramError = nil } })) {
+            Button("OK", role: .cancel) { telegramError = nil }
+        } message: { Text(telegramError ?? "") }
+    }
+
+    private func withSheets(_ content: some View) -> some View {
+        content
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(isPresented: $showAdd, onDismiss: openSavedConnection) { AddConnectionView() }
         .sheet(item: $editing) { connection in EditConnectionView(connection: connection) }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(item: $iconEdit) { edit in
+            ChangeIconSheet(name: edit.name, kind: edit.kind, automatic: edit.automatic, automaticDetail: edit.automaticDetail, existing: edit.existing) { choice in
+                model.saveIcon(choice, id: edit.id)
+            }
+        }
         .fileImporter(isPresented: $importFolder, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let url):
@@ -150,7 +559,7 @@ struct LocationsView: View {
     }
 
     private func open(_ location: LocationRef) {
-        if !isSidebar {
+        if !isSidebar && !isPane {
             phonePath.append(FolderRoute(location: location, path: ""))
         } else {
             // The highlight moves only once an open viewer has closed, so
@@ -161,77 +570,109 @@ struct LocationsView: View {
             }
         }
     }
+}
 
-    private func locationButton(_ location: LocationRef, title: String, symbol: String) -> some View {
-        Button { open(location) } label: {
-            HStack(spacing: 12) {
-                Image(systemName: symbol)
-                    .frame(width: 32, height: 32)
-                    .foregroundStyle(.blue)
-                    .accessibilityHidden(true)
-                Text(title)
+/// Home's List or Grid. Saved per device; at accessibility text sizes Grid
+/// shows as List without changing what's saved (design rev. 2 §2).
+enum HomeView: String, CaseIterable, Identifiable {
+    case list, grid
+    static let key = "home.view"
+    var id: String { rawValue }
+    var label: LocalizedStringKey { self == .grid ? "Grid" : "List" }
+    var symbol: String { self == .grid ? "square.grid.2x2" : "list.bullet" }
+
+    static func effective(saved: HomeView, accessibilitySize: Bool) -> HomeView { accessibilitySize ? .list : saved }
+
+    static func forcedListNote(saved: HomeView, accessibilitySize: Bool) -> String? {
+        effective(saved: saved, accessibilitySize: accessibilitySize) != saved ? String(localized: "Using List at this text size.") : nil
+    }
+}
+
+/// A List row: 32 pt kind square, name, detail, chevron (design rev. 2 §3).
+private struct HomeListRow: View {
+    let name: String
+    let kind: PlaceKind
+    let icon: PlaceIcon
+    let detail: String?
+    let detailIsError: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let large = dynamicTypeSize.isAccessibilitySize
+        HStack(alignment: large ? .top : .center, spacing: 14) {
+            PlaceIconView(icon: icon, kind: kind, size: 32)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: name)
+                    .font(.body)
                     .foregroundStyle(.primary)
-                Spacer()
-            }
-            .frame(minHeight: 64)
-            .padding(.horizontal, 8)
-            .background(isSidebar && selected == location ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-        }
-        .tag(location)
-        .accessibilityLabel(title)
-        .listRowBackground(Color.clear)
-        .accessibilityAddTraits(selected == location ? [.isSelected] : [])
-    }
-
-    private func connectionRow(_ connection: Connection) -> some View {
-        Button { open(.connection(connection.id)) } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "server.rack")
-                    .frame(width: 32, height: 32)
-                    .foregroundStyle(.blue)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(connection.name)
-                        .foregroundStyle(.primary)
-                    Text(connection.service.isS3 ? "\(connection.bucket ?? "") · \(connection.region ?? "")" : connection.address)
+                    .lineLimit(large ? nil : 1)
+                if let detail {
+                    Text(verbatim: detail)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if model.failedConnections.contains(connection.id) {
-                        Text("Can't Connect")
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
+                        .foregroundStyle(detailIsError ? WharfColor.error : Color.secondary)
+                        .lineLimit(large ? nil : 1)
                 }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.footnote)
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
             }
-            .frame(minHeight: 64)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
         }
-        .tag(LocationRef.connection(connection.id))
-        .listRowBackground(isSidebar && selected == .connection(connection.id) ? Color.accentColor.opacity(0.12) : Color.clear)
-        .accessibilityAddTraits(selected == .connection(connection.id) ? [.isSelected] : [])
-        .accessibilityLabel(connection.name)
-        .accessibilityIdentifier("connection-\(connection.name)")
-        .contextMenu {
-            Button("Edit Connection") { editing = connection }
-            Button("Remove Connection", role: .destructive) { pendingRemoval = connection }
-        }
+        .padding(.leading, 16)
+        .padding(.trailing, 16)
+        .padding(.vertical, 8)
+        .frame(minHeight: 58)
+        .contentShape(Rectangle())
     }
 }
 
-/// The iPad sidebar sits beside a folder that already shows the mini-player.
-private struct MiniPlayerUnlessSidebar: ViewModifier {
-    let isSidebar: Bool
-    func body(content: Content) -> some View {
-        if isSidebar { content } else { content.miniPlayerInset() }
+/// A Grid tile: card, 40 pt kind square, name at the bottom (design rev. 2 §4).
+private struct HomeGridTile: View {
+    let name: String
+    let kind: PlaceKind
+    let icon: PlaceIcon
+    let detail: String?
+    let detailIsError: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PlaceIconView(icon: icon, kind: kind, size: 40)
+            Spacer(minLength: 12)
+            Text(verbatim: name)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if let detail {
+                Text(verbatim: detail)
+                    .font(.footnote)
+                    .foregroundStyle(detailIsError ? WharfColor.error : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.top, 2)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 120, maxHeight: .infinity, alignment: .topLeading)
+        .wharfCard()
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 }
 
-enum WharfColor {
-    static let primaryAction = Color(red: 0, green: 90 / 255, blue: 193 / 255)
-    /// Video surround in either appearance (#080B10).
-    static let playerSurround = Color(red: 8 / 255, green: 11 / 255, blue: 16 / 255)
+/// A light press highlight that keeps the card look.
+private struct HomePressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}
+
+private struct IconEdit: Identifiable {
+    var id: UUID
+    var name: String
+    var kind: PlaceKind
+    var automatic: PlaceIcon
+    var automaticDetail: String?
+    var existing: IconChoice
 }

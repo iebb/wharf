@@ -79,7 +79,7 @@ private struct ImagePage: View {
                 let url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
                 data = try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
             } else {
-                let stream = try await StreamSession.open(spec: spec, path: file.name)
+                let stream = try await StreamSession.open(spec: spec, path: file.openPath)
                 defer { Task { await stream.close() } }
                 data = try await URLSession.shared.data(from: stream.url).0
             }

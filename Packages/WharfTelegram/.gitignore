@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+compile.log
+test.log

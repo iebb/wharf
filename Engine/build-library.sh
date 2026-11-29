@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 RCLONE_SHA="c0cef5e872f937727c89bfab71d6be11480f4d40"
 mkdir -p Engine/out Engine/src
+# Every build and test recipe runs this script before xcodebuild.
+bash Engine/trust-package-macros.sh
 
 # Scripts may invoke this builder several times in the same disposable checkout.
 # Restore once: re-extracting the module cache hits readonly Go module files and
