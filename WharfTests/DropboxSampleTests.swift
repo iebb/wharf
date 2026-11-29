@@ -214,8 +214,8 @@ struct DropboxSampleTests {
         #expect(model.transfers.isEmpty)
 
         let distinctName = "Installed.bin"
-        let installed = try DownloadDestination.installDropboxSample(Self.binaryBytes, in: folder, name: distinctName)
-        let stagedIdentity = try #require(installed)
+        let publishedIdentity = try DownloadDestination.installDropboxSample(Self.binaryBytes, in: folder, name: distinctName)
+        let stagedIdentity = try #require(publishedIdentity)
         #expect(DownloadDestination.installedSampleIdentity(at: target, stagedDevice: stagedIdentity.device,
                                                             stagedInode: stagedIdentity.inode, size: Int64(Self.binaryBytes.count)) == nil)
         let installed = folder.appendingPathComponent(distinctName)
