@@ -105,6 +105,10 @@ type request struct {
 	MaxBytes   int64        `json:"maxBytes"`
 	Expected   *fileVersion `json:"expected"`
 	CreateOnly bool         `json:"createOnly"`
+
+	// Header reads for thumbnails and track details (rangeread.go).
+	Offset       int64  `json:"offset"`
+	ExpectedSize *int64 `json:"expectedSize"`
 }
 
 // fileVersion identifies the content an editor opened. SHA-256 is computed
@@ -203,6 +207,8 @@ func Call(raw string) string {
 		return streamStats(req.ID)
 	case "streamClose":
 		return streamClose(req.ID)
+	case "readRange":
+		return readRange(req)
 	default:
 		return fail("other", "unknown operation", nil)
 	}
@@ -652,6 +658,16 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		tr.mu.Unlock()
 	}
 	setState("copying")
+	// Only the copy itself writes. A permission failure anywhere else is about
+	// access to either side, not a refused change, so it is not "denied".
+	finishWithoutWrite := func(secrets []string, err error) {
+		finishErr(tr, secrets, err)
+		tr.mu.Lock()
+		if tr.code == "denied" {
+			tr.code = "access-denied"
+		}
+		tr.mu.Unlock()
+	}
 	ctx, ci := fs.AddConfig(tr.ctx)
 	ci.LowLevelRetries = 2
 	ci.Timeout = 0
@@ -665,13 +681,13 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 
 	srcFs, secrets, err := openFs(ctx, srcSpec)
 	if err != nil {
-		finishErr(tr, secrets, err)
+		finishWithoutWrite(secrets, err)
 		return
 	}
 	dstFs, dstSecrets, err := openFs(ctx, dstSpec)
 	secrets = append(secrets, dstSecrets...)
 	if err != nil {
-		finishErr(tr, secrets, err)
+		finishWithoutWrite(secrets, err)
 		return
 	}
 	parent := path.Dir(dstPath)
@@ -686,7 +702,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	}
 	existed, _, destinationIsDir, statErr := objectInfo(ctx, dstFs, dstPath)
 	if statErr != nil {
-		finishErr(tr, secrets, statErr)
+		finishWithoutWrite(secrets, statErr)
 		return
 	}
 	if existed && destinationIsDir {
@@ -703,7 +719,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	}
 	srcObj, err := srcFs.NewObject(ctx, srcPath)
 	if err != nil {
-		finishErr(tr, secrets, err)
+		finishWithoutWrite(secrets, err)
 		return
 	}
 	total := srcObj.Size()
@@ -766,7 +782,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		// Check the written destination before deleting any source.
 		destination, verifyErr := dstFs.NewObject(ctx, dstPath)
 		if verifyErr != nil {
-			finishErr(tr, secrets, verifyErr)
+			finishWithoutWrite(secrets, verifyErr)
 			return
 		}
 		if total >= 0 && destination.Size() != total {
@@ -903,6 +919,14 @@ func transferCancel(id string) string {
 }
 
 func openFs(ctx context.Context, spec spec) (fs.Fs, []string, error) {
+	return openFsFor(ctx, spec, false)
+}
+
+// openFsFor opens a location. bounded is for header reads: the SFTP backend
+// pumps a whole file through WriteTo with up to 64 requests in flight, which
+// ignores the span a caller wants and sends the server's entire file. Bounded
+// opens use one request at a time, so at most one packet passes the span.
+func openFsFor(ctx context.Context, spec spec, bounded bool) (fs.Fs, []string, error) {
 	ctx, _ = fs.AddConfig(ctx)
 	secrets := secretValues(spec)
 	switch spec.Kind {
@@ -953,6 +977,10 @@ func openFs(ctx context.Context, spec spec) (fs.Fs, []string, error) {
 		// Explicit pin. Never enable pin_host_key (that would trust on first use).
 		m.Set("host_keys", spec.HostKey)
 		m.Set("key_use_agent", "false")
+		if bounded {
+			m.Set("disable_concurrent_reads", "true")
+			m.Set("concurrency", "1")
+		}
 		info, err := fs.Find("sftp")
 		if err != nil {
 			return nil, secrets, err

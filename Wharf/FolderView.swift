@@ -3,6 +3,12 @@ import QuickLook
 import UniformTypeIdentifiers
 
 struct FolderView: View {
+    private struct Listing {
+        let route: FolderRoute
+        let items: [EngineItem]
+        let lyricsLinks: MusicLyricsLinks
+    }
+
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @EnvironmentObject private var playback: PlaybackController
@@ -16,13 +22,14 @@ struct FolderView: View {
     @State private var batchDeleting: [EngineItem] = []
     @State private var deletingBatch = false
     @State private var operationStatus: String?
-    @State private var items: [EngineItem] = []
+    @State private var listing: Listing?
+    @State private var reloadID: UUID?
     @State private var loading = true
     @State private var failure: ListingPresentation?
     @State private var query = ""
     @State private var showNewFolder = false
     @State private var newName = ""
-    @State private var operationError: String?
+    @State private var operationError: OperationProblem?
     @State private var infoItem: EngineItem?
     @State private var importing = false
     @State private var transferPlan: TransferPlan?
@@ -31,52 +38,58 @@ struct FolderView: View {
     @State private var deleting: EngineItem?
     @State private var editConnection: Connection?
     @State private var renameText = ""
+    @State private var media = FolderMediaState()
+    @State private var listWidth: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var title: String { path.isEmpty ? model.title(for: location) : (path as NSString).lastPathComponent }
+    private var route: FolderRoute { FolderRoute(location: location, path: path) }
+    private var currentListing: Listing? { listing?.route == route ? listing : nil }
+    private var items: [EngineItem] { currentListing?.items ?? [] }
+    // A transfer's explicit Show in Folder must reveal the real file. Use
+    // native List rows for that entry intent without changing the saved view.
+    private var presentedMediaKind: MediaKind? {
+        if media.mediaKind == .music, let highlightedName,
+           failure == nil, currentListing?.lyricsLinks.hidesFile(named: highlightedName) == true { return nil }
+        return media.mediaKind
+    }
+    private var musicLyricsLinks: MusicLyricsLinks? { presentedMediaKind == .music && failure == nil ? currentListing?.lyricsLinks : nil }
+    private var presentedItems: [EngineItem] { musicLyricsLinks?.visibleItems(in: items) ?? items }
     private var visible: [EngineItem] {
-        FileSort.apply(items.filter { query.isEmpty || $0.name.localizedStandardContains(query) }, key: model.sortKey, direction: model.sortDirection)
+        FileSort.apply(presentedItems.filter { query.isEmpty || $0.name.localizedStandardContains(query) }, key: model.sortKey, direction: model.sortDirection)
     }
     private var local: Bool { if case .connection = location { return false }; return true }
 
-    private var selectedItems: [EngineItem] { items.filter { selectedNames.contains($0.name) } }
+    private var selectedItems: [EngineItem] { presentedItems.filter { selectedNames.contains($0.name) } }
+    private var selectedCount: Int { presentedMediaKind == .music ? selectedItems.count : selectedNames.count }
     private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
-    private var useGrid: Bool { model.layout == .grid && !dynamicTypeSize.isAccessibilitySize }
+    private var useGrid: Bool { media.current(fallback: model.layout) == .grid && !dynamicTypeSize.isAccessibilitySize }
 
-    /// Sits under the mini-player in the list's bottom inset.
-    private var browserBottomBar: some View {
-        HStack(spacing: 24) {
-            if selecting {
+    /// Selection actions sit above the same search and Transfers row.
+    @ViewBuilder
+    private var selectionActions: some View {
+        if selecting {
+            HStack {
                 Button("Copy To…") { planSelection(action: "copy") }
                     .disabled(selectedFiles.isEmpty || deletingBatch)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
-                    .glassEffect(.regular, in: .capsule)
                 Spacer()
                 Menu("More") {
                     Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
                     Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
-                }
-                .disabled(deletingBatch)
-                .padding(.horizontal, 16)
-                .frame(minHeight: 44)
-                .glassEffect(.regular, in: .capsule)
-            } else {
-                Spacer()
-            }
-            Button { showTransfers = true } label: {
-                Label("Transfers (\(model.activeTransferCount))", systemImage: "arrow.up.arrow.down")
-                    .labelStyle(.iconOnly)
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Transfers")
-            .accessibilityValue("\(model.activeTransferCount) active")
-            .glassEffect(.regular, in: .circle)
+                }.disabled(deletingBatch)
+            }.frame(minHeight: 44)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
     }
 
     var body: some View {
+        if model.isTelegram(location) {
+            TelegramFolderView(location: location, path: path, highlightedName: highlightedName)
+        } else {
+            ordinaryBody
+        }
+    }
+
+    private var ordinaryBody: some View {
         ScrollViewReader { proxy in
         List {
             if let failure {
@@ -111,7 +124,7 @@ struct FolderView: View {
             }
             if selecting {
                 Section {
-                    Text("\(selectedNames.count) Selected").font(.headline)
+                    Text("\(selectedCount) Selected").font(.headline)
                     Button(visible.allSatisfy { selectedNames.contains($0.name) } && !visible.isEmpty ? "Deselect All" : "Select All") {
                         let names = Set(visible.map(\.name))
                         if names.isSubset(of: selectedNames) { selectedNames.subtract(names) }
@@ -124,7 +137,9 @@ struct FolderView: View {
                 }
             }
             if let operationStatus { Text(operationStatus).font(.footnote).accessibilityAddTraits(.updatesFrequently) }
-            if useGrid {
+            if let kind = presentedMediaKind, !visible.isEmpty {
+                mediaSections(kind, proxy: proxy)
+            } else if useGrid {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
                     ForEach(visible) { item in itemControl(item, grid: true).id(item.name) }
                 }
@@ -136,10 +151,13 @@ struct FolderView: View {
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color(.systemBackground))
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: media.presentation)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if playback.isActive && viewer.surface == nil { MiniPlayerBar() }
-                browserBottomBar
+            BrowserDock(query: $query, prompt: String(localized: "Search This Folder"), showTransfers: $showTransfers) {
+                selectionActions
             }
         }
         .onChange(of: loading) { _, loading in
@@ -149,29 +167,25 @@ struct FolderView: View {
 
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "Search This Folder")
         .refreshable { await reload() }
-        .task(id: FolderRoute(location: location, path: path)) { await reload() }
+        .task(id: FolderRoute(location: location, path: path)) {
+            media.begin(model: model, location: location, path: path)
+            await reload()
+        }
         .onChange(of: location) { _, _ in selecting = false; selectedNames = [] }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if selecting { Button("Done") { selecting = false; selectedNames = [] } }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                ViewOptionsButton(state: media, items: items, fallback: model.layout) { listSortPickers }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     if !selecting { Button("Select Files", systemImage: "checkmark.circle") { selecting = true } }
-                    if visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
+                    // Music view's Play All replaces Play Folder.
+                    if presentedMediaKind != .music, visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
                         Button("Play Folder", systemImage: "play.fill") { viewer.playFolder(visible, location: location, directory: path) }
-                    }
-                    Picker("View", selection: $model.layout) {
-                        Text("List").tag(BrowserLayout.list)
-                        Text("Grid").tag(BrowserLayout.grid)
-                    }
-                    Picker("Sort By", selection: $model.sortKey) {
-                        ForEach(SortKey.allCases) { key in Text(key.label).tag(key) }
-                    }
-                    Picker("Order", selection: $model.sortDirection) {
-                        ForEach(SortDirection.allCases) { direction in Text(direction.label).tag(direction) }
                     }
                     Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true }
                     if local {
@@ -186,9 +200,9 @@ struct FolderView: View {
             Button("Create") { Task { await createFolder() } }
             Button("Cancel", role: .cancel) { }
         }
-        .alert("Couldn't Complete the Operation", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
+        .alert(operationError?.title ?? "", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
             Button("OK") { operationError = nil }
-        } message: { Text(operationError ?? "") }
+        } message: { Text(operationError?.message ?? "") }
         .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
@@ -205,9 +219,9 @@ struct FolderView: View {
         } message: { Text("This permanently deletes the item and any contained files from “\(model.title(for: location))”.") }
         .confirmationDialog(batchDeleting.count == 1 ? "Delete “\(batchDeleting.first?.name ?? "")”?" : "Delete \(batchDeleting.count) Items?", isPresented: Binding(get: { !batchDeleting.isEmpty }, set: { if !$0 { batchDeleting = [] } }), titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
-                let targets = batchDeleting
+                let targets = musicLyricsLinks?.visibleItems(in: batchDeleting) ?? batchDeleting
                 batchDeleting = []
-                Task { await deleteSelection(targets) }
+                if !targets.isEmpty { Task { await deleteSelection(targets) } }
             }
             Button("Cancel", role: .cancel) { batchDeleting = [] }
         } message: {
@@ -233,6 +247,30 @@ struct FolderView: View {
 
 
     @ViewBuilder
+    private var listSortPickers: some View {
+        Picker("Sort By", selection: $model.sortKey) {
+            ForEach(SortKey.allCases) { key in Text(key.label).tag(key) }
+        }
+        Picker("Order", selection: $model.sortDirection) {
+            ForEach(SortDirection.allCases) { direction in Text(direction.label).tag(direction) }
+        }
+    }
+
+    private func mediaSections(_ kind: MediaKind, proxy: ScrollViewProxy) -> some View {
+        MediaFolderSections(
+            kind: kind, items: visible, lyricsLinks: musicLyricsLinks ?? MusicLyricsLinks(), location: location, directory: path,
+            handPicked: media.choice != .automatic, store: media.store, width: listWidth,
+            sort: $media.sort, proxy: proxy, selecting: selecting,
+            isSelected: { selectedNames.contains($0.name) }, toggle: toggle,
+            open: { item, queue in viewer.open(item, location: location, directory: path, siblings: queue) },
+            play: { viewer.playFolder($0, location: location, directory: path) },
+            actions: { itemActions($0) },
+            otherRow: { itemControl($0, grid: false).id($0.name) },
+            options: { ViewOptionsMenu(state: media, items: items, fallback: model.layout) { listSortPickers } }
+        )
+    }
+
+    @ViewBuilder
     private func itemActions(_ item: EngineItem) -> some View {
         if !item.isDir {
             Button("Open") { open(item) }
@@ -251,18 +289,19 @@ struct FolderView: View {
     }
 
     private func rename(_ item: EngineItem) async {
-        if let problem = NameRules.problem(for: renameText) { operationError = problem; return }
+        let change = FileText.Change.rename(item.name)
+        if let problem = NameRules.problem(for: renameText) { operationError = OperationProblem(change, problem); return }
         do {
             try await model.mutate(op: "rename", location: location, path: joined(item.name), newPath: renameText, isDir: item.isDir)
             await reload()
         } catch {
-            operationError = (error as? EngineFailure)?.code == "exists" ? "An item with that name already exists here." : "The item couldn't be renamed. Check the name and your access to this location."
+            operationError = OperationProblem(change, FileText.change(error, fallback: "The item couldn't be renamed. Check the name and your access to this location."))
         }
     }
 
     private func delete(_ item: EngineItem) async {
         do { try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir); await reload() }
-        catch { operationError = "The item couldn't be deleted. Check your access to this location." }
+        catch { operationError = OperationProblem(.delete(item.name), FileText.change(error, fallback: "The item couldn't be deleted. Check your access to this location.")) }
     }
 
     @ViewBuilder
@@ -344,33 +383,51 @@ struct FolderView: View {
         deletingBatch = true
         defer { deletingBatch = false }
         var failed: [String] = []
+        var denied = false
         var count = 0
         for item in targets {
             do {
                 try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir)
                 selectedNames.remove(item.name)
                 count += 1
-            } catch { failed.append(item.name) }
+            } catch {
+                failed.append(item.name)
+                if FileText.isRefused(error) { denied = true }
+            }
         }
         await reload()
         operationStatus = "\(count) items deleted."
-        if !failed.isEmpty { operationError = "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. Check your access and try again." }
+        if !failed.isEmpty {
+            let reason = denied ? FileText.readOnlyLocation : "Check your access and try again."
+            let change = FileText.Change.deleteFailure(failed) ?? .deleteItems(failed.count)
+            operationError = OperationProblem(change, "Couldn't delete: \(failed.joined(separator: ", ")). These items remain selected. \(reason)")
+        }
     }
 
     private func reload() async {
+        let request = UUID()
+        reloadID = request
         loading = true
-        failure = nil
-        defer { loading = false }
-        do { items = try await model.list(location: location, path: path) }
-        catch { failure = FileText.listing(error, name: model.title(for: location), isConnection: !local) }
+        defer { if reloadID == request { loading = false } }
+        do {
+            let items = try await model.list(location: location, path: path)
+            guard reloadID == request, !Task.isCancelled else { return }
+            let lyricsLinks = MusicLyricsLinks(listing: items, source: local ? .local : .connection)
+            listing = Listing(route: route, items: items, lyricsLinks: lyricsLinks)
+            failure = nil
+            await media.listed(items, fallback: model.layout)
+        } catch {
+            guard reloadID == request, !Task.isCancelled else { return }
+            failure = FileText.listing(error, name: model.title(for: location), isConnection: !local)
+        }
     }
 
     private func createFolder() async {
-        if let problem = NameRules.problem(for: newName) { operationError = problem; return }
+        if let problem = NameRules.problem(for: newName) { operationError = OperationProblem(.createFolder, problem); return }
         do {
             try await model.mutate(op: "mkdir", location: location, path: joined(newName), isDir: true)
             await reload()
-        } catch { operationError = "The folder couldn't be created. Check the name and your access to this location." }
+        } catch { operationError = OperationProblem(.createFolder, FileText.change(error, fallback: "The folder couldn't be created. Check the name and your access to this location.")) }
     }
 
     private func joined(_ name: String) -> String { path.isEmpty ? name : path + "/" + name }
@@ -385,20 +442,34 @@ struct FolderView: View {
     }
 
     private func importFiles(_ result: Result<[URL], Error>) async {
+        // A picker failure has no file to name; the system picker already said why.
+        guard let urls = try? result.get(), let first = urls.first else { return }
+        var current = first.lastPathComponent
         do {
-            let urls = try result.get()
             let directory = try localDirectory()
             for url in urls {
+                current = url.lastPathComponent
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
                 let destination = directory.appendingPathComponent(url.lastPathComponent)
                 guard !FileManager.default.fileExists(atPath: destination.path) else {
-                    operationError = "“\(url.lastPathComponent)” already exists. Rename it before importing."
+                    operationError = OperationProblem(.copy(current), "“\(current)” already exists. Rename it before importing.")
                     continue
                 }
                 try FileManager.default.copyItem(at: url, to: destination)
             }
             await reload()
-        } catch { operationError = "The file couldn't be imported. Check your access to both locations." }
+        } catch { operationError = OperationProblem(.copy(current), "The file couldn't be imported. Check your access to both locations.") }
+    }
+}
+
+/// A failed change: an action title and the reason.
+private struct OperationProblem {
+    let title: String
+    let message: String
+
+    init(_ change: FileText.Change, _ message: String) {
+        title = change.failureTitle
+        self.message = message
     }
 }

@@ -6,10 +6,16 @@ class Server(asyncssh.SSHServer):
         return True
     def validate_password(self, username, password):
         return username == "fixture" and password == "fixture"
+# WHARF_SFTP_READ_LOG: one "path<TAB>offset<TAB>bytes" line per SFTP READ
+# served, so tests can see what left the server, read-ahead included.
+read_log = open(os.environ["WHARF_SFTP_READ_LOG"], "a", buffering=1) if os.environ.get("WHARF_SFTP_READ_LOG") else None
 class SlowReads(asyncssh.SFTPServer):
     async def read(self, file_obj, offset, size):
         await asyncio.sleep(0.01)
-        return super().read(file_obj, offset, size)
+        data = super().read(file_obj, offset, size)
+        if read_log:
+            read_log.write(f"{os.fsdecode(file_obj.name)}\t{offset}\t{len(data)}\n")
+        return data
 async def main():
     root = os.path.abspath(sys.argv[1])
     ready = sys.argv[2]

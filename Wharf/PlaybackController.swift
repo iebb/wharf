@@ -42,6 +42,33 @@ enum PlaybackText {
         if let underlying = error.userInfo[NSUnderlyingErrorKey] as? Error { return isFormatError(underlying) }
         return false
     }
+
+    /// What a failed load or playback shows. `streamCode` is the remote read's
+    /// own cause, if it reported one. Only a file that is really gone is
+    /// "notfound"; network and format failures say what actually happened.
+    static func failure(for error: Error, streamCode: String?) -> PlaybackFailure {
+        if let engine = error as? EngineFailure { return .read(code: engine.code) }
+        // The remote read failed: that's the cause, not the file's format.
+        if let streamCode, !streamCode.isEmpty { return .read(code: streamCode) }
+        if isFormatError(error) { return .unsupported }
+        return .read(code: readCode(error) ?? "other")
+    }
+
+    private static func readCode(_ error: Error) -> String? {
+        let error = error as NSError
+        switch (error.domain, error.code) {
+        case (NSURLErrorDomain, NSURLErrorNotConnectedToInternet), (NSURLErrorDomain, NSURLErrorNetworkConnectionLost),
+             (NSURLErrorDomain, NSURLErrorDataNotAllowed), (NSURLErrorDomain, NSURLErrorInternationalRoamingOff):
+            return "offline"
+        case (NSURLErrorDomain, NSURLErrorTimedOut), (NSURLErrorDomain, NSURLErrorCannotConnectToHost):
+            return "timeout"
+        case (NSURLErrorDomain, NSURLErrorFileDoesNotExist), (NSCocoaErrorDomain, NSFileNoSuchFileError),
+             (NSCocoaErrorDomain, NSFileReadNoSuchFileError), (NSPOSIXErrorDomain, Int(ENOENT)):
+            return "notfound"
+        default:
+            return (error.userInfo[NSUnderlyingErrorKey] as? Error).flatMap(readCode)
+        }
+    }
 }
 
 /// One player for the app: a queue built from a folder, Now Playing and
@@ -65,9 +92,12 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var rate: Float = 1
 
     let player = AVPlayer()
+    /// Lyrics for the current audio track; cancelled whenever the track changes.
+    let lyrics = LyricsCoordinator()
     private let model: AppModel
     private(set) var session: StreamSession?
     private var loadID = UUID()
+    private var artworkTask: Task<Void, Never>?
     private var timeObserver: Any?
     private var playerObservation: NSKeyValueObservation?
     private var itemObservation: NSKeyValueObservation?
@@ -79,10 +109,12 @@ final class PlaybackController: ObservableObject {
     init(model: AppModel) {
         self.model = model
         player.automaticallyWaitsToMinimizeStalling = true
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] time in
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, time.isNumeric, self.phase == .ready else { return }
-                self.elapsed = time.seconds
+                guard let self, self.phase == .ready else { return }
+                // A callback queued before a track switch must not carry its old time.
+                let time = self.player.currentTime()
+                if time.isNumeric { self.elapsed = time.seconds }
             }
         }
         playerObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
@@ -117,7 +149,10 @@ final class PlaybackController: ObservableObject {
     var current: FileRef? { index.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
     var upNext: [FileRef] { index.map { Array(queue.dropFirst($0 + 1)) } ?? [] }
     var hasNext: Bool { index.map { $0 + 1 < queue.count } ?? false }
-    var title: String { embeddedTitle ?? current?.name ?? "" }
+    var title: String {
+        guard let current else { return "" }
+        return hasVideo ? embeddedTitle ?? current.name : MusicTitle.display(metadata: embeddedTitle, filename: current.name)
+    }
     var isActive: Bool { phase != .idle && current != nil }
 
     // MARK: Queue
@@ -195,13 +230,16 @@ final class PlaybackController: ObservableObject {
         isPlaying ? pause() : play()
     }
 
-    func seek(to seconds: Double) {
-        guard seekable, phase == .ready else { return }
+    func seek(to seconds: Double, exact: Bool = false) {
+        guard seekable, phase == .ready, seconds.isFinite else { return }
         let target = max(0, min(seconds, duration ?? seconds))
         elapsed = target
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] _ in
+        let time = CMTime(seconds: target, preferredTimescale: 600)
+        let completion: @Sendable (Bool) -> Void = { [weak self] _ in
             Task { @MainActor in self?.publishNowPlaying() }
         }
+        if exact { player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: completion) }
+        else { player.seek(to: time, completionHandler: completion) }
     }
 
     func skip(by seconds: Double) {
@@ -217,6 +255,7 @@ final class PlaybackController: ObservableObject {
 
     func close() {
         loadID = UUID()
+        lyrics.cancel()
         teardownItem()
         queue = []
         index = nil
@@ -235,6 +274,7 @@ final class PlaybackController: ObservableObject {
         guard queue.indices.contains(position) else { return }
         let id = UUID()
         loadID = id
+        lyrics.cancel()
         teardownItem()
         index = position
         let file = queue[position]
@@ -243,7 +283,6 @@ final class PlaybackController: ObservableObject {
         duration = nil
         embeddedTitle = nil
         artist = nil
-        artwork = nil
         seekable = false
         hasVideo = ViewerRouter.route(for: file.name) == .video
         publishNowPlaying()
@@ -256,7 +295,7 @@ final class PlaybackController: ObservableObject {
                 if spec.kind == "local" {
                     url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
                 } else {
-                    let stream = try await StreamSession.open(spec: spec, path: file.name)
+                    let stream = try await StreamSession.open(spec: spec, path: file.openPath)
                     opened = stream
                     url = stream.url
                 }
@@ -269,15 +308,18 @@ final class PlaybackController: ObservableObject {
                 let asset = AVURLAsset(url: url)
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
                 guard id == loadID else { return }
-                guard playable else { phase = .failed(.unsupported); publishNowPlaying(); return }
+                guard playable else {
+                    // AVFoundation can return false instead of throwing when a remote read failed.
+                    await fail(NSError(domain: AVFoundationErrorDomain, code: AVError.Code.fileFormatNotRecognized.rawValue), id: id)
+                    return
+                }
                 let visual = (try? await asset.loadTracks(withMediaCharacteristic: .visual)) ?? []
-                let metadata = await Self.metadata(of: asset)
+                let metadata = await SongMetadata.load(from: asset)
                 guard id == loadID else { return }
                 hasVideo = !visual.isEmpty
                 if time.isNumeric, time.seconds > 0 { duration = time.seconds }
                 embeddedTitle = metadata.title
                 artist = metadata.artist
-                artwork = metadata.artwork.flatMap(UIImage.init(data:))
                 let item = AVPlayerItem(asset: asset)
                 observe(item, id: id)
                 player.replaceCurrentItem(with: item)
@@ -291,6 +333,31 @@ final class PlaybackController: ObservableObject {
                 play()
                 updateCommands()
                 publishNowPlaying()
+                let isVideo = hasVideo
+                // Decode off the playback startup path. The remote fallback
+                // is only for this opened track, not other files in its folder.
+                if !hasVideo || metadata.artwork != nil {
+                    let webDAVFLAC = isVideo ? nil : opened.flatMap {
+                        MusicArtwork.WebDAVFLAC.forPlayback(spec: spec, file: file, size: $0.size)
+                    }
+                    // The listing key may describe an older file than the one we opened.
+                    let sizeChanged = webDAVFLAC != nil && file.size != nil && file.size != opened?.size
+                    let cacheKey = isVideo || spec.kind == "telegram" || sizeChanged ? nil : file.musicCacheKey
+                    let remoteOnline: @MainActor @Sendable () -> Bool = { [weak model = self.model] in model?.offline == false }
+                    artworkTask = Task { [weak self] in
+                        let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: url, cacheKey: cacheKey,
+                                                                  allowHeaderFallback: !isVideo, webDAVFLAC: webDAVFLAC,
+                                                                  remoteOnline: remoteOnline)
+                        guard let self, !Task.isCancelled, id == self.loadID, self.phase == .ready else { return }
+                        self.artwork = cover
+                        self.publishNowPlaying()
+                    }
+                }
+                // Audio only and from the open asset, never from a listed file.
+                if !hasVideo {
+                    lyrics.start(asset: asset, spec: spec, name: file.name,
+                                 metadata: metadata.lyricsMetadata(duration: duration), offline: model.offline)
+                }
             } catch {
                 await fail(error, id: id)
             }
@@ -299,18 +366,12 @@ final class PlaybackController: ObservableObject {
 
     private func fail(_ error: Error, id: UUID) async {
         guard id == loadID else { return }
-        let failure: PlaybackFailure
-        if let engine = error as? EngineFailure {
-            failure = .read(code: engine.code)
-        } else if let stats = await session?.stats(), let code = stats.code, !code.isEmpty {
-            // The remote read failed: that's the cause, not the file's format.
-            failure = .read(code: code)
-        } else if PlaybackText.isFormatError(error) {
-            failure = .unsupported
-        } else {
-            failure = .read(code: "other")
-        }
+        var streamCode: String?
+        if !(error is EngineFailure) { streamCode = await session?.stats()?.code }
+        let failure = PlaybackText.failure(for: error, streamCode: streamCode)
         guard id == loadID else { return }
+        lyrics.cancel()
+        clearArtwork()
         player.pause()
         phase = .failed(failure)
         publishNowPlaying()
@@ -335,7 +396,14 @@ final class PlaybackController: ObservableObject {
         })
     }
 
+    private func clearArtwork() {
+        artworkTask?.cancel()
+        artworkTask = nil
+        artwork = nil
+    }
+
     private func teardownItem() {
+        clearArtwork()
         player.pause()
         player.replaceCurrentItem(with: nil)
         itemObservation = nil
@@ -347,25 +415,6 @@ final class PlaybackController: ObservableObject {
         }
     }
 
-    private struct Metadata: Sendable {
-        var title: String?
-        var artist: String?
-        var artwork: Data?
-    }
-
-    private nonisolated static func metadata(of asset: AVURLAsset) async -> Metadata {
-        guard let items = try? await asset.load(.commonMetadata) else { return Metadata() }
-        func first(_ identifier: AVMetadataIdentifier) -> AVMetadataItem? {
-            AVMetadataItem.metadataItems(from: items, filteredByIdentifier: identifier).first
-        }
-        var result = Metadata()
-        if let item = first(.commonIdentifierTitle) { result.title = try? await item.load(.stringValue) }
-        if let item = first(.commonIdentifierArtist) { result.artist = try? await item.load(.stringValue) }
-        if let item = first(.commonIdentifierArtwork) { result.artwork = try? await item.load(.dataValue) }
-        if result.title?.trimmingCharacters(in: .whitespaces).isEmpty == true { result.title = nil }
-        return result
-    }
-
     private func activateSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: hasVideo ? .moviePlayback : .default)
@@ -375,13 +424,13 @@ final class PlaybackController: ObservableObject {
     // MARK: Now Playing and remote commands
 
     private func publishNowPlaying() {
-        guard let file = current else {
+        guard current != nil else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
         var info: [String: Any] = [
             // The file or embedded title only: never a server address or path.
-            MPMediaItemPropertyTitle: embeddedTitle ?? file.name,
+            MPMediaItemPropertyTitle: title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
@@ -391,10 +440,14 @@ final class PlaybackController: ObservableObject {
         if let index { info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = index }
         if let artist { info[MPMediaItemPropertyArtist] = artist }
         if let duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        if let artwork {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
-        }
+        if let artwork { info[MPMediaItemPropertyArtwork] = Self.nowPlayingArtwork(artwork) }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    /// MediaPlayer asks for the image off the main thread; a handler made in
+    /// this main-actor class would trap there, so it's made outside it.
+    nonisolated static func nowPlayingArtwork(_ image: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in image }
     }
 
     private func installCommands() {

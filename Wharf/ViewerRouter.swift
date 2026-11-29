@@ -41,6 +41,17 @@ enum ViewerRouter {
     }
 }
 
+/// Display only: leave the original filename, paths and sort keys alone.
+enum MusicTitle {
+    static func display(metadata: String?, filename: String) -> String {
+        if let metadata, !metadata.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return metadata }
+        let name = filename as NSString
+        guard ViewerRouter.audioExtensions.contains(name.pathExtension.lowercased()) else { return filename }
+        let stem = name.deletingPathExtension
+        return stem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? filename : stem
+    }
+}
+
 /// A file in a location. Each queue entry has its own identity, so the same
 /// file can be queued twice.
 struct FileRef: Identifiable, Hashable {
@@ -49,18 +60,32 @@ struct FileRef: Identifiable, Hashable {
     let directory: String
     let name: String
     let size: Int64?
+    let modTime: String?
+    /// The listing's own identity for the file when it isn't the display name
+    /// (a Telegram message route). Opening by it needs no lookup by name.
+    let handle: String?
 
     var path: String { directory.isEmpty ? name : directory + "/" + name }
+    /// What to pass as the path when opening the file in its directory.
+    var openPath: String { handle ?? name }
 
-    init(location: LocationRef, directory: String, name: String, size: Int64?) {
+    var musicCacheKey: String {
+        MediaDetailsCache.musicKey(location: location, directory: directory, name: openPath, size: size, modTime: modTime)
+    }
+
+    init(location: LocationRef, directory: String, name: String, size: Int64?, handle: String? = nil, modTime: String? = nil) {
         self.location = location
         self.directory = directory
         self.name = name
         self.size = size
+        self.handle = handle
+        self.modTime = modTime
     }
 
     init(_ item: EngineItem, location: LocationRef, directory: String) {
-        self.init(location: location, directory: directory, name: item.name, size: item.hasSize ? item.size : nil)
+        let last = item.path.split(separator: "/").last.map(String.init)
+        self.init(location: location, directory: directory, name: item.name, size: item.hasSize ? item.size : nil,
+                  handle: last == item.name ? nil : last, modTime: item.modTime)
     }
 }
 
@@ -95,7 +120,15 @@ enum ViewerHost {
 final class ViewerCenter: ObservableObject {
     enum Surface: Equatable { case video, nowPlaying, images, editor }
 
-    @Published var surface: Surface?
+    @Published var surface: Surface? {
+        didSet {
+            if oldValue == .nowPlaying, surface != .nowPlaying, nowPlayingShowsLyrics {
+                nowPlayingShowsLyrics = false
+            }
+        }
+    }
+    /// A full Now Playing presentation can move between its sheet and iPad column.
+    @Published var nowPlayingShowsLyrics = false
     @Published var gallery: ImageGallery?
     @Published var quickLookURL: URL?
     @Published var fetching: FetchState?
@@ -193,6 +226,18 @@ final class ViewerCenter: ObservableObject {
         } else {
             closeSurface()
             show(stack)
+        }
+    }
+
+    /// Home closes the viewer with the same unsaved-editor protection.
+    func chooseHome(show: @escaping () -> Void) {
+        guard surface != nil else { show(); return }
+        if surface == .editor, editorSession?.isDirty == true {
+            afterEditorClose = show
+            editorCloseRequest += 1
+        } else {
+            closeSurface()
+            show()
         }
     }
 
@@ -305,6 +350,29 @@ final class ViewerCenter: ObservableObject {
             afterEditorClose = nil
             next()
         }
+    }
+
+    /// The location is going away (Telegram sign-out): stop playback queued
+    /// from it and drop any viewer state that would read from it again.
+    func forget(_ location: LocationRef) {
+        if playback.queue.contains(where: { $0.location == location }) {
+            playback.close()
+            if surface == .video || surface == .nowPlaying { surface = nil }
+        }
+        if gallery?.files.contains(where: { $0.location == location }) == true {
+            gallery = nil
+            if surface == .images { surface = nil }
+        }
+        if editor?.id.location == location {
+            editor = nil
+            editorSession = nil
+            afterEditorClose = nil
+            editorClosures += 1
+            if surface == .editor { surface = nil }
+        }
+        if problem?.file.location == location { problem = nil }
+        if infoFile?.location == location { infoFile = nil }
+        if copyPlan?.source == location { copyPlan = nil }
     }
 
     func cancelFetch() {

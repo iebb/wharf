@@ -2,65 +2,7 @@ import Foundation
 import Network
 import SwiftUI
 import UIKit
-
-enum Service: String, Codable, CaseIterable, Identifiable {
-    case smb, sftp, webdav, s3, s3Compatible, ftp
-
-    // Add services here only after their protocol checks pass.
-    static let verified: [Service] = [.smb, .sftp, .webdav, .s3, .s3Compatible, .ftp]
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .smb: "SMB"
-        case .sftp: "SFTP"
-        case .webdav: "WebDAV"
-        case .s3: "Amazon S3"
-        case .s3Compatible: "S3-Compatible"
-        case .ftp: "FTP"
-        }
-    }
-    var symbol: String { self == .sftp ? "terminal" : (isS3 ? "externaldrive.connected.to.line.below" : "server.rack") }
-    var isS3: Bool { self == .s3 || self == .s3Compatible }
-    var detail: String {
-        switch self {
-        case .smb: "Files on a shared folder."
-        case .sftp: "Files on an SSH server."
-        case .webdav: "Files on a WebDAV server, including Nextcloud."
-        case .s3: "Files in an Amazon S3 bucket."
-        case .s3Compatible: "Files in an S3-compatible store."
-        case .ftp: "Files on an FTP server."
-        }
-    }
-}
-
-struct Connection: Codable, Identifiable, Hashable {
-    var id: UUID
-    var name: String
-    var service: Service
-    var address: String
-    var port: Int?
-    var user: String
-    var share: String
-    var startFolder: String
-    var guest: Bool
-    var usesPrivateKey: Bool
-    var hostKey: String
-    var fingerprint: String
-    var bucket: String?
-    var region: String?
-}
-
-struct PickedFolder: Codable, Identifiable, Hashable {
-    var id: UUID
-    var name: String
-    var bookmark: Data
-}
-
-enum LocationRef: Hashable, Codable {
-    case local
-    case connection(UUID)
-    case folder(UUID)
-}
+import WharfTelegram
 
 struct FolderRoute: Hashable {
     var location: LocationRef
@@ -117,6 +59,8 @@ struct TransferJob: Identifiable, Codable {
     var sampleDate = Date()
     var speed: Double?
     var eta: TimeInterval?
+    /// Telegram chat (and topic) the file was sent to, for "To {chat}".
+    var destinationChat: String?
 }
 
 struct ListingPresentation: Identifiable {
@@ -127,27 +71,6 @@ struct ListingPresentation: Identifiable {
     var offerGoUp: Bool
     var offerRetry: Bool
     var detail: String?
-}
-
-enum NameRules {
-    static func problem(for name: String) -> String? {
-        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.contains("/") || name.contains("\\") || name.contains("\u{0}") || name == "." || name == ".." {
-            return "Enter a name this location allows."
-        }
-        return nil
-    }
-
-    static func keepBothName(original: String, existing: Set<String>) -> String {
-        let ext = (original as NSString).pathExtension
-        let base = (original as NSString).deletingPathExtension
-        var index = 2
-        var candidate = ""
-        repeat {
-            candidate = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
-            index += 1
-        } while existing.contains(candidate) && index < 10000
-        return candidate
-    }
 }
 
 enum FileSort {
@@ -221,6 +144,60 @@ enum FileText {
         ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
 
+    /// A change the server refused for lack of permission, such as a read-only
+    /// WebDAV share answering 403.
+    static let readOnlyLocation = "This location is read-only."
+
+    /// A picked folder whose access lapsed; a permission problem on this
+    /// device, not a server refusing the change.
+    static let accessNeeded = "Access Needed"
+
+    /// Whether a failed write was refused for permission, not a timeout or
+    /// other failure.
+    static func isRefused(_ error: Error) -> Bool {
+        guard let failure = error as? EngineFailure else { return false }
+        return failure.code == "denied" && failure.message != accessNeeded
+    }
+
+    /// The message for a failed new folder, rename or delete: a name clash or a
+    /// refusal says so, anything else gets `fallback`.
+    static func change(_ error: Error, fallback: String) -> String {
+        if isRefused(error) { return readOnlyLocation }
+        return (error as? EngineFailure)?.code == "exists" ? "An item with that name already exists here." : fallback
+    }
+
+    /// A failed transfer's reason. The engine reports "denied" only when the
+    /// write was refused; a Telegram chat keeps its own reason.
+    static func transferFailure(code: String, message: String, toTelegram: Bool) -> String? {
+        if code == "denied" && !toTelegram { return readOnlyLocation }
+        return message.isEmpty ? nil : message
+    }
+
+    enum Change {
+        case createFolder, rename(String), delete(String), deleteItems(Int), copy(String)
+
+        /// A batch delete's failure names only what failed: the item when
+        /// exactly one did, otherwise the failed count (Camo msg3156).
+        static func deleteFailure(_ failed: [String]) -> Change? {
+            switch failed.count {
+            case 0: nil
+            case 1: .delete(failed[0])
+            default: .deleteItems(failed.count)
+            }
+        }
+
+        /// The alert title for a failed change; its only button is OK.
+        var failureTitle: String {
+            switch self {
+            case .createFolder: "Couldn't Create Folder"
+            case .rename(let name): "Couldn't Rename “\(name)”"
+            case .delete(let name): "Couldn't Delete “\(name)”"
+            case .deleteItems(let count): "Couldn't Delete \(count) Items"
+            case .copy(let name): "Couldn't Copy “\(name)”"
+            }
+        }
+    }
+
     static func listing(_ error: Error, name: String, isConnection: Bool) -> ListingPresentation {
         let failure = error as? EngineFailure
         let code = failure?.code ?? "other"
@@ -261,16 +238,26 @@ final class AppModel: ObservableObject {
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "ad.neko.wharf.network")
     private var grantedFolders: [UUID: URL] = [:]
+    /// Folders that refused a write this session (FolderViewStore keys). The
+    /// only way Wharf knows a remote folder is unwritable before copying.
+    @Published private(set) var refusedFolders: Set<String> = []
+    /// Telegram titles, chats and thumbnails; dropped on sign-out.
+    let telegramCache = TelegramCache()
+    /// Connections whose automatic icon has been asked for this launch.
+    var iconFetches: Set<UUID> = []
 
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        localRoot = documents.appendingPathComponent("Wharf", isDirectory: true)
+        // On My iPhone lives in the App Group so Save to Wharf can save there.
+        localRoot = SharedContainer.appLocalRoot(legacy: documents.appendingPathComponent("Wharf", isDirectory: true))
         support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wharf", isDirectory: true)
         try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         load()
+        publishSharedPlaces()
         #if DEBUG
+        HomeSamples.install(in: self)
         if ProcessInfo.processInfo.environment["WHARF_UI_FIXTURES"] == "1" {
             let testFolder = localRoot.appendingPathComponent("Verification files", isDirectory: true)
             if !FileManager.default.fileExists(atPath: testFolder.path) {
@@ -278,7 +265,11 @@ final class AppModel: ObservableObject {
                 try? Data("Wharf local transfer verification.\n".utf8).write(to: testFolder.appendingPathComponent("Sample.txt"))
                 try? Data("A second test document.\n".utf8).write(to: testFolder.appendingPathComponent("Other.txt"))
             }
-            Task.detached(priority: .utility) { await DebugMediaFixtures.make(in: testFolder) }
+            let root = localRoot
+            Task.detached(priority: .utility) {
+                await DebugMediaFixtures.make(in: testFolder)
+                await DebugMediaFixtures.makeMediaFolders(in: root)
+            }
             EditorFixtures.install(in: localRoot)
         }
         #endif
@@ -302,6 +293,7 @@ final class AppModel: ObservableObject {
         case .local: deviceName
         case .connection(let id): connections.first { $0.id == id }?.name ?? "Connection"
         case .folder(let id): pickedFolders.first { $0.id == id }?.name ?? "Folder"
+        case .shareInbox: String(localized: "Save to Wharf")
         }
     }
 
@@ -318,10 +310,34 @@ final class AppModel: ObservableObject {
 
     func saveConnections() {
         write(connections, name: "connections.json")
+        publishSharedPlaces()
     }
 
     func saveFolders() {
         write(pickedFolders, name: "folders.json")
+        publishSharedPlaces()
+    }
+
+    /// Off while DEBUG samples fill the model, so they never reach the share sheet.
+    var publishesSharedPlaces = true
+
+    /// Refreshes what Save to Wharf may offer: saved places with secrets moved
+    /// to the shared keychain group, and the Telegram chats listed so far.
+    func publishSharedPlaces() {
+        guard publishesSharedPlaces else { return }
+        var places = SharedPlaces()
+        places.connections = connections.map { connection in
+            var needsApp = connection.service == .sftp && connection.hostKey.isEmpty
+            if connection.service != .telegram {
+                for account in KeychainStore.accounts(connection.id) where KeychainStore.get(account: account) != nil {
+                    if !KeychainStore.share(account: account) { needsApp = true }
+                }
+            }
+            return SharedPlaces.Entry(connection: connection, needsApp: needsApp)
+        }
+        places.folders = pickedFolders
+        places.telegram = telegramCache.shareDestinations
+        places.save()
     }
 
     func remove(_ connection: Connection) {
@@ -329,6 +345,7 @@ final class AppModel: ObservableObject {
         KeychainStore.delete(account: KeychainStore.passwordAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.keyAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.passphraseAccount(connection.id))
+        PlaceIconStore.remove(connection.id)
         connections.removeAll { $0.id == connection.id }
         failedConnections.remove(connection.id)
         saveConnections()
@@ -346,6 +363,13 @@ final class AppModel: ObservableObject {
             try KeychainStore.set(passphrase, account: KeychainStore.passphraseAccount(connection.id))
         }
         let isNew = !connections.contains(where: { $0.id == connection.id })
+        if !isNew {
+            var choice = PlaceIconStore.load(connection.id)
+            choice.site = nil
+            choice.siteFetched = false
+            PlaceIconStore.save(choice, id: connection.id)
+            iconFetches.remove(connection.id)
+        }
         if let index = connections.firstIndex(where: { $0.id == connection.id }) {
             connections[index] = connection
         } else {
@@ -391,7 +415,10 @@ final class AppModel: ObservableObject {
         let spec = try spec(for: location, directory: path)
         do {
             let response = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: ""))
-            if case .connection(let id) = location { failedConnections.remove(id) }
+            if case .connection(let id) = location {
+                failedConnections.remove(id)
+                if path.isEmpty { fetchAutomaticIcon(for: id) }
+            }
             return response.data?.items ?? []
         } catch {
             if case .connection(let id) = location, let failure = error as? EngineFailure, failure.code != "fingerprint" && failure.code != "fingerprint-changed" {
@@ -402,10 +429,30 @@ final class AppModel: ObservableObject {
     }
 
     func mutate(op: String, location: LocationRef, path: String, newPath: String? = nil, isDir: Bool = false) async throws {
+        guard !isTelegram(location) else { throw EngineFailure(code: "denied", message: "Read Only", data: nil) }
         let directory = (path as NSString).deletingLastPathComponent
         let spec = try spec(for: location, directory: directory == "." ? "" : directory)
         let name = (path as NSString).lastPathComponent
-        _ = try await EngineClient.call(EngineRequest(op: op, spec: spec, path: name, newPath: newPath, isDir: isDir))
+        let folder = directory == "." ? "" : directory
+        do {
+            _ = try await EngineClient.call(EngineRequest(op: op, spec: spec, path: name, newPath: newPath, isDir: isDir))
+            noteWrite(location, path: folder, refused: false)
+        } catch {
+            if FileText.isRefused(error) { noteWrite(location, path: folder, refused: true) }
+            throw error
+        }
+    }
+
+    /// Records whether a folder accepted or refused a write.
+    func noteWrite(_ location: LocationRef, path: String, refused: Bool) {
+        let key = FolderViewStore.folderKey(location, path: path)
+        if refused { refusedFolders.insert(key) } else { refusedFolders.remove(key) }
+    }
+
+    /// Known unwritable: a write there was refused this session. Unknown
+    /// otherwise; the picker keeps its primary enabled then.
+    func isKnownUnwritable(_ location: LocationRef, path: String) -> Bool {
+        refusedFolders.contains(FolderViewStore.folderKey(location, path: path))
     }
 
     func trust(_ connectionID: UUID, hostKey: String, fingerprint: String) {
@@ -415,15 +462,19 @@ final class AppModel: ObservableObject {
         saveConnections()
     }
 
-    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil) async throws {
-        let src = try spec(for: source, directory: sourceDirectory)
+    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil) async throws {
+        guard !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
+            throw EngineFailure(code: "denied", message: "Read Only", data: nil)
+        }
+        let actualDirectory = sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory
+        let src = try spec(for: source, directory: actualDirectory == "." ? "" : actualDirectory)
         let dst = try spec(for: destination, directory: destinationDirectory)
         let response = try await EngineClient.call(EngineRequest(
             op: "transferStart",
             action: action,
             src: src,
             dst: dst,
-            srcPath: name,
+            srcPath: sourcePath.map { ($0 as NSString).lastPathComponent } ?? name,
             dstPath: destinationName ?? name,
             replace: replace
         ))
@@ -433,7 +484,7 @@ final class AppModel: ObservableObject {
             action: action,
             name: name,
             source: source,
-            sourcePath: joined(sourceDirectory, name),
+            sourcePath: sourcePath ?? joined(sourceDirectory, name),
             sourceLabel: title(for: source),
             destination: destination,
             destinationDirectory: destinationDirectory,
@@ -447,7 +498,8 @@ final class AppModel: ObservableObject {
             sourcePresent: nil,
             destinationExists: nil,
             newNames: [],
-            replace: replace
+            replace: replace,
+            destinationChat: destinationChat
         ), at: 0)
         write(transfers, name: "transfers.json")
     }
@@ -466,6 +518,14 @@ final class AppModel: ObservableObject {
             transfers[index].total = (data.hasTotal == true) ? data.total : nil
             transfers[index].message = data.error ?? ""
             transfers[index].code = data.code ?? ""
+            if isTelegram(transfers[index].destination), transfers[index].state == "completed" {
+                forgetTelegramFiles(transfers[index].destination, path: transfers[index].destinationDirectory)
+            }
+            if !isTelegram(transfers[index].destination) {
+                // The engine reports "denied" only for a refused write to the destination.
+                if transfers[index].state == "completed" { noteWrite(transfers[index].destination, path: transfers[index].destinationDirectory, refused: false) }
+                else if transfers[index].code == "denied" { noteWrite(transfers[index].destination, path: transfers[index].destinationDirectory, refused: true) }
+            }
             transfers[index].sourcePresent = data.sourcePresent
             transfers[index].destinationExists = data.destinationExists
             transfers[index].newNames = data.newNames ?? []
@@ -508,6 +568,8 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func saveTransfers() { write(transfers, name: "transfers.json") }
+
     func clearFinished() {
         transfers.removeAll { !["waiting", "copying", "moving"].contains($0.state) }
         write(transfers, name: "transfers.json")
@@ -519,10 +581,10 @@ final class AppModel: ObservableObject {
             return EngineSpec(kind: "local", root: appending(localRoot, directory).path)
         case .folder(let id):
             guard let folder = pickedFolders.first(where: { $0.id == id }), let url = resolvedFolder(folder) else {
-                throw EngineFailure(code: "denied", message: "Access Needed", data: nil)
+                throw EngineFailure(code: "denied", message: FileText.accessNeeded, data: nil)
             }
             if grantedFolders[id] == nil {
-                guard url.startAccessingSecurityScopedResource() else { throw EngineFailure(code: "denied", message: "Access Needed", data: nil) }
+                guard url.startAccessingSecurityScopedResource() else { throw EngineFailure(code: "denied", message: FileText.accessNeeded, data: nil) }
                 grantedFolders[id] = url
             }
             return EngineSpec(kind: "local", root: appending(url, directory).path)
@@ -532,44 +594,19 @@ final class AppModel: ObservableObject {
             }
             let relative = joined(connection.startFolder, directory)
             switch connection.service {
-            case .sftp:
-                return EngineSpec(
-                    kind: "sftp",
-                    root: relative,
-                    host: connection.address,
-                    port: String(connection.port ?? 22),
-                    user: connection.user,
-                    pass: connection.usesPrivateKey ? "" : (KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? ""),
-                    keyPEM: connection.usesPrivateKey ? (KeychainStore.get(account: KeychainStore.keyAccount(connection.id)) ?? "") : "",
-                    keyPass: KeychainStore.get(account: KeychainStore.passphraseAccount(connection.id)) ?? "",
-                    hostKey: connection.hostKey
-                )
-            case .smb:
-                return EngineSpec(
-                    kind: "smb",
-                    root: relative,
-                    host: connection.address,
-                    port: String(connection.port ?? 445),
-                    user: connection.guest ? "guest" : connection.user,
-                    pass: connection.guest ? "" : (KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? ""),
-                    share: connection.share,
-                    guest: connection.guest
-                )
-            case .ftp:
-                return EngineSpec(kind: "ftp", root: relative, host: connection.address, port: String(connection.port ?? 21), user: connection.user, pass: KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? "")
-            case .webdav:
-                var spec = EngineSpec(kind: "webdav", root: relative, user: connection.user, pass: KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? "")
-                spec.url = connection.address
-                return spec
-            case .s3, .s3Compatible:
-                var spec = EngineSpec(kind: "s3", root: joined(connection.bucket ?? "", relative))
-                spec.endpoint = connection.service == .s3Compatible ? connection.address : ""
-                spec.region = connection.region ?? ""
-                spec.provider = connection.service == .s3 ? "AWS" : "Other"
-                spec.accessKey = KeychainStore.get(account: KeychainStore.accessKeyAccount(connection.id)) ?? ""
-                spec.secretKey = KeychainStore.get(account: KeychainStore.passwordAccount(connection.id)) ?? ""
+            case .telegram:
+                // New operations stop as soon as sign-out begins.
+                guard !telegramCache.closing.contains(id) else { throw EngineFailure(code: "auth", message: "", data: nil) }
+                return EngineSpec(kind: "telegram", root: directory, user: id.uuidString)
+            default:
+                guard let spec = ConnectionSpec.make(connection, relative: relative) else {
+                    throw EngineFailure(code: "other", message: "", data: nil)
+                }
                 return spec
             }
+        case .shareInbox:
+            guard let inbox = SharedContainer.inbox else { throw EngineFailure(code: "notfound", message: "", data: nil) }
+            return EngineSpec(kind: "local", root: appending(inbox, directory).path)
         }
     }
 

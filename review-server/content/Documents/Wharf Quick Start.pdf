@@ -1,0 +1,97 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 1095 >>
+stream
+BT
+72 740 Td
+/F2 22 Tf
+(Wharf Quick Start) Tj
+0 -17 Td
+/F1 11 Tf
+0 -19 Td
+/F1 12 Tf
+(Wharf is a file manager for iPhone and iPad. It connects to) Tj
+0 -19 Td
+/F1 12 Tf
+(file servers and cloud storage you choose and lets you browse,) Tj
+0 -19 Td
+/F1 12 Tf
+(preview, play and copy files.) Tj
+0 -17 Td
+/F1 11 Tf
+0 -22 Td
+/F2 14 Tf
+(Add a location) Tj
+0 -19 Td
+/F1 12 Tf
+(1. Tap Add Location.) Tj
+0 -19 Td
+/F1 12 Tf
+(2. Choose WebDAV, SFTP, SMB, FTP or S3.) Tj
+0 -19 Td
+/F1 12 Tf
+(3. Enter the server address and, if needed, sign-in details.) Tj
+0 -17 Td
+/F1 11 Tf
+0 -22 Td
+/F2 14 Tf
+(Browse and preview) Tj
+0 -19 Td
+/F1 12 Tf
+(Folders full of photos, videos or music switch to a media view) Tj
+0 -19 Td
+/F1 12 Tf
+(automatically. Tap a file to open it; videos and songs stream.) Tj
+0 -17 Td
+/F1 11 Tf
+0 -22 Td
+/F2 14 Tf
+(Copy files) Tj
+0 -19 Td
+/F1 12 Tf
+(Long-press a file and choose Copy To... to keep it on this device.) Tj
+0 -17 Td
+/F1 11 Tf
+0 -16 Td
+/F1 10 Tf
+(This sample document was written by Kitta Ltd for the Wharf) Tj
+0 -16 Td
+/F1 10 Tf
+(sample location. Copyright 2026 Kitta Ltd.) Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Title (Wharf Quick Start) /Author (Kitta Ltd) /Creator (Kitta Ltd) >>
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000257 00000 n 
+0000000327 00000 n 
+0000000402 00000 n 
+0000001549 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R /Info 7 0 R >>
+startxref
+1638
+%%EOF

@@ -1,6 +1,8 @@
 #if DEBUG
 import AVFoundation
+import ImageIO
 import UIKit
+import UniformTypeIdentifiers
 
 /// Synthetic media for simulator checks (WHARF_UI_FIXTURES=1 only). Nothing
 /// here ships in a release build.
@@ -37,6 +39,217 @@ enum DebugMediaFixtures {
             }
             try? rendered.write(to: image)
         }
+    }
+
+    /// Folders for the Photos, Videos and Music views: dated photos across
+    /// three months, clips of different lengths, two tagged albums with
+    /// artwork plus an untagged track, a mixed folder and one with no media.
+    static func makeMediaFolders(in root: URL) async {
+        let manager = FileManager.default
+        func folder(_ name: String) -> URL {
+            let url = root.appendingPathComponent(name, isDirectory: true)
+            try? manager.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        func missing(_ url: URL) -> Bool { !manager.fileExists(atPath: url.path) }
+
+        let photos = folder("Harbour Photos")
+        let palette: [(UIColor, UIColor)] = [
+            (.systemBlue, .systemTeal), (.systemOrange, .systemYellow), (.systemIndigo, .systemPink),
+            (.systemGreen, .systemMint), (.systemRed, .systemOrange), (.systemCyan, .systemBlue),
+        ]
+        // Taken dates differ from the files' own dates, so month headers show
+        // whether EXIF was read.
+        for index in 0..<14 {
+            let month = [9, 9, 9, 9, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11][index]
+            let day = 2 + index * 2
+            let name = String(format: "IMG_%04d.jpg", 4100 + index)
+            let url = photos.appendingPathComponent(name)
+            guard missing(url) else { continue }
+            let colours = palette[index % palette.count]
+            let taken = String(format: "2026:%02d:%02d %02d:%02d:00", month, day, 8 + index % 10, index * 4 % 60)
+            writePhoto(to: url, size: index % 3 == 0 ? CGSize(width: 900, height: 1200) : CGSize(width: 1200, height: 900),
+                       colours: colours, label: "\(index + 1)", taken: taken)
+        }
+        let photoOthers = folder("Harbour Photos/Edits")
+        let edit = photoOthers.appendingPathComponent("IMG_4100 edit.jpg")
+        if missing(edit) { writePhoto(to: edit, size: CGSize(width: 800, height: 800), colours: (.systemGray, .white), label: "E", taken: nil) }
+        let captions = photos.appendingPathComponent("Captions.txt")
+        if missing(captions) { try? Data("Harbour walk, autumn 2026.\n".utf8).write(to: captions) }
+
+        let videos = folder("Harbour Videos")
+        for (name, seconds, hue) in [("Breakwater.mp4", 4, 0.55), ("Ferry Crossing.mov", 9, 0.08),
+                                     ("Gulls at Dusk.mp4", 17, 0.75), ("Tide Turning.mp4", 65, 0.35)] {
+            let url = videos.appendingPathComponent(name)
+            if missing(url) { try? await writeClip(to: url, seconds: seconds, hue: hue) }
+        }
+
+        let music = folder("Harbour Music")
+        let albums: [(album: String, artist: String, hue: CGFloat, tracks: [(String, Double, Int)])] = [
+            ("Harbour Lights", "The Moorings", 0.58, [("Lantern Row", 440, 31), ("Slipway", 392, 24), ("Last Ferry Home", 349, 42)]),
+            ("Low Water", "Saltmarsh", 0.08, [("Mudflats", 294, 28), ("Heron", 330, 36), ("Turn of the Tide", 262, 47)]),
+        ]
+        for entry in albums {
+            let artwork = albumArt(title: entry.album, hue: entry.hue)
+            for (number, track) in entry.tracks.enumerated() {
+                let url = music.appendingPathComponent(String(format: "%02d %@.m4a", number + 1, track.0))
+                guard missing(url) else { continue }
+                try? await writeAudio(to: url, seconds: track.2, frequency: track.1, tags: [
+                    tag(.commonIdentifierTitle, track.0 as NSString),
+                    tag(.commonIdentifierArtist, entry.artist as NSString),
+                    tag(.commonIdentifierAlbumName, entry.album as NSString),
+                    tag(.commonIdentifierArtwork, artwork as NSData, dataType: kCMMetadataBaseDataType_JPEG as String),
+                ])
+            }
+        }
+        // No tags and no artwork: the row shows the file name exactly.
+        let untagged = music.appendingPathComponent("untitled take 3.m4a")
+        if missing(untagged) { try? await writeAudio(to: untagged, seconds: 19, frequency: 523, tags: []) }
+
+        let lyrics = folder("Player Lyrics Check")
+        let timedTrack = lyrics.appendingPathComponent("Lantern Row.m4a")
+        if missing(timedTrack) {
+            let artwork = albumArt(title: "Harbour Lights", hue: 0.58)
+            try? await writeAudio(to: timedTrack, seconds: 72, frequency: 440, tags: [
+                tag(.commonIdentifierTitle, "Lantern Row" as NSString),
+                tag(.commonIdentifierArtist, "Wharf Test Tones" as NSString),
+                tag(.commonIdentifierArtwork, artwork as NSData, dataType: kCMMetadataBaseDataType_JPEG as String),
+            ])
+        }
+        let timedLyrics = lyrics.appendingPathComponent("Lantern Row.lrc")
+        if missing(timedLyrics) {
+            try? Data("""
+            [00:00.00]Harbour lights are coming on
+            [00:05.00]First rope against the rail
+            [00:10.00]Last feet on the gangway
+            [00:15.00]A bell above the water
+            [00:20.00]Mist crosses the first light
+            [00:25.00]The tide turns in the dark
+            [00:30.00]A boat clears the point
+            [00:35.00]Blue lantern at thirty-five
+            [00:40.00]A quiet stretch of water
+            [00:45.00]Amber beacon at forty-five
+            [00:50.00]Another light above the pier
+            [00:55.00]The last line drifts away
+            [01:00.00]Waves settle under the quay
+            [01:05.00]The harbour falls quiet
+            """.utf8).write(to: timedLyrics, options: .atomic)
+        }
+        let noLyricsTrack = lyrics.appendingPathComponent("Untitled Test Tone.m4a")
+        if missing(noLyricsTrack) { try? await writeAudio(to: noLyricsTrack, seconds: 30, frequency: 330, tags: []) }
+
+        let mixed = folder("Mixed Folder")
+        for index in 0..<3 {
+            let url = mixed.appendingPathComponent("Snapshot \(index + 1).jpg")
+            if missing(url) { writePhoto(to: url, size: CGSize(width: 1000, height: 750), colours: palette[index], label: "M\(index + 1)", taken: "2026:10:1\(index) 12:00:00") }
+        }
+        let mixedClip = mixed.appendingPathComponent("Short Clip.mp4")
+        if missing(mixedClip) { try? await writeClip(to: mixedClip, seconds: 6, hue: 0.9) }
+        let mixedTrack = mixed.appendingPathComponent("Voice Memo.m4a")
+        if missing(mixedTrack) { try? await writeAudio(to: mixedTrack, seconds: 12, frequency: 220, tags: []) }
+        for name in ["Notes.txt", "Plan.txt"] {
+            let url = mixed.appendingPathComponent(name)
+            if missing(url) { try? Data("\(name)\n".utf8).write(to: url) }
+        }
+
+        let documents = folder("Documents Only")
+        for name in ["Invoice.txt", "Letter.txt", "Readme.txt", "Todo.txt"] {
+            let url = documents.appendingPathComponent(name)
+            if missing(url) { try? Data("\(name)\n".utf8).write(to: url) }
+        }
+        _ = folder("Documents Only/Archive")
+    }
+
+    private static func tag(_ identifier: AVMetadataIdentifier, _ value: NSCopying & NSObjectProtocol, dataType: String? = nil) -> AVMetadataItem {
+        let item = AVMutableMetadataItem()
+        item.identifier = identifier
+        item.value = value
+        if let dataType { item.dataType = dataType }
+        return item
+    }
+
+    /// A JPEG with EXIF DateTimeOriginal (nil writes none).
+    private static func writePhoto(to url: URL, size: CGSize, colours: (UIColor, UIColor), label: String, taken: String?) {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let cg = context.cgContext
+            let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [colours.0.cgColor, colours.1.cgColor] as CFArray, locations: [0, 1])!
+            cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+            UIColor.white.withAlphaComponent(0.85).setFill()
+            cg.fillEllipse(in: CGRect(x: size.width * 0.62, y: size.height * 0.12, width: size.width * 0.2, height: size.width * 0.2))
+            UIColor.black.withAlphaComponent(0.25).setFill()
+            cg.fill(CGRect(x: 0, y: size.height * 0.72, width: size.width, height: size.height * 0.28))
+            let font = UIFont.systemFont(ofSize: size.height * 0.22, weight: .heavy)
+            (label as NSString).draw(at: CGPoint(x: size.width * 0.08, y: size.height * 0.08),
+                                     withAttributes: [.font: font, .foregroundColor: UIColor.white])
+        }
+        guard let cgImage = image.cgImage,
+              let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.8]
+        if let taken {
+            properties[kCGImagePropertyExifDictionary] = [kCGImagePropertyExifDateTimeOriginal: taken, kCGImagePropertyExifDateTimeDigitized: taken]
+            properties[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFDateTime: taken, kCGImagePropertyTIFFModel: "Wharf Fixture"]
+        }
+        CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+        CGImageDestinationFinalize(destination)
+    }
+
+    private static func albumArt(title: String, hue: CGFloat) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let side: CGFloat = 400
+        return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).jpegData(withCompressionQuality: 0.8) { context in
+            UIColor(hue: hue, saturation: 0.7, brightness: 0.55, alpha: 1).setFill()
+            context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+            UIColor(hue: hue, saturation: 0.4, brightness: 0.95, alpha: 1).setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: 90, y: 60, width: 220, height: 220))
+            let font = UIFont.systemFont(ofSize: 40, weight: .bold)
+            (title as NSString).draw(in: CGRect(x: 24, y: 300, width: side - 48, height: 90),
+                                     withAttributes: [.font: font, .foregroundColor: UIColor.white])
+        }
+    }
+
+    /// H.264 at 10 fps, drawn with Core Graphics so long clips stay quick to make.
+    private static func writeClip(to url: URL, seconds: Int, hue: CGFloat) async throws {
+        let width = 480, height = 270, fps: Int32 = 10
+        let writer = try AVAssetWriter(outputURL: url, fileType: url.pathExtension == "mov" ? .mov : .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
+        ])
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+        let frames = seconds * Int(fps)
+        for frame in 0..<frames {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            guard let pool = adaptor.pixelBufferPool else { break }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+            guard let buffer else { break }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: width, height: height, bitsPerComponent: 8,
+                                       bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: CGColorSpaceCreateDeviceRGB(),
+                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+                let progress = CGFloat(frame) / CGFloat(max(frames - 1, 1))
+                context.setFillColor(UIColor(hue: hue, saturation: 0.6, brightness: 0.7, alpha: 1).cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                context.setFillColor(UIColor(hue: hue, saturation: 0.5, brightness: 0.35, alpha: 1).cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: width, height: height * 2 / 5))
+                context.setFillColor(UIColor.white.cgColor)
+                context.fillEllipse(in: CGRect(x: 20 + progress * CGFloat(width - 80), y: CGFloat(height) * 0.6, width: 40, height: 40))
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: fps))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
     }
 
     private static func writeVideo(to url: URL) async throws {
@@ -81,6 +294,16 @@ enum DebugMediaFixtures {
     }
 
     private static func writeAudio(to url: URL, title: String, frequency: Double) async throws {
+        let titleItem = AVMutableMetadataItem()
+        titleItem.identifier = .commonIdentifierTitle
+        titleItem.value = title as NSString
+        let artistItem = AVMutableMetadataItem()
+        artistItem.identifier = .commonIdentifierArtist
+        artistItem.value = "Wharf Test Tones" as NSString
+        try await writeAudio(to: url, seconds: 90, frequency: frequency, tags: [titleItem, artistItem])
+    }
+
+    static func writeAudio(to url: URL, seconds: Int, frequency: Double, tags: [AVMetadataItem]) async throws {
         let raw = url.deletingPathExtension().appendingPathExtension("raw.m4a")
         try? FileManager.default.removeItem(at: raw)
         let rate = 44_100.0
@@ -90,7 +313,7 @@ enum DebugMediaFixtures {
                 AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 128_000,
             ])
             let chunk: AVAudioFrameCount = 44_100
-            for second in 0..<90 {
+            for second in 0..<seconds {
                 let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk)!
                 buffer.frameLength = chunk
                 for channel in 0..<2 {
@@ -106,13 +329,7 @@ enum DebugMediaFixtures {
         }
         let asset = AVURLAsset(url: raw)
         guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else { return }
-        let titleItem = AVMutableMetadataItem()
-        titleItem.identifier = .commonIdentifierTitle
-        titleItem.value = title as NSString
-        let artistItem = AVMutableMetadataItem()
-        artistItem.identifier = .commonIdentifierArtist
-        artistItem.value = "Wharf Test Tones" as NSString
-        export.metadata = [titleItem, artistItem]
+        export.metadata = tags
         try await export.export(to: url, as: .m4a)
         try? FileManager.default.removeItem(at: raw)
     }
