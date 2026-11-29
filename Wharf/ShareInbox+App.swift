@@ -11,7 +11,7 @@ enum ShareInbox {
         guard !running, let inbox = suppliedInbox ?? SharedContainer.inbox else { return }
         running = true
         defer { running = false }
-        for var record in ShareHandoff.records(in: inbox) {
+        for var record in ShareHandoff.records(in: inbox) where !model.isDropboxSample(record.destination.location) {
             for index in record.entries.indices where !record.entries[index].started {
                 record.entries[index].started = true
                 // No send without the mark on disk.
@@ -31,7 +31,7 @@ enum ShareInbox {
         // A crash may have happened after the durable attempt marker but
         // before a Transfers row was saved. Keep the source and expose the
         // uncertain attempt; never start it automatically a second time.
-        for record in ShareHandoff.records(in: inbox) {
+        for record in ShareHandoff.records(in: inbox) where !model.isDropboxSample(record.destination.location) {
             for entry in record.entries where entry.started {
                 let path = record.id.uuidString + "/" + entry.file
                 if !model.transfers.contains(where: { $0.source == .shareInbox && $0.sourcePath == path }) {

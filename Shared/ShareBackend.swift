@@ -54,15 +54,18 @@ extension ShareBackend {
 /// picked folders and storage connections; Telegram is handed to the app.
 @MainActor
 final class EngineShareBackend: ShareBackend {
-    private let snapshot = SharedPlaces.load()
+    private let snapshot: SharedPlaces
     private var granted: [UUID: URL] = [:]
     let deviceName: String
 
     /// Picked folders stay accessible until the extension ends.
-    init(deviceName: String) { self.deviceName = deviceName }
+    init(deviceName: String, snapshot: SharedPlaces = SharedPlaces.load()) {
+        self.deviceName = deviceName
+        self.snapshot = snapshot
+    }
 
     private func connection(_ id: UUID) -> SharedPlaces.Entry? {
-        snapshot.connections.first { $0.connection.id == id && $0.connection.service != .email }
+        snapshot.connections.first { $0.connection.id == id && $0.connection.service.isWritableDestination }
     }
 
     func places() -> SharePlaceList {
@@ -75,7 +78,7 @@ final class EngineShareBackend: ShareBackend {
             if folderURL(folder.id) == nil { place.unavailable = String(localized: "Access Needed") }
             list.locations.append(place)
         }
-        for entry in snapshot.connections where entry.connection.service != .email {
+        for entry in snapshot.connections where entry.connection.service.isWritableDestination {
             let connection = entry.connection
             var place = SharePlace(destination: .top(.connection(connection.id), placeName: connection.name, kind: PlaceKind(connection.service)),
                                    detail: PlaceText.connectionDetail(connection))
@@ -95,6 +98,7 @@ final class EngineShareBackend: ShareBackend {
     }
 
     func remember(_ destination: ShareDestination) {
+        if case .connection(let id) = destination.location, connection(id) == nil { return }
         ShareRecents.save(ShareRecents.adding(destination, to: ShareRecents.load()))
     }
 
@@ -191,6 +195,9 @@ final class EngineShareBackend: ShareBackend {
     }
 
     func handOff(_ items: [ShareItem], to destination: ShareDestination) throws {
+        guard case .connection(let id) = destination.location, connection(id)?.connection.service == .telegram else {
+            throw EngineFailure(code: "denied", message: "", data: nil)
+        }
         guard let inbox = SharedContainer.inbox else { throw EngineFailure(code: "other", message: "", data: nil) }
         var record = ShareHandoff(id: UUID(), created: Date(), destination: destination, entries: [])
         let folder = record.folder(in: inbox)

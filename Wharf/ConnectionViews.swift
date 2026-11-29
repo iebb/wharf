@@ -41,7 +41,7 @@ struct AddConnectionView: View {
                 }
             }
             .navigationDestination(item: $service) { item in
-                ConnectionEditor(service: item, existing: nil)
+                ConnectionEditor(service: item, existing: nil, onSampleConnected: { dismiss() })
             }
         }
         .onChange(of: model.savedConnectionID) { _, id in if id != nil { dismiss() } }
@@ -84,8 +84,7 @@ struct AddConnectionView: View {
     }
 
     private var services: [Service] {
-        let catalogue = EmailEngine.enabled ? Service.verified + [.email] : Service.verified
-        return ServiceSearch.matching(catalogue, query: query)
+        ServiceSearch.matching(DropboxSample.catalogue, query: query)
     }
 }
 
@@ -114,9 +113,17 @@ struct EditConnectionView: View {
 struct ConnectionEditor: View {
     let service: Service
     let existing: Connection?
+    var onSampleConnected: (() -> Void)? = nil
+
     var body: some View {
-        if !EmailEngine.permits(service) {
+        if !EmailEngine.permits(service) || !DropboxSample.permits(service) {
             ContentUnavailableView("Connection Unavailable", systemImage: "folder")
+        } else if service == .dropboxSample {
+            if existing == nil, let onSampleConnected {
+                DropboxSampleSetup(onConnected: onSampleConnected)
+            } else {
+                ContentUnavailableView("Connection Unavailable", systemImage: "folder")
+            }
         } else if service == .telegram {
             TelegramConnectionView(existing: existing)
         } else if service == .email {

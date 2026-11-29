@@ -135,6 +135,9 @@ struct RootView: View {
             if OfflinePlaybackPilot.enabled { model.suspendOfflineFill() }
         }
         .onChange(of: emailRevisions, handleEmailRevisions)
+        .onChange(of: sampleConnectionIDs) { old, current in
+            for id in old.subtracting(current) { forgetConnectionRoute(id) }
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if OfflinePlaybackPilot.enabled, phase == .background { model.suspendOfflineFill() }
             viewer.playback.updateScenePhase(phase)
@@ -153,18 +156,25 @@ struct RootView: View {
 
     private func handleEmailRevisions(_ old: [UUID: String], _ current: [UUID: String]) {
         for (id, revision) in old where current[id] != revision {
-            viewer.closeEmail(connectionID: id)
-            guard current[id] == nil else { continue }
-            let location = LocationRef.connection(id)
-            // The compact NavigationPath also contains Offline Playback's typed
-            // marker. Track its root location rather than inspect opaque values.
-            if compactLocation == location {
-                phonePath = NavigationPath()
-                compactLocation = nil
-            }
-            padPath.removeAll { $0.location == location }
-            if selected == .location(location) { selected = nil }
+            if current[id] == nil { forgetConnectionRoute(id) }
+            else { viewer.closeEmail(connectionID: id) }
         }
+    }
+
+    private var sampleConnectionIDs: Set<UUID> {
+        Set(model.visibleConnections.filter { $0.service == .dropboxSample }.map(\.id))
+    }
+
+    private func forgetConnectionRoute(_ id: UUID) {
+        let location = LocationRef.connection(id)
+        viewer.forget(location)
+        // A compact NavigationPath may also contain Offline Playback markers.
+        if compactLocation == location {
+            phonePath = NavigationPath()
+            compactLocation = nil
+        }
+        padPath.removeAll { $0.location == location }
+        if selected == .location(location) { selected = nil }
     }
 
     private var emailRevisions: [UUID: String] {

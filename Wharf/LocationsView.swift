@@ -6,6 +6,7 @@ struct LocationsView: View {
     @State private var telegramSignOut: Connection?
     @State private var telegramError: String?
     @State private var showRemovalError = false
+    @State private var showSampleRemovalError = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -122,12 +123,18 @@ struct LocationsView: View {
             Button("Change Icon") { iconEdit = makeIconEdit(place) }
             Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
         } else if let connection = place.connection {
-            Button("Edit Connection") { editing = connection }
-            Button("Change Icon") { iconEdit = makeIconEdit(place) }
+            if connection.service != .dropboxSample { Button("Edit Connection") { editing = connection } }
+            Button("Change Icon") {
+                guard model.allowsFolderRoute(.connection(connection.id)) else { return }
+                iconEdit = makeIconEdit(place)
+            }
             if connection.service == .telegram {
                 Button("Sign Out", role: .destructive) { telegramSignOut = connection }
             } else {
-                Button("Remove Connection", role: .destructive) { pendingRemoval = connection }
+                Button("Remove Connection", role: .destructive) {
+                    guard model.allowsFolderRoute(.connection(connection.id)) else { return }
+                    pendingRemoval = connection
+                }
             }
         } else if place.id == .location(.local) {
             Button("Change Icon") { iconEdit = makeIconEdit(place) }
@@ -168,7 +175,7 @@ struct LocationsView: View {
             automatic = .kind
             detail = nil
         }
-        return IconEdit(id: id, name: place.name, kind: place.kind, automatic: automatic, automaticDetail: detail, existing: PlaceIconStore.load(id))
+        return IconEdit(id: id, name: place.name, kind: place.kind, automatic: automatic, automaticDetail: detail, existing: PlaceIconStore.load(id), sample: place.connection?.service == .dropboxSample)
     }
 
     private func identifier(_ place: Place) -> String {
@@ -530,13 +537,14 @@ struct LocationsView: View {
     }
 
     private func withSheets(_ content: some View) -> some View {
-        content
+        withConnectionRemoval(content)
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(isPresented: $showAdd, onDismiss: openSavedConnection) { AddConnectionView() }
         .sheet(item: $editing) { connection in EditConnectionView(connection: connection) }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(item: $iconEdit) { edit in
             ChangeIconSheet(name: edit.name, kind: edit.kind, automatic: edit.automatic, automaticDetail: edit.automaticDetail, existing: edit.existing) { choice in
+                guard !edit.sample || model.dropboxConnection(for: .connection(edit.id)) != nil else { return }
                 model.saveIcon(choice, id: edit.id)
             }
         }
@@ -552,22 +560,6 @@ struct LocationsView: View {
         .alert("Access Needed", isPresented: $folderError) {
             Button("OK", role: .cancel) { }
         } message: { Text("Choose the folder again from Files to give Wharf access.") }
-        .confirmationDialog(
-            pendingRemoval.map { "Remove “\($0.name)”?" } ?? "",
-            isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Remove Connection", role: .destructive) {
-                if let pendingRemoval, !model.remove(pendingRemoval) { showRemovalError = true }
-                pendingRemoval = nil
-            }
-            Button("Cancel", role: .cancel) { pendingRemoval = nil }
-        } message: {
-            Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
-        }
-        .alert("Couldn’t Remove Connection", isPresented: $showRemovalError) {
-            Button("OK", role: .cancel) { }
-        } message: { Text("The saved sign-in details couldn’t be removed. Try again.") }
         .alert(
             "Remove from Locations",
             isPresented: Binding(get: { pendingFolderRemoval != nil }, set: { if !$0 { pendingFolderRemoval = nil } })
@@ -582,6 +574,42 @@ struct LocationsView: View {
         }
     }
 
+    private func withConnectionRemoval(_ content: some View) -> some View {
+        content
+        .confirmationDialog(
+            pendingRemoval.map { "Remove “\($0.name)”?" } ?? "",
+            isPresented: Binding(get: { pendingRemoval.map { $0.service != .dropboxSample } ?? false }, set: { if !$0, pendingRemoval?.service != .dropboxSample { pendingRemoval = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Remove Connection", role: .destructive) {
+                if let pendingRemoval, !model.remove(pendingRemoval) { showRemovalError = true }
+                pendingRemoval = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRemoval = nil }
+        } message: {
+            Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
+        }
+        .alert(
+            pendingRemoval.map { "Remove “\($0.name)”?" } ?? "",
+            isPresented: Binding(get: { pendingRemoval?.service == .dropboxSample }, set: { if !$0, pendingRemoval?.service == .dropboxSample { pendingRemoval = nil } }),
+            presenting: pendingRemoval
+        ) { connection in
+            Button("Remove Connection", role: .destructive) {
+                if !model.remove(connection) { showSampleRemovalError = true }
+                pendingRemoval = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRemoval = nil }
+        } message: { _ in
+            Text("This removes the sample connection from Wharf. Copies saved on this device stay where they are.")
+        }
+        .alert("Couldn’t Remove Connection", isPresented: $showSampleRemovalError) {
+            Button("OK", role: .cancel) { }
+        } message: { Text("Try again.") }
+        .alert("Couldn’t Remove Connection", isPresented: $showRemovalError) {
+            Button("OK", role: .cancel) { }
+        } message: { Text("The saved sign-in details couldn’t be removed. Try again.") }
+    }
+
     private func openSavedConnection() {
         guard let id = model.savedConnectionID else { return }
         model.savedConnectionID = nil
@@ -593,7 +621,7 @@ struct LocationsView: View {
     }
 
     private func open(_ location: LocationRef) {
-        guard !model.isEmail(location) || model.emailConnection(for: location) != nil else { return }
+        guard model.allowsFolderRoute(location) else { return }
         if !isSidebar && !isPane {
             compactLocation = location
             phonePath.append(FolderRoute(location: location, path: ""))
@@ -601,6 +629,7 @@ struct LocationsView: View {
             // The highlight moves only once an open viewer has closed, so
             // keeping an unsaved draft leaves it on the original location.
             viewer.chooseLocation(location) { stack in
+                guard model.allowsFolderRoute(location) else { return }
                 leaveOfflinePlayback()
                 selected = .location(location)
                 padPath = stack
@@ -730,4 +759,5 @@ private struct IconEdit: Identifiable {
     var automatic: PlaceIcon
     var automaticDetail: String?
     var existing: IconChoice
+    var sample: Bool
 }
