@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MediaPlayer
+import Synchronization
 import Testing
 import UIKit
 import WharfTelegram
@@ -152,6 +153,90 @@ struct MusicPresentationTests {
         model.telegramCache.clearImages()
         #expect(model.telegramCache.failedMusicCovers.isEmpty)
         #expect(model.cachedTelegramMusicCover(location: location, path: handle, artworkKey: "edited-cover") == nil)
+    }
+
+    @Test @MainActor func coldTelegramCoverWaitsForInitialUnmeteredPathAndFetchesOnce() async throws {
+        let (model, location, directory, session, track) = try telegramCoverFixture()
+        let probe = TelegramCoverPolicyProbe()
+        let network = MediaNetwork {
+            probe.samples.withLock {
+                $0 += 1
+                return $0 == 1 ? nil : true
+            }
+        }
+        let unknown = MediaNetwork { nil }
+        #expect(!unknown.allowsWholePhotos())
+        let data = cover(.orange)
+        let image = await model.telegramMusicCover(location: location, directory: directory, item: track, session: session,
+                                                   network: network, isOffline: { false }) { _, _, _, _, allowsRemote in
+            probe.requests.withLock { $0.append(allowsRemote) }
+            return allowsRemote ? data : nil
+        }
+        #expect(probe.samples.withLock { $0 } >= 2)
+        #expect(probe.requests.withLock { $0 } == [true])
+        #expect(image != nil)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor func telegramCoverDisallowsRemoteWhenUnknownPastDeadlineOrOffline(offline: Bool) async throws {
+        let (model, location, directory, session, track) = try telegramCoverFixture()
+        let probe = TelegramCoverPolicyProbe()
+        let network = MediaNetwork {
+            probe.samples.withLock { $0 += 1 }
+            return offline ? true : nil
+        }
+        let image = await model.telegramMusicCover(location: location, directory: directory, item: track, session: session,
+                                                   network: network, isOffline: { offline }) { _, _, _, _, allowsRemote in
+            probe.requests.withLock { $0.append(allowsRemote) }
+            return nil
+        }
+        let samples = probe.samples.withLock { $0 }
+        #expect(offline ? samples == 0 : samples > 0)
+        #expect(probe.requests.withLock { $0 } == [false])
+        #expect(image == nil)
+        #expect(model.telegramCache.failedMusicCovers.isEmpty)
+    }
+
+    @Test @MainActor func cancellingTelegramCoverWhilePathIsUnknownSkipsFetch() async throws {
+        let (model, location, directory, session, track) = try telegramCoverFixture()
+        let probe = TelegramCoverPolicyProbe()
+        let network = MediaNetwork {
+            probe.samples.withLock { $0 += 1 }
+            return nil
+        }
+        let task = Task {
+            await model.telegramMusicCover(location: location, directory: directory, item: track, session: session,
+                                           network: network, isOffline: { false }) { _, _, _, _, allowsRemote in
+                probe.requests.withLock { $0.append(allowsRemote) }
+                return nil
+            }
+        }
+        for _ in 0..<200 {
+            if probe.samples.withLock({ $0 }) > 0 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(probe.samples.withLock { $0 } > 0)
+        task.cancel()
+        #expect(await task.value == nil)
+        #expect(probe.requests.withLock { $0 }.isEmpty)
+        #expect(model.telegramCache.musicCovers.isEmpty)
+        #expect(model.telegramCache.failedMusicCovers.isEmpty)
+    }
+
+    @MainActor
+    private func telegramCoverFixture() throws -> (AppModel, LocationRef, String, TelegramBrowseSession, EngineItem) {
+        let model = AppModel()
+        let connection = UUID()
+        model.connections = [Connection(id: connection, name: "Fixture", service: .telegram, address: "Fixture", port: nil,
+                                        user: "42", share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
+        let location = LocationRef.connection(connection)
+        let folder = TelegramFolder(peer: TelegramPeer(kind: .basicGroup, id: 9))
+        let directory = try TelegramRoute.folder(folder).component()
+        let session = try #require(model.telegramBrowseSession(location))
+        let path = try TelegramRoute.media(TelegramMediaID(folder: folder, messageID: 1)).appending(to: directory)
+        var track = item("Fixture.mp3", path: path)
+        track.audio = EngineAudioMetadata(title: "Fixture", artist: nil, duration: nil, artworkKey: "cover")
+        return (model, location, directory, session, track)
     }
 
     @Test func linkedLyricsUseOriginalFilenamesBeforeSearchAndSorting() {
@@ -512,6 +597,11 @@ struct MusicPresentationTests {
             context.fill(CGRect(x: 0, y: 0, width: side, height: side))
         }
     }
+}
+
+private final class TelegramCoverPolicyProbe: Sendable {
+    let samples = Mutex(0)
+    let requests = Mutex<[Bool]>([])
 }
 
 private actor TelegramCoverGate {

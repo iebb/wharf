@@ -775,7 +775,7 @@ extension AppModel {
     /// Only listing-advertised covers enter the two-slot queue. Photos and
     /// videos keep their existing, separate thumbnail policy.
     func telegramMusicCover(location: LocationRef, directory: String, item: EngineItem, session: TelegramBrowseSession,
-                            network: MediaNetwork = .system,
+                            network: MediaNetwork = .system, isOffline: (@MainActor () -> Bool)? = nil,
                             fetch: @Sendable (EngineSpec, String, String, String, Bool) async throws -> Data? = {
                                 try await TelegramEngineAdapter.shared.musicArtwork(spec: $0, path: $1, key: $2, account: $3, allowsRemote: $4)
                             }) async -> UIImage? {
@@ -788,19 +788,24 @@ extension AppModel {
         let limiter = TelegramCache.musicCoverSlots
         guard await limiter.acquire() else { return nil }
         let image = await loadTelegramMusicCover(key, item: item, location: location, directory: directory,
-                                                  epoch: epoch, network: network, fetch: fetch)
+                                                  epoch: epoch, network: network, isOffline: isOffline ?? { self.offline }, fetch: fetch)
         await limiter.release()
         guard !Task.isCancelled, telegramBrowseSession(location) == session, telegramCache.imageGeneration == epoch else { return nil }
         return image
     }
 
     private func loadTelegramMusicCover(_ key: TelegramMusicCoverID, item: EngineItem, location: LocationRef, directory: String,
-                                        epoch: UUID, network: MediaNetwork,
+                                        epoch: UUID, network: MediaNetwork, isOffline: @MainActor () -> Bool,
                                         fetch: @Sendable (EngineSpec, String, String, String, Bool) async throws -> Data?) async -> UIImage? {
         guard !Task.isCancelled, telegramBrowseSession(location) == key.session, telegramCache.imageGeneration == epoch else { return nil }
         if let cached = telegramCache.musicCovers[key] { return cached }
+        guard !telegramCache.failedMusicCovers.contains(key) else { return nil }
+        // Keep the single adapter call: a denied path can still use inline artwork.
+        let pathAllowsRemote = await network.allowsRemoteTelegramCover(isOffline: isOffline)
+        guard !Task.isCancelled, telegramBrowseSession(location) == key.session, telegramCache.imageGeneration == epoch else { return nil }
+        if let cached = telegramCache.musicCovers[key] { return cached }
         guard !telegramCache.failedMusicCovers.contains(key), let spec = try? spec(for: location, directory: directory) else { return nil }
-        let allowsRemote = !offline && network.allowsWholePhotos()
+        let allowsRemote = pathAllowsRemote && !isOffline()
         let data: Data?
         do { data = try await fetch(spec, item.path, key.artworkKey, key.session.account, allowsRemote) }
         catch is CancellationError { return nil }
