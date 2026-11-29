@@ -549,6 +549,18 @@ final class ViewerCenter: ObservableObject {
         return plan
     }
 
+    /// Viewer FileRefs have no Telegram listing permission/session provenance.
+    /// Leave that source to the chat or topic's exact-message download action.
+    func canDownload(from location: LocationRef) -> Bool {
+        !model.isTelegram(location) && model.canDownload(source: location)
+    }
+
+    func download(_ file: FileRef) {
+        guard canDownload(from: file.location) else { return }
+        copyPlan = TransferPlan(action: "copy", name: file.name, source: file.location,
+                                sourceDirectory: file.directory, intent: .download)
+    }
+
     func closeVideo(for id: UUID) {
         guard playback.itemID == id else { return }
         playback.close()
@@ -652,7 +664,7 @@ extension View {
     /// Presents viewers over the browser. Apply once, at the root.
     func viewerRoot() -> some View { modifier(ViewerRootModifier()) }
 
-    /// Share, Copy To…, Get Info and fetch progress for the frontmost viewer.
+    /// Share, Download…, Copy To…, Get Info and fetch progress for the frontmost viewer.
     func viewerActions(_ host: ViewerHost) -> some View { modifier(ViewerActionsModifier(host: host)) }
 }
 
@@ -701,6 +713,9 @@ private struct ViewerRootModifier: ViewModifier {
             ) { problem in
                 if !viewer.model.isEmail(problem.file.location) {
                     Button("Share") { viewer.share(problem.file) }
+                }
+                if viewer.canDownload(from: problem.file.location) {
+                    Button("Download…") { viewer.download(problem.file) }
                 }
                 if viewer.copyPlan(for: problem.file) != nil {
                     Button("Copy To…") { viewer.copy(problem.file) }

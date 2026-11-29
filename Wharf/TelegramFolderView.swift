@@ -45,6 +45,10 @@ struct TelegramFolderView: View {
     @State private var selecting = false
     @State private var selection: Set<String> = []
     @State private var transferPlan: TransferPlan?
+    @State private var downloadListing: (BrowseRoute, TelegramListingRequest)?
+    @State private var downloadCheck: Task<Void, Never>?
+    @State private var downloadProblem: DownloadProblem?
+    @State private var downloadProtected: Set<String> = []
     @State private var info: TelegramRow?
     @State private var showTransfers = false
     @State private var reconnect: Connection?
@@ -78,6 +82,11 @@ struct TelegramFolderView: View {
         let route: FolderRoute
         let session: TelegramBrowseSession?
     }
+
+    private struct DownloadProblem {
+        let title: String
+        let message: String
+    }
     private var selectedFolder: TelegramDialogFilter? {
         guard case .folder(let id) = tab else { return nil }
         return folders.first { $0.id == id }
@@ -104,6 +113,14 @@ struct TelegramFolderView: View {
     }
     private var selectedRows: [TelegramRow] { displayed.filter { selection.contains($0.id) } }
     private var canCopySelection: Bool { !selectedRows.isEmpty && selectedRows.allSatisfy { !$0.protected && !$0.item.isDir } }
+    private var hasCurrentDownloadListing: Bool {
+        isChat && !loading && problem == nil && downloadListing?.0 == browseRoute && downloadListing?.1 == listingRequest()
+    }
+    private var canDownloadSelection: Bool {
+        guard hasCurrentDownloadListing, downloadCheck == nil, !selection.isEmpty else { return false }
+        let targets = selectedRows
+        return Set(targets.map(\.id)) == selection && targets.allSatisfy { downloadMedia(in: $0) != nil }
+    }
     private var items: [EngineItem] { displayed.map(\.item) }
     private var searchPrompt: String {
         if !isChat { return String(localized: "Search Chats") }
@@ -218,18 +235,39 @@ struct TelegramFolderView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             BrowserDock(query: $query, prompt: searchPrompt, showTransfers: $showTransfers) {
                 if selecting {
-                    HStack {
-                        Button("Copy To…") { transferPlan = makePlan(selectedRows) }.disabled(!canCopySelection)
-                        Text("\(selection.count) Selected").font(.footnote).foregroundStyle(.secondary)
-                        Spacer()
-                        Button(selection.count == displayed.count ? "Deselect All" : "Select All") {
-                            selection = selection.count == displayed.count ? [] : Set(displayed.filter { !$0.item.isDir }.map(\.id))
+                    FileSelectionActions {
+                        if isChat && problem == nil {
+                            Button {
+                                guard canDownloadSelection else { return }
+                                beginDownload(selectedRows, selectionIDs: selection)
+                            } label: {
+                                Label("Download…", systemImage: "arrow.down.to.line").frame(minHeight: 44)
+                            }
+                            .disabled(!canDownloadSelection)
                         }
-                    }.frame(minHeight: 44)
+                        Button {
+                            transferPlan = makePlan(selectedRows)
+                        } label: {
+                            Text("Copy To…").frame(minHeight: 44)
+                        }
+                        .disabled(!canCopySelection)
+                    } other: {
+                        Text("\(selection.count) Selected").font(.footnote).foregroundStyle(.secondary)
+                        Button {
+                            selection = selection.count == displayed.count ? [] : Set(displayed.filter { !$0.item.isDir }.map(\.id))
+                        } label: {
+                            Text(selection.count == displayed.count ? "Deselect All" : "Select All").frame(minHeight: 44)
+                        }
+                    }
+                }
+                if downloadCheck != nil {
+                    ProgressView("Checking Download…").font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
         .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
+        .onChange(of: transferPlan?.id) { _, id in if id != nil { downloadCheck?.cancel() } }
         .sheet(item: $info) { row in TelegramInfoView(row: row, chat: title, connectionName: model.title(for: location)) }
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $reconnect, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
@@ -246,6 +284,10 @@ struct TelegramFolderView: View {
         .alert(sendProblem?.title ?? "Couldn't Send", isPresented: Binding(get: { sendProblem != nil }, set: { if !$0 { sendProblem = nil } })) {
             Button("Cancel", role: .cancel) { sendProblem = nil }
         } message: { Text(sendProblem?.message() ?? "") }
+        .alert(downloadProblem?.title ?? "", isPresented: Binding(get: { downloadProblem != nil }, set: { if !$0 { downloadProblem = nil } })) {
+            Button("OK", role: .cancel) { downloadProblem = nil }
+        } message: { Text(downloadProblem?.message ?? "") }
+        .onDisappear { downloadCheck?.cancel() }
         .disabled(sending)
     }
 
@@ -603,6 +645,10 @@ struct TelegramFolderView: View {
     @ViewBuilder
     private func rowActions(_ row: TelegramRow) -> some View {
         Button("Open") { viewer.open(row.item, location: location, directory: path, siblings: items) }
+        if hasCurrentDownloadListing, downloadMedia(in: row) != nil {
+            Button("Download…", systemImage: "arrow.down.to.line") { beginDownload([row]) }
+                .disabled(downloadCheck != nil)
+        }
         Button("Copy To…") { transferPlan = makePlan([row]) }.disabled(row.protected)
         Button("Share") { viewer.share(FileRef(row.item, location: location, directory: path)) }.disabled(row.protected)
         Button("Get Info") { info = row }
@@ -611,6 +657,71 @@ struct TelegramFolderView: View {
 
     private func toggle(_ row: TelegramRow) {
         if selection.contains(row.id) { selection.remove(row.id) } else { selection.insert(row.id) }
+    }
+
+    /// The full opaque path must name a file in this chat/topic, not just a
+    /// similarly named attachment. Keep using that exact path for the plan.
+    private func downloadMedia(in row: TelegramRow) -> TelegramMediaID? {
+        guard row.kind == .file, !downloadProtected.contains(row.id),
+              model.canDownload(source: location, isDirectory: row.item.isDir, sourcePath: row.item.path, isProtected: row.protected),
+              (row.item.path as NSString).deletingLastPathComponent == path,
+              let route = try? TelegramRoute.decode(row.item.path), !route.topics,
+              let message = route.media, message.folder == scope.folder else { return nil }
+        return message
+    }
+
+    private func beginDownload(_ targets: [TelegramRow], selectionIDs: Set<String>? = nil) {
+        guard downloadCheck == nil, transferPlan == nil, let first = targets.first, hasCurrentDownloadListing,
+              let session = browseRoute.session, let folder = scope.folder,
+              Set(targets.map(\.id)).count == targets.count else { return }
+        let currentRows = Set(rows)
+        let messages = targets.compactMap { currentRows.contains($0) ? downloadMedia(in: $0) : nil }
+        guard messages.count == targets.count else { return }
+        let route = browseRoute
+        let request = listingRequest()
+        let stillCurrent = {
+            !Task.isCancelled && self.transferPlan == nil && self.browseRoute == route && self.listingRequest() == request &&
+                (selectionIDs.map { self.selecting && self.selection == $0 } ?? true)
+        }
+        downloadCheck = Task {
+            defer { downloadCheck = nil }
+            do {
+                guard !model.offline else { throw TelegramError.network }
+                // Listing rows expose chat protection, not the message's
+                // no-forward flag. Only after a tap, check both using metadata.
+                guard stillCurrent() else { return }
+                let chat = try await model.telegramChat(session.connection, folder: folder)
+                guard stillCurrent() else { return }
+                guard !chat.isProtected else { throw TelegramError.protectedContent }
+                let service = try await model.telegramService(session.connection)
+                var sourceFileNames: [String: String] = [:]
+                for (row, message) in zip(targets, messages) {
+                    let item = try await service.item(message)
+                    guard stillCurrent() else { return }
+                    guard item.id == message else { throw TelegramError.mediaUnavailable }
+                    if item.isProtected {
+                        downloadProtected.insert(row.id)
+                        throw TelegramError.protectedContent
+                    }
+                    // Telegram can disambiguate the browser label for duplicate
+                    // attachments. Download keeps their actual names so the
+                    // destination picker can offer Keep Both or Skip.
+                    let name = item.originalName.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? item.fileName
+                    guard DownloadDestination.isComponent(name) else { throw TelegramError.mediaUnavailable }
+                    sourceFileNames[row.id] = name
+                }
+                let sourcePaths = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0.item.path) })
+                transferPlan = TransferPlan(action: "copy", name: first.id, source: location, sourceDirectory: path,
+                                            additionalNames: targets.dropFirst().map(\.id), sourcePaths: sourcePaths,
+                                            sourceFileNames: sourceFileNames, intent: .download)
+            } catch {
+                guard stillCurrent() else { return }
+                let title = targets.count == 1
+                    ? String(localized: "Couldn't Download “\(first.item.name)”")
+                    : String(localized: "Couldn't Download \(targets.count) Files")
+                downloadProblem = DownloadProblem(title: title, message: TelegramProblem.from(error).message())
+            }
+        }
     }
 
     private func makePlan(_ targets: [TelegramRow]) -> TransferPlan? {
@@ -684,6 +795,8 @@ struct TelegramFolderView: View {
     }
 
     private func clear() {
+        downloadCheck?.cancel()
+        downloadListing = nil; downloadProtected = []; downloadProblem = nil
         rows = []; next = nil; problem = nil; pageProblem = nil; selection = []; loading = false; paging = false
         tabRows = [:]; folders = []; tab = .all; readOnly = false
         requestID = UUID()
@@ -709,6 +822,7 @@ struct TelegramFolderView: View {
             try Task.checkCancellation()
             guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             if rows != page.rows { rows = page.rows }
+            downloadListing = (browseRoute, request)
             next = page.next
             if scope == .root, tabRows[request.tab] != page.rows { tabRows[request.tab] = page.rows }
             if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
