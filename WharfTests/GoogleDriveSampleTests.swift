@@ -140,7 +140,7 @@ struct GoogleDriveSampleTests {
         reads.removeAll()
         let page1 = try model.googleDrivePage(location: source, directory: "", token: nil)
         let cursor = try #require(page1.nextPageToken)
-        let folder = try #require(page1.items.first(where: \.isDir))
+        let folder = try #require(page1.items.first { $0.isDir })
         #expect(throws: GoogleDriveSample.PagingError.rejectedToken) { try model.googleDrivePage(location: foreign, directory: "", token: cursor) }
         #expect(throws: GoogleDriveSample.PagingError.rejectedToken) { try model.googleDrivePage(location: source, directory: folder.path, token: cursor) }
         let page2 = try model.googleDrivePage(location: source, directory: "", token: cursor)
@@ -229,7 +229,7 @@ struct GoogleDriveSampleTests {
         let connection = try #require(model.connections.first)
         let source = LocationRef.connection(connection.id)
         let rootItems = try await model.list(location: source, path: "")
-        let folder = try #require(rootItems.first(where: \.isDir))
+        let folder = try #require(rootItems.first { $0.isDir })
         let archive = try await model.list(location: source, path: folder.path)
         let item = try #require(archive.first { $0.name == "Trail Map.pdf" })
         let metadata = try #require(model.googleDriveFile(location: source, directory: folder.path, path: item.path))
