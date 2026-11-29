@@ -329,8 +329,8 @@ final class OfflinePlaybackStore {
     }
 
     func markPlayed(_ id: UUID) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        var entry = entries[index]
+        guard let position = entries.firstIndex(where: { $0.id == id }) else { return }
+        var entry = entries[position]
         entry.lastPlayedAt = max(entry.lastPlayedAt ?? entry.insertedAt, clock())
         do {
             try requireLayout()
@@ -342,7 +342,7 @@ final class OfflinePlaybackStore {
                 return
             }
             try writeIndex(entry, in: directory)
-            entries[index] = entry
+            entries[position] = entry
             sortEntries()
         } catch {
             reconcile()
