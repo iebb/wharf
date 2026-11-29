@@ -213,10 +213,17 @@ struct PlaybackFailureView: View {
 
 // MARK: - Audio
 
-enum NowPlayingTextStyle {
-    static func detail(_ colorScheme: ColorScheme) -> AnyShapeStyle {
-        if colorScheme == .dark { return AnyShapeStyle(HierarchicalShapeStyle.secondary) }
-        return AnyShapeStyle(Color(WharfColor.hex(0x636366)))
+enum NowPlayingPalette {
+    static func surface(_ colorScheme: ColorScheme) -> Color {
+        Color(WharfColor.hex(colorScheme == .dark ? 0x1C1C1E : 0xFFFFFF))
+    }
+
+    static func detail(_ colorScheme: ColorScheme) -> Color {
+        Color(WharfColor.hex(colorScheme == .dark ? 0xA8ABB2 : 0x636366))
+    }
+
+    static func timedNeighbor(_ colorScheme: ColorScheme) -> Color {
+        Color(WharfColor.hex(colorScheme == .dark ? 0xA8ABB2 : 0x565963))
     }
 }
 
@@ -231,6 +238,7 @@ struct NowPlayingView: View {
     var inColumn = false
     @State private var scrubbing: Double?
     @State private var showQueue = false
+    @State private var documentScrollPhase = ScrollPhase.idle
     private var showLyrics: Bool { viewer.nowPlayingShowsLyrics }
     private var canToggleLyrics: Bool { playback.phase == .ready && !playback.hasVideo }
 
@@ -264,10 +272,13 @@ struct NowPlayingView: View {
                 scrollingPlayer
             }
             .frame(maxWidth: 560)
+            .padding(.horizontal, 20)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { NowPlayingPalette.surface(colorScheme).ignoresSafeArea() }
         }
         .sheet(isPresented: $showQueue) { NavigationStack { UpNextView() } }
         .presentationDetents([.large])
+        .presentationBackground(NowPlayingPalette.surface(colorScheme))
         .viewerActions(.nowPlaying)
     }
 
@@ -286,17 +297,17 @@ struct NowPlayingView: View {
                     let side = min(coverLimit, geometry.size.width, geometry.size.height)
                     if side > 0 {
                         artworkView(side: side, radius: 16, iconSize: min(72, side * 0.38))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
-            // State an ideal reading height for ViewThatFits, independent of the
-            // selected mode and the length or loading state of the lyrics.
-            .frame(minHeight: 144, idealHeight: 144, maxHeight: .infinity)
+            // Measure the same minimum media slot in every mode; if it and the
+            // full controls don't fit, ViewThatFits switches to one scroll view.
+            .frame(minHeight: 160, idealHeight: 160, maxHeight: .infinity)
             playerControls
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(20)
+        .padding(.vertical, 20)
     }
 
     private var scrollingPlayer: some View {
@@ -317,10 +328,14 @@ struct NowPlayingView: View {
                         .frame(height: dynamicTypeSize.isAccessibilitySize ? 120 : 144)
                     }
                 }
-                .padding(20)
+                .padding(.vertical, 20)
             }
+            .onScrollPhaseChange { _, phase in documentScrollPhase = phase }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if isReading { LyricsPanel.DocumentTools(lyrics: playback.lyrics, proxy: proxy) }
+                if isReading {
+                    LyricsPanel.DocumentTools(lyrics: playback.lyrics, proxy: proxy, scrollPhase: documentScrollPhase)
+                        .id(playback.current?.id)
+                }
             }
             .onChange(of: playback.current?.id) { _, _ in
                 if isReading && !voiceOver { proxy.scrollTo(PlayerScrollAnchor.controls, anchor: .top) }
@@ -333,6 +348,8 @@ struct NowPlayingView: View {
     private func lyricsPanel(sharesPlayerScroll: Bool = false) -> some View {
         LyricsPanel(lyrics: playback.lyrics, sharesPlayerScroll: sharesPlayerScroll)
             .id(playback.current?.id)
+            .frame(maxWidth: 520, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var playerControls: some View {
@@ -351,8 +368,7 @@ struct NowPlayingView: View {
     }
 
     private var identity: some View {
-        let largeText = dynamicTypeSize.isAccessibilitySize
-        return HStack(spacing: 12) {
+        HStack(spacing: 12) {
             // Reserve the same width in both modes so long titles wrap the same
             // way and changing modes does not move the position or transport.
             if isReading {
@@ -360,19 +376,16 @@ struct NowPlayingView: View {
             } else {
                 Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
             }
-            VStack(alignment: largeText ? .leading : .center, spacing: 4) {
-                Text(playback.title).font(.title.weight(.semibold))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(playback.title).font(.headline.weight(.semibold))
                 if let source = sourceLine {
-                    Text(source).font(.footnote).foregroundStyle(NowPlayingTextStyle.detail(colorScheme))
+                    Text(source).font(.footnote).foregroundStyle(NowPlayingPalette.detail(colorScheme))
                 }
             }
-            .multilineTextAlignment(largeText ? .leading : .center)
+            .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
-            if !largeText {
-                Color.clear.frame(width: 48, height: 1).accessibilityHidden(true)
-            }
         }
-        .frame(maxWidth: .infinity, alignment: largeText ? .leading : .center)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var coverLimit: CGFloat { sizeClass == .regular ? 320 : 235 }
@@ -417,10 +430,11 @@ struct NowPlayingView: View {
                 if total > 0 { Text("-\(PlaybackText.time(total - value))") }
             }
             .font(.footnote.monospacedDigit())
-            .foregroundStyle(NowPlayingTextStyle.detail(colorScheme))
+            .foregroundStyle(NowPlayingPalette.detail(colorScheme))
             .accessibilityHidden(true)
             if playback.phase == .ready && !playback.seekable {
-                Text("Seeking isn't available for this file.").font(.footnote).foregroundStyle(.secondary)
+                Text("Seeking isn't available for this file.").font(.footnote)
+                    .foregroundStyle(NowPlayingPalette.detail(colorScheme))
             }
         }
     }
