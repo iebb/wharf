@@ -89,10 +89,13 @@ struct DestinationPicker: View {
     @State private var loading = false
     @State private var loaded = false
     @State private var message: String?
+    @State private var terminalDownloadIssue: DropboxSampleDownloadIssue?
     @State private var conflict: ConflictDecision?
     @State private var continueDecisions = false
     @State private var cancelBatch = false
     @State private var starting = false
+    @State private var batchID: UUID?
+    @State private var showingPicker = false
     @State private var remainingFiles: [TransferPlan.File]?
     @State private var choices: [TransferChoice] = []
     @State private var decisionIndex = 0
@@ -125,8 +128,12 @@ struct DestinationPicker: View {
         return plan.action == "copy" && plan.names.count == 1 && EmailCopyAdapter.isSafeLeaf(plan.name)
             && plan.sourcePaths[plan.name].map(EmailCopyAdapter.isExactHandle) == true
     }
+    private var sampleSource: Bool { model.isDropboxSample(plan.source) }
+    private var validSource: Bool {
+        model.allowsFolderRoute(plan.source) && (!sampleSource || (downloading && plan.action == "copy"))
+    }
     private func accepts(_ target: LocationRef) -> Bool {
-        (!downloading || target == .local) && !model.isEmail(target)
+        (!downloading || target == .local) && model.isWritableDestination(target)
             && (!(emailSource || plan.action == "move") || !model.isTelegram(target))
     }
     private var telegram: Bool { location.map(model.isTelegram) ?? false }
@@ -151,7 +158,7 @@ struct DestinationPicker: View {
     }
     private var primary: DestinationPrimaryState {
         // Send Here only inside a chat or topic.
-        let valid = location.map(accepts) == true && validEmailPlan && loaded && !loading && !starting && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting && terminalDownloadIssue == nil && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
         return .resolve(valid: valid, writability: writability)
     }
     private var sendTitle: String {
@@ -212,6 +219,19 @@ struct DestinationPicker: View {
     private var sameParent: Bool { location == plan.source && directory == plan.sourceDirectory }
 
     var body: some View {
+        if validSource {
+            activePicker
+        } else {
+            NavigationStack {
+                ContentUnavailableView("Connection Unavailable", systemImage: "folder")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    }
+            }
+        }
+    }
+
+    private var activePicker: some View {
         NavigationStack {
             pickerContents
             .safeAreaInset(edge: .top) {
@@ -256,8 +276,7 @@ struct DestinationPicker: View {
             .confirmationDialog(sendTitle, isPresented: $confirmSend, titleVisibility: .visible) {
                 Button(pendingFiles.count == 1 ? "Send File" : "Send \(pendingFiles.count) Files") {
                     choices = pendingFiles.map { TransferChoice(file: $0, destinationName: $0.name, replace: false) }
-                    starting = true
-                    Task { await startBatch() }
+                    scheduleBatch()
                 }
                 Button("Cancel", role: .cancel) { }
             } message: {
@@ -266,6 +285,12 @@ struct DestinationPicker: View {
                     : "This sends the selected files as documents in “\(destinationTitle)”. People who can read this chat can access them.")
             }
             .interactiveDismissDisabled(starting)
+            .onAppear { showingPicker = true }
+            .onDisappear {
+                showingPicker = false
+                batchID = nil
+                starting = false
+            }
             .task {
                 if downloading && !loaded && !loading { await load() }
             }
@@ -281,6 +306,13 @@ struct DestinationPicker: View {
                     case .cancel: choices = []; cancelBatch = true; conflict = nil
                     }
                 }
+            }
+            .alert(terminalDownloadIssue?.title ?? "", isPresented: Binding(
+                get: { terminalDownloadIssue != nil }, set: { if !$0 { terminalDownloadIssue = nil; dismiss() } }
+            ), presenting: terminalDownloadIssue) { _ in
+                Button("Done") { dismiss() }
+            } message: { issue in
+                Text(issue.message)
             }
             .alert("New Folder", isPresented: $showNewFolder) {
                 TextField("Name", text: $newFolderName)
@@ -337,11 +369,11 @@ struct DestinationPicker: View {
             Section {
                 if downloading {
                     downloadSummary
-                    if !primary.showsReadOnlyLine { newFolderButton }
+                    if !sampleSource && !primary.showsReadOnlyLine { newFolderButton }
                     if !directory.isEmpty { Button("Go Up", systemImage: "chevron.up") { openLocalFolder(parent(directory)) } }
                 } else {
                     Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }
-                    if !telegram && !primary.showsReadOnlyLine { newFolderButton }
+                    if !sampleSource && !telegram && !primary.showsReadOnlyLine { newFolderButton }
                     Text(model.title(for: location)).font(.headline)
                     if telegram {
                         if !directory.isEmpty {
@@ -390,7 +422,7 @@ struct DestinationPicker: View {
                 ForEach(model.pickedFolders) { folder in Button(folder.name) { choose(.folder(folder.id)) } }
             }
             Section("Connections") {
-                ForEach(model.connections.filter { accepts(.connection($0.id)) }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
+                ForEach(model.visibleConnections.filter { accepts(.connection($0.id)) }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
             }
         }
     }
@@ -504,7 +536,7 @@ struct DestinationPicker: View {
     }
 
     private func load() async {
-        guard let location else { return }
+        guard let location, accepts(location) else { return }
         let requestID = UUID()
         loadID = requestID
         let requestedDirectory = directory
@@ -569,24 +601,22 @@ struct DestinationPicker: View {
     }
 
     private func advanceDecisions() {
+        guard showingPicker, !starting, !cancelBatch, validSource else { return }
         while decisionIndex < pendingFiles.count {
             let file = pendingFiles[decisionIndex]
             let name = file.suggestedName
             let key = nameKey(name)
             if reservedNames.contains(key) {
                 let canReplace: Bool
-                if downloading {
+                if sampleSource {
+                    canReplace = false
+                } else if downloading {
                     canReplace = !selectedNames.contains(key) && model.canReplaceDownloadFile(named: name, directory: directory)
                 } else {
                     let existing = items.first { nameKey($0.name) == key }
                     canReplace = !sameParent && existing?.isDir == false
                 }
-                conflict = ConflictDecision(
-                    name: name,
-                    proposedName: keepBothName(name),
-                    canReplace: canReplace,
-                    index: decisionIndex
-                )
+                conflict = ConflictDecision(name: name, proposedName: keepBothName(name), canReplace: canReplace, index: decisionIndex)
                 return
             }
             choices.append(TransferChoice(file: file, destinationName: name, replace: false))
@@ -594,8 +624,15 @@ struct DestinationPicker: View {
             selectedNames.insert(key)
             decisionIndex += 1
         }
+        scheduleBatch()
+    }
+
+    private func scheduleBatch() {
+        guard showingPicker, !starting, validSource else { return }
+        let id = UUID()
+        batchID = id
         starting = true
-        Task { await startBatch() }
+        Task { await startBatch(id) }
     }
 
     private func keepBothName(_ name: String) -> String {
@@ -610,7 +647,8 @@ struct DestinationPicker: View {
     }
 
     private func decide(_ decision: ConflictDecision, name: String, replace: Bool) {
-        guard conflict?.id == decision.id, decisionIndex == decision.index else { return }
+        guard conflict?.id == decision.id, decisionIndex == decision.index, validSource,
+              pendingFiles.indices.contains(decision.index), !replace || (!sampleSource && decision.canReplace) else { return }
         choices.append(TransferChoice(file: pendingFiles[decision.index], destinationName: name, replace: replace))
         let key = nameKey(name)
         reservedNames.insert(key)
@@ -629,15 +667,18 @@ struct DestinationPicker: View {
         conflict = nil
     }
 
-    private func startBatch() async {
-        defer { starting = false }
-        guard let location, accepts(location), validEmailPlan else { return }
+    private func startBatch(_ id: UUID) async {
+        defer {
+            if batchID == id { batchID = nil; starting = false }
+        }
+        guard batchID == id, !Task.isCancelled, let location, accepts(location), validEmailPlan, validSource else { return }
         guard !emailSource || directory.isEmpty || directory.split(separator: "/", omittingEmptySubsequences: false)
             .allSatisfy({ EmailCopyAdapter.isSafeLeaf(String($0)) }) else { return }
         let targetDirectory = directory
         // Remove only the finished position, not all entries with the same name.
         remainingFiles = choices.map(\.file)
         for choice in choices {
+            guard batchID == id, !Task.isCancelled, validSource else { return }
             do {
                 if emailSource && !EmailCopyAdapter.isSafeLeaf(choice.destinationName) {
                     throw EngineFailure(code: "invalid-name", message: "", data: nil)
@@ -646,7 +687,14 @@ struct DestinationPicker: View {
                                               sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: targetDirectory,
                                               replace: choice.replace, destinationName: choice.destinationName, sourcePath: choice.file.path,
                                               destinationChat: telegram ? destinationTitle : nil, intent: plan.intent)
+                guard batchID == id else { return }
                 remainingFiles?.removeFirst()
+            } catch let issue as DropboxSampleDownloadIssue {
+                guard batchID == id else { return }
+                // The file may already be present. End this picker rather than
+                // feeding the committed item back into the conflict/retry flow.
+                terminalDownloadIssue = issue
+                return
             } catch {
                 // Refresh before a retry so newly created conflicts get a fresh decision.
                 if downloading {
@@ -670,7 +718,7 @@ struct DestinationPicker: View {
     }
 
     private func createFolder() async {
-        guard let location else { return }
+        guard validSource, !sampleSource, let location else { return }
         let name = newFolderName
         let destinationDirectory = directory
         if let problem = NameRules.problem(for: name) { creationError = problem; return }
@@ -701,7 +749,7 @@ struct TransfersView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var orderedJobs: [TransferJob] {
-        model.transfers.filter { isActive($0) } + model.transfers.filter { !isActive($0) }
+        model.visibleTransfers.filter { isActive($0) } + model.visibleTransfers.filter { !isActive($0) }
     }
     private func isActive(_ job: TransferJob) -> Bool { ["waiting", "copying", "moving"].contains(job.state) }
 
@@ -711,7 +759,7 @@ struct TransfersView: View {
                 Section {
                     Text("Keep Wharf open while transferring. Retry starts a new copy from the beginning.").font(.footnote).foregroundStyle(.secondary)
                 }
-                if model.transfers.isEmpty && model.offlineCacheJob == nil {
+                if model.visibleTransfers.isEmpty && model.offlineCacheJob == nil {
                     ContentUnavailableView("No Transfers", systemImage: "arrow.left.arrow.right", description: Text("Copies and moves appear here."))
                 }
                 if let job = model.offlineCacheJob, job.active { cacheRow(job) }
@@ -752,7 +800,8 @@ struct TransfersView: View {
                             if job.destinationExists == true { Text("A file remains at the destination. Check it before retrying.").font(.footnote) }
                         }
                         if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" && !model.isTelegram(job.destination)
-                            && (!EmailCopyAdapter.owns(job.id) || model.isEmail(job.source)) {
+                            && (!EmailCopyAdapter.owns(job.id) || model.isEmail(job.source))
+                            && !job.id.hasPrefix(DropboxSample.downloadPrefix) {
                             Button("Retry") { retryPlan = .retrying(job) }
                         }
                     }.padding(.vertical, 6)
@@ -763,14 +812,14 @@ struct TransfersView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Clear Finished") { model.clearFinished() }
-                        .disabled(model.transfers.isEmpty && model.offlineCacheJob?.active != false)
+                        .disabled(model.visibleTransfers.isEmpty && model.offlineCacheJob?.active != false)
                 }
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .navigationDestination(for: CompletedFileRoute.self) { route in
                 if let id = route.downloadJobID {
                     // Recheck on navigation as well; the file can change after the link was rendered.
-                    let reveal = model.transfers.first(where: { $0.id == id }).map { canShowInFolder($0) } ?? false
+                    let reveal = model.visibleTransfers.first(where: { $0.id == id }).map { canShowInFolder($0) } ?? false
                     FolderView(location: route.folder.location, path: route.folder.path,
                                highlightedName: reveal ? route.name : nil, revealDownloadedFile: reveal)
                 } else {
