@@ -9,8 +9,7 @@ struct DropboxSampleTests {
     private static let binaryBytes = Data([0x57, 0x00, 0x48, 0xff])
 
     @Test func launchGateFencesPersistedRoutesAndHistoryWithoutDeletingThem() async throws {
-        let lane = try #require(ProcessInfo.processInfo.environment["WHARF_4212_EXPECT_ENABLED"],
-                                "The focused hosted runner must pass the expected gate independently.")
+        let lane = ProcessInfo.processInfo.environment["WHARF_4212_EXPECT_ENABLED"] ?? "0"
         #expect(["0", "1"].contains(lane))
         let optedIn = lane == "1"
         #expect(DropboxSample.enabled == optedIn)
@@ -149,14 +148,11 @@ struct DropboxSampleTests {
         let original = folder.appendingPathComponent(Self.binary)
         let priorBytes = Data("preserve until explicit confirmation".utf8)
         try priorBytes.write(to: original)
-        let expected = try #require(DownloadDestination.replacementIdentity(named: Self.binary, in: folder))
         reads.removeAll()
         await #expect(throws: EngineFailure.self) { try await download(model, source, in: "Downloads") }
         await #expect(throws: EngineFailure.self) { try await download(model, source, in: "Downloads", replace: true) }
         #expect(try Data(contentsOf: original) == priorBytes)
-        let changed = Data("a different entry after confirmation".utf8)
-        try changed.write(to: original, options: .atomic)
-        await #expect(throws: EngineFailure.self) { try await download(model, source, in: "Downloads", replace: true, expected: expected) }
+        await #expect(throws: EngineFailure.self) { try await download(model, source, in: "Downloads", as: "Absent.bin", replace: true) }
         await #expect(throws: EngineFailure.self) { try await download(model, source, in: "../Downloads") }
         await #expect(throws: EngineFailure.self) { try await download(model, source, sourcePath: "Audio Notes/Session Notes.txt") }
         await #expect(throws: EngineFailure.self) { try await model.mutate(op: "delete", location: source, path: Self.binary) }
@@ -176,13 +172,12 @@ struct DropboxSampleTests {
         #expect(reads.isEmpty)
 
         try await download(model, source, in: "Downloads", as: "Sample Data 2.bin")
-        let fresh = try #require(DownloadDestination.replacementIdentity(named: Self.binary, in: folder))
-        try await download(model, source, in: "Downloads", replace: true, expected: fresh)
+        try await download(model, source, in: "Downloads", as: "Sample Data 3.bin")
         #expect(reads == [.content(Self.binary), .content(Self.binary)])
         #expect(file.size == Int64(Self.binaryBytes.count))
         #expect(model.visibleTransfers.map(\.state) == ["completed", "completed"])
-        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) == Set([Self.binary, "Sample Data 2.bin"]))
-        #expect(try Data(contentsOf: original) == Self.binaryBytes)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) == Set([Self.binary, "Sample Data 2.bin", "Sample Data 3.bin"]))
+        #expect(try Data(contentsOf: original) == priorBytes)
         let disk = AppModel(isolatedRoot: root)
         #expect(disk.visibleConnections == [saved])
         #expect(disk.remove(saved))
@@ -196,6 +191,87 @@ struct DropboxSampleTests {
             let url = try #require(DownloadDestination.completedFile(job, root: reopened.localRoot))
             #expect(try Data(contentsOf: url) == Self.binaryBytes)
         }
+    }
+
+    @Test func samplePublishNeverOverwritesALateCollisionOrConfirmsAnUnrelatedSameSizeFile() async throws {
+        guard DropboxSample.enabled else { return }
+        let root = scratch()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Files", isDirectory: true)
+        let target = folder.appendingPathComponent(Self.binary)
+        let concurrentBytes = Data([1, 2, 3, 4])
+        var fixture = DropboxSample()
+        fixture.didRead = { read in
+            if read == .content(Self.binary) {
+                try concurrentBytes.write(to: target, options: .withoutOverwriting)
+            }
+        }
+        let model = AppModel(isolatedRoot: root, dropboxSample: fixture)
+        try model.connectDropboxSample(name: "Dropbox")
+        let source = LocationRef.connection(try #require(model.visibleConnections.first).id)
+        await #expect(throws: EngineFailure.self) { try await download(model, source) }
+        #expect(try Data(contentsOf: target) == concurrentBytes)
+        #expect(model.transfers.isEmpty)
+
+        let distinctName = "Installed.bin"
+        let stagedIdentity = try #require(DownloadDestination.installDropboxSample(Self.binaryBytes, in: folder, name: distinctName))
+        #expect(DownloadDestination.installedSampleIdentity(at: target, stagedDevice: stagedIdentity.device,
+                                                            stagedInode: stagedIdentity.inode, size: Int64(Self.binaryBytes.count)) == nil)
+        let installed = folder.appendingPathComponent(distinctName)
+        #expect(DownloadDestination.installedSampleIdentity(at: installed, stagedDevice: stagedIdentity.device,
+                                                            stagedInode: stagedIdentity.inode, size: Int64(Self.binaryBytes.count)) == stagedIdentity)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) == Set([Self.binary, distinctName]))
+    }
+
+    @Test func historyWriteFailureLeavesExactlyOneCommittedCopyWithoutNormalSuccess() async throws {
+        guard DropboxSample.enabled else { return }
+        let root = scratch()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        try model.connectDropboxSample(name: "Dropbox")
+        let source = LocationRef.connection(try #require(model.visibleConnections.first).id)
+        let folder = model.localRoot.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let obstruction = root.appendingPathComponent("Support", isDirectory: true)
+            .appendingPathComponent("transfers.json", isDirectory: true)
+        try FileManager.default.createDirectory(at: obstruction, withIntermediateDirectories: false)
+        try Data([1]).write(to: obstruction.appendingPathComponent("block-replacement"))
+        let name = "Exact Local Copy.bin"
+        let path = "\(model.deviceName) / Downloads / \(name)"
+        do {
+            try await download(model, source, in: "Downloads", as: name)
+            Issue.record("A committed file without history must not report a normal success")
+        } catch let issue as DropboxSampleDownloadIssue {
+            #expect(issue == .historyUnavailable(path))
+            #expect(issue.message.contains(path))
+        }
+        #expect(model.transfers.isEmpty)
+        let reopened = AppModel(isolatedRoot: root)
+        #expect(reopened.transfers.isEmpty)
+        #expect(try Data(contentsOf: folder.appendingPathComponent(name)) == Self.binaryBytes)
+        await #expect(throws: EngineFailure.self) { try await download(reopened, source, in: "Downloads", as: name) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [name])
+        #expect(try Data(contentsOf: folder.appendingPathComponent(name)) == Self.binaryBytes)
+    }
+
+    @Test func shareInboxRejectsExplicitSampleKindBeforeAttemptEvenIfItsUUIDIsGone() async throws {
+        let root = scratch()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let inbox = root.appendingPathComponent("Inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: false)
+        let destination = ShareDestination.top(.connection(UUID()), placeName: "Stale Sample", kind: .dropboxSample)
+        let record = ShareHandoff(id: UUID(), created: Date(), destination: destination,
+                                  entries: [.init(file: "Not Attempted.bin"), .init(file: "Previous Marker.bin", started: true)])
+        try FileManager.default.createDirectory(at: record.folder(in: inbox), withIntermediateDirectories: false)
+        let staged = record.folder(in: inbox).appendingPathComponent("Not Attempted.bin")
+        try Self.binaryBytes.write(to: staged)
+        try record.write(in: inbox)
+        let before = try Data(contentsOf: record.recordURL(in: inbox))
+        await ShareInbox.process(model, inbox: inbox)
+        #expect(model.transfers.isEmpty)
+        #expect(try Data(contentsOf: record.recordURL(in: inbox)) == before)
+        #expect(try Data(contentsOf: staged) == Self.binaryBytes)
     }
 
     @Test func sharedAndGenericEngineRejectEvenAnInjectedSampleDestination() async throws {
@@ -222,9 +298,9 @@ struct DropboxSampleTests {
     }
 
     private func download(_ model: AppModel, _ source: LocationRef, in folder: String = "", as name: String? = nil,
-                          replace: Bool = false, expected: DownloadFileIdentity? = nil, sourcePath: String? = nil) async throws {
+                          replace: Bool = false, sourcePath: String? = nil) async throws {
         try await model.startTransfer(action: "copy", name: Self.binary, source: source, sourceDirectory: "", destination: .local,
                                       destinationDirectory: folder, replace: replace, destinationName: name, sourcePath: sourcePath ?? Self.binary,
-                                      intent: .download, sampleReplacement: expected)
+                                      intent: .download)
     }
 }

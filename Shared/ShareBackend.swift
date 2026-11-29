@@ -94,15 +94,17 @@ final class EngineShareBackend: ShareBackend {
     func recents() -> [ShareDestination] {
         let usable = places()
         let ready = Set((usable.locations + usable.connections).filter { $0.unavailable == nil }.map { FolderKeyText.key($0.destination.location, path: "") })
-        return ShareRecents.load().filter { ready.contains(FolderKeyText.key($0.location, path: "")) }
+        return ShareRecents.load().filter { $0.kind != .dropboxSample && ready.contains(FolderKeyText.key($0.location, path: "")) }
     }
 
     func remember(_ destination: ShareDestination) {
+        guard destination.kind != .dropboxSample else { return }
         if case .connection(let id) = destination.location, connection(id) == nil { return }
         ShareRecents.save(ShareRecents.adding(destination, to: ShareRecents.load()))
     }
 
     func folders(in destination: ShareDestination) async throws -> [ShareFolderEntry] {
+        guard destination.kind != .dropboxSample else { throw EngineFailure(code: "denied", message: "", data: nil) }
         if case .connection(let id) = destination.location, connection(id)?.connection.service == .telegram {
             return telegramEntries(id, in: destination)
         }
@@ -133,6 +135,7 @@ final class EngineShareBackend: ShareBackend {
     }
 
     func existingNames(in destination: ShareDestination) async throws -> Set<String> {
+        guard destination.kind != .dropboxSample else { throw EngineFailure(code: "denied", message: "", data: nil) }
         guard !destination.isTelegram else { return [] }
         let items = try await EngineClient.call(EngineRequest(op: "list", spec: try spec(destination), path: "")).data?.items ?? []
         return Set(items.map(\.name))
@@ -179,6 +182,7 @@ final class EngineShareBackend: ShareBackend {
     }
 
     func icon(for destination: ShareDestination) -> PlaceIcon {
+        guard destination.kind != .dropboxSample else { return .kind }
         guard case .connection(let id) = destination.location, let entry = connection(id) else {
             if case .folder(let id) = destination.location { return IconPolicy.resolved(choice: PlaceIconStore.load(id), automatic: nil, kind: .files) }
             if case .local = destination.location { return IconPolicy.resolved(choice: PlaceIconStore.load(IconChoice.deviceID), automatic: nil, kind: .device) }
@@ -195,7 +199,8 @@ final class EngineShareBackend: ShareBackend {
     }
 
     func handOff(_ items: [ShareItem], to destination: ShareDestination) throws {
-        guard case .connection(let id) = destination.location, connection(id)?.connection.service == .telegram else {
+        guard destination.kind != .dropboxSample, case .connection(let id) = destination.location,
+              connection(id)?.connection.service == .telegram else {
             throw EngineFailure(code: "denied", message: "", data: nil)
         }
         guard let inbox = SharedContainer.inbox else { throw EngineFailure(code: "other", message: "", data: nil) }
@@ -225,6 +230,7 @@ final class EngineShareBackend: ShareBackend {
     }
 
     private func spec(_ destination: ShareDestination) throws -> EngineSpec {
+        guard destination.kind != .dropboxSample else { throw EngineFailure(code: "denied", message: "", data: nil) }
         switch destination.location {
         case .local:
             guard let root = SharedContainer.localRoot else { throw EngineFailure(code: "notfound", message: "", data: nil) }

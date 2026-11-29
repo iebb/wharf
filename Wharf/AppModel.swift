@@ -142,9 +142,11 @@ enum DownloadDestination {
                                     changedSeconds: Int64(info.st_ctimespec.tv_sec), changedNanoseconds: Int64(info.st_ctimespec.tv_nsec))
     }
 
-    static func replacementIdentity(named name: String, in folder: URL) -> DownloadFileIdentity? {
-        guard hasExactRegularFile(named: name, in: folder) else { return nil }
-        return identity(at: folder.appending(path: name, directoryHint: .notDirectory), size: nil)
+    /// Confirm only the regular file installed from this still-open staging inode.
+    static func installedSampleIdentity(at target: URL, stagedDevice: Int32, stagedInode: UInt64, size: Int64) -> DownloadFileIdentity? {
+        guard let installed = identity(at: target, size: size), installed.device == stagedDevice,
+              installed.inode == stagedInode else { return nil }
+        return installed
     }
 
     static func confirmedFileIdentity(_ job: TransferJob, root: URL) -> DownloadFileIdentity? {
@@ -499,7 +501,6 @@ final class AppModel: ObservableObject {
     private func persistDropboxSampleChange(_ updated: [Connection]) throws {
         try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("connections.json"), options: .atomic)
         connections = updated
-        publishSharedPlaces()
     }
 
     @discardableResult
@@ -727,10 +728,10 @@ final class AppModel: ObservableObject {
         return DownloadDestination.hasExactRegularFile(named: name, in: folder)
     }
 
-    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil, sampleReplacement: DownloadFileIdentity? = nil) async throws {
+    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil) async throws {
         let emailSource = isEmail(source)
         let sampleSource = isDropboxSample(source)
-        guard !isDropboxSample(destination), !sampleSource || (intent == .download && action == "copy" && destination == .local),
+        guard !isDropboxSample(destination), !sampleSource || (intent == .download && action == "copy" && destination == .local && !replace),
               !isEmail(destination), !emailSource || (action == "copy" && sourcePath?.isEmpty == false && !isTelegram(destination)),
               !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
@@ -753,21 +754,16 @@ final class AppModel: ObservableObject {
         }
         let id: String
         let sampleBytes: Int64?
+        let installedSample: DownloadFileIdentity?
         if sampleSource, let downloadDestination {
             // No suspension from final validation through local commit and
             // history publication. Removal cannot interleave or resurrect a job.
             try Task.checkCancellation()
             let folder = URL(fileURLWithPath: downloadDestination.root, isDirectory: true)
-            if replace {
-                guard let sampleReplacement, DownloadDestination.replacementIdentity(named: actualName, in: folder) == sampleReplacement else {
-                    throw EngineFailure(code: "exists", message: "", data: nil)
-                }
-            }
             let filePath = sourceDirectory.isEmpty ? name : sourceDirectory + "/" + name
             let bytes = try dropboxSample.content(path: filePath)
             try Task.checkCancellation()
-            try DownloadDestination.installDropboxSample(bytes, in: folder, name: actualName,
-                                                         replacing: replace ? sampleReplacement : nil)
+            installedSample = try DownloadDestination.installDropboxSample(bytes, in: folder, name: actualName)
             id = DropboxSample.downloadPrefix + UUID().uuidString
             sampleBytes = Int64(bytes.count)
         } else {
@@ -790,6 +786,7 @@ final class AppModel: ObservableObject {
             }
             id = startedID
             sampleBytes = nil
+            installedSample = nil
         }
         var job = TransferJob(
             id: id,
@@ -815,13 +812,21 @@ final class AppModel: ObservableObject {
             intent: intent
         )
         if sampleBytes != nil {
-            if let identity = DownloadDestination.confirmedFileIdentity(job, root: localRoot) {
-                job.savedFileIdentity = identity
-            } else {
-                job.state = "failed"
-                job.code = "download-unconfirmed"
-                job.message = String(localized: "Wharf couldn’t confirm the local copy. Check the destination before retrying.")
+            let localPath = [job.destinationLabel, destinationDirectory, actualName].filter { !$0.isEmpty }.joined(separator: " / ")
+            guard let installedSample, DownloadDestination.confirmedFileIdentity(job, root: localRoot) == installedSample else {
+                // Link succeeded, so do not treat this as a safe-to-retry start failure.
+                throw DropboxSampleDownloadIssue.unconfirmed(localPath)
             }
+            job.savedFileIdentity = installedSample
+            let updated = [job] + transfers
+            do {
+                try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("transfers.json"), options: .atomic)
+            } catch {
+                // The file is already committed. Do not roll back or publish a normal success row.
+                throw DropboxSampleDownloadIssue.historyUnavailable(localPath)
+            }
+            transfers = updated
+            return
         }
         transfers.insert(job, at: 0)
         write(transfers, name: "transfers.json")
