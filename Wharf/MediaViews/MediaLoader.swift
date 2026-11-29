@@ -37,17 +37,36 @@ enum MediaSourceRef: Sendable {
 /// one: only on a network that isn't expensive (cellular, Personal Hotspot)
 /// or constrained (Low Data Mode).
 struct MediaNetwork: Sendable {
-    let allowsWholePhotos: @Sendable () -> Bool
+    /// nil until the first path update; false once a path is known to disallow reads.
+    let unmeteredPath: @Sendable () -> Bool?
 
     static let system = MediaNetwork { PathWatcher.shared.unmetered }
     static let unmetered = MediaNetwork { true }
     static let metered = MediaNetwork { false }
 
+    func allowsWholePhotos() -> Bool { unmeteredPath() == true }
+
+    /// Only Telegram music covers wait for the initial decision. Sample the
+    /// shared monitor's in-memory state; never wait for a known denied path to change.
+    @MainActor
+    func allowsRemoteTelegramCover(isOffline: @MainActor () -> Bool) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(500)
+        while !Task.isCancelled && !isOffline() {
+            let now = clock.now
+            guard now < deadline else { return false }
+            if let unmetered = unmeteredPath() { return unmetered }
+            do { try await clock.sleep(until: min(now + .milliseconds(20), deadline)) }
+            catch { return false }
+        }
+        return false
+    }
+
     /// Unmetered only once the first path update says so.
     private final class PathWatcher: @unchecked Sendable {
         static let shared = PathWatcher()
         private let monitor = NWPathMonitor()
-        private let state = Mutex(false)
+        private let state = Mutex<Bool?>(nil)
 
         private init() {
             monitor.pathUpdateHandler = { [weak self] path in
@@ -57,7 +76,7 @@ struct MediaNetwork: Sendable {
             monitor.start(queue: DispatchQueue(label: "ad.neko.wharf.media-network"))
         }
 
-        var unmetered: Bool { state.withLock { $0 } }
+        var unmetered: Bool? { state.withLock { $0 } }
     }
 }
 
