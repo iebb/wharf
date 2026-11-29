@@ -403,44 +403,34 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
         }
     }
 
-    @ViewBuilder
     private func trackRow(_ item: EngineItem, queue: [EngineItem], albumArtist: String?, grouped: Bool, columns: Bool) -> some View {
-        if keepsIncomingOrder, let id = store.telegramMusicArtworkTaskID(for: item) {
-            VisibleMusicArtwork(id: id) {
-                let image = await store.loadTelegramMusicArtwork(item, id: id)
-                if image != nil && !Task.isCancelled {
-                    playback.useAvailableMusicCover(for: FileRef(item, location: location, directory: directory))
-                }
-                return image
-            } content: { cover in
-                trackButton(item, queue: queue, albumArtist: albumArtist, grouped: grouped, columns: columns, cover: cover)
-            }
-        } else if keepsIncomingOrder {
-            trackButton(item, queue: queue, albumArtist: albumArtist, grouped: grouped, columns: columns)
-        } else {
-            trackButton(item, queue: queue, albumArtist: albumArtist, grouped: grouped, columns: columns)
-                .task(id: item.path) { await store.load(item, kind: .music) }
-        }
-    }
-
-    private func trackButton(_ item: EngineItem, queue: [EngineItem], albumArtist: String?, grouped: Bool, columns: Bool,
-                             cover: UIImage? = nil) -> some View {
         let current = playback.current
         let nowPlaying = current.map { $0.location == location && $0.directory == directory && $0.openPath == (item.path.split(separator: "/").last.map(String.init) ?? item.name) } ?? false
         let active = keepsIncomingOrder && nowPlaying ? playback.musicPresentation(for: FileRef(item, location: location, directory: directory)) : nil
+        let artworkID = keepsIncomingOrder ? store.telegramMusicArtworkTaskID(for: item) : nil
         return Button {
             if selecting { toggle(item) } else { open(item, queue) }
         } label: {
             TrackRow(item: item, slot: keepsIncomingOrder ? nil : store.slot(for: item), grouped: grouped, columns: columns, albumArtist: albumArtist,
                      telegram: keepsIncomingOrder, activeMetadata: active.map { EngineAudioMetadata(title: $0.title, artist: $0.artist, duration: $0.duration, artworkKey: nil) },
-                     cover: cover ?? active?.artwork, hasLinkedLyrics: lyricsLinks.hasSidecar(for: item),
-                     nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying, selecting: selecting, selected: isSelected(item))
+                     playbackCover: active?.artwork, hasLinkedLyrics: lyricsLinks.hasSidecar(for: item),
+                     nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying, selecting: selecting, selected: isSelected(item),
+                     artworkID: artworkID) { id in
+                let image = await store.loadTelegramMusicArtwork(item, id: id)
+                if image != nil && !Task.isCancelled {
+                    playback.useAvailableMusicCover(for: FileRef(item, location: location, directory: directory))
+                }
+                return image
+            }
         }
         .buttonStyle(.plain)
         .contextMenu { actions(item) }
         .accessibilityAddTraits(isSelected(item) ? [.isSelected] : [])
+        .task(id: keepsIncomingOrder ? nil : item.path) {
+            guard !keepsIncomingOrder else { return }
+            await store.load(item, kind: .music)
+        }
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-        .alignmentGuide(.listRowSeparatorLeading) { _ in grouped ? 40 : 60 }
     }
 
     // MARK: Other Items and empty match
@@ -482,27 +472,6 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
 }
 
 // MARK: - Cells
-
-private struct VisibleMusicArtwork<Content: View>: View {
-    let id: TelegramMusicArtworkTaskID
-    let load: @MainActor () async -> UIImage?
-    @ViewBuilder let content: (UIImage?) -> Content
-    @State private var visible = false
-    @State private var cover: (TelegramMusicArtworkTaskID, UIImage)? = nil
-
-    var body: some View {
-        content(visible && cover?.0 == id ? cover?.1 : nil)
-            .onScrollVisibilityChange(threshold: 0.01) { isVisible in
-                visible = isVisible
-                if !isVisible { cover = nil }
-            }
-            .onDisappear { cover = nil }
-            .task(id: visible ? id : nil) {
-                guard visible, let image = await load(), !Task.isCancelled, visible else { return }
-                cover = (id, image)
-            }
-    }
-}
 
 private struct SelectionBadge: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -714,19 +683,34 @@ struct TrackRow: View {
     let albumArtist: String?
     let telegram: Bool
     let activeMetadata: EngineAudioMetadata?
-    let cover: UIImage?
+    let playbackCover: UIImage?
     let hasLinkedLyrics: Bool
     let nowPlaying: Bool
     let playing: Bool
     let selecting: Bool
     let selected: Bool
+    let artworkID: TelegramMusicArtworkTaskID?
+    let loadArtwork: @MainActor (TelegramMusicArtworkTaskID) async -> UIImage?
     @ScaledMetric(relativeTo: .body) private var artworkSide: CGFloat = 48
+    @State private var artworkVisible = false
+    @State private var loadedArtwork: (id: TelegramMusicArtworkTaskID, image: UIImage)? = nil
+
+    private var cover: UIImage? {
+        if artworkVisible, let loadedArtwork, loadedArtwork.id == artworkID { return loadedArtwork.image }
+        return playbackCover
+    }
 
     private var details: MediaDetails? { slot?.details }
     private var presentation: TelegramTrackPresentation { TelegramTrackPresentation(item: item, active: activeMetadata) }
     private var title: String { telegram ? presentation.title : MusicTitle.display(metadata: details?.title, filename: item.name) }
     private var duration: Double? { telegram ? presentation.duration : details?.duration }
     private var artist: String? { telegram ? presentation.artist : details?.artist }
+    private var artistTimeInk: Color {
+        if telegram && colorScheme == .light && contrast == .standard {
+            return Color(red: 99 / 255, green: 99 / 255, blue: 102 / 255)
+        }
+        return .secondary
+    }
     private var subtitle: String? {
         if telegram { return presentation.subtitle }
         let artist = details?.artist
@@ -746,7 +730,7 @@ struct TrackRow: View {
             }
             .foregroundStyle(MediaColor.accent(colorScheme))
         } else if (!telegram || columns), let text = MediaText.duration(duration) {
-            Text(verbatim: text).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            Text(verbatim: text).font(.subheadline.monospacedDigit()).foregroundStyle(artistTimeInk)
         }
     }
 
@@ -788,6 +772,8 @@ struct TrackRow: View {
 
     var body: some View {
         let large = dynamicTypeSize.isAccessibilitySize
+        let visibleArtworkID = artworkVisible ? artworkID : nil
+        let tileSide: CGFloat = columns ? 40 : (large ? 56 : artworkSide)
         HStack(alignment: large ? .top : .center, spacing: 12) {
             if selecting {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
@@ -798,12 +784,13 @@ struct TrackRow: View {
                 Text(verbatim: details?.track.map(String.init) ?? "").font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
             } else {
-                ArtworkTile(slot: slot, fallback: cover, size: columns ? 40 : (large ? 56 : artworkSide), radius: 6)
+                ArtworkTile(slot: slot, fallback: cover, size: tileSide, radius: 6)
             }
             if columns {
                 titleWithBadge.frame(maxWidth: .infinity, alignment: .leading)
+                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                 // Leading, as the column headings: the default centres the text in its column.
-                Text(verbatim: artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: artist ?? "").font(.subheadline).foregroundStyle(artistTimeInk).lineLimit(1)
                     .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.22 }
                 Text(verbatim: details?.album ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.26 }
@@ -811,21 +798,39 @@ struct TrackRow: View {
             } else if large {
                 VStack(alignment: .leading, spacing: 4) {
                     titleWithBadge
-                    if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary) }
+                    if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(artistTimeInk) }
                     trailing
                 }
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                 Spacer(minLength: 0)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     titleWithBadge
-                    if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
+                    if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(artistTimeInk).lineLimit(1) }
                 }
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                 Spacer(minLength: 8)
                 trailing
             }
         }
-        .frame(minHeight: 64)
+        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
         .contentShape(Rectangle())
+        // Observe the full, concrete row label, not a conditional List child or the artwork tile.
+        .onScrollVisibilityChange(threshold: 0.01) { isVisible in
+            // Remember visibility even if this Telegram item gets its artwork ID later.
+            guard telegram else { return }
+            artworkVisible = isVisible
+            if !isVisible { loadedArtwork = nil }
+        }
+        .onDisappear {
+            artworkVisible = false
+            loadedArtwork = nil
+        }
+        .task(id: visibleArtworkID) {
+            guard let id = visibleArtworkID, artworkVisible, !Task.isCancelled,
+                  let image = await loadArtwork(id), !Task.isCancelled, artworkVisible else { return }
+            loadedArtwork = (id, image)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: [title, hasLinkedLyrics ? String(localized: "Linked lyrics") : nil, artist, details?.album, MediaText.spokenDuration(duration)].compactMap { $0 }.joined(separator: ", ")))
         .accessibilityValue(nowPlaying ? Text("Now Playing") : Text(verbatim: ""))
