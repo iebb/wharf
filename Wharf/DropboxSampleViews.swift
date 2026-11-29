@@ -168,7 +168,11 @@ struct SampleFilePreview: View {
             text = try isOneDrive ? model.oneDrivePreview(location: location, path: item.path)
                 : model.dropboxPreview(location: location, path: item.path)
             failed = false
+        } catch is CancellationError {
+            return
+        } catch {
+            text = nil
+            failed = true
         }
-        catch { text = nil; failed = true }
     }
 }

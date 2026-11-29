@@ -56,7 +56,7 @@ struct OneDriveSampleTests {
         #expect(try Data(contentsOf: savedFile) == Data([1, 2, 3]))
     }
 
-    @Test func metadataPagesRetryOnlyTheFailedContinuationAndDeduplicateByID() throws {
+    @Test func metadataPagesRetryOnlyTheFailedContinuationAndDeduplicateByID() async throws {
         guard OneDriveSample.enabled else { return }
         let root = scratch()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -89,6 +89,14 @@ struct OneDriveSampleTests {
         #expect(json["@odata.nextLink"] as? String == next.absoluteString)
         #expect(json["value"] as? [[String: Any]] != nil)
         #expect(throws: EngineFailure.self) { try model.oneDriveChildren(location: location, path: "", nextLink: next) }
+        // Both completion observers use this policy. Neither can restart page one.
+        let readsAfterFailure = reads
+        for _ in 0..<2 {
+            await FolderView.reloadAfterMutation(service: model.sampleService(for: location)) {
+                _ = try? model.oneDriveChildren(location: location, path: "", nextLink: nil)
+            }
+        }
+        #expect(reads == readsAfterFailure)
         let second = try model.oneDriveChildren(location: location, path: "", nextLink: next)
         let merged = second.merging(into: rows)
         #expect(second.nextLink == nil)
@@ -107,6 +115,13 @@ struct OneDriveSampleTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: model.localRoot.path).isEmpty)
     }
 
+    @Test func automaticMutationReloadStillRunsForDropboxAndOrdinaryFolders() async {
+        var refreshed = 0
+        await FolderView.reloadAfterMutation(service: .dropboxSample) { refreshed += 1 }
+        await FolderView.reloadAfterMutation(service: nil) { refreshed += 1 }
+        #expect(refreshed == 2)
+    }
+
     @Test func expiredAndFailedContentRequireExplicitNewAttemptsAndDownloadStaysLocal() async throws {
         guard OneDriveSample.enabled else { return }
         let root = scratch()
@@ -116,6 +131,7 @@ struct OneDriveSampleTests {
         var clock = Date(timeIntervalSince1970: 1_000)
         var expireFirst = true
         var failNextContent = false
+        var cancelNextContent = false
         var lateCollision: URL?
         fixture.now = { clock }
         fixture.didRead = { stage in
@@ -123,6 +139,7 @@ struct OneDriveSampleTests {
             if case .contentBytes = stage {
                 if expireFirst { expireFirst = false; clock = clock.addingTimeInterval(31) }
                 if failNextContent { failNextContent = false; throw OneDriveSample.unavailable() }
+                if cancelNextContent { cancelNextContent = false; throw CancellationError() }
                 if let lateCollision { try Data("Late arrival".utf8).write(to: lateCollision) }
             }
         }
@@ -172,6 +189,14 @@ struct OneDriveSampleTests {
         cancelled.cancel()
         await #expect(throws: CancellationError.self) { try await cancelled.value }
         #expect(reads.isEmpty)
+
+        cancelNextContent = true
+        #expect(throws: CancellationError.self) { try model.oneDrivePreview(location: source, path: fieldNote.path) }
+        cancelNextContent = true
+        await #expect(throws: CancellationError.self) { try await download(model, source, field, fieldNote, as: "Cancelled in content.txt") }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: model.localRoot.path) == [fieldNote.name])
+        #expect(model.transfers.isEmpty)
+        reads.removeAll()
 
         failNextContent = true
         await #expect(throws: EngineFailure.self) { try await download(model, source, field, fieldNote, as: "Saved.txt") }
