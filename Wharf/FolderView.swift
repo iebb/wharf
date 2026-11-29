@@ -33,6 +33,7 @@ struct FolderView: View {
     @State private var showNewFolder = false
     @State private var newName = ""
     @State private var operationError: OperationProblem?
+    @State private var samplePreviewItem: EngineItem?
     @State private var infoItem: EngineItem?
     @State private var importing = false
     @State private var transferPlan: TransferPlan?
@@ -49,10 +50,11 @@ struct FolderView: View {
     private var route: FolderRoute { FolderRoute(location: location, path: path) }
     private var currentListing: Listing? { listing?.route == route ? listing : nil }
     private var items: [EngineItem] { currentListing?.items ?? [] }
+    private var sample: Bool { model.isDropboxSample(location) }
     private var presentedMediaKind: MediaKind? {
         // Show in Folder for a Download uses name-addressable native rows,
         // independently of the user's saved layout.
-        if revealDownloadedFile { return nil }
+        if revealDownloadedFile || sample { return nil }
         // Keep the existing reveal for linked lyrics hidden by Music.
         if media.mediaKind == .music, let highlightedName,
            failure == nil, currentListing?.lyricsLinks.hidesFile(named: highlightedName) == true { return nil }
@@ -91,26 +93,32 @@ struct FolderView: View {
                     }
                     .disabled(!canDownloadSelection)
                 }
-                Button {
-                    planSelection(action: "copy")
-                } label: {
-                    Text("Copy To…").frame(minHeight: 44)
+                if !sample {
+                    Button {
+                        planSelection(action: "copy")
+                    } label: {
+                        Text("Copy To…").frame(minHeight: 44)
+                    }
+                    .disabled(selectedFiles.isEmpty || deletingBatch)
                 }
-                .disabled(selectedFiles.isEmpty || deletingBatch)
             } other: {
-                Menu {
-                    Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
-                    Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
-                } label: {
-                    Text("More").frame(minHeight: 44)
+                if !sample {
+                    Menu {
+                        Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
+                        Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
+                    } label: {
+                        Text("More").frame(minHeight: 44)
+                    }
+                    .disabled(deletingBatch)
                 }
-                .disabled(deletingBatch)
             }
         }
     }
 
     var body: some View {
-        if model.isEmail(location) {
+        if !model.allowsFolderRoute(location) {
+            ContentUnavailableView("Connection Unavailable", systemImage: "folder")
+        } else if model.isEmail(location) {
             if let connection = model.emailConnection(for: location) {
                 EmailFolderView(connection: connection, path: path).id(route)
             } else {
@@ -151,7 +159,7 @@ struct FolderView: View {
                 } description: {
                     if !query.isEmpty { Text("No items in this folder match “\(query)”.") }
                 } actions: {
-                    if query.isEmpty {
+                    if query.isEmpty && !sample {
                         Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true }
                             .labelStyle(.titleAndIcon).buttonStyle(.bordered).tint(colorScheme == .dark ? Color.blue : WharfColor.primaryAction).frame(minHeight: 44)
                     }
@@ -166,7 +174,7 @@ struct FolderView: View {
                         else { selectedNames.formUnion(names) }
                     }
                     .disabled(visible.isEmpty)
-                    if selectedItems.contains(where: \.isDir) {
+                    if !sample && selectedItems.contains(where: \.isDir) {
                         Text("Copy and move apply to selected files only. Selected folders can be deleted; folder copies and moves aren't available.").font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -204,7 +212,7 @@ struct FolderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await reload() }
         .task(id: FolderRoute(location: location, path: path)) {
-            media.begin(model: model, location: location, path: path)
+            media.begin(model: model, location: location, path: path, directory: sample)
             await reload()
         }
         .onChange(of: route) { _, _ in selecting = false; selectedNames = [] }
@@ -213,16 +221,17 @@ struct FolderView: View {
                 if selecting { Button("Done") { selecting = false; selectedNames = [] } }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                ViewOptionsButton(state: media, items: items, fallback: model.layout) { listSortPickers }
+                ViewOptionsButton(state: media, items: items, fallback: model.layout, listSort: { listSortPickers },
+                                  allowedChoices: sample ? [.list, .grid] : FolderViewChoice.allCases)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     if !selecting { Button("Select Files", systemImage: "checkmark.circle") { selecting = true } }
                     // Music view's Play All replaces Play Folder.
-                    if presentedMediaKind != .music, visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
+                    if !sample, presentedMediaKind != .music, visible.contains(where: { !$0.isDir && ViewerRouter.isPlayable($0.name) }) {
                         Button("Play Folder", systemImage: "play.fill") { viewer.playFolder(visible, location: location, directory: path) }
                     }
-                    Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true }
+                    if !sample { Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; showNewFolder = true } }
                     if local {
                         Button("Upload from Files", systemImage: "square.and.arrow.down") { importing = true }
                     }
@@ -238,6 +247,7 @@ struct FolderView: View {
         .alert(operationError?.title ?? "", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
             Button("OK") { operationError = nil }
         } message: { Text(operationError?.message ?? "") }
+        .sheet(item: $samplePreviewItem) { item in DropboxSamplePreview(location: location, item: item) }
         .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
@@ -307,34 +317,49 @@ struct FolderView: View {
 
     @ViewBuilder
     private func itemActions(_ item: EngineItem) -> some View {
-        if !item.isDir {
-            Button("Open") { open(item) }
-            if EditorRoute.file(for: item, location: location, directory: path) != nil { Button("Edit") { open(item) } }
-            if playback.isActive && !playback.isOfflinePlayback && ViewerRouter.isPlayable(item.name) {
-                Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { playback.playNext(FileRef(item, location: location, directory: path)) }
-                Button("Add to Queue", systemImage: "text.append") { playback.addToQueue(FileRef(item, location: location, directory: path)) }
-            }
-            if offersDownload && failure == nil {
-                Button("Download…", systemImage: "arrow.down.to.line") {
-                    guard offersDownload, !loading, failure == nil, items.contains(item) else { return }
-                    transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path, intent: .download)
+        if sample {
+            if !item.isDir, failure == nil {
+                if DropboxSample.canPreview(path: item.path) { Button("Open") { open(item) }.disabled(loading) }
+                if offersDownload {
+                    Button("Download…", systemImage: "arrow.down.to.line") {
+                        guard offersDownload, !loading, failure == nil, items.contains(item) else { return }
+                        var plan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path, intent: .download)
+                        plan.sourcePaths[item.name] = item.path
+                        transferPlan = plan
+                    }
+                    .disabled(loading)
                 }
-                .disabled(loading)
             }
-            if failure == nil, model.canCacheForOffline(FileRef(item, location: location, directory: path)) {
-                Button("Cache for Offline Playback", systemImage: "play.rectangle") {
-                    guard !loading, failure == nil, items.contains(item) else { return }
-                    model.cacheForOffline(FileRef(item, location: location, directory: path))
+        } else {
+            if !item.isDir {
+                Button("Open") { open(item) }
+                if EditorRoute.file(for: item, location: location, directory: path) != nil { Button("Edit") { open(item) } }
+                if playback.isActive && !playback.isOfflinePlayback && ViewerRouter.isPlayable(item.name) {
+                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { playback.playNext(FileRef(item, location: location, directory: path)) }
+                    Button("Add to Queue", systemImage: "text.append") { playback.addToQueue(FileRef(item, location: location, directory: path)) }
                 }
-                .disabled(loading)
+                if offersDownload && failure == nil {
+                    Button("Download…", systemImage: "arrow.down.to.line") {
+                        guard offersDownload, !loading, failure == nil, items.contains(item) else { return }
+                        transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path, intent: .download)
+                    }
+                    .disabled(loading)
+                }
+                if failure == nil, model.canCacheForOffline(FileRef(item, location: location, directory: path)) {
+                    Button("Cache for Offline Playback", systemImage: "play.rectangle") {
+                        guard !loading, failure == nil, items.contains(item) else { return }
+                        model.cacheForOffline(FileRef(item, location: location, directory: path))
+                    }
+                    .disabled(loading)
+                }
+                Button("Copy To…") { transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path) }
+                Button("Move To…") { transferPlan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path) }
+                if local, let url = try? localDirectory().appendingPathComponent(item.name) { ShareLink(item: url) }
             }
-            Button("Copy To…") { transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path) }
-            Button("Move To…") { transferPlan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path) }
-            if local, let url = try? localDirectory().appendingPathComponent(item.name) { ShareLink(item: url) }
+            Button("Rename") { renameText = item.name; renameItem = item }
+            Button("Get Info") { infoItem = item }
+            Button("Delete", role: .destructive) { deleting = item }
         }
-        Button("Rename") { renameText = item.name; renameItem = item }
-        Button("Get Info") { infoItem = item }
-        Button("Delete", role: .destructive) { deleting = item }
     }
 
     private func rename(_ item: EngineItem) async {
@@ -438,6 +463,7 @@ struct FolderView: View {
     }
 
     private func planSelection(action: String, intent: TransferIntent? = nil) {
+        guard !sample || (intent == .download && canDownloadSelection) else { return }
         let files = selectedFiles
         guard let first = files.first else { return }
         transferPlan = TransferPlan(action: action, name: first.name, source: location, sourceDirectory: path,
@@ -476,14 +502,17 @@ struct FolderView: View {
         defer { if reloadID == request { loading = false } }
         do {
             let items = try await model.list(location: location, path: path)
-            guard reloadID == request, !Task.isCancelled else { return }
+            guard reloadID == request, !Task.isCancelled, model.allowsFolderRoute(location) else { return }
             let lyricsLinks = MusicLyricsLinks(listing: items, source: local ? .local : .connection)
             listing = Listing(route: route, items: items, lyricsLinks: lyricsLinks)
             failure = nil
-            await media.listed(items, fallback: model.layout)
+            if !sample { await media.listed(items, fallback: model.layout) }
         } catch {
-            guard reloadID == request, !Task.isCancelled else { return }
-            failure = FileText.listing(error, name: model.title(for: location), isConnection: !local)
+            guard reloadID == request, !Task.isCancelled, model.allowsFolderRoute(location) else { return }
+            failure = sample
+                ? ListingPresentation(title: DropboxSample.errorTitle, message: DropboxSample.errorDetail,
+                                      offerEdit: false, offerGoUp: false, offerRetry: true, detail: nil)
+                : FileText.listing(error, name: model.title(for: location), isConnection: !local)
         }
     }
 
@@ -503,7 +532,13 @@ struct FolderView: View {
     }
 
     private func open(_ item: EngineItem) {
-        viewer.open(item, location: location, directory: path, siblings: visible)
+        guard model.allowsFolderRoute(location) else { return }
+        if sample {
+            guard !loading, failure == nil, !item.isDir, items.contains(item) else { return }
+            samplePreviewItem = item
+        } else {
+            viewer.open(item, location: location, directory: path, siblings: visible)
+        }
     }
 
     private func importFiles(_ result: Result<[URL], Error>) async {
