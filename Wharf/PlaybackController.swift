@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import MediaPlayer
+import os
 import SwiftUI
 
 enum PlaybackFailure: Equatable {
@@ -71,11 +72,60 @@ enum PlaybackText {
     }
 }
 
+/// Video uses the existing playback audio session and audio background mode.
+/// Never opt music into a new policy, or use `.continuesIfPossible` to start a video.
+enum VideoBackgroundPlayback {
+    enum StartRequest { case ordinary, remoteControl }
+
+    static func policy(
+        isVideo: Bool, optedIn: Bool, status: AVPlayer.TimeControlStatus,
+        continuingThroughBuffering: Bool, pictureInPicture: Bool
+    ) -> AVPlayerAudiovisualBackgroundPlaybackPolicy {
+        guard isVideo else { return .automatic }
+        if optedIn && (status == .playing || (status == .waitingToPlayAtSpecifiedRate && continuingThroughBuffering)) {
+            return .continuesIfPossible
+        }
+        // Let AVKit arbitrate an actual PiP transition. Other video, including
+        // a waiting or paused item, must not begin advancing in the background.
+        return pictureInPicture ? .automatic : .pauses
+    }
+
+    static func mayStart(
+        isVideo: Bool, scene: ScenePhase, pictureInPicture: Bool = false,
+        optedIn: Bool = false, request: StartRequest = .ordinary
+    ) -> Bool {
+        !isVideo || scene == .active || pictureInPicture ||
+            allowsRemoteResume(scene: scene, optedIn: optedIn, request: request)
+    }
+
+    static func allowsRemoteResume(scene: ScenePhase, optedIn: Bool, request: StartRequest) -> Bool {
+        scene == .background && optedIn && request == .remoteControl
+    }
+}
+
 /// One player for the app: a queue built from a folder, Now Playing and
 /// remote commands, and the audio session while something is playing.
 @MainActor
 final class PlaybackController: ObservableObject {
     enum Phase: Equatable { case idle, loading, ready, failed(PlaybackFailure) }
+
+    enum RemoteCommand: CaseIterable, Hashable, Sendable {
+        case play, pause, toggle, stop, next, previous, skipForward, skipBackward, position
+
+        @MainActor func systemCommand(in center: MPRemoteCommandCenter) -> MPRemoteCommand {
+            switch self {
+            case .play: center.playCommand
+            case .pause: center.pauseCommand
+            case .toggle: center.togglePlayPauseCommand
+            case .stop: center.stopCommand
+            case .next: center.nextTrackCommand
+            case .previous: center.previousTrackCommand
+            case .skipForward: center.skipForwardCommand
+            case .skipBackward: center.skipBackwardCommand
+            case .position: center.changePlaybackPositionCommand
+            }
+        }
+    }
 
     @Published private(set) var queue: [FileRef] = []
     @Published private(set) var index: Int?
@@ -91,12 +141,17 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var multipleRoutes = false
     @Published private(set) var rate: Float = 1
 
+    @Published private(set) var backgroundAudioEnabled = false
+
     let player = AVPlayer()
     /// Lyrics for the current audio track; cancelled whenever the track changes.
     let lyrics = LyricsCoordinator()
     private let model: AppModel
     private(set) var session: StreamSession?
-    private var loadID = UUID()
+    private(set) var itemID = UUID()
+    private(set) var videoPresentation: VideoPlaybackPresentation?
+    private var scenePhase: ScenePhase = .active
+    private var continuingThroughBuffering = false
     private var artworkTask: Task<Void, Never>?
     private var timeObserver: Any?
     private var playerObservation: NSKeyValueObservation?
@@ -104,6 +159,7 @@ final class PlaybackController: ObservableObject {
     private var itemTokens: [NSObjectProtocol] = []
     private var tokens: [NSObjectProtocol] = []
     private var commandTargets: [(MPRemoteCommand, Any)] = []
+    private let remoteAdmission = OSAllocatedUnfairLock(initialState: (id: UUID?.none, commands: Set<RemoteCommand>()))
     private let routeDetector = AVRouteDetector()
 
     init(model: AppModel) {
@@ -117,10 +173,13 @@ final class PlaybackController: ObservableObject {
                 if time.isNumeric { self.elapsed = time.seconds }
             }
         }
-        playerObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-            let playing = player.timeControlStatus != .paused
+        playerObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
-                guard let self, self.isPlaying != playing else { return }
+                guard let self else { return }
+                // Read the current status, not a notification from a prior item.
+                let playing = self.phase == .ready && self.player.timeControlStatus != .paused
+                self.updateVideoBackgroundPolicy()
+                guard self.isPlaying != playing else { return }
                 self.isPlaying = playing
                 self.publishNowPlaying()
             }
@@ -155,9 +214,69 @@ final class PlaybackController: ObservableObject {
     }
     var isActive: Bool { phase != .idle && current != nil }
 
+    // MARK: Video continuation
+
+    /// The same route that owns the video viewer (including UTType movie
+    /// fallbacks). An audio file with visual metadata must keep music behavior.
+    var isRoutedVideo: Bool {
+        current.map { ViewerRouter.route(for: $0.name) == .video } ?? false
+    }
+
+    private var isContinuingInPiP: Bool { videoPresentation?.pictureInPicture.isContinuing == true }
+    private var mayAdvanceQueue: Bool { !isRoutedVideo || (scenePhase == .active && !isContinuingInPiP) }
+    private var canGoNext: Bool { hasNext && mayAdvanceQueue }
+    private var previousPosition: Int? { index.flatMap { $0 > 0 ? $0 - 1 : nil } }
+    private var canGoPrevious: Bool { mayAdvanceQueue && (canSeek || previousPosition != nil) }
+    private var canSeek: Bool { seekable && phase == .ready }
+    private var canPause: Bool { phase == .ready && player.timeControlStatus != .paused }
+    private var optedInToVideoAudio: Bool { isRoutedVideo && hasVideo && backgroundAudioEnabled }
+
+    private func canStartPlayback(request: VideoBackgroundPlayback.StartRequest) -> Bool {
+        phase == .ready && VideoBackgroundPlayback.mayStart(
+            isVideo: isRoutedVideo, scene: scenePhase, pictureInPicture: isContinuingInPiP,
+            optedIn: optedInToVideoAudio, request: request
+        )
+    }
+
+    func ownsVideoPresentation(_ presentation: VideoPlaybackPresentation) -> Bool {
+        videoPresentation === presentation && presentation.itemID == itemID && phase == .ready
+    }
+
+    func updateScenePhase(_ phase: ScenePhase) {
+        if phase == .background && scenePhase != .background {
+            continuingThroughBuffering = backgroundAudioEnabled && player.timeControlStatus == .playing
+        } else if phase == .active {
+            continuingThroughBuffering = false
+        }
+        scenePhase = phase
+        updateVideoBackgroundPolicy()
+        if isRoutedVideo && !hasVideo && phase == .background { pause() }
+    }
+
+    func setBackgroundAudioEnabled(_ enabled: Bool, for id: UUID) {
+        guard id == itemID, isRoutedVideo, hasVideo, phase == .ready, scenePhase == .active else { return }
+        backgroundAudioEnabled = enabled
+        if !enabled { continuingThroughBuffering = false }
+        updateVideoBackgroundPolicy()
+    }
+
+    func updateVideoBackgroundPolicy() {
+        let status = player.timeControlStatus
+        if status == .paused { continuingThroughBuffering = false }
+        let policy = VideoBackgroundPlayback.policy(
+            isVideo: isRoutedVideo && hasVideo,
+            optedIn: phase == .ready && backgroundAudioEnabled,
+            status: status, continuingThroughBuffering: continuingThroughBuffering,
+            pictureInPicture: isContinuingInPiP
+        )
+        if player.audiovisualBackgroundPlaybackPolicy != policy { player.audiovisualBackgroundPlaybackPolicy = policy }
+        updateCommands()
+    }
+
     // MARK: Queue
 
     func start(_ files: [FileRef], at start: Int) {
+        guard !files.isEmpty else { return }
         queue = files
         load(min(max(0, start), files.count - 1))
     }
@@ -175,7 +294,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func jump(to file: FileRef) {
-        guard let position = queue.firstIndex(of: file) else { return }
+        guard mayAdvanceQueue, let position = queue.firstIndex(of: file) else { return }
         load(position)
     }
 
@@ -193,13 +312,14 @@ final class PlaybackController: ObservableObject {
     }
 
     func next() {
-        guard let index, index + 1 < queue.count else { return }
+        guard canGoNext, let index else { return }
         load(index + 1)
     }
 
     func previous() {
-        guard let index else { return }
-        if elapsed > 3 || index == 0 { seek(to: 0) } else { load(index - 1) }
+        guard canGoPrevious else { return }
+        if canSeek && (elapsed > 3 || previousPosition == nil) { seek(to: 0) }
+        else if let previousPosition { load(previousPosition) }
     }
 
     func retry() {
@@ -209,9 +329,18 @@ final class PlaybackController: ObservableObject {
 
     // MARK: Transport
 
-    func play() {
-        guard phase == .ready else { return }
+    func play() { startPlayback(request: .ordinary) }
+
+    private func startPlayback(request: VideoBackgroundPlayback.StartRequest) {
+        guard canStartPlayback(request: request) else { return }
         activateSession()
+        // A paused video leaves the policy at `.pauses`. An explicit Lock
+        // Screen Play can re-arm the opted-in item before asking AVPlayer to
+        // advance. A load, restore, or ordinary Play cannot use this path.
+        if VideoBackgroundPlayback.allowsRemoteResume(scene: scenePhase, optedIn: optedInToVideoAudio, request: request) {
+            continuingThroughBuffering = true
+            player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        }
         // A track that has played to the end starts again from the beginning.
         if isAtEnd { seek(to: 0) }
         player.playImmediately(atRate: rate)
@@ -219,6 +348,7 @@ final class PlaybackController: ObservableObject {
 
     func pause() {
         player.pause()
+        updateVideoBackgroundPolicy()
     }
 
     private var isAtEnd: Bool {
@@ -231,7 +361,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func seek(to seconds: Double, exact: Bool = false) {
-        guard seekable, phase == .ready, seconds.isFinite else { return }
+        guard canSeek, seconds.isFinite else { return }
         let target = max(0, min(seconds, duration ?? seconds))
         elapsed = target
         let time = CMTime(seconds: target, preferredTimescale: 600)
@@ -254,17 +384,16 @@ final class PlaybackController: ObservableObject {
     }
 
     func close() {
-        loadID = UUID()
+        itemID = UUID()
         lyrics.cancel()
         teardownItem()
         queue = []
         index = nil
         phase = .idle
         isPlaying = false
+        updateVideoBackgroundPolicy()
         routeDetector.isRouteDetectionEnabled = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        for (command, target) in commandTargets { command.removeTarget(target) }
-        commandTargets = []
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -273,7 +402,7 @@ final class PlaybackController: ObservableObject {
     private func load(_ position: Int, resumeAt: Double = 0) {
         guard queue.indices.contains(position) else { return }
         let id = UUID()
-        loadID = id
+        itemID = id
         lyrics.cancel()
         teardownItem()
         index = position
@@ -284,9 +413,10 @@ final class PlaybackController: ObservableObject {
         embeddedTitle = nil
         artist = nil
         seekable = false
-        hasVideo = ViewerRouter.route(for: file.name) == .video
+        hasVideo = isRoutedVideo
+        installCommands(for: id)
+        updateVideoBackgroundPolicy()
         publishNowPlaying()
-        updateCommands()
         Task {
             do {
                 let spec = try model.spec(for: file.location, directory: file.directory)
@@ -299,7 +429,7 @@ final class PlaybackController: ObservableObject {
                     opened = stream
                     url = stream.url
                 }
-                guard id == loadID else { await opened?.close(); return }
+                guard id == itemID else { await opened?.close(); return }
                 session = opened
                 seekable = opened?.seekable ?? true
                 // An AirPlay receiver can't reach this device's loopback bridge,
@@ -307,7 +437,7 @@ final class PlaybackController: ObservableObject {
                 player.allowsExternalPlayback = opened == nil
                 let asset = AVURLAsset(url: url)
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
-                guard id == loadID else { return }
+                guard id == itemID else { return }
                 guard playable else {
                     // AVFoundation can return false instead of throwing when a remote read failed.
                     await fail(NSError(domain: AVFoundationErrorDomain, code: AVError.Code.fileFormatNotRecognized.rawValue), id: id)
@@ -315,7 +445,7 @@ final class PlaybackController: ObservableObject {
                 }
                 let visual = (try? await asset.loadTracks(withMediaCharacteristic: .visual)) ?? []
                 let metadata = await SongMetadata.load(from: asset)
-                guard id == loadID else { return }
+                guard id == itemID else { return }
                 hasVideo = !visual.isEmpty
                 if time.isNumeric, time.seconds > 0 { duration = time.seconds }
                 embeddedTitle = metadata.title
@@ -326,12 +456,15 @@ final class PlaybackController: ObservableObject {
                 if resumeAt > 0, seekable {
                     player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600), completionHandler: { _ in })
                 }
+                if isRoutedVideo {
+                    videoPresentation = VideoPlaybackPresentation(playback: self, itemID: id,
+                        supportsPiP: hasVideo && AVPictureInPictureController.isPictureInPictureSupported())
+                }
                 phase = .ready
+                updateVideoBackgroundPolicy()
                 routeDetector.isRouteDetectionEnabled = true
                 multipleRoutes = routeDetector.multipleRoutesDetected
-                installCommands()
                 play()
-                updateCommands()
                 publishNowPlaying()
                 let isVideo = hasVideo
                 // Decode off the playback startup path. The remote fallback
@@ -348,7 +481,7 @@ final class PlaybackController: ObservableObject {
                         let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: url, cacheKey: cacheKey,
                                                                   allowHeaderFallback: !isVideo, webDAVFLAC: webDAVFLAC,
                                                                   remoteOnline: remoteOnline)
-                        guard let self, !Task.isCancelled, id == self.loadID, self.phase == .ready else { return }
+                        guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
                         self.artwork = cover
                         self.publishNowPlaying()
                     }
@@ -365,16 +498,20 @@ final class PlaybackController: ObservableObject {
     }
 
     private func fail(_ error: Error, id: UUID) async {
-        guard id == loadID else { return }
+        guard id == itemID else { return }
         var streamCode: String?
         if !(error is EngineFailure) { streamCode = await session?.stats()?.code }
         let failure = PlaybackText.failure(for: error, streamCode: streamCode)
-        guard id == loadID else { return }
+        guard id == itemID else { return }
         lyrics.cancel()
         clearArtwork()
+        let wasInPiP = isContinuingInPiP
+        releaseVideoPresentation()
         player.pause()
         phase = .failed(failure)
-        publishNowPlaying()
+        updateVideoBackgroundPolicy()
+        // There is no viewer to show a failure when the video is floating.
+        if wasInPiP { close() } else { publishNowPlaying() }
     }
 
     private func observe(_ item: AVPlayerItem, id: UUID) {
@@ -386,8 +523,12 @@ final class PlaybackController: ObservableObject {
         let center = NotificationCenter.default
         itemTokens.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, id == self.loadID else { return }
-                if self.hasNext { self.next() } else { self.pause() }
+                guard let self, id == self.itemID else { return }
+                // A retained video ends on this item. Don't unexpectedly play
+                // another file while floating, locked or in another app.
+                if self.canGoNext {
+                    self.next()
+                } else { self.pause() }
             }
         })
         itemTokens.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] note in
@@ -402,7 +543,17 @@ final class PlaybackController: ObservableObject {
         artwork = nil
     }
 
+    private func releaseVideoPresentation() {
+        let previous = videoPresentation
+        videoPresentation = nil
+        previous?.invalidate()
+        backgroundAudioEnabled = false
+        continuingThroughBuffering = false
+    }
+
     private func teardownItem() {
+        removeCommands()
+        releaseVideoPresentation()
         clearArtwork()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -450,40 +601,90 @@ final class PlaybackController: ObservableObject {
         MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in image }
     }
 
-    private func installCommands() {
-        guard commandTargets.isEmpty else { return }
-        let center = MPRemoteCommandCenter.shared()
-        func add(_ command: MPRemoteCommand, _ action: @escaping @MainActor () -> Void) {
-            let target = command.addTarget { _ in
-                Task { @MainActor in action() }
-                return .success
-            }
-            commandTargets.append((command, target))
+    private func removeCommands() {
+        remoteAdmission.withLock { $0 = (nil, []) }
+        for (command, target) in commandTargets {
+            command.isEnabled = false
+            command.removeTarget(target)
         }
-        add(center.playCommand) { [weak self] in self?.play() }
-        add(center.pauseCommand) { [weak self] in self?.pause() }
-        add(center.togglePlayPauseCommand) { [weak self] in self?.togglePlayPause() }
-        add(center.nextTrackCommand) { [weak self] in self?.next() }
-        add(center.previousTrackCommand) { [weak self] in self?.previous() }
+        commandTargets = []
+    }
+
+    private func canRunRemoteCommand(_ command: RemoteCommand) -> Bool {
+        switch command {
+        case .play: canStartPlayback(request: .remoteControl)
+        case .pause: canPause
+        case .toggle: canPause || canStartPlayback(request: .remoteControl)
+        case .stop: isRoutedVideo && isActive
+        case .next: canGoNext
+        case .previous: canGoPrevious
+        case .skipForward, .skipBackward: canSeek
+        case .position: canSeek && duration != nil
+        }
+    }
+
+    func remoteCommandIsEnabled(_ command: RemoteCommand, for id: UUID) -> Bool {
+        remoteAdmission.withLock { $0.id == id && $0.commands.contains(command) }
+    }
+
+    private func installCommands(for id: UUID) {
+        let center = MPRemoteCommandCenter.shared()
         center.skipForwardCommand.preferredIntervals = [15]
         center.skipBackwardCommand.preferredIntervals = [15]
-        add(center.skipForwardCommand) { [weak self] in self?.skip(by: 15) }
-        add(center.skipBackwardCommand) { [weak self] in self?.skip(by: -15) }
-        let position = center.changePlaybackPositionCommand.addTarget { event in
-            guard let time = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime else { return .commandFailed }
-            Task { @MainActor [weak self] in self?.seek(to: time) }
-            return .success
+        let admission = remoteAdmission
+        for command in RemoteCommand.allCases where command != .stop || isRoutedVideo {
+            let system = command.systemCommand(in: center)
+            let target = system.addTarget { [weak self] event in
+                let position: Double?
+                if command == .position {
+                    guard let time = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime, time.isFinite else {
+                        return .commandFailed
+                    }
+                    position = time
+                } else { position = nil }
+                // MediaPlayer may ask off-main. Report acceptance against the
+                // last published eligibility without synchronously hopping to
+                // main, then revalidate on main before touching the player.
+                guard admission.withLock({ $0.id == id && $0.commands.contains(command) }) else { return .commandFailed }
+                Task { @MainActor in
+                    _ = self?.performRemoteCommand(command, for: id, position: position)
+                }
+                return .success
+            }
+            commandTargets.append((system, target))
         }
-        commandTargets.append((center.changePlaybackPositionCommand, position))
+    }
+
+    @discardableResult
+    func performRemoteCommand(_ command: RemoteCommand, for id: UUID, position: Double? = nil) -> Bool {
+        guard id == itemID, canRunRemoteCommand(command) else { return false }
+        switch command {
+        case .play: startPlayback(request: .remoteControl)
+        case .pause: pause()
+        case .toggle:
+            if canPause { pause() } else { startPlayback(request: .remoteControl) }
+        case .stop: close()
+        case .next: next()
+        case .previous: previous()
+        case .skipForward: skip(by: 15)
+        case .skipBackward: skip(by: -15)
+        case .position:
+            guard let position, position.isFinite else { return false }
+            seek(to: position)
+        }
+        return true
     }
 
     private func updateCommands() {
+        // Queue navigation is valid even while waiting for the item or after
+        // a failure; playback/seek still require a ready item.
+        guard !commandTargets.isEmpty else { return }
+        let enabled = Set(RemoteCommand.allCases.filter { canRunRemoteCommand($0) })
+        let id = itemID
+        remoteAdmission.withLock { $0 = (id, enabled) }
         let center = MPRemoteCommandCenter.shared()
-        center.nextTrackCommand.isEnabled = hasNext
-        center.previousTrackCommand.isEnabled = current != nil
-        let canSeek = seekable && phase == .ready
-        center.skipForwardCommand.isEnabled = canSeek
-        center.skipBackwardCommand.isEnabled = canSeek
-        center.changePlaybackPositionCommand.isEnabled = canSeek && duration != nil
+        for command in RemoteCommand.allCases where command != .stop || isRoutedVideo {
+            command.systemCommand(in: center).isEnabled = enabled.contains(command)
+        }
     }
 }

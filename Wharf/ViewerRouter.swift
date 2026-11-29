@@ -122,6 +122,11 @@ final class ViewerCenter: ObservableObject {
 
     @Published var surface: Surface? {
         didSet {
+            if oldValue == .video, surface != .video,
+               let current = playback.current, ViewerRouter.route(for: current.name) == .video,
+               !handingVideoToPiP {
+                playback.close()
+            }
             if oldValue == .nowPlaying, surface != .nowPlaying, nowPlayingShowsLyrics {
                 nowPlayingShowsLyrics = false
             }
@@ -149,6 +154,7 @@ final class ViewerCenter: ObservableObject {
     /// Counts editor closes, so the folder can show a saved file's new size.
     @Published private(set) var editorClosures = 0
     private var afterEditorClose: (() -> Void)?
+    private var handingVideoToPiP = false
 
     let model: AppModel
     let playback: PlaybackController
@@ -167,7 +173,8 @@ final class ViewerCenter: ObservableObject {
     }
 
     private func followQueue() {
-        guard surface == .video || surface == .nowPlaying, let file = playback.current else { return }
+        guard surface == .video || surface == .nowPlaying else { return }
+        guard let file = playback.current else { surface = nil; return }
         let wanted: Surface = ViewerRouter.route(for: file.name) == .video ? .video : .nowPlaying
         if surface != wanted { surface = wanted }
     }
@@ -184,6 +191,19 @@ final class ViewerCenter: ObservableObject {
         case .images: return .images
         case .editor: return .editor
         }
+    }
+
+    func handOffVideoToPictureInPicture(_ presentation: VideoPlaybackPresentation) {
+        guard surface == .video, playback.ownsVideoPresentation(presentation),
+              presentation.pictureInPicture.phase == .floating else { return }
+        handingVideoToPiP = true
+        defer { handingVideoToPiP = false }
+        surface = nil
+    }
+
+    var canRestorePictureInPicture: Bool {
+        (surface == nil || surface == .video) && quickLookURL == nil && problem == nil &&
+            copyPlan == nil && shareFile == nil && infoFile == nil && fetching == nil && fetchError == nil
     }
 
     /// Shows a surface. Beside the folder, the list stays usable while the
@@ -337,8 +357,14 @@ final class ViewerCenter: ObservableObject {
         copyPlan = TransferPlan(action: "copy", name: file.name, source: file.location, sourceDirectory: file.directory)
     }
 
+    func closeVideo(for id: UUID) {
+        guard playback.itemID == id else { return }
+        playback.close()
+        if surface == .video { surface = nil }
+    }
+
     func closeSurface() {
-        if surface == .video { playback.close() }
+        if surface == .video { closeVideo(for: playback.itemID); return }
         if surface == .images { gallery = nil }
         if surface == .editor {
             editor = nil
@@ -432,9 +458,20 @@ private struct ViewerRootModifier: ViewModifier {
     @EnvironmentObject private var viewer: ViewerCenter
 
     private func cover(_ surface: ViewerCenter.Surface) -> Binding<Bool> {
-        Binding(
+        let videoID = viewer.playback.itemID
+        return Binding(
             get: { !viewer.columnMode && viewer.surface == surface },
-            set: { if !$0 && viewer.surface == surface && !viewer.columnMode { viewer.closeSurface() } }
+            set: {
+                guard !$0, viewer.surface == surface, !viewer.columnMode else { return }
+                if surface == .video {
+                    // AVKit may dismiss its native full-screen UI as PiP starts.
+                    if viewer.playback.videoPresentation?.pictureInPicture.isContinuing != true {
+                        viewer.closeVideo(for: videoID)
+                    }
+                } else {
+                    viewer.closeSurface()
+                }
+            }
         )
     }
 

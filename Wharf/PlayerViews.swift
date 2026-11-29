@@ -4,21 +4,24 @@ import SwiftUI
 // MARK: - Video
 
 struct PlayerViewControllerView: UIViewControllerRepresentable {
-    let player: AVPlayer
+    let presentation: VideoPlaybackPresentation
+    let viewer: ViewerCenter
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.player = player
-        // PlaybackController publishes Now Playing for the whole queue.
-        controller.updatesNowPlayingInfoCenter = false
-        controller.allowsPictureInPicturePlayback = false
-        controller.videoGravity = .resizeAspect
-        controller.view.backgroundColor = UIColor(red: 8 / 255, green: 11 / 255, blue: 16 / 255, alpha: 1)
-        return controller
+    func makeUIViewController(context: Context) -> VideoPlayerHost {
+        VideoPlayerHost()
     }
 
-    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
-        if controller.player !== player { controller.player = player }
+    func updateUIViewController(_ host: VideoPlayerHost, context: Context) {
+        if host.presentation !== presentation {
+            host.presentation?.detach(from: host)
+            host.presentation = presentation
+        }
+        presentation.viewer = viewer
+        presentation.attach(to: host)
+    }
+
+    static func dismantleUIViewController(_ host: VideoPlayerHost, coordinator: ()) {
+        host.presentation?.detach(from: host)
     }
 }
 
@@ -30,16 +33,17 @@ struct VideoViewerScreen: View {
     @State private var showQueue = false
 
     var body: some View {
+        let itemID = playback.itemID
         // In the iPad column a bar fill would span under the floating sidebar
         // too; there it's clear (still with white ink) and the surround
         // behind the bar darkens only the pane.
         ViewerChrome(title: playback.current?.name ?? "", inColumn: false, barBackground: presented ? WharfColor.playerSurround : .clear) {
-            viewer.closeSurface()
+            viewer.closeVideo(for: itemID)
         } actions: {
             if let file = playback.current {
                 Button { viewer.share(file) } label: { Image(systemName: "square.and.arrow.up") }
                     .accessibilityLabel("Share")
-                FileActionsMenu(file: file, showQueue: { showQueue = true }, showsShare: false)
+                FileActionsMenu(file: file, showQueue: { showQueue = true }, showsShare: false, videoItemID: itemID)
             }
         } content: {
             ZStack {
@@ -48,7 +52,10 @@ struct VideoViewerScreen: View {
                 WharfColor.playerSurround.ignoresSafeArea(edges: presented ? .all : .vertical)
                 switch playback.phase {
                 case .ready:
-                    PlayerViewControllerView(player: playback.player).ignoresSafeArea(edges: presented ? .bottom : [])
+                    if let presentation = playback.videoPresentation {
+                        PlayerViewControllerView(presentation: presentation, viewer: viewer)
+                            .ignoresSafeArea(edges: presented ? .bottom : [])
+                    }
                 case .loading:
                     ProgressView("Loading…").tint(.white).foregroundStyle(.white)
                 case .failed(let failure):
@@ -133,9 +140,11 @@ struct ViewerChrome<Content: View, Actions: View>: View {
 
 struct FileActionsMenu: View {
     @EnvironmentObject private var viewer: ViewerCenter
+    @EnvironmentObject private var playback: PlaybackController
     let file: FileRef
     var showQueue: (() -> Void)? = nil
     var showsShare = true
+    var videoItemID: UUID?
 
     var body: some View {
         Menu {
@@ -143,6 +152,17 @@ struct FileActionsMenu: View {
             if showsShare { Button("Share", systemImage: "square.and.arrow.up") { viewer.share(file) } }
             Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
             Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
+            if let videoItemID {
+                if playback.phase == .ready && playback.hasVideo {
+                    Toggle(isOn: Binding(
+                        get: { playback.backgroundAudioEnabled },
+                        set: { playback.setBackgroundAudioEnabled($0, for: videoItemID) }
+                    )) { Label("Play Audio in Background", systemImage: "headphones") }
+                }
+                Button("Stop Playback", systemImage: "stop.fill", role: .destructive) {
+                    viewer.closeVideo(for: videoItemID)
+                }
+            }
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -563,8 +583,10 @@ struct MiniPlayerBar: View {
 
     var body: some View {
         let name = playback.title
+        let isInPiP = playback.videoPresentation?.pictureInPicture.isContinuing == true
+        let itemID = playback.itemID
         HStack(spacing: 12) {
-            Button { viewer.present(playback.hasVideo ? .video : .nowPlaying) } label: {
+            Button { viewer.present(playback.isRoutedVideo ? .video : .nowPlaying) } label: {
                 HStack(spacing: 12) {
                     Group {
                         if let artwork = playback.artwork {
@@ -581,7 +603,8 @@ struct MiniPlayerBar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Now Playing, \(playback.title)")
+            .disabled(isInPiP)
+            .accessibilityLabel(isInPiP ? "Picture in Picture, \(playback.title)" : "Now Playing, \(playback.title)")
             Button { playback.togglePlayPause() } label: {
                 Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 44, height: 44)
             }
@@ -589,8 +612,12 @@ struct MiniPlayerBar: View {
             .disabled(playback.phase != .ready)
             .accessibilityLabel(playback.isPlaying ? "Pause \(name)" : "Play \(name)")
             Menu {
-                Button("Up Next", systemImage: "list.bullet") { showQueue = true }
-                Button("Close Player", systemImage: "xmark", role: .destructive) { playback.close() }
+                if !isInPiP { Button("Up Next", systemImage: "list.bullet") { showQueue = true } }
+                if playback.videoPresentation != nil {
+                    Button("Stop Playback", systemImage: "stop.fill", role: .destructive) { viewer.closeVideo(for: itemID) }
+                } else {
+                    Button("Close Player", systemImage: "xmark", role: .destructive) { playback.close() }
+                }
             } label: {
                 Image(systemName: "ellipsis").frame(width: 44, height: 44)
             }
@@ -619,8 +646,7 @@ private struct MiniPlayerInset: ViewModifier {
 
     func body(content: Content) -> some View {
         content.safeAreaInset(edge: .bottom, spacing: 0) {
-            // Closing the video player stops playback, so video is only active
-            // here when the queue moved on to it from audio.
+            // A floating video can be stopped here without opening its viewer.
             if playback.isActive && viewer.surface == nil {
                 MiniPlayerBar().padding(.horizontal, 20).padding(.bottom, 8)
             }
