@@ -262,16 +262,20 @@ private struct PlaybackCacheLimitView: View {
 
     var body: some View {
         Form {
-            Picker("Playback Cache Limit", selection: Binding(get: { store.limitBytes }, set: { bytes in
-                store.setLimit(bytes)
-                dismiss()
-            })) {
-                ForEach(PlaybackCacheLimit.choices, id: \.self) { bytes in
-                    PlaybackCacheLimit.label(bytes).tag(bytes)
+            Section {
+                Picker("Playback Cache Limit", selection: Binding(get: { store.limitBytes }, set: { bytes in
+                    store.setLimit(bytes)
+                    dismiss()
+                })) {
+                    ForEach(PlaybackCacheLimit.choices, id: \.self) { bytes in
+                        PlaybackCacheLimit.label(bytes).tag(bytes)
+                    }
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } footer: {
+                Text("The limit applies to completed copies. Wharf may use extra space while saving and checking a new copy, before removing older ones.")
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
         }
         .navigationTitle("Playback Cache Limit")
         .navigationBarTitleDisplayMode(.inline)
@@ -287,12 +291,6 @@ private struct PlaybackCacheControls: View {
     @State private var clearConfirmed = false
 
     private enum Focus: Hashable { case clear, usage }
-
-    // Retry is meaningful after an error, but not while already-scheduled cleanup
-    // is the only remaining work. New clearable entries can still be removed.
-    private var canClear: Bool {
-        store.canClear && (!store.pendingRemoval || !store.entries.isEmpty || store.loadFailed)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -344,7 +342,7 @@ private struct PlaybackCacheControls: View {
             settingsSeparator()
             Button(role: .destructive) { confirmingClear = true } label: {
                 Text("Clear Playback Cache")
-                    .foregroundStyle(canClear ? WharfColor.dynamic(light: 0xB42320, dark: 0xFF857F) : Color.secondary)
+                    .foregroundStyle(store.canClear ? WharfColor.dynamic(light: 0xB42320, dark: 0xFF857F) : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -352,7 +350,7 @@ private struct PlaybackCacheControls: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!canClear)
+            .disabled(!store.canClear)
             .accessibilityFocused($focus, equals: .clear)
             .accessibilityIdentifier("clear-playback-cache")
             if store.loadFailed {
@@ -385,7 +383,7 @@ private struct PlaybackCacheControls: View {
             clearConfirmed = false
             Task { @MainActor in
                 await Task.yield()
-                focus = canClear ? .clear : .usage
+                focus = store.canClear ? .clear : .usage
             }
         }
     }

@@ -111,6 +111,214 @@ struct OfflinePlaybackStoreTests {
         #expect(store.entries.count == 3)
     }
 
+    @Test func failedAndCanceledKnownFillsKeepFullCachePlayable() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(8)
+        let old = try f.save(store, "old", 4)
+        let recent = try f.save(store, "recent", 4)
+        let oldBytes = Data(repeating: 23, count: 4)
+
+        let failed = try f.begin(store, "workerFailure", 4)
+        try Data([1, 2]).write(to: failed.file)
+        store.reportWritten(2, for: failed.id)
+        store.reconcile()
+        #expect(store.entries == [recent, old])
+        #expect(store.usedBytes == 10)
+        #expect(store.isAdmitted(failed.id))
+        #expect(throws: OfflinePlaybackStoreError.busy) { try f.begin(store, "overlap", 1) }
+        store.abort(failed.id) // The worker reported terminal failure, not a verified receipt.
+        #expect(!FileManager.default.fileExists(atPath: failed.directory.path))
+        #expect(store.usedBytes == 8)
+
+        let short = try f.begin(store, "badPayload", 4)
+        try Data([3, 4, 5]).write(to: short.file)
+        #expect(throws: OfflinePlaybackStoreError.invalidPayload) { try store.finish(short.id, verifiedBytes: 4) }
+        #expect(!FileManager.default.fileExists(atPath: short.directory.path))
+
+        let canceled = try store.begin(name: old.name, mediaKind: old.mediaKind, scope: old.scope,
+                                       revision: String(repeating: "b", count: 64), expectedBytes: 4)
+        store.cancel(canceled.id)
+        try Data([7, 8, 9, 10]).write(to: canceled.file)
+        store.reportWritten(4, for: canceled.id)
+        #expect(store.usedBytes == 12)
+        #expect(throws: OfflinePlaybackStoreError.busy) { try f.begin(store, "stillFenced", 1) }
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try store.finish(canceled.id, verifiedBytes: 4) }
+        #expect(!FileManager.default.fileExists(atPath: canceled.directory.path))
+        #expect(store.usedBytes == 8)
+        let reopened = f.store()
+        #expect(reopened.entries == [recent, old])
+        let lease = try reopened.acquire(old.id)
+        #expect(try Data(contentsOf: lease.validatedURL()) == oldBytes)
+        lease.release()
+    }
+
+    @Test func publishReplansLRUAndPreservesPinnedOriginalAndDownload() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(12)
+        let pinnedOldest = try f.save(store, "oldest", 4)
+        let playedDuringFill = try f.save(store, "middle", 4)
+        let victim = try f.save(store, "newest", 4)
+        let original = f.directory.appendingPathComponent("SyntheticOriginal.m4a")
+        let download = f.directory.appendingPathComponent("SeparateDownload.m4a")
+        let incoming = Data([1, 2, 3, 4])
+        try incoming.write(to: original)
+        try incoming.write(to: download)
+
+        let r = try f.begin(store, "replacement", 4)
+        // Both changes occur after admission. A plan kept from begin would evict the wrong file.
+        let pin = try store.acquire(pinnedOldest.id)
+        f.now += 1
+        store.markPlayed(playedDuringFill.id)
+        #expect(store.entries.map(\.id) == [playedDuringFill.id, victim.id, pinnedOldest.id])
+        try Data(contentsOf: original).write(to: r.file)
+        store.reportWritten(4, for: r.id)
+        #expect(store.usedBytes == 16)
+        f.now += 1
+        let replacement = try store.finish(r.id, verifiedBytes: 4)
+        #expect(store.entries.map(\.id) == [replacement.id, playedDuringFill.id, pinnedOldest.id])
+        #expect(store.usedBytes == 12)
+        #expect(throws: OfflinePlaybackStoreError.notCached) { try store.acquire(victim.id) }
+        #expect(try Data(contentsOf: pin.validatedURL()) == Data(repeating: 23, count: 4))
+        let new = try store.acquire(replacement.id)
+        #expect(try Data(contentsOf: new.validatedURL()) == incoming)
+        #expect(Set([new.url, original, download]).count == 3)
+        #expect(try Data(contentsOf: original) == incoming)
+        #expect(try Data(contentsOf: download) == incoming)
+        pin.release()
+        new.release()
+        #expect(f.store().entries.map(\.id) == [replacement.id, playedDuringFill.id, pinnedOldest.id])
+    }
+
+    @Test func newlyPinnedAndRetiredBytesCanBlockPublishWithoutEvictingOthers() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(8)
+        let a = try f.save(store, "a", 4)
+        let b = try f.save(store, "b", 4)
+        let r = try f.begin(store, "needsBoth", 6)
+        let lease = try store.acquire(a.id)
+        store.remove(a.id)
+        try Data(repeating: 3, count: 6).write(to: r.file)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try store.finish(r.id, verifiedBytes: 6) }
+        #expect(store.entries == [b])
+        #expect(store.usedBytes == 8)
+        #expect(store.pendingRemoval)
+        #expect(try Data(contentsOf: lease.validatedURL()).count == 4)
+        lease.release()
+        #expect(!store.pendingRemoval)
+        #expect(store.usedBytes == 4)
+    }
+
+    @Test func shrinkingThenIncreasingOrClearingCannotResurrectAStage() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(8)
+        let old = try f.save(store, "old", 4)
+        let recent = try f.save(store, "recent", 4)
+        let r = try f.begin(store, "replacement", 4)
+        try Data([1, 2, 3, 4]).write(to: r.file)
+        store.reportWritten(4, for: r.id)
+        store.setLimit(7)
+        store.setLimit(8)
+        #expect(store.entries == [recent])
+        #expect(!store.contains(scope: old.scope, revision: old.revision)) // Limit change, not the fill.
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try store.finish(r.id, verifiedBytes: 4) }
+        let next = try f.begin(store, "afterLowering", 8)
+        try Data(repeating: 3, count: 8).write(to: next.file)
+        store.clear()
+        #expect(store.entries.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: next.file.path))
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try store.finish(next.id, verifiedBytes: 8) }
+        #expect(store.usedBytes == 0)
+    }
+
+    @Test func failedLimitTrimCannotFundASecondStageOrMakeAbortEvictMore() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(12)
+        let a = try f.save(store, "a", 4)
+        let b = try f.save(store, "b", 4)
+        let c = try f.save(store, "c", 4)
+        let r = try f.begin(store, "willBeFenced", 4)
+        try Data([1, 2]).write(to: r.file)
+        let blocked = f.root.appendingPathComponent("entries").appendingPathComponent(a.id.uuidString)
+        let files = FileManager.default
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: blocked.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: blocked.path) }
+        store.setLimit(4)
+        #expect(store.loadFailed)
+        #expect(!store.isAdmitted(r.id))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: blocked.path)
+        store.abort(r.id)
+        #expect(store.entries == [c, b]) // Only the already pending removal is retried.
+        #expect(store.usedBytes == 8)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try f.begin(store, "overCap", 4) }
+        #expect(store.entries == [c, b])
+        store.reconcile()
+        #expect(store.entries == [c])
+        #expect(store.usedBytes == 4)
+    }
+
+    @Test func clearRemainsAvailableForLiveWriterWhenOnlyRetiredPinnedBytesRemain() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(8)
+        let entry = try f.save(store, "last", 4)
+        let lease = try store.acquire(entry.id)
+        store.remove(entry.id)
+        #expect(store.entries.isEmpty)
+        #expect(store.pendingRemoval)
+        #expect(!store.canClear)
+        let r = try f.begin(store, "live", 4)
+        try Data([1, 2, 3, 4]).write(to: r.file)
+        #expect(store.hasAdmittedWriter)
+        #expect(store.canClear)
+        store.clear()
+        #expect(!store.hasAdmittedWriter)
+        #expect(!store.canClear)
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try store.finish(r.id, verifiedBytes: 4) }
+        #expect(try Data(contentsOf: lease.validatedURL()).count == 4)
+        lease.release()
+        #expect(store.usedBytes == 0)
+    }
+
+    @Test func postCommitCleanupFailureDoesNotFailVerifiedFillAndBlocksAnotherWriter() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(4)
+        let old = try f.save(store, "old", 4)
+        let r = try f.begin(store, "replacement", 4)
+        try Data([1, 2, 3, 4]).write(to: r.file)
+        let victimDirectory = f.root.appendingPathComponent("entries").appendingPathComponent(old.id.uuidString)
+        let files = FileManager.default
+        // Readable for publish-time reconciliation, but unlinking the index must fail.
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: victimDirectory.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: victimDirectory.path) }
+        f.now += 1
+        let replacement = try store.finish(r.id, verifiedBytes: 4)
+        #expect(store.entries == [replacement])
+        #expect(store.loadFailed)
+        #expect(store.pendingRemoval)
+        #expect(store.usedBytes == nil)
+        #expect(throws: OfflinePlaybackStoreError.storageUnavailable) { try f.begin(store, "blocked", 1) }
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: victimDirectory.path)
+        store.reconcile()
+        #expect(store.entries == [replacement])
+        #expect(store.usedBytes == 4)
+        #expect(!store.loadFailed)
+        #expect(!store.pendingRemoval)
+        #expect(!files.fileExists(atPath: victimDirectory.path))
+    }
+
     @Test func overAllowanceReportFencesAndNeverClaimsAnAccurateTotal() throws {
         let f = try Fixture()
         defer { f.cleanUp() }
@@ -291,6 +499,8 @@ struct OfflinePlaybackStoreTests {
         #expect(throws: OfflinePlaybackStoreError.invalidPayload) { try store.finish(linked.id, verifiedBytes: 4) }
         #expect(try Data(contentsOf: target) == Data([1, 2, 3, 4]))
 
+        store.setLimit(4)
+        let old = try f.save(store, "old", 4)
         let collision = try f.begin(store, "collision", 4)
         try Data([1, 2, 3, 4]).write(to: collision.file)
         let final = f.root.appendingPathComponent("entries").appendingPathComponent(collision.id.uuidString)
@@ -299,7 +509,8 @@ struct OfflinePlaybackStoreTests {
         try Data([74]).write(to: sentinel)
         #expect(throws: OfflinePlaybackStoreError.storageUnavailable) { try store.finish(collision.id, verifiedBytes: 4) }
         #expect(try Data(contentsOf: sentinel) == Data([74]))
-        #expect(store.entries.isEmpty)
+        #expect(store.entries == [old])
+        #expect(store.contains(scope: old.scope, revision: old.revision))
         #expect(store.loadFailed)
         #expect(store.usedBytes == nil)
         #expect(!FileManager.default.fileExists(atPath: collision.directory.path))

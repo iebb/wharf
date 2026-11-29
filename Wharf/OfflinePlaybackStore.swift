@@ -68,6 +68,7 @@ final class OfflinePlaybackStore {
     nonisolated static let defaultLimit: Int64 = 4_000_000_000
 
     private(set) var entries: [OfflinePlaybackEntry] = []
+    // Retained payload limit; usedBytes also includes the current stage's reported bytes.
     private(set) var limitBytes: Int64
     private(set) var loadFailed = false
     var usedBytes: Int64? {
@@ -76,7 +77,9 @@ final class OfflinePlaybackStore {
         return overflow ? nil : total
     }
     var pendingRemoval: Bool { clearRequested || !deleting.isEmpty || active?.admitted == false }
-    var canClear: Bool { loadFailed || pendingRemoval || active != nil || !entries.isEmpty }
+    var hasAdmittedWriter: Bool { active?.admitted == true }
+    // Pending cleanup alone cannot be cleared again, but a live writer can still be fenced.
+    var canClear: Bool { loadFailed || hasAdmittedWriter || !entries.isEmpty }
 
     private struct Writer {
         let reservation: OfflinePlaybackReservation
@@ -198,19 +201,17 @@ final class OfflinePlaybackStore {
         // Refresh without cap eviction: rejection (especially for disk space) must not evict a good entry.
         refresh(trim: false)
         guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
+        // Do not fund staging from bytes that a failed limit trim has yet to reclaim.
+        guard used <= limitBytes else { throw OfflinePlaybackStoreError.insufficientRoom }
         guard !entries.contains(where: { $0.scope == scope && $0.revision == revision }) else { throw OfflinePlaybackStoreError.duplicate }
-        var victims: [OfflinePlaybackEntry] = []
         let allowance: Int64
         if let expectedBytes {
+            // One known stage may sit alongside the retained cache. Its entire allowance
+            // is bounded by the retained limit at admission and must fit on disk right now.
+            // The plan only checks feasibility; no entry is retired until verified publication.
+            _ = try evictionPlan(used: used, incoming: expectedBytes, allowEviction: true)
+            guard let free = capacity(staging), expectedBytes <= free else { throw OfflinePlaybackStoreError.insufficientSpace }
             allowance = expectedBytes
-            var remaining = used
-            for entry in entries.reversed() where remaining > limitBytes - allowance && !isPinned(entry.id) {
-                victims.append(entry)
-                remaining -= entry.byteCount
-            }
-            guard remaining <= limitBytes - allowance else { throw OfflinePlaybackStoreError.insufficientRoom }
-            // Do not speculate that eviction will free disk space (APFS clones, other writes, etc.).
-            guard let free = capacity(staging), allowance <= free else { throw OfflinePlaybackStoreError.insufficientSpace }
         } else {
             // Unknown lengths never evict, and the entire allowance is reserved by this one writer.
             let headroom = limitBytes - used
@@ -233,18 +234,12 @@ final class OfflinePlaybackStore {
                 throw OfflinePlaybackStoreError.storageUnavailable
             }
             stageIdentity = stage.identity
-            for victim in victims {
-                try discard(victim.id)
-            }
         } catch {
             if created { try? removeIfPresent(directory) }
             refresh(trim: false)
             loadFailed = true
             throw OfflinePlaybackStoreError.storageUnavailable
         }
-        let evicted = Set(victims.map(\.id))
-        entries.removeAll { evicted.contains($0.id) }
-        completedBytes = victims.reduce(used) { $0 - $1.byteCount }
         active = Writer(reservation: reservation, stageIdentity: stageIdentity, name: name, mediaKind: mediaKind,
                         scope: scope, revision: revision, expectedBytes: expectedBytes)
         return reservation
@@ -254,12 +249,10 @@ final class OfflinePlaybackStore {
     /// the store separately checks the exact length and file type before atomic publication.
     func finish(_ id: UUID, verifiedBytes: Int64) throws -> OfflinePlaybackEntry {
         guard let writer = active, writer.reservation.id == id else { throw OfflinePlaybackStoreError.cancelled }
-        var promoted = false
-        defer { if !promoted { abort(id) } }
+        defer { abort(id) } // No-op once the reservation has been consumed by publication.
         guard writer.admitted else { throw OfflinePlaybackStoreError.cancelled }
-        guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
         guard verifiedBytes > 0, verifiedBytes <= writer.reservation.allowance,
-              verifiedBytes >= writer.written, used <= limitBytes - verifiedBytes,
+              verifiedBytes >= writer.written,
               writer.expectedBytes.map({ $0 == verifiedBytes }) ?? true else {
             throw OfflinePlaybackStoreError.invalidPayload
         }
@@ -268,29 +261,56 @@ final class OfflinePlaybackStore {
                                          insertedAt: clock(), lastPlayedAt: nil)
         let source = writer.reservation.directory
         let destination = entryDirectory(id)
+        let victims: [OfflinePlaybackEntry]
+        let retainedBytes: Int64
         do {
             try requireLayout()
+            // Do not let reconciliation clean up a colliding destination. Rename also checks
+            // for a collision if one appears after this preflight.
+            guard try node(at: destination) == nil else { throw OfflinePlaybackStoreError.storageUnavailable }
+            refresh(trim: false)
+            guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
+            guard isAdmitted(id) else { throw OfflinePlaybackStoreError.cancelled }
+            guard !entries.contains(where: { $0.scope == writer.scope && $0.revision == writer.revision }) else {
+                throw OfflinePlaybackStoreError.duplicate
+            }
             guard let stage = try node(at: source), stage.isPrivateDirectory, stage.identity == writer.stageIdentity,
                   try regularSize(at: writer.reservation.file) == verifiedBytes,
                   try children(of: source).map(\.lastPathComponent) == [writer.reservation.file.lastPathComponent] else {
                 throw OfflinePlaybackStoreError.invalidPayload
             }
+            victims = try evictionPlan(used: used, incoming: verifiedBytes, allowEviction: writer.expectedBytes != nil)
+            retainedBytes = victims.reduce(used) { $0 - $1.byteCount } + verifiedBytes
             try moveExclusively(writer.reservation.file, to: payload(in: source, name: writer.name))
             try writeIndex(entry, in: source)
-            // Same-volume, no clobber and no copy fallback. Payload and metadata appear together.
+            // Same volume, no clobber and no copy fallback. This rename is the commit point:
+            // until it succeeds, no old playable entry is retired for this fill.
             try moveExclusively(source, to: destination)
-        } catch let error as OfflinePlaybackStoreError where error == .invalidPayload {
+        } catch let error as OfflinePlaybackStoreError
+                    where [.invalidPayload, .duplicate, .insufficientRoom, .cancelled].contains(error) {
             throw error
         } catch {
-            // Clean only the stage we own; never clean the destination of a failed promotion here.
             endWriter(writer, failure: true)
             throw OfflinePlaybackStoreError.storageUnavailable
         }
-        promoted = true
-        active = nil
-        completedBytes = used + verifiedBytes
+
+        // No suspension between planning and logical retirement. The complete visible set
+        // fits before we return. Physical cleanup can fail and is not a failed transfer.
+        let evicted = Set(victims.map(\.id))
+        deleting.formUnion(evicted)
+        entries.removeAll { evicted.contains($0.id) }
         entries.append(entry)
         sortEntries()
+        active = nil
+        var cleanupFailed = false
+        for victim in victims {
+            do { _ = try discard(victim.id) }
+            catch { cleanupFailed = true }
+        }
+        // Unreclaimed bytes cannot fund another stage. Reconcile retries pending deletions;
+        // after a process crash it trims the on-disk set back to the retained cap on load.
+        completedBytes = cleanupFailed ? nil : retainedBytes
+        loadFailed = cleanupFailed
         return entry
     }
 
@@ -392,7 +412,8 @@ final class OfflinePlaybackStore {
             completedBytes = nil
             loadFailed = true
         } else {
-            reconcile()
+            // Honor existing pending removals, but do not start fresh cap eviction from an abort.
+            refresh(trim: false)
         }
     }
 
@@ -405,6 +426,21 @@ final class OfflinePlaybackStore {
     }
 
     private func sortEntries() { entries.sort(by: Self.moreRecent) }
+
+    /// Pending retired bytes count toward `used` but aren't candidates; neither are pinned entries.
+    private func evictionPlan(used: Int64, incoming: Int64, allowEviction: Bool) throws -> [OfflinePlaybackEntry] {
+        let availableForOld = limitBytes - incoming
+        var remaining = used
+        var victims: [OfflinePlaybackEntry] = []
+        if allowEviction {
+            for entry in entries.reversed() where remaining > availableForOld && !isPinned(entry.id) {
+                victims.append(entry)
+                remaining -= entry.byteCount
+            }
+        }
+        guard remaining <= availableForOld else { throw OfflinePlaybackStoreError.insufficientRoom }
+        return victims
+    }
 
     private func refresh(trim: Bool) {
         var visible: [OfflinePlaybackEntry] = []
@@ -474,7 +510,10 @@ final class OfflinePlaybackStore {
         entries = visible.filter { !deleting.contains($0.id) && !evicted.contains($0.id) }
         completedBytes = failed ? nil : total
         loadFailed = failed
-        if failed || total > limitBytes - (active?.reservation.allowance ?? 0) { active?.admitted = false }
+        if failed { active?.admitted = false }
+        if let writer = active, writer.expectedBytes == nil, total > limitBytes - writer.reservation.allowance {
+            active?.admitted = false
+        }
     }
 
     /// Retire index first so a restart never rediscovers a pending pinned snapshot.
