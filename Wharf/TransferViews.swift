@@ -75,6 +75,15 @@ struct DestinationPicker: View {
     @State private var directoryView = FolderMediaState()
     @State private var visible = VisibleChats()
     @State private var viewportHeight: CGFloat = 0
+    private var emailSource: Bool { model.isEmail(plan.source) }
+    private var validEmailPlan: Bool {
+        guard emailSource else { return true }
+        return plan.action == "copy" && plan.names.count == 1 && EmailCopyAdapter.isSafeLeaf(plan.name)
+            && plan.sourcePaths[plan.name].map(EmailCopyAdapter.isExactHandle) == true
+    }
+    private func accepts(_ target: LocationRef) -> Bool {
+        !model.isEmail(target) && (!(emailSource || plan.action == "move") || !model.isTelegram(target))
+    }
     private var telegram: Bool { location.map(model.isTelegram) ?? false }
     private var destinationTitle: String {
         guard let location else { return "" }
@@ -97,7 +106,7 @@ struct DestinationPicker: View {
     }
     private var primary: DestinationPrimaryState {
         // Send Here only inside a chat or topic.
-        let valid = location != nil && loaded && !loading && !starting && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        let valid = location.map(accepts) == true && validEmailPlan && loaded && !loading && !starting && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
         return .resolve(valid: valid, writability: writability)
     }
     private var sendTitle: String {
@@ -128,6 +137,12 @@ struct DestinationPicker: View {
     var body: some View {
         NavigationStack {
             pickerContents
+            .safeAreaInset(edge: .top) {
+                if !validEmailPlan {
+                    Text("This attachment can't be copied. Open it again and check that its name is valid.")
+                        .font(.footnote).foregroundStyle(.secondary).padding()
+                }
+            }
             .navigationTitle(pickerTitle)
             .disabled(starting || loading)
             .navigationBarTitleDisplayMode(.inline)
@@ -264,7 +279,7 @@ struct DestinationPicker: View {
                     if telegram {
                         telegramDestinations
                     } else {
-                        ForEach(items.filter(\.isDir)) { item in
+                        ForEach(items.filter { $0.isDir && (!emailSource || EmailCopyAdapter.isSafeLeaf($0.name)) }) { item in
                             Button { directory = joined(directory, item.name); Task { await load() } } label: {
                                 Label(item.name, systemImage: "folder")
                             }
@@ -280,12 +295,13 @@ struct DestinationPicker: View {
                         ForEach(model.pickedFolders) { folder in Button(folder.name) { choose(.folder(folder.id)) } }
                     }
                     Section("Connections") {
-                        ForEach(model.connections.filter { plan.action != "move" || $0.service != .telegram }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
+                        ForEach(model.connections.filter { accepts(.connection($0.id)) }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
                     }
                 }
     }
 
     private func choose(_ target: LocationRef) {
+        guard accepts(target) else { return }
         location = target; directory = ""; telegramStack = []
         Task {
             await load()
@@ -388,6 +404,7 @@ struct DestinationPicker: View {
     }
 
     private func prepareDecisions() {
+        guard primary.enabled else { return }
         choices = []; decisionIndex = 0
         continueDecisions = false; cancelBatch = false
         reservedNames = Set(items.map(\.name))
@@ -433,13 +450,18 @@ struct DestinationPicker: View {
     }
 
     private func startBatch() async {
-        guard let location else { return }
-        starting = true
         defer { starting = false }
+        guard let location, accepts(location), validEmailPlan else { return }
+        guard !emailSource || directory.isEmpty || directory.split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy({ EmailCopyAdapter.isSafeLeaf(String($0)) }) else { return }
+        starting = true
         // Keep only unstarted files after a partial start failure; retry never duplicates queued jobs.
         remainingNames = choices.map(\.sourceName)
         for choice in choices {
             do {
+                if emailSource && !EmailCopyAdapter.isSafeLeaf(choice.destinationName) {
+                    throw EngineFailure(code: "invalid-name", message: "", data: nil)
+                }
                 try await model.startTransfer(action: plan.action, name: choice.sourceName, source: plan.source, sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: directory, replace: choice.replace, destinationName: choice.destinationName, sourcePath: plan.sourcePaths[choice.sourceName], destinationChat: telegram ? destinationTitle : nil)
                 remainingNames?.removeAll { $0 == choice.sourceName }
             } catch {
@@ -523,10 +545,16 @@ struct TransfersView: View {
                             if job.sourcePresent == true { Text("The original is still in its source folder.").font(.footnote) }
                             if job.destinationExists == true { Text("A file remains at the destination. Check it before retrying.").font(.footnote) }
                         }
-                        if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" && !model.isTelegram(job.destination) {
+                        if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" && !model.isTelegram(job.destination)
+                            && (!EmailCopyAdapter.owns(job.id) || model.isEmail(job.source)) {
                             Button("Retry") {
-                                let parent = (job.sourcePath as NSString).deletingLastPathComponent
-                                retryPlan = TransferPlan(action: job.action, name: job.name, source: job.source, sourceDirectory: parent == "." ? "" : parent)
+                                if EmailCopyAdapter.owns(job.id) {
+                                    retryPlan = TransferPlan(action: "copy", name: job.name, source: job.source, sourceDirectory: "",
+                                                             sourcePaths: [job.name: job.sourcePath])
+                                } else {
+                                    let parent = (job.sourcePath as NSString).deletingLastPathComponent
+                                    retryPlan = TransferPlan(action: job.action, name: job.name, source: job.source, sourceDirectory: parent == "." ? "" : parent)
+                                }
                             }
                         }
                     }.padding(.vertical, 6)
@@ -549,6 +577,7 @@ struct TransfersView: View {
     }
 
     private func sourceLine(_ job: TransferJob) -> String {
+        if EmailCopyAdapter.owns(job.id) { return String(localized: "From: \(job.sourceLabel)") }
         if job.source == .shareInbox { return String(localized: "From Save to Wharf") }
         let parent = (job.sourcePath as NSString).deletingLastPathComponent
         let directory = parent == "." ? "" : parent

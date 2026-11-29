@@ -3,7 +3,7 @@ import Foundation
 // Saved places, shared by Wharf and Save to Wharf.
 
 enum Service: String, Codable, CaseIterable, Identifiable {
-    case smb, sftp, webdav, s3, s3Compatible, ftp, telegram
+    case smb, sftp, webdav, s3, s3Compatible, ftp, telegram, email
 
     // Add services here only after their protocol checks pass.
     static let verified: [Service] = [.smb, .sftp, .webdav, .s3, .s3Compatible, .ftp, .telegram]
@@ -17,9 +17,21 @@ enum Service: String, Codable, CaseIterable, Identifiable {
         case .s3Compatible: "S3-Compatible"
         case .ftp: "FTP"
         case .telegram: "Telegram"
+        case .email: "Email Attachments"
         }
     }
-    var symbol: String { if self == .telegram { return "bubble.left.and.bubble.right" }; return self == .sftp ? "terminal" : (isS3 ? "externaldrive.connected.to.line.below" : "server.rack") }
+    var symbol: String {
+        switch self {
+        case .telegram: "bubble.left.and.bubble.right"
+        case .email: "envelope"
+        case .sftp: "terminal"
+        case .s3, .s3Compatible: "externaldrive.connected.to.line.below"
+        default: "server.rack"
+        }
+    }
+
+    // Telegram can still receive files via its send flow; email is source-only.
+    var isWritableDestination: Bool { self != .email }
     var isS3: Bool { self == .s3 || self == .s3Compatible }
     var detail: String {
         switch self {
@@ -30,6 +42,7 @@ enum Service: String, Codable, CaseIterable, Identifiable {
         case .s3Compatible: "Files in an S3-compatible store."
         case .ftp: "Files on an FTP server."
         case .telegram: "Files and media from your chats."
+        case .email: "Attachments from a custom IMAP server."
         }
     }
 }
@@ -132,11 +145,11 @@ enum PlaceText {
     }
 }
 
-/// Engine specs for saved connections other than Telegram.
+/// Filesystem engine specs for saved server and storage connections.
 enum ConnectionSpec {
     static func make(_ connection: Connection, relative: String, secret: (String) -> String? = { KeychainStore.get(account: $0) }) -> EngineSpec? {
         switch connection.service {
-        case .telegram:
+        case .telegram, .email:
             return nil
         case .sftp:
             return EngineSpec(

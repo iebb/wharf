@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct LocationsView: View {
     @State private var telegramSignOut: Connection?
     @State private var telegramError: String?
+    @State private var showRemovalError = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -527,13 +528,16 @@ struct LocationsView: View {
             titleVisibility: .visible
         ) {
             Button("Remove Connection", role: .destructive) {
-                if let pendingRemoval { model.remove(pendingRemoval) }
+                if let pendingRemoval, !model.remove(pendingRemoval) { showRemovalError = true }
                 pendingRemoval = nil
             }
             Button("Cancel", role: .cancel) { pendingRemoval = nil }
         } message: {
             Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
         }
+        .alert("Couldn’t Remove Connection", isPresented: $showRemovalError) {
+            Button("OK", role: .cancel) { }
+        } message: { Text("The saved sign-in details couldn’t be removed. Try again.") }
         .alert(
             "Remove from Locations",
             isPresented: Binding(get: { pendingFolderRemoval != nil }, set: { if !$0 { pendingFolderRemoval = nil } })

@@ -1,19 +1,22 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-25T02:50:15.514812+00:00",
+  "generatedAt": "2026-11-29T08:03:42.265353+00:00",
   "rcloneCommit": "c0cef5e872f937727c89bfab71d6be11480f4d40",
   "inputSHA256": {
-    "Engine/core/engine.go": "a0ba136cc42e68c0e458becd4e340e31555a6ed927d489f2966f93c28eac3438",
+    "Engine/core/engine.go": "616ac5c769e8992e59437aae5d939294441a9b5e9a883970a637634e7ffcd407",
+    "Engine/core/imap_bridge.go": "9f53dbdaf971584b18ec77de0735ce00501fc256b7303e0aa9e5d3555ff0b053",
+    "Engine/core/imap_readonly.go": "c7090b4f735cf98494596ce9dc5eecadb12edd391106e9b5d23872226e9363c4",
     "Engine/bridge/main.go": "b5f4123e3c1ae97cfb3ef8f36812338dfa8993acdf56b8b75034f26a55fbb37d",
-    "Engine/build-library.sh": "bfe10cdd3c7183f69be4e2513383a862cab662eaa5e5ae340ea633a320d21e6a",
-    "Engine/go.mod": "185fc8c55db3d4b1a06fbcf8e6eabbd16a3ad4cace5f767f490f0fc829d901fa"
+    "Engine/build-library.sh": "efd479dab1f9a9e848b8b2b04013830d3cbe729814a13f9eeb6eae52669eba13",
+    "Engine/go.mod": "2fd5d26fdf6f16fc85225e52a8f94f0845591dbccc0d47a425ab3d568b5319d9",
+    "Engine/go.sum": "ba276a942d8f467a671e080d20e14341d47b8bdf976862cf310d3567768cd476"
   },
   "sddlRemoval": {
     "compiledDependencyAbsent": true,
     "forkVerification": {
       "slices": {
         "iphoneos": {
-          "compiledPackages": 643,
+          "compiledPackages": 653,
           "localSMBDirectory": "/Users/admin/airbuild/work/project/Engine/third_party/go-smb2",
           "module": {
             "Path": "github.com/cloudsoda/go-smb2",
@@ -30,10 +33,16 @@
           },
           "sddlInDependencyGraph": false,
           "sddlArchiveStringMatches": [],
-          "archiveSHA256": "f3947d07758e4ad66cffbc67e450a013cbfb5c5409bbb1da7eb55baa0d502fb4"
+          "emailModules": {
+            "github.com/emersion/go-imap/v2": "v2.0.0-beta.8",
+            "github.com/emersion/go-message": "v0.18.2",
+            "github.com/emersion/go-sasl": "v0.0.0-20241020182733-b788ff22d5a6"
+          },
+          "imapServerInDependencyGraph": false,
+          "archiveSHA256": "d6113c5d2bb7f7a071903970b3aedbe53dbb3a45e0c911f2b891b20ba1ee2a0a"
         },
         "iphonesimulator": {
-          "compiledPackages": 643,
+          "compiledPackages": 653,
           "localSMBDirectory": "/Users/admin/airbuild/work/project/Engine/third_party/go-smb2",
           "module": {
             "Path": "github.com/cloudsoda/go-smb2",
@@ -50,7 +59,13 @@
           },
           "sddlInDependencyGraph": false,
           "sddlArchiveStringMatches": [],
-          "archiveSHA256": "a7605c515053d85a3d02cd6d8be3bce649b14c85dba0010fb9e8668077bbc207"
+          "emailModules": {
+            "github.com/emersion/go-imap/v2": "v2.0.0-beta.8",
+            "github.com/emersion/go-message": "v0.18.2",
+            "github.com/emersion/go-sasl": "v0.0.0-20241020182733-b788ff22d5a6"
+          },
+          "imapServerInDependencyGraph": false,
+          "archiveSHA256": "947a7b89137ddd7f83a912c5698b73a86eaec621b88056f3900eb8c2d2d34172"
         }
       },
       "excludedModule": "github.com/cloudsoda/sddl"
@@ -68,7 +83,7 @@
     "module": "github.com/google/go-licenses",
     "version": "v1.6.0",
     "buildMetadata": "/Users/admin/airbuild/work/project/Engine/out/licences/tool-bin/go-licenses: go1.27.4\n\tpath\tgithub.com/google/go-licenses\n\tmod\tgithub.com/google/go-licenses\tv1.6.0\th1:MM+VCXf0slYkpWO0mECvdYDVCxZXIQNal5wqUIXEZ/A=\n\tdep\tgithub.com/emirpasic/gods\tv1.12.0\th1:QAUIPSaCu4G+POclxeqb3F+WPpdKqFGlw36+yOzGlrg=\n\tdep\tgithub.com/go-logr/logr\tv1.2.0\th1:QK40JKJyMdUDz+h+xvCsru/bJhvG0UxvePV0ufL/AcE=\n\tdep\tgithub.com/golang/groupcache\tv0.0.0-20210331224755-41bb18bfe9da\th1:oI5xCqsCo564l8iNU+DwB5epxmsaqB+rhGL0m5jtYqE=\n\tdep\tgithub.com/google/licenseclassifier\tv0.0.0-20210722185704-3043a050f148\th1:TJsAqW6zLRMDTyGmc9TPosfn9OyVlHs8Hrn3pY6ONSY=\n\tdep\tgithub.com/jbenet/go-context\tv0.0.0-20150711004518-d14ea06fba99\th1:BQSFePA1RWJOlocH6Fxy8MmwDt+yVQYULKfN0RoTN8A=\n\tdep\tgithub.com/kevinburke/ssh_config\tv0.0.0-20190725054713-01f96b0aa0cd\th1:Coekwdh0v2wtGp9Gmz1Ze3eVRAWJMLokvN3QjdzCHLY=\n\tdep\tgithub.com/mitchellh/go-homedir\tv1.1.0\th1:lukF9ziXFxDFPkA1vsr5zpc1XuPDn/wFntq5mG+4E0Y=\n\tdep\tgithub.com/otiai10/copy\tv1.6.0\th1:IinKAryFFuPONZ7cm6T6E2QX/vcJwSnlaA5lfoaXIiQ=\n\tdep\tgithub.com/sergi/go-diff\tv1.2.0\th1:XU+rvMAioB0UC3q1MFrIQy4Vo5/4VsRDQQXHsEya6xQ=\n\tdep\tgithub.com/spf13/cobra\tv1.6.0\th1:42a0n6jwCot1pUmomAp4T7DeMD+20LFv4Q54pxLf2LI=\n\tdep\tgithub.com/spf13/pflag\tv1.0.5\th1:iy+VFUOCP1a+8yFto/drg2CJ5u0yRoB7fZw3DKv/JXA=\n\tdep\tgithub.com/src-d/gcfg\tv1.4.0\th1:xXbNR5AlLSA315x2UO+fTSSAXCDf+Ar38/6oyGbDKQ4=\n\tdep\tgithub.com/xanzy/ssh-agent\tv0.2.1\th1:TCbipTQL2JiiCprBWx9frJ2eJlCYT00NmctrHxVAr70=\n\tdep\tgo.opencensus.io\tv0.23.0\th1:gqCw0LfLxScz8irSi8exQc7fyQ0fKQU/qnC/X8+V/1M=\n\tdep\tgolang.org/x/crypto\tv0.1.0\th1:MDRAIl0xIo9Io2xV565hzXHw3zVseKrJKodhohM5CjU=\n\tdep\tgolang.org/x/mod\tv0.7.0\th1:LapD9S96VoQRhi/GrNTqeBJFrUjs5UHCAtTlgwA5oZA=\n\tdep\tgolang.org/x/net\tv0.5.0\th1:GyT4nK/YDHSqa1c4753ouYCDajOYKTja9Xb/OHtgvSw=\n\tdep\tgolang.org/x/sys\tv0.4.0\th1:Zr2JFtRQNX3BCZ8YtxRE9hNJYC8J6I1MVbMg6owUp18=\n\tdep\tgolang.org/x/text\tv0.6.0\th1:3XmdazWV+ubf7QgHSTWeykHOci5oeekaGJBLkrkaw4k=\n\tdep\tgolang.org/x/tools\tv0.5.0\th1:+bSpV5HIeWkuvgaMfI3UmKRThoTA5ODJTUd8T17NO+4=\n\tdep\tgopkg.in/src-d/go-billy.v4\tv4.3.2\th1:0SQA1pRztfTFx2miS8sA97XvooFeNOmvUenF4o0EcVg=\n\tdep\tgopkg.in/src-d/go-git.v4\tv4.13.1\th1:SRtFyV8Kxc0UP7aCHcijOMQGPxHSmMOPrzulQWolkYE=\n\tdep\tgopkg.in/warnings.v0\tv0.1.2\th1:wFXVbFY8DY5/xOe1ECiWdKCzZlxgshcYVNkBHstARME=\n\tdep\tk8s.io/klog/v2\tv2.80.1\th1:atnLQ121W371wYYFawwYx1aEY2eUfs4l3J72wtgAwV4=\n\tbuild\t-buildmode=exe\n\tbuild\t-compiler=gc\n\tbuild\tDefaultGODEBUG=containermaxprocs=0,cryptocustomrand=1,decoratemappings=0,gotestjsonbuildtext=1,httpcookiemaxnum=0,httplaxcontentlength=1,httpmuxgo121=1,httpservecontentkeepheaders=1,httpservecontentmaxranges=1,multipathtcp=0,netedns0=0,panicnil=1,randseednop=0,rsa1024min=0,tlsmlkem=0,tlssecpmlkem=0,tlssha1=1,tracebacklabels=0,updatemaxprocs=0,urlmaxqueryparams=0,urlstrictcolons=0,winreadlinkvolume=0,winsymlink=0,x509negativeserial=1,x509rsacrt=0,x509sha256skid=0,x509sslcertoverrideplatform=0,x509usepolicies=0\n\tbuild\tCGO_ENABLED=1\n\tbuild\tCGO_CFLAGS=\n\tbuild\tCGO_CPPFLAGS=\n\tbuild\tCGO_CXXFLAGS=\n\tbuild\tCGO_LDFLAGS=\n\tbuild\tGOARCH=arm64\n\tbuild\tGOOS=darwin\n\tbuild\tGOARM64=v8.0\n",
-    "diagnostics": "W1125 02:49:58.255787    2362 library.go:101] \"github.com/klauspost/cpuid/v2\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/github.com/klauspost/cpuid/v2@v2.4.0/cpuid_arm64.s\nW1125 02:49:58.257872    2362 library.go:101] \"golang.org/x/sys/unix\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/golang.org/x/sys@v0.49.0/unix/asm_bsd_arm64.s\n/Users/admin/go/pkg/mod/golang.org/x/sys@v0.49.0/unix/zsyscall_darwin_arm64.s\nW1125 02:49:58.313923    2362 library.go:101] \"github.com/zeebo/xxh3\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/github.com/zeebo/xxh3@v1.1.0/accum_vector_neon_arm64.s\nW1125 02:49:58.347606    2362 library.go:101] \"github.com/cespare/xxhash/v2\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/github.com/cespare/xxhash/v2@v2.3.0/xxhash_arm64.s\nW1125 02:49:58.529565    2362 library.go:101] \"github.com/ebitengine/purego\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/abi_arm64.h\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/dlfcn_stubs.s\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/sys_arm64.s\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/sys_unix_arm64.s\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/zcallback_arm64.s\nW1125 02:49:58.592166    2362 library.go:101] \"golang.org/x/sys/cpu\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/golang.org/x/sys@v0.49.0/cpu/asm_darwin_arm64_gc.s\n/Users/admin/go/pkg/mod/golang.org/x/sys@v0.49.0/cpu/cpu_arm64.s\nW1125 02:49:58.682266    2362 library.go:101] \"golang.org/x/net/internal/socket\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/golang.org/x/net@v0.62.0/internal/socket/empty.s\nW1125 02:50:00.405292    2362 library.go:101] \"golang.org/x/crypto/chacha20\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/golang.org/x/crypto@v0.58.0/chacha20/chacha_arm64.s\nW1125 02:50:03.227729    2362 report.go:108] Error discovering license URL: getting file URL in library github.com/cloudsoda/go-smb2: source.ModuleInfo(ctx, \"/Users/admin/airbuild/work/project/Engine/third_party/go-smb2\", \"\"): moduleInfoDynamic(ctx, client, \"/Users/admin/airbuild/work/project/Engine/third_party/go-smb2\", \"\"): fetchMeta(ctx, client, \"/Users/admin/airbuild/work/project/Engine/third_party/go-smb2\"): doURL(ctx, client, \"GET\", \"http:///Users/admin/airbuild/work/project/Engine/third_party/go-smb2?go-get=1\"): Get \"http:///Users/admin/airbuild/work/project/Engine/third_party/go-smb2?go-get=1\": http: no Host in request URL\nW1125 02:50:09.032612    2362 library.go:276] module github.com/rclone/rclone has empty version, defaults to HEAD. The license URL may be incorrect. Please verify!\n"
+    "diagnostics": "W1129 08:03:25.276464    2426 library.go:101] \"golang.org/x/crypto/chacha20\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/golang.org/x/crypto@v0.58.0/chacha20/chacha_arm64.s\nW1129 08:03:25.365701    2426 library.go:101] \"github.com/klauspost/cpuid/v2\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/github.com/klauspost/cpuid/v2@v2.4.0/cpuid_arm64.s\nW1129 08:03:25.367663    2426 library.go:101] \"golang.org/x/sys/unix\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/golang.org/x/sys@v0.49.0/unix/asm_bsd_arm64.s\n/Users/admin/go/pkg/mod/golang.org/x/sys@v0.49.0/unix/zsyscall_darwin_arm64.s\nW1129 08:03:25.428276    2426 library.go:101] \"github.com/zeebo/xxh3\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/github.com/zeebo/xxh3@v1.1.0/accum_vector_neon_arm64.s\nW1129 08:03:25.455887    2426 library.go:101] \"github.com/cespare/xxhash/v2\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/github.com/cespare/xxhash/v2@v2.3.0/xxhash_arm64.s\nW1129 08:03:25.635980    2426 library.go:101] \"github.com/ebitengine/purego\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/abi_arm64.h\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/dlfcn_stubs.s\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/sys_arm64.s\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/sys_unix_arm64.s\n/Users/admin/go/pkg/mod/github.com/ebitengine/purego@v0.11.1/zcallback_arm64.s\nW1129 08:03:25.704011    2426 library.go:101] \"golang.org/x/sys/cpu\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/golang.org/x/sys@v0.49.0/cpu/asm_darwin_arm64_gc.s\n/Users/admin/go/pkg/mod/golang.org/x/sys@v0.49.0/cpu/cpu_arm64.s\nW1129 08:03:25.783176    2426 library.go:101] \"golang.org/x/net/internal/socket\" contains non-Go code that can't be inspected for further dependencies:\n/Users/admin/go/pkg/mod/golang.org/x/net@v0.62.0/internal/socket/empty.s\nW1129 08:03:30.093466    2426 report.go:108] Error discovering license URL: getting file URL in library github.com/cloudsoda/go-smb2: source.ModuleInfo(ctx, \"/Users/admin/airbuild/work/project/Engine/third_party/go-smb2\", \"\"): moduleInfoDynamic(ctx, client, \"/Users/admin/airbuild/work/project/Engine/third_party/go-smb2\", \"\"): fetchMeta(ctx, client, \"/Users/admin/airbuild/work/project/Engine/third_party/go-smb2\"): doURL(ctx, client, \"GET\", \"http:///Users/admin/airbuild/work/project/Engine/third_party/go-smb2?go-get=1\"): Get \"http:///Users/admin/airbuild/work/project/Engine/third_party/go-smb2?go-get=1\": http: no Host in request URL\nW1129 08:03:36.438973    2426 library.go:276] module github.com/rclone/rclone has empty version, defaults to HEAD. The license URL may be incorrect. Please verify!\n"
   },
   "standardLibrary": {
     "rootLicenseSPDX": "BSD-3-Clause",
@@ -1979,11 +1994,6 @@
         "spnego.go": "9b3a4fbfdc65353e3a3a658e74dcd73e7bc91092ee4f760071a3e076b4868345",
         "transport.go": "02f169cd33ffe2a44a0beb47bcdf443dcc7ec711d31389648cc4a8a03b819d9c",
         "tree_conn.go": "0d10d54005c0693286558ef3f321b6912a8a9ec033c28c3656b7af54838c413b"
-      },
-      "upstreamOriginalModuleIntegrity": {
-        "Version": "v0.0.0-20260918041005-0c5d69b69701",
-        "Sum": "h1:xiTow1n7oNJPzn9QH+U2sT65mO2F12zNNlY4ZzOew70=",
-        "GoModSum": "h1:1pQXB0vAlzRlqcY7LYKOOZMw0wKfJPFxTLsJRF2Gswo="
       }
     },
     {
@@ -2136,6 +2146,140 @@
           "sha256": "4270688a734bd96b3b529c5d273d04400fe1958e7c4f5231790e179ac3d94f77",
           "preservedSource": "Engine/out/licences/sources/github.com__ebitengine__purego@v0.11.1/COMPILED-SOURCE-HEADERS.txt",
           "kind": "verbatim leading legal comments from compiled files"
+        }
+      ],
+      "findings": []
+    },
+    {
+      "name": "github.com/emersion/go-imap/v2",
+      "version": "v2.0.0-beta.8",
+      "spdxClassifierResults": [
+        "MIT"
+      ],
+      "source": "https://proxy.golang.org/github.com/emersion/go-imap/v2/@v/v2.0.0-beta.8.zip",
+      "obligations": [
+        "Retain copyright notices, licence terms and disclaimers."
+      ],
+      "spdx": "MIT",
+      "spdxStatus": "automated classification; see preserved texts",
+      "moduleMetadata": {
+        "Path": "github.com/emersion/go-imap/v2",
+        "Version": "v2.0.0-beta.8",
+        "Time": "2025-12-16T10:31:19Z",
+        "Dir": "/Users/admin/go/pkg/mod/github.com/emersion/go-imap/v2@v2.0.0-beta.8",
+        "GoMod": "/Users/admin/go/pkg/mod/cache/download/github.com/emersion/go-imap/v2/@v/v2.0.0-beta.8.mod",
+        "GoVersion": "1.18",
+        "Sum": "h1:5IXZK1E33DyeP526320J3RS7eFlCYGFgtbrfapqDPug=",
+        "GoModSum": "h1:dhoFe2Q0PwLrMD7oZw8ODuaD0vLYPe5uj2wcOMnvh48="
+      },
+      "compiledPackages": [
+        "github.com/emersion/go-imap/v2",
+        "github.com/emersion/go-imap/v2/imapclient",
+        "github.com/emersion/go-imap/v2/internal",
+        "github.com/emersion/go-imap/v2/internal/imapnum",
+        "github.com/emersion/go-imap/v2/internal/imapwire",
+        "github.com/emersion/go-imap/v2/internal/utf7"
+      ],
+      "classifier": {
+        "github.com/emersion/go-imap/v2": {
+          "url": "https://github.com/emersion/go-imap/blob/v2.0.0-beta.8/LICENSE",
+          "license": "MIT"
+        }
+      },
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "04c033c1515257f99b853e72b19ba7b0f589a9a8e690388120524a5190a03137",
+          "preservedSource": "Engine/out/licences/sources/github.com__emersion__go-imap__v2@v2.0.0-beta.8/LICENSE"
+        }
+      ],
+      "findings": []
+    },
+    {
+      "name": "github.com/emersion/go-message",
+      "version": "v0.18.2",
+      "spdxClassifierResults": [
+        "MIT"
+      ],
+      "source": "https://proxy.golang.org/github.com/emersion/go-message/@v/v0.18.2.zip",
+      "obligations": [
+        "Retain copyright notices, licence terms and disclaimers."
+      ],
+      "spdx": "MIT",
+      "spdxStatus": "automated classification; see preserved texts",
+      "moduleMetadata": {
+        "Path": "github.com/emersion/go-message",
+        "Version": "v0.18.2",
+        "Time": "2024-09-28T14:57:53Z",
+        "Indirect": true,
+        "Dir": "/Users/admin/go/pkg/mod/github.com/emersion/go-message@v0.18.2",
+        "GoMod": "/Users/admin/go/pkg/mod/cache/download/github.com/emersion/go-message/@v/v0.18.2.mod",
+        "GoVersion": "1.14",
+        "Sum": "h1:rl55SQdjd9oJcIoQNhubD2Acs1E6IzlZISRTK7x/Lpg=",
+        "GoModSum": "h1:XpJyL70LwRvq2a8rVbHXikPgKj8+aI0kGdHlg16ibYA="
+      },
+      "compiledPackages": [
+        "github.com/emersion/go-message",
+        "github.com/emersion/go-message/mail",
+        "github.com/emersion/go-message/textproto"
+      ],
+      "classifier": {
+        "github.com/emersion/go-message": {
+          "url": "https://github.com/emersion/go-message/blob/v0.18.2/LICENSE",
+          "license": "MIT"
+        }
+      },
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "9e84a70e67cb6d9e79df2612bd111d5c505b40422ce146afe8477bb1af83155a",
+          "preservedSource": "Engine/out/licences/sources/github.com__emersion__go-message@v0.18.2/LICENSE"
+        },
+        {
+          "path": "COMPILED-SOURCE-HEADERS.txt",
+          "sha256": "59f5006845a8ad41a95a3997db49c638ef796dea95e0b8d9aa4cb170845294e8",
+          "preservedSource": "Engine/out/licences/sources/github.com__emersion__go-message@v0.18.2/COMPILED-SOURCE-HEADERS.txt",
+          "kind": "verbatim leading legal comments from compiled files"
+        }
+      ],
+      "findings": []
+    },
+    {
+      "name": "github.com/emersion/go-sasl",
+      "version": "v0.0.0-20241020182733-b788ff22d5a6",
+      "spdxClassifierResults": [
+        "MIT"
+      ],
+      "source": "https://proxy.golang.org/github.com/emersion/go-sasl/@v/v0.0.0-20241020182733-b788ff22d5a6.zip",
+      "obligations": [
+        "Retain copyright notices, licence terms and disclaimers."
+      ],
+      "spdx": "MIT",
+      "spdxStatus": "automated classification; see preserved texts",
+      "moduleMetadata": {
+        "Path": "github.com/emersion/go-sasl",
+        "Version": "v0.0.0-20241020182733-b788ff22d5a6",
+        "Time": "2024-10-20T18:27:33Z",
+        "Dir": "/Users/admin/go/pkg/mod/github.com/emersion/go-sasl@v0.0.0-20241020182733-b788ff22d5a6",
+        "GoMod": "/Users/admin/go/pkg/mod/cache/download/github.com/emersion/go-sasl/@v/v0.0.0-20241020182733-b788ff22d5a6.mod",
+        "GoVersion": "1.12",
+        "Sum": "h1:oP4q0fw+fOSWn3DfFi4EXdT+B+gTtzx8GC9xsc26Znk=",
+        "GoModSum": "h1:iL2twTeMvZnrg54ZoPDNfJaJaqy0xIQFuBdrLsmspwQ="
+      },
+      "compiledPackages": [
+        "github.com/emersion/go-sasl"
+      ],
+      "classifier": {
+        "github.com/emersion/go-sasl": {
+          "url": "https://github.com/emersion/go-sasl/blob/b788ff22d5a6/LICENSE",
+          "license": "MIT"
+        }
+      },
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "0e98a5e907c72bd63b5eaf64c662fa146f139931b2608a1427286577b9900cc4",
+          "preservedSource": "Engine/out/licences/sources/github.com__emersion__go-sasl@v0.0.0-20241020182733-b788ff22d5a6/LICENSE"
         }
       ],
       "findings": []
@@ -5226,5 +5370,10 @@
     "result": "Same 94 modules and the same compiled packages per module; cloudsoda/sddl absent from the compiled graph; regenerated Wharf/ThirdPartyLicences.txt is byte-identical to the committed file. Updated here: generatedAt, inputSHA256, archiveSHA256 for both slices, classifier diagnostics. Hand-added sections describe earlier runs and were not re-derived.",
     "run": "687c504d-74db-42d8-be45-37e264ef4cb2",
     "environment": "macos-xcode-27-2"
+  },
+  "imapGeneration": {
+    "build": "10530894-1486-4302-89e1-f1d783847fb9",
+    "run": "bacdfd2d-f3d6-4fab-9364-15ca7569dab7",
+    "result": "iOS device and simulator dependency graphs matched; 97 modules, including three new MIT-licensed IMAP modules. Input and archive hashes record the build used to generate these notices; the other historical verification sections were not rerun in this step."
   }
 }

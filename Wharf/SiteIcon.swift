@@ -42,7 +42,7 @@ enum SiteIconFetcher {
             let host = PlaceText.host(from: connection.address)
             guard !host.isEmpty else { return nil }
             return URL(string: "https://\(host)/")
-        case .telegram:
+        case .telegram, .email:
             return nil
         }
     }

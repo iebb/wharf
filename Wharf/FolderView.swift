@@ -82,7 +82,10 @@ struct FolderView: View {
     }
 
     var body: some View {
-        if model.isTelegram(location) {
+        if case .connection(let id) = location,
+           let connection = model.connections.first(where: { $0.id == id && $0.service == .email }) {
+            EmailFolderView(connection: connection, path: path).id(route)
+        } else if model.isTelegram(location) {
             TelegramFolderView(location: location, path: path, highlightedName: highlightedName)
         } else {
             ordinaryBody

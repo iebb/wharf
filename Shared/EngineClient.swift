@@ -68,6 +68,14 @@ struct EngineItem: Codable, Identifiable, Hashable, Sendable {
     var id: String { path }
 }
 
+struct EmailEngineItem: Codable, Sendable {
+    let id: String
+    let name: String
+    let sender: String
+    let sent: String?
+    let mimeType: String
+}
+
 struct EngineData: Codable, Sendable {
     var items: [EngineItem]?
     var fingerprint: String?
@@ -107,6 +115,8 @@ struct EngineData: Codable, Sendable {
     var retained: Bool?
     var leftover: String?
     var nextCursor: String?
+    var mailboxes: [String]?
+    var emailAttachments: [EmailEngineItem]?
 }
 
 struct EngineResponse: Codable, Sendable {
@@ -128,7 +138,26 @@ enum EngineClient {
     /// a screenful of them never holds up a listing. MediaLoader bounds how many.
     private static let readQueue = DispatchQueue(label: "ad.neko.wharf.engine.read", attributes: .concurrent)
 
+    #if !WHARF_SHARE_EXTENSION
+    // Keep slow mail reads off the file browser/polling lane. Cancellation
+    // must not wait behind the operation it is trying to stop.
+    private static let emailQueue = DispatchQueue(label: "ad.neko.wharf.email")
+    private static let emailControlQueue = DispatchQueue(label: "ad.neko.wharf.email.control")
+    #endif
+
     static func call(_ request: EngineRequest) async throws -> EngineResponse {
+        // Mail is an app-only source, not a destination or a generic Go filesystem.
+        if request.dst?.kind == "email" || request.spec?.kind == "email" {
+            throw EngineFailure(code: "denied", message: "", data: nil)
+        }
+        #if !WHARF_SHARE_EXTENSION
+        if EmailCopyAdapter.handles(request) {
+            return try await EmailCopyAdapter.shared.call(request)
+        }
+        #endif
+        if request.src?.kind == "email" {
+            throw EngineFailure(code: "denied", message: "", data: nil)
+        }
         // Save to Wharf never runs Telegram; it hands those sends to the app.
         #if !WHARF_SHARE_EXTENSION
         if TelegramEngineAdapter.handles(request) {
@@ -139,8 +168,23 @@ enum EngineClient {
     }
 
     static func callGo(_ request: EngineRequest) async throws -> EngineResponse {
+        guard !request.op.hasPrefix("email"), request.spec?.kind != "imap", request.src?.kind != "imap", request.dst?.kind != "imap" else {
+            throw EngineFailure(code: "denied", message: "", data: nil)
+        }
+        return try await run(request, on: request.op == "readRange" ? readQueue : queue)
+    }
+
+    #if !WHARF_SHARE_EXTENSION
+    static func callEmailGo(_ request: EngineRequest, shouldRun: @escaping @Sendable () -> Bool = { true }) async throws -> EngineResponse {
+        guard EmailEngine.enabled else { throw EngineFailure(code: "denied", message: "", data: nil) }
+        return try await run(request, on: request.op == "emailCancel" ? emailControlQueue : emailQueue, shouldRun: shouldRun)
+    }
+    #endif
+
+    private static func run(_ request: EngineRequest, on queue: DispatchQueue, shouldRun: @escaping @Sendable () -> Bool = { true }) async throws -> EngineResponse {
         try await withCheckedThrowingContinuation { continuation in
-            (request.op == "readRange" ? readQueue : queue).async {
+            queue.async {
+                guard shouldRun() else { continuation.resume(throwing: CancellationError()); return }
                 do {
                     continuation.resume(returning: try callSync(request))
                 } catch {
