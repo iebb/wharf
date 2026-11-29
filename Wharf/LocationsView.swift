@@ -123,7 +123,7 @@ struct LocationsView: View {
             Button("Change Icon") { iconEdit = makeIconEdit(place) }
             Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
         } else if let connection = place.connection {
-            if connection.service != .dropboxSample { Button("Edit Connection") { editing = connection } }
+            if !connection.service.isSampleFixture { Button("Edit Connection") { editing = connection } }
             Button("Change Icon") {
                 guard model.allowsFolderRoute(.connection(connection.id)) else { return }
                 iconEdit = makeIconEdit(place)
@@ -175,7 +175,7 @@ struct LocationsView: View {
             automatic = .kind
             detail = nil
         }
-        return IconEdit(id: id, name: place.name, kind: place.kind, automatic: automatic, automaticDetail: detail, existing: PlaceIconStore.load(id), sample: place.connection?.service == .dropboxSample)
+        return IconEdit(id: id, name: place.name, kind: place.kind, automatic: automatic, automaticDetail: detail, existing: PlaceIconStore.load(id), sample: place.connection?.service.isSampleFixture == true)
     }
 
     private func identifier(_ place: Place) -> String {
@@ -544,7 +544,7 @@ struct LocationsView: View {
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(item: $iconEdit) { edit in
             ChangeIconSheet(name: edit.name, kind: edit.kind, automatic: edit.automatic, automaticDetail: edit.automaticDetail, existing: edit.existing) { choice in
-                guard !edit.sample || model.dropboxConnection(for: .connection(edit.id)) != nil else { return }
+                guard !edit.sample || model.sampleConnection(for: .connection(edit.id)) != nil else { return }
                 model.saveIcon(choice, id: edit.id)
             }
         }
@@ -578,7 +578,7 @@ struct LocationsView: View {
         content
         .confirmationDialog(
             pendingRemoval.map { "Remove “\($0.name)”?" } ?? "",
-            isPresented: Binding(get: { pendingRemoval.map { $0.service != .dropboxSample } ?? false }, set: { if !$0, pendingRemoval?.service != .dropboxSample { pendingRemoval = nil } }),
+            isPresented: Binding(get: { pendingRemoval.map { !$0.service.isSampleFixture } ?? false }, set: { if !$0, pendingRemoval?.service.isSampleFixture != true { pendingRemoval = nil } }),
             titleVisibility: .visible
         ) {
             Button("Remove Connection", role: .destructive) {
@@ -591,7 +591,7 @@ struct LocationsView: View {
         }
         .alert(
             pendingRemoval.map { "Remove “\($0.name)”?" } ?? "",
-            isPresented: Binding(get: { pendingRemoval?.service == .dropboxSample }, set: { if !$0, pendingRemoval?.service == .dropboxSample { pendingRemoval = nil } }),
+            isPresented: Binding(get: { pendingRemoval?.service.isSampleFixture == true }, set: { if !$0, pendingRemoval?.service.isSampleFixture == true { pendingRemoval = nil } }),
             presenting: pendingRemoval
         ) { connection in
             Button("Remove Connection", role: .destructive) {

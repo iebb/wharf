@@ -3,7 +3,7 @@ import Foundation
 // Saved places, shared by Wharf and Save to Wharf.
 
 enum Service: String, Codable, CaseIterable, Identifiable {
-    case smb, sftp, webdav, s3, s3Compatible, ftp, telegram, email, dropboxSample
+    case smb, sftp, webdav, s3, s3Compatible, ftp, telegram, email, dropboxSample, oneDriveSample
 
     // Add services here only after their protocol checks pass.
     static let verified: [Service] = [.smb, .sftp, .webdav, .s3, .s3Compatible, .ftp, .telegram]
@@ -19,13 +19,14 @@ enum Service: String, Codable, CaseIterable, Identifiable {
         case .telegram: "Telegram"
         case .email: "Email Attachments"
         case .dropboxSample: "Dropbox"
+        case .oneDriveSample: "OneDrive Sample"
         }
     }
     var symbol: String {
         switch self {
         case .telegram: "bubble.left.and.bubble.right"
         case .email: "envelope"
-        case .dropboxSample: "externaldrive.fill"
+        case .dropboxSample, .oneDriveSample: "externaldrive.fill"
         case .sftp: "terminal"
         case .s3, .s3Compatible: "externaldrive.connected.to.line.below"
         default: "server.rack"
@@ -33,7 +34,8 @@ enum Service: String, Codable, CaseIterable, Identifiable {
     }
 
     // Telegram can still receive files via its send flow.
-    var isWritableDestination: Bool { self != .email && self != .dropboxSample }
+    var isSampleFixture: Bool { self == .dropboxSample || self == .oneDriveSample }
+    var isWritableDestination: Bool { self != .email && !isSampleFixture }
     var isS3: Bool { self == .s3 || self == .s3Compatible }
     var detail: String {
         switch self {
@@ -46,6 +48,7 @@ enum Service: String, Codable, CaseIterable, Identifiable {
         case .telegram: "Files and media from your chats."
         case .email: "Attachments from a custom IMAP server."
         case .dropboxSample: "Browse sample files"
+        case .oneDriveSample: "Browse sample files without signing in to Microsoft."
         }
     }
 }
@@ -119,6 +122,7 @@ enum PlaceText {
     static func connectionDetail(_ connection: Connection) -> String {
         if connection.service == .telegram { return connection.address }
         if connection.service == .dropboxSample { return String(localized: "Dropbox Sample") }
+        if connection.service == .oneDriveSample { return String(localized: "OneDrive Sample") }
         let host = host(from: connection.address)
         if !host.isEmpty { return "\(connection.service.title) · \(host)" }
         // Amazon S3 keeps no address; its bucket names the place.
@@ -153,7 +157,7 @@ enum PlaceText {
 enum ConnectionSpec {
     static func make(_ connection: Connection, relative: String, secret: (String) -> String? = { KeychainStore.get(account: $0) }) -> EngineSpec? {
         switch connection.service {
-        case .telegram, .email, .dropboxSample:
+        case .telegram, .email, .dropboxSample, .oneDriveSample:
             return nil
         case .sftp:
             return EngineSpec(

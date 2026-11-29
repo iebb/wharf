@@ -44,7 +44,7 @@ enum ShareInbox {
     }
 
     private static func accepts(_ destination: ShareDestination, model: AppModel) -> Bool {
-        destination.kind != .dropboxSample && !model.isDropboxSample(destination.location)
+        !destination.kind.isSampleFixture && !model.isSampleFixture(destination.location)
     }
 
     /// An attempt is not evidence of success. Failed, cancelled, unknown and

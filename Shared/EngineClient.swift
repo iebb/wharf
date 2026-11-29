@@ -152,8 +152,13 @@ enum EngineClient {
             || request.id?.hasPrefix("dropbox-sample-") == true
     }
 
+    static func rejectsSampleFixture(_ request: EngineRequest) -> Bool {
+        rejectsDropboxSample(request) || [request.spec, request.src, request.dst].contains { $0?.kind == "oneDriveSample" }
+            || request.id?.hasPrefix("onedrive-sample-") == true
+    }
+
     static func call(_ request: EngineRequest) async throws -> EngineResponse {
-        guard !rejectsDropboxSample(request) else { throw EngineFailure(code: "denied", message: "", data: nil) }
+        guard !rejectsSampleFixture(request) else { throw EngineFailure(code: "denied", message: "", data: nil) }
         // Mail is an app-only source, not a destination or a generic Go filesystem.
         if request.dst?.kind == "email" || request.spec?.kind == "email" {
             throw EngineFailure(code: "denied", message: "", data: nil)
@@ -176,7 +181,7 @@ enum EngineClient {
     }
 
     static func callGo(_ request: EngineRequest) async throws -> EngineResponse {
-        guard !rejectsDropboxSample(request), !request.op.hasPrefix("email"), request.spec?.kind != "imap", request.src?.kind != "imap", request.dst?.kind != "imap" else {
+        guard !rejectsSampleFixture(request), !request.op.hasPrefix("email"), request.spec?.kind != "imap", request.src?.kind != "imap", request.dst?.kind != "imap" else {
             throw EngineFailure(code: "denied", message: "", data: nil)
         }
         let dispatchQueue: DispatchQueue
@@ -199,7 +204,7 @@ enum EngineClient {
 
     #if !WHARF_SHARE_EXTENSION
     static func callEmailGo(_ request: EngineRequest, shouldRun: @escaping @Sendable () -> Bool = { true }) async throws -> EngineResponse {
-        guard !rejectsDropboxSample(request), EmailEngine.enabled else { throw EngineFailure(code: "denied", message: "", data: nil) }
+        guard !rejectsSampleFixture(request), EmailEngine.enabled else { throw EngineFailure(code: "denied", message: "", data: nil) }
         return try await run(request, on: request.op == "emailCancel" ? emailControlQueue : emailQueue, shouldRun: shouldRun)
     }
     #endif

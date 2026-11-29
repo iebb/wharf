@@ -29,7 +29,9 @@ enum WharfColor {
 
 /// The kind of a place, for its colour square (design rev. 2 §1).
 enum PlaceKind: String, Codable, Hashable {
-    case device, files, smb, sftp, webdav, s3, ftp, telegram, email, dropboxSample
+    case device, files, smb, sftp, webdav, s3, ftp, telegram, email, dropboxSample, oneDriveSample
+
+    var isSampleFixture: Bool { self == .dropboxSample || self == .oneDriveSample }
 
     init(_ service: Service) {
         switch service {
@@ -41,6 +43,7 @@ enum PlaceKind: String, Codable, Hashable {
         case .telegram: self = .telegram
         case .email: self = .email
         case .dropboxSample: self = .dropboxSample
+        case .oneDriveSample: self = .oneDriveSample
         }
     }
 
@@ -64,7 +67,7 @@ enum PlaceKind: String, Codable, Hashable {
         case .ftp: 0x4F6D8F
         case .telegram: 0x0E8A9A
         case .email: 0x71517D
-        case .dropboxSample: 0x355E87
+        case .dropboxSample, .oneDriveSample: 0x355E87
         }
     }
 
@@ -72,7 +75,7 @@ enum PlaceKind: String, Codable, Hashable {
         switch self {
         case .device: WharfColor.dynamic(light: hex, dark: 0x7C7C82)
         case .email: WharfColor.dynamic(light: hex, dark: 0x805B8E)
-        case .dropboxSample: WharfColor.dynamic(light: hex, dark: 0x42678F)
+        case .dropboxSample, .oneDriveSample: WharfColor.dynamic(light: hex, dark: 0x42678F)
         default: Color(WharfColor.hex(hex))
         }
     }
@@ -85,7 +88,7 @@ enum PlaceKind: String, Codable, Hashable {
         case .smb: "server.rack"
         case .sftp: "terminal.fill"
         case .webdav: "globe"
-        case .s3, .dropboxSample: "externaldrive.fill"
+        case .s3, .dropboxSample, .oneDriveSample: "externaldrive.fill"
         case .ftp: "arrow.up.arrow.down.square.fill"
         case .telegram: "bubble.left.and.bubble.right.fill"
         case .email: "envelope.fill"
