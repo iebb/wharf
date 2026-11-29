@@ -61,7 +61,9 @@ final class EngineShareBackend: ShareBackend {
     /// Picked folders stay accessible until the extension ends.
     init(deviceName: String) { self.deviceName = deviceName }
 
-    private func connection(_ id: UUID) -> SharedPlaces.Entry? { snapshot.connections.first { $0.connection.id == id } }
+    private func connection(_ id: UUID) -> SharedPlaces.Entry? {
+        snapshot.connections.first { $0.connection.id == id && $0.connection.service != .email }
+    }
 
     func places() -> SharePlaceList {
         var list = SharePlaceList()
@@ -73,7 +75,7 @@ final class EngineShareBackend: ShareBackend {
             if folderURL(folder.id) == nil { place.unavailable = String(localized: "Access Needed") }
             list.locations.append(place)
         }
-        for entry in snapshot.connections {
+        for entry in snapshot.connections where entry.connection.service != .email {
             let connection = entry.connection
             var place = SharePlace(destination: .top(.connection(connection.id), placeName: connection.name, kind: PlaceKind(connection.service)),
                                    detail: PlaceText.connectionDetail(connection))

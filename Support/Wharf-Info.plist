@@ -4,6 +4,8 @@
 <dict>
 	<key>WharfAppGroup</key>
 	<string>$(WHARF_APP_GROUP)</string>
+	<key>WharfPrivateKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>WharfKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(WHARF_KEYCHAIN_GROUP)</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

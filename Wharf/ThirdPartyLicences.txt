@@ -1,6 +1,6 @@
 Wharf — Third-party licences and notices
 
-The Go engine includes rclone and the dependencies listed below for its local, SFTP, SMB, WebDAV, S3 and FTP functionality. These notices include transitive dependencies present in the iOS compilation graph. Copyright and licence texts are reproduced from the pinned source files.
+The Go engine includes rclone and the dependencies listed below for its local, SFTP, SMB, WebDAV, S3, FTP and read-only IMAP functionality. These notices include transitive dependencies present in the iOS compilation graph. Copyright and licence texts are reproduced from the pinned source files.
 
 The engine uses a local modified BSD-licensed go-smb2 transport. Its change notice appears with its entry. For each MPL-2.0 dependency, the exact covered source archive is available at the source URL in its entry; those archives include the covered source and licence.
 
@@ -18430,6 +18430,102 @@ Files: syscall_notstackargs.go
 // SPDX-FileCopyrightText: 2026 The Ebitengine Authors
 
 //go:build !(ppc64le || s390x)
+
+==============================================================================
+
+github.com/emersion/go-imap/v2 v2.0.0-beta.8
+Source: https://proxy.golang.org/github.com/emersion/go-imap/v2/@v/v2.0.0-beta.8.zip
+Licence classification: MIT
+
+--- LICENSE ---
+The MIT License (MIT)
+
+Copyright (c) 2013 The Go-IMAP Authors
+Copyright (c) 2016 Proton Technologies AG
+Copyright (c) 2023 Simon Ser
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+
+github.com/emersion/go-message v0.18.2
+Source: https://proxy.golang.org/github.com/emersion/go-message/@v/v0.18.2.zip
+Licence classification: MIT
+
+--- LICENSE ---
+MIT License
+
+Copyright (c) 2016 emersion
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- Copyright and licence comments from compiled source files ---
+Files: textproto/multipart.go
+// Copyright 2010 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+//
+
+==============================================================================
+
+github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
+Source: https://proxy.golang.org/github.com/emersion/go-sasl/@v/v0.0.0-20241020182733-b788ff22d5a6.zip
+Licence classification: MIT
+
+--- LICENSE ---
+The MIT License (MIT)
+
+Copyright (c) 2016 emersion
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ==============================================================================
 

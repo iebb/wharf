@@ -83,7 +83,10 @@ struct AddConnectionView: View {
         .accessibilityIdentifier("service-\(item.rawValue)")
     }
 
-    private var services: [Service] { ServiceSearch.matching(Service.verified, query: query) }
+    private var services: [Service] {
+        let catalogue = EmailEngine.enabled ? Service.verified + [.email] : Service.verified
+        return ServiceSearch.matching(catalogue, query: query)
+    }
 }
 
 /// "Choose where your files live." under the title (iOS 26).
@@ -112,8 +115,12 @@ struct ConnectionEditor: View {
     let service: Service
     let existing: Connection?
     var body: some View {
-        if service == .telegram {
+        if !EmailEngine.permits(service) {
+            ContentUnavailableView("Connection Unavailable", systemImage: "folder")
+        } else if service == .telegram {
             TelegramConnectionView(existing: existing)
+        } else if service == .email {
+            EmailConnectionView(existing: existing)
         } else if service == .smb || service == .sftp {
             ConnectionFormView(service: service, existing: existing)
         } else {

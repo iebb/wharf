@@ -44,6 +44,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("appearance") private var appearance = "system"
     @State private var phonePath = NavigationPath()
+    @State private var compactLocation: LocationRef?
     @State private var padPath: [FolderRoute] = []
     /// iPad starts on Home in the content pane; choosing a place selects it.
     @State private var selected: HomeDestination?
@@ -62,11 +63,11 @@ struct RootView: View {
         }, set: { if !$0 { model.offlineCacheIssue = nil } })
     }
 
-    var body: some View {
+    private var navigation: some View {
         Group {
             if sizeClass == .compact {
                 NavigationStack(path: $phonePath) {
-                    LocationsView(phonePath: $phonePath, padPath: $padPath, selected: $selected)
+                    LocationsView(phonePath: $phonePath, padPath: $padPath, selected: $selected, compactLocation: $compactLocation)
                         .navigationDestination(for: FolderRoute.self) { route in
                             FolderView(location: route.location, path: route.path)
                         }
@@ -76,7 +77,7 @@ struct RootView: View {
                 }
             } else {
                 NavigationSplitView {
-                    LocationsView(isSidebar: true, phonePath: $phonePath, padPath: $padPath, selected: $selected)
+                    LocationsView(isSidebar: true, phonePath: $phonePath, padPath: $padPath, selected: $selected, compactLocation: $compactLocation)
                         .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 360)
                 } detail: {
                     if viewer.surface != nil {
@@ -95,7 +96,7 @@ struct RootView: View {
                                         FolderView(location: child.location, path: child.path)
                                     }
                             } else {
-                                LocationsView(isPane: true, phonePath: $phonePath, padPath: $padPath, selected: $selected)
+                                LocationsView(isPane: true, phonePath: $phonePath, padPath: $padPath, selected: $selected, compactLocation: $compactLocation)
                             }
                         }
                     }
@@ -103,6 +104,10 @@ struct RootView: View {
                 .navigationSplitViewStyle(.balanced)
             }
         }
+    }
+
+    var body: some View {
+        navigation
         .tint(.blue)
         .viewerRoot()
         .overlay {
@@ -121,6 +126,7 @@ struct RootView: View {
             }
         }
         .onChange(of: phonePath.isEmpty) { _, isEmpty in
+            if isEmpty { compactLocation = nil }
             if sizeClass == .compact, isEmpty, selected == .offlinePlayback { selected = nil }
         }
         .onChange(of: sizeClass, initial: true) { _, size in viewer.regularWidth = size == .regular }
@@ -128,6 +134,7 @@ struct RootView: View {
             // UIKit posts this on the main thread before SwiftUI updates scenePhase.
             if OfflinePlaybackPilot.enabled { model.suspendOfflineFill() }
         }
+        .onChange(of: emailRevisions, handleEmailRevisions)
         .onChange(of: scenePhase, initial: true) { _, phase in
             if OfflinePlaybackPilot.enabled, phase == .background { model.suspendOfflineFill() }
             viewer.playback.updateScenePhase(phase)
@@ -141,6 +148,28 @@ struct RootView: View {
                 await model.refreshTransfers()
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
+        }
+    }
+
+    private func handleEmailRevisions(_ old: [UUID: String], _ current: [UUID: String]) {
+        for (id, revision) in old where current[id] != revision {
+            viewer.closeEmail(connectionID: id)
+            guard current[id] == nil else { continue }
+            let location = LocationRef.connection(id)
+            // The compact NavigationPath also contains Offline Playback's typed
+            // marker. Track its root location rather than inspect opaque values.
+            if compactLocation == location {
+                phonePath = NavigationPath()
+                compactLocation = nil
+            }
+            padPath.removeAll { $0.location == location }
+            if selected == .location(location) { selected = nil }
+        }
+    }
+
+    private var emailRevisions: [UUID: String] {
+        model.connections.reduce(into: [:]) { result, connection in
+            if connection.service == .email { result[connection.id] = connection.fingerprint }
         }
     }
 

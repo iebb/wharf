@@ -415,7 +415,7 @@ final class AppModel: ObservableObject {
     func title(for location: LocationRef) -> String {
         switch location {
         case .local: deviceName
-        case .connection(let id): connections.first { $0.id == id }?.name ?? "Connection"
+        case .connection(let id): visibleConnections.first { $0.id == id }?.name ?? "Connection"
         case .folder(let id): pickedFolders.first { $0.id == id }?.name ?? "Folder"
         case .shareInbox: String(localized: "Save to Wharf")
         }
@@ -423,6 +423,7 @@ final class AppModel: ObservableObject {
 
     func load() {
         connections = read([Connection].self, name: "connections.json") ?? []
+        for connection in connections where connection.service == .email { EmailEngine.register(connection) }
         pickedFolders = read([PickedFolder].self, name: "folders.json") ?? []
         transfers = read([TransferJob].self, name: "transfers.json") ?? []
         for i in transfers.indices where ["waiting", "copying", "moving"].contains(transfers[i].state) {
@@ -450,7 +451,7 @@ final class AppModel: ObservableObject {
     func publishSharedPlaces() {
         guard publishesSharedPlaces else { return }
         var places = SharedPlaces()
-        places.connections = connections.map { connection in
+        places.connections = connections.filter { $0.service != .email }.map { connection in
             var needsApp = connection.service == .sftp && connection.hostKey.isEmpty
             if connection.service != .telegram {
                 for account in KeychainStore.accounts(connection.id) where KeychainStore.get(account: account) != nil {
@@ -464,7 +465,14 @@ final class AppModel: ObservableObject {
         places.save()
     }
 
-    func remove(_ connection: Connection) {
+    @discardableResult
+    func remove(_ connection: Connection) -> Bool {
+        if connection.service == .email {
+            // Leave the connection available for a retry if its saved sign-in
+            // could not be removed. Do not report a partial removal as success.
+            guard case .success = EmailCredentials.delete(connection.id) else { return false }
+            EmailEngine.forget(connection.id)
+        }
         if offlineFillConnectionID == connection.id { suspendOfflineFill() }
         KeychainStore.delete(account: KeychainStore.accessKeyAccount(connection.id))
         KeychainStore.delete(account: KeychainStore.passwordAccount(connection.id))
@@ -474,14 +482,28 @@ final class AppModel: ObservableObject {
         connections.removeAll { $0.id == connection.id }
         failedConnections.remove(connection.id)
         saveConnections()
+        return true
     }
 
-    func upsert(_ connection: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
+    func upsert(_ proposed: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
+        var connection = proposed
         if offlineFillConnectionID == connection.id, password != nil || connections.first(where: { $0.id == connection.id }) != connection {
             suspendOfflineFill()
         }
         if let accessKey { try KeychainStore.set(accessKey, account: KeychainStore.accessKeyAccount(connection.id)) }
-        if let password {
+        if connection.service == .email {
+            guard EmailEngine.enabled, connection.address == "127.0.0.1" else { throw EmailEngine.failure("email_unavailable") }
+            let previous = connections.first { $0.id == connection.id && $0.service == .email }
+            if let password { try EmailCredentials.set(password, for: connection.id) }
+            // Bind stored attachment references to the same account configuration.
+            // Even an overlapping mailbox UID must never retarget on an edit.
+            if password != nil || previous?.address != connection.address || previous?.port != connection.port || previous?.user != connection.user || previous?.fingerprint.isEmpty != false {
+                connection.fingerprint = UUID().uuidString
+            } else if let previous {
+                connection.fingerprint = previous.fingerprint
+            }
+            EmailEngine.register(connection)
+        } else if let password {
             try KeychainStore.set(password, account: KeychainStore.passwordAccount(connection.id))
         }
         if let keyPEM {
@@ -601,6 +623,10 @@ final class AppModel: ObservableObject {
         guard case .connection(let id) = source, let connection = connections.first(where: { $0.id == id }) else {
             throw EngineFailure(code: "notfound", message: String(localized: "That connection is no longer available."), data: nil)
         }
+        // Email uses an opaque handle and an asynchronous staging step; keep it on Copy.
+        guard connection.service != .email else {
+            throw EngineFailure(code: "denied", message: "Read Only", data: nil)
+        }
         if let path, !DownloadDestination.isRelativePath(path) {
             throw EngineFailure(code: "notfound", message: String(localized: "Open this file from its folder again."), data: nil)
         }
@@ -636,7 +662,9 @@ final class AppModel: ObservableObject {
     }
 
     func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil) async throws {
-        guard !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
+        let emailSource = isEmail(source)
+        guard !isEmail(destination), !emailSource || (action == "copy" && sourcePath?.isEmpty == false && !isTelegram(destination)),
+              !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
         }
         let actualName = destinationName ?? name
@@ -655,15 +683,16 @@ final class AppModel: ObservableObject {
         } else {
             downloadDestination = nil
         }
-        let actualDirectory = sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory
+        let actualDirectory = emailSource ? "" : (sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory)
         let src = try spec(for: source, directory: actualDirectory == "." ? "" : actualDirectory)
         let destinationSpec = try downloadDestination ?? spec(for: destination, directory: destinationDirectory)
         let response = try await EngineClient.call(EngineRequest(
             op: "transferStart",
+            path: emailSource ? name : nil,
             action: action,
             src: src,
             dst: destinationSpec,
-            srcPath: sourcePath.map { ($0 as NSString).lastPathComponent } ?? name,
+            srcPath: emailSource ? sourcePath : (sourcePath.map { ($0 as NSString).lastPathComponent } ?? name),
             dstPath: actualName,
             replace: replace
         ))
@@ -758,9 +787,8 @@ final class AppModel: ObservableObject {
     }
 
     func retry(_ job: TransferJob) async {
-        // Explicit downloads must return to their local picker and resolve
-        // collisions again; never reuse the original Replace decision.
-        guard job.intent != .download else { return }
+        // Download and Email Copy must return to the picker to resolve conflicts again.
+        guard job.intent != .download, !EmailCopyAdapter.owns(job.id), !isEmail(job.source) else { return }
         let directory = (job.sourcePath as NSString).deletingLastPathComponent
         let sourceDirectory = directory == "." ? "" : directory
         try? await startTransfer(
@@ -783,6 +811,20 @@ final class AppModel: ObservableObject {
         write(transfers, name: "transfers.json")
     }
 
+    // The pilot controls presentation, not persistence. Keep the saved record
+    // and private credential untouched across ordinary launches.
+    var visibleConnections: [Connection] { connections.filter { EmailEngine.permits($0.service) } }
+
+    func emailConnection(for location: LocationRef) -> Connection? {
+        guard EmailEngine.enabled, case .connection(let id) = location else { return nil }
+        return connections.first { $0.id == id && $0.service == .email }
+    }
+
+    func isEmail(_ location: LocationRef) -> Bool {
+        guard case .connection(let id) = location else { return false }
+        return connections.contains { $0.id == id && $0.service == .email }
+    }
+
     func spec(for location: LocationRef, directory: String) throws -> EngineSpec {
         switch location {
         case .local:
@@ -802,6 +844,9 @@ final class AppModel: ObservableObject {
             }
             let relative = joined(connection.startFolder, directory)
             switch connection.service {
+            case .email:
+                guard EmailEngine.enabled else { throw EmailEngine.failure("email_unavailable") }
+                return EngineSpec(kind: "email", user: id.uuidString)
             case .telegram:
                 // New operations stop as soon as sign-out begins.
                 guard !telegramCache.closing.contains(id) else { throw EngineFailure(code: "auth", message: "", data: nil) }

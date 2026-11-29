@@ -31,6 +31,10 @@ struct TransferPlan: Identifiable {
     }
 
     static func retrying(_ job: TransferJob) -> TransferPlan {
+        if EmailCopyAdapter.owns(job.id) {
+            return TransferPlan(action: "copy", name: job.name, source: job.source, sourceDirectory: "",
+                                sourcePaths: [job.name: job.sourcePath])
+        }
         let parent = (job.sourcePath as NSString).deletingLastPathComponent
         let isDownload = job.intent == .download
         return TransferPlan(action: job.action, name: job.name, source: job.source, sourceDirectory: parent == "." ? "" : parent,
@@ -114,6 +118,17 @@ struct DestinationPicker: View {
     }
 
     private var downloading: Bool { plan.intent == .download }
+
+    private var emailSource: Bool { model.isEmail(plan.source) }
+    private var validEmailPlan: Bool {
+        guard emailSource else { return true }
+        return plan.action == "copy" && plan.names.count == 1 && EmailCopyAdapter.isSafeLeaf(plan.name)
+            && plan.sourcePaths[plan.name].map(EmailCopyAdapter.isExactHandle) == true
+    }
+    private func accepts(_ target: LocationRef) -> Bool {
+        (!downloading || target == .local) && !model.isEmail(target)
+            && (!(emailSource || plan.action == "move") || !model.isTelegram(target))
+    }
     private var telegram: Bool { location.map(model.isTelegram) ?? false }
     private var destinationTitle: String {
         guard let location else { return "" }
@@ -136,7 +151,7 @@ struct DestinationPicker: View {
     }
     private var primary: DestinationPrimaryState {
         // Send Here only inside a chat or topic.
-        let valid = location != nil && (!downloading || location == .local) && loaded && !loading && !starting && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        let valid = location.map(accepts) == true && validEmailPlan && loaded && !loading && !starting && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
         return .resolve(valid: valid, writability: writability)
     }
     private var sendTitle: String {
@@ -199,6 +214,12 @@ struct DestinationPicker: View {
     var body: some View {
         NavigationStack {
             pickerContents
+            .safeAreaInset(edge: .top) {
+                if !validEmailPlan {
+                    Text("This attachment can't be copied. Open it again and check that its name is valid.")
+                        .font(.footnote).foregroundStyle(.secondary).padding()
+                }
+            }
             .disabled(starting || loading)
             .navigationTitle(pickerTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -341,7 +362,8 @@ struct DestinationPicker: View {
             if telegram {
                 telegramDestinations
             } else {
-                ForEach(items.filter(\.isDir)) { item in
+                let folders = items.filter { $0.isDir && (!emailSource || EmailCopyAdapter.isSafeLeaf($0.name)) }
+                ForEach(folders) { item in
                     Button {
                         let path = joined(directory, item.name)
                         if downloading { openLocalFolder(path) } else { directory = path; Task { await load() } }
@@ -354,7 +376,7 @@ struct DestinationPicker: View {
                         } else { Label(item.name, systemImage: "folder") }
                     }
                 }
-                if loaded && items.filter(\.isDir).isEmpty {
+                if loaded && folders.isEmpty {
                     if downloading { Text("No Folders").foregroundStyle(WharfColor.mutedForeground) }
                     else { Text("No Folders").foregroundStyle(.secondary) }
                 }
@@ -368,7 +390,7 @@ struct DestinationPicker: View {
                 ForEach(model.pickedFolders) { folder in Button(folder.name) { choose(.folder(folder.id)) } }
             }
             Section("Connections") {
-                ForEach(model.connections.filter { plan.action != "move" || $0.service != .telegram }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
+                ForEach(model.connections.filter { accepts(.connection($0.id)) }) { connection in Button(connection.name) { choose(.connection(connection.id)) } }
             }
         }
     }
@@ -409,6 +431,7 @@ struct DestinationPicker: View {
     }
 
     private func choose(_ target: LocationRef) {
+        guard accepts(target) else { return }
         location = target; directory = ""; telegramStack = []
         Task {
             await load()
@@ -608,12 +631,17 @@ struct DestinationPicker: View {
 
     private func startBatch() async {
         defer { starting = false }
-        guard let location else { return }
+        guard let location, accepts(location), validEmailPlan else { return }
+        guard !emailSource || directory.isEmpty || directory.split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy({ EmailCopyAdapter.isSafeLeaf(String($0)) }) else { return }
         let targetDirectory = directory
         // Remove only the finished position, not all entries with the same name.
         remainingFiles = choices.map(\.file)
         for choice in choices {
             do {
+                if emailSource && !EmailCopyAdapter.isSafeLeaf(choice.destinationName) {
+                    throw EngineFailure(code: "invalid-name", message: "", data: nil)
+                }
                 try await model.startTransfer(action: plan.action, name: choice.file.name, source: plan.source,
                                               sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: targetDirectory,
                                               replace: choice.replace, destinationName: choice.destinationName, sourcePath: choice.file.path,
@@ -723,7 +751,8 @@ struct TransfersView: View {
                             if job.sourcePresent == true { Text("The original is still in its source folder.").font(.footnote) }
                             if job.destinationExists == true { Text("A file remains at the destination. Check it before retrying.").font(.footnote) }
                         }
-                        if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" && !model.isTelegram(job.destination) {
+                        if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" && !model.isTelegram(job.destination)
+                            && (!EmailCopyAdapter.owns(job.id) || model.isEmail(job.source)) {
                             Button("Retry") { retryPlan = .retrying(job) }
                         }
                     }.padding(.vertical, 6)
@@ -806,6 +835,7 @@ struct TransfersView: View {
     }
 
     private func sourceLine(_ job: TransferJob) -> String {
+        if EmailCopyAdapter.owns(job.id) { return String(localized: "From: \(job.sourceLabel)") }
         if job.source == .shareInbox { return String(localized: "From Save to Wharf") }
         let parent = (job.sourcePath as NSString).deletingLastPathComponent
         let directory = parent == "." ? "" : parent

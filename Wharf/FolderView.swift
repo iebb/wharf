@@ -110,7 +110,14 @@ struct FolderView: View {
     }
 
     var body: some View {
-        if model.isTelegram(location) {
+        if model.isEmail(location) {
+            if let connection = model.emailConnection(for: location) {
+                EmailFolderView(connection: connection, path: path).id(route)
+            } else {
+                // A stale route must not open the fixture or the generic file browser.
+                ContentUnavailableView("Connection Unavailable", systemImage: "folder")
+            }
+        } else if model.isTelegram(location) {
             TelegramFolderView(location: location, path: path, highlightedName: highlightedName)
         } else {
             ordinaryBody

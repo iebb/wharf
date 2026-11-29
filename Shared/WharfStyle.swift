@@ -29,7 +29,7 @@ enum WharfColor {
 
 /// The kind of a place, for its colour square (design rev. 2 §1).
 enum PlaceKind: String, Codable, Hashable {
-    case device, files, smb, sftp, webdav, s3, ftp, telegram
+    case device, files, smb, sftp, webdav, s3, ftp, telegram, email
 
     init(_ service: Service) {
         switch service {
@@ -39,6 +39,7 @@ enum PlaceKind: String, Codable, Hashable {
         case .s3, .s3Compatible: self = .s3
         case .ftp: self = .ftp
         case .telegram: self = .telegram
+        case .email: self = .email
         }
     }
 
@@ -50,7 +51,7 @@ enum PlaceKind: String, Codable, Hashable {
         }
     }
 
-    /// The light fill; only On My iPhone / iPad differs in dark mode.
+    /// The light fill.
     var hex: UInt32 {
         switch self {
         case .device: 0x636366
@@ -61,11 +62,16 @@ enum PlaceKind: String, Codable, Hashable {
         case .s3: 0xB23A6B
         case .ftp: 0x4F6D8F
         case .telegram: 0x0E8A9A
+        case .email: 0x71517D
         }
     }
 
     var fill: Color {
-        self == .device ? WharfColor.dynamic(light: 0x636366, dark: 0x7C7C82) : Color(WharfColor.hex(hex))
+        switch self {
+        case .device: WharfColor.dynamic(light: hex, dark: 0x7C7C82)
+        case .email: WharfColor.dynamic(light: hex, dark: 0x805B8E)
+        default: Color(WharfColor.hex(hex))
+        }
     }
 
     @MainActor
@@ -79,6 +85,7 @@ enum PlaceKind: String, Codable, Hashable {
         case .s3: "externaldrive.fill"
         case .ftp: "arrow.up.arrow.down.square.fill"
         case .telegram: "bubble.left.and.bubble.right.fill"
+        case .email: "envelope.fill"
         }
     }
 }
