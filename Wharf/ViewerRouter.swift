@@ -345,7 +345,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     private func route(_ item: EngineItem, location: LocationRef, directory: String, siblings: [EngineItem]) {
-        guard model.allowsFolderRoute(location), !model.isDropboxSample(location) else { return }
+        guard model.allowsFolderRoute(location), !model.isSampleFixture(location) else { return }
         let file = FileRef(item, location: location, directory: directory)
         endEmailFetch()
         if model.isEmail(location) { openEmail(file); return }
@@ -504,7 +504,7 @@ final class ViewerCenter: ObservableObject {
 
     /// Starts the folder's playable files from the first one.
     func playFolder(_ items: [EngineItem], location: LocationRef, directory: String) {
-        guard model.allowsFolderRoute(location), !model.isEmail(location), !model.isDropboxSample(location) else { return }
+        guard model.allowsFolderRoute(location), !model.isEmail(location), !model.isSampleFixture(location) else { return }
         let files = items.filter { !$0.isDir && ViewerRouter.isPlayable($0.name) }.map { FileRef($0, location: location, directory: directory) }
         guard let first = files.first else { return }
         whenEditorReleased {
@@ -515,7 +515,7 @@ final class ViewerCenter: ObservableObject {
 
     /// Text and code files open in the editor.
     func openEditor(_ file: FileRef) {
-        guard model.allowsFolderRoute(file.location), !model.isEmail(file.location), !model.isDropboxSample(file.location) else { return }
+        guard model.allowsFolderRoute(file.location), !model.isEmail(file.location), !model.isSampleFixture(file.location) else { return }
         let id = EditorDocumentID(location: file.location, path: file.path)
         if surface == .editor, editor?.id == id { return }
         var io: TextFileIO = EngineTextFileIO(model: model)
@@ -535,7 +535,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     func openDocument(_ file: FileRef) {
-        guard model.allowsFolderRoute(file.location), !model.isDropboxSample(file.location) else { return }
+        guard model.allowsFolderRoute(file.location), !model.isSampleFixture(file.location) else { return }
         if model.isEmail(file.location) { openEmail(file); return }
         Task {
             guard let url = await localCopy(of: file) else { return }
@@ -548,7 +548,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     func share(_ file: FileRef) {
-        guard model.allowsFolderRoute(file.location), !model.isDropboxSample(file.location) else { return }
+        guard model.allowsFolderRoute(file.location), !model.isSampleFixture(file.location) else { return }
         if model.isEmail(file.location) {
             let preview = playback.emailPreview(for: file)
                 ?? emailImage.flatMap { $0.file.id == file.id ? $0.preview : nil }
@@ -565,7 +565,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     func copyPlan(for file: FileRef) -> TransferPlan? {
-        guard model.allowsFolderRoute(file.location), !model.isDropboxSample(file.location) else { return nil }
+        guard model.allowsFolderRoute(file.location), !model.isSampleFixture(file.location) else { return nil }
         var plan = TransferPlan(action: "copy", name: file.name, source: file.location, sourceDirectory: file.directory)
         if model.isEmail(file.location) {
             guard let handle = file.handle, EmailCopyAdapter.isExactHandle(handle), EmailCopyAdapter.isSafeLeaf(file.name) else { return nil }
@@ -647,7 +647,7 @@ final class ViewerCenter: ObservableObject {
     /// A local URL for the file: the file itself when it's on this device,
     /// otherwise a temporary copy fetched with progress.
     func localCopy(of file: FileRef) async -> URL? {
-        guard model.allowsFolderRoute(file.location), !model.isEmail(file.location), !model.isDropboxSample(file.location) else { return nil }
+        guard model.allowsFolderRoute(file.location), !model.isEmail(file.location), !model.isSampleFixture(file.location) else { return nil }
         do {
             let spec = try model.spec(for: file.location, directory: file.directory)
             if spec.kind == "local" {

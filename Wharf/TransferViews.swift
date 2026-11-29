@@ -89,6 +89,7 @@ struct DestinationPicker: View {
     @State private var loading = false
     @State private var loaded = false
     @State private var message: String?
+    @State private var sampleContentFailed = false
     @State private var terminalDownloadIssue: DropboxSampleDownloadIssue?
     @State private var conflict: ConflictDecision?
     @State private var continueDecisions = false
@@ -128,7 +129,7 @@ struct DestinationPicker: View {
         return plan.action == "copy" && plan.names.count == 1 && EmailCopyAdapter.isSafeLeaf(plan.name)
             && plan.sourcePaths[plan.name].map(EmailCopyAdapter.isExactHandle) == true
     }
-    private var sampleSource: Bool { model.isDropboxSample(plan.source) }
+    private var sampleSource: Bool { model.isSampleFixture(plan.source) }
     private var validSource: Bool {
         model.allowsFolderRoute(plan.source) && (!sampleSource || (downloading && plan.action == "copy"))
     }
@@ -389,7 +390,9 @@ struct DestinationPicker: View {
             if loading { ProgressView("Loading Files…") }
             if let message {
                 Text(message).foregroundStyle(.red)
-                if !downloading || !loaded { Button("Try Again") { Task { await load() } } }
+                if sampleContentFailed && loaded {
+                    Button("Try Again") { prepareDecisions() }.disabled(!primary.enabled)
+                } else if !downloading || !loaded { Button("Try Again") { Task { await load() } } }
             }
             if telegram {
                 telegramDestinations
@@ -540,7 +543,7 @@ struct DestinationPicker: View {
         let requestID = UUID()
         loadID = requestID
         let requestedDirectory = directory
-        loading = true; loaded = false; message = nil
+        loading = true; loaded = false; message = nil; sampleContentFailed = false
         defer { if loadID == requestID { loading = false } }
         do {
             if model.isTelegram(location) {
@@ -580,6 +583,7 @@ struct DestinationPicker: View {
 
     private func prepareDecisions() {
         guard primary.enabled else { return }
+        sampleContentFailed = false
         if downloading {
             // Validate the complete planned selection before deciding conflicts;
             // known blocked items must not be silently omitted from a batch.
@@ -712,6 +716,11 @@ struct DestinationPicker: View {
 
     private func showDownloadStartFailure(_ filename: String, error: Error) {
         let failure = error as? EngineFailure
+        if failure?.code == "sample-content", model.sampleService(for: plan.source) == .oneDriveSample {
+            sampleContentFailed = true
+            message = OneDriveSample.openTitle(filename)
+            return
+        }
         let reason = FileText.downloadFailure(code: failure?.code ?? "", message: failure?.message ?? "")
             ?? String(localized: "Try again for the remaining files, or cancel and keep your selection.")
         message = String(localized: "Couldn’t Download “\(filename)”\n\(reason)")
@@ -801,7 +810,7 @@ struct TransfersView: View {
                         }
                         if ["failed", "canceled"].contains(job.state) && job.code != "source-delete" && !model.isTelegram(job.destination)
                             && (!EmailCopyAdapter.owns(job.id) || model.isEmail(job.source))
-                            && !job.id.hasPrefix(DropboxSample.downloadPrefix) {
+                            && !model.isSampleHistory(job) {
                             Button("Retry") { retryPlan = .retrying(job) }
                         }
                     }.padding(.vertical, 6)
@@ -884,7 +893,9 @@ struct TransfersView: View {
     }
 
     private func sourceLine(_ job: TransferJob) -> String {
-        if EmailCopyAdapter.owns(job.id) { return String(localized: "From: \(job.sourceLabel)") }
+        if EmailCopyAdapter.owns(job.id) || job.id.hasPrefix(OneDriveSample.downloadPrefix) {
+            return String(localized: "From: \(job.sourceLabel)")
+        }
         if job.source == .shareInbox { return String(localized: "From Save to Wharf") }
         let parent = (job.sourcePath as NSString).deletingLastPathComponent
         let directory = parent == "." ? "" : parent

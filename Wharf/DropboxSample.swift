@@ -142,7 +142,17 @@ extension DownloadDestination {
     /// target is unconfirmed, not a start failure. Hold the staged inode open
     /// through verification so an unrelated replacement cannot reuse its inode.
     static func installDropboxSample(_ bytes: Data, in folder: URL, name: String) throws -> DownloadFileIdentity? {
-        guard DropboxSample.enabled, isComponent(name) else { throw DropboxSample.unavailable() }
+        guard DropboxSample.enabled else { throw DropboxSample.unavailable() }
+        return try installSample(bytes, in: folder, name: name)
+    }
+
+    static func installOneDriveSample(_ bytes: Data, in folder: URL, name: String) throws -> DownloadFileIdentity? {
+        guard OneDriveSample.enabled else { throw OneDriveSample.unavailable() }
+        return try installSample(bytes, in: folder, name: name)
+    }
+
+    private static func installSample(_ bytes: Data, in folder: URL, name: String) throws -> DownloadFileIdentity? {
+        guard isComponent(name) else { throw DropboxSample.unavailable() }
         let target = folder.appending(path: name, directoryHint: .notDirectory)
         let staging = folder.appending(path: ".wharf-sample-\(UUID().uuidString)", directoryHint: .notDirectory)
         try bytes.write(to: staging, options: .withoutOverwriting)

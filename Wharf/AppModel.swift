@@ -364,6 +364,7 @@ final class AppModel: ObservableObject {
     @Published var layout: BrowserLayout = .list
     @Published private(set) var offline = false
 
+    private let oneDriveSample: OneDriveSample
     private let dropboxSample: DropboxSample
     let localRoot: URL
     private let support: URL
@@ -378,7 +379,8 @@ final class AppModel: ObservableObject {
     /// Connections whose automatic icon has been asked for this launch.
     var iconFetches: Set<UUID> = []
 
-    init(isolatedRoot: URL? = nil, dropboxSample: DropboxSample = DropboxSample()) {
+    init(isolatedRoot: URL? = nil, dropboxSample: DropboxSample = DropboxSample(), oneDriveSample: OneDriveSample = OneDriveSample()) {
+        self.oneDriveSample = oneDriveSample
         self.dropboxSample = dropboxSample
         if let isolatedRoot {
             self.localRoot = isolatedRoot.appendingPathComponent("Files", isDirectory: true)
@@ -495,20 +497,36 @@ final class AppModel: ObservableObject {
         try Task.checkCancellation()
         _ = try dropboxSample.list(path: "")
         try Task.checkCancellation()
-        try persistDropboxSampleChange(connections + [connection])
+        try persistSampleChange(connections + [connection])
     }
 
-    private func persistDropboxSampleChange(_ updated: [Connection]) throws {
+    func connectOneDriveSample(name: String) throws {
+        let connection = OneDriveSample.connection(name: name)
+        guard OneDriveSample.admits(connection), !connections.contains(where: { $0.id == connection.id }) else {
+            throw OneDriveSample.unavailable()
+        }
+        try Task.checkCancellation()
+        _ = try oneDriveSample.children(path: "", nextLink: nil)
+        try Task.checkCancellation()
+        try persistSampleChange(connections + [connection])
+    }
+
+    func oneDriveChildren(location: LocationRef, path: String, nextLink: URL?) throws -> OneDriveSample.Children {
+        guard sampleConnection(for: location)?.service == .oneDriveSample else { throw OneDriveSample.unavailable() }
+        return try oneDriveSample.children(path: path, nextLink: nextLink)
+    }
+
+    private func persistSampleChange(_ updated: [Connection]) throws {
         try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("connections.json"), options: .atomic)
         connections = updated
     }
 
     @discardableResult
     func remove(_ connection: Connection) -> Bool {
-        if connection.service == .dropboxSample || isDropboxSample(.connection(connection.id)) {
-            guard let saved = dropboxConnection(for: .connection(connection.id)), saved == connection else { return false }
+        if connection.service.isSampleFixture || isSampleFixture(.connection(connection.id)) {
+            guard let saved = sampleConnection(for: .connection(connection.id)), saved == connection else { return false }
             do {
-                try persistDropboxSampleChange(connections.filter { $0.id != connection.id })
+                try persistSampleChange(connections.filter { $0.id != connection.id })
                 PlaceIconStore.remove(connection.id)
                 return true
             } catch { return false }
@@ -532,7 +550,7 @@ final class AppModel: ObservableObject {
     }
 
     func upsert(_ proposed: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
-        guard proposed.service != .dropboxSample, !isDropboxSample(.connection(proposed.id)) else {
+        guard !proposed.service.isSampleFixture, !isSampleFixture(.connection(proposed.id)) else {
             throw DropboxSample.unavailable()
         }
         var connection = proposed
@@ -613,6 +631,10 @@ final class AppModel: ObservableObject {
             try Task.checkCancellation()
             return try dropboxSample.list(path: path)
         }
+        if sampleService(for: location) == .oneDriveSample {
+            guard sampleConnection(for: location) != nil else { throw OneDriveSample.unavailable() }
+            return try oneDriveSample.list(path: path)
+        }
         if offline, case .connection = location {
             throw EngineFailure(code: "offline", message: "", data: nil)
         }
@@ -633,7 +655,7 @@ final class AppModel: ObservableObject {
     }
 
     func mutate(op: String, location: LocationRef, path: String, newPath: String? = nil, isDir: Bool = false) async throws {
-        guard !isTelegram(location), !isDropboxSample(location) else { throw EngineFailure(code: "denied", message: "Read Only", data: nil) }
+        guard !isTelegram(location), !isSampleFixture(location) else { throw EngineFailure(code: "denied", message: "Read Only", data: nil) }
         let directory = (path as NSString).deletingLastPathComponent
         let spec = try spec(for: location, directory: directory == "." ? "" : directory)
         let name = (path as NSString).lastPathComponent
@@ -661,7 +683,7 @@ final class AppModel: ObservableObject {
 
     func trust(_ connectionID: UUID, hostKey: String, fingerprint: String) {
         guard let index = connections.firstIndex(where: { $0.id == connectionID }),
-              connections[index].service != .dropboxSample else { return }
+              !connections[index].service.isSampleFixture else { return }
         connections[index].hostKey = hostKey
         connections[index].fingerprint = fingerprint
         saveConnections()
@@ -681,6 +703,12 @@ final class AppModel: ObservableObject {
         if connection.service == .dropboxSample {
             guard DropboxSample.admits(connection), path.map(dropboxSample.containsFile(path:)) ?? true else {
                 throw DropboxSample.unavailable()
+            }
+            return
+        }
+        if connection.service == .oneDriveSample {
+            guard OneDriveSample.admits(connection), path.map(OneDriveSample.canPreview(path:)) ?? true else {
+                throw OneDriveSample.unavailable()
             }
             return
         }
@@ -714,6 +742,13 @@ final class AppModel: ObservableObject {
             try validateDownloadSource(source, path: exact)
             return
         }
+        if sampleService(for: source) == .oneDriveSample {
+            guard let sourcePath, OneDriveSample.containsFile(path: sourcePath, in: directory, name: name) else {
+                throw OneDriveSample.unavailable()
+            }
+            try validateDownloadSource(source, path: sourcePath)
+            return
+        }
         let fallbackPath: String? = isTelegram(source) ? nil : joined(directory, name)
         try validateDownloadSource(source, path: sourcePath ?? fallbackPath)
     }
@@ -730,8 +765,8 @@ final class AppModel: ObservableObject {
 
     func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil) async throws {
         let emailSource = isEmail(source)
-        let sampleSource = isDropboxSample(source)
-        guard !isDropboxSample(destination), !sampleSource || (intent == .download && action == "copy" && destination == .local && !replace),
+        let sampleSource = isSampleFixture(source)
+        guard !isSampleFixture(destination), !sampleSource || (intent == .download && action == "copy" && destination == .local && !replace),
               !isEmail(destination), !emailSource || (action == "copy" && sourcePath?.isEmpty == false && !isTelegram(destination)),
               !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
@@ -760,11 +795,20 @@ final class AppModel: ObservableObject {
             // history publication. Removal cannot interleave or resurrect a job.
             try Task.checkCancellation()
             let folder = URL(fileURLWithPath: downloadDestination.root, isDirectory: true)
-            let filePath = sourceDirectory.isEmpty ? name : sourceDirectory + "/" + name
-            let bytes = try dropboxSample.content(path: filePath)
-            try Task.checkCancellation()
-            installedSample = try DownloadDestination.installDropboxSample(bytes, in: folder, name: actualName)
-            id = DropboxSample.downloadPrefix + UUID().uuidString
+            let bytes: Data
+            if sampleService(for: source) == .oneDriveSample {
+                guard let sourcePath else { throw OneDriveSample.unavailable() }
+                bytes = try oneDriveSample.content(path: sourcePath)
+                try Task.checkCancellation()
+                installedSample = try DownloadDestination.installOneDriveSample(bytes, in: folder, name: actualName)
+                id = OneDriveSample.downloadPrefix + UUID().uuidString
+            } else {
+                let filePath = sourceDirectory.isEmpty ? name : sourceDirectory + "/" + name
+                bytes = try dropboxSample.content(path: filePath)
+                try Task.checkCancellation()
+                installedSample = try DownloadDestination.installDropboxSample(bytes, in: folder, name: actualName)
+                id = DropboxSample.downloadPrefix + UUID().uuidString
+            }
             sampleBytes = Int64(bytes.count)
         } else {
             let actualDirectory = emailSource ? "" : (sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory)
@@ -897,7 +941,7 @@ final class AppModel: ObservableObject {
     func retry(_ job: TransferJob) async {
         // Download and Email Copy must return to the picker to resolve conflicts again.
         guard job.intent != .download, !EmailCopyAdapter.owns(job.id), !isEmail(job.source),
-              !isDropboxSample(job.source), !isDropboxSample(job.destination), !job.id.hasPrefix(DropboxSample.downloadPrefix) else { return }
+              !isSampleHistory(job) else { return }
         let directory = (job.sourcePath as NSString).deletingLastPathComponent
         let sourceDirectory = directory == "." ? "" : directory
         try? await startTransfer(
@@ -916,27 +960,60 @@ final class AppModel: ObservableObject {
 
     func clearFinished() {
         if offlineCacheJob?.active != true { offlineCacheJob = nil }
-        transfers.removeAll { (DropboxSample.enabled || !isSampleHistory($0)) && !["waiting", "copying", "moving"].contains($0.state) }
+        transfers.removeAll { showsSampleHistory($0) && !["waiting", "copying", "moving"].contains($0.state) }
         write(transfers, name: "transfers.json")
     }
 
     // The pilot controls presentation, not persistence. Keep the saved record
     // and private credential untouched across ordinary launches.
     var visibleConnections: [Connection] {
-        connections.filter { EmailEngine.permits($0.service) && ($0.service != .dropboxSample || DropboxSample.admits($0)) }
+        connections.filter {
+            switch $0.service {
+            case .dropboxSample: DropboxSample.admits($0)
+            case .oneDriveSample: OneDriveSample.admits($0)
+            default: EmailEngine.permits($0.service)
+            }
+        }
     }
 
     var visibleTransfers: [TransferJob] {
-        transfers.filter { DropboxSample.enabled || !isSampleHistory($0) }
+        transfers.filter { showsSampleHistory($0) }
     }
 
-    private func isSampleHistory(_ job: TransferJob) -> Bool {
-        job.id.hasPrefix(DropboxSample.downloadPrefix) || isDropboxSample(job.source) || isDropboxSample(job.destination)
+    private func showsSampleHistory(_ job: TransferJob) -> Bool {
+        let services = [sampleService(for: job.source), sampleService(for: job.destination)]
+        return (DropboxSample.enabled || (!job.id.hasPrefix(DropboxSample.downloadPrefix) && !services.contains(.dropboxSample)))
+            && (OneDriveSample.enabled || (!job.id.hasPrefix(OneDriveSample.downloadPrefix) && !services.contains(.oneDriveSample)))
     }
 
-    func isDropboxSample(_ location: LocationRef) -> Bool {
-        guard case .connection(let id) = location else { return false }
-        return connections.contains { $0.id == id && $0.service == .dropboxSample }
+    func isSampleHistory(_ job: TransferJob) -> Bool {
+        job.id.hasPrefix(DropboxSample.downloadPrefix) || job.id.hasPrefix(OneDriveSample.downloadPrefix)
+            || isSampleFixture(job.source) || isSampleFixture(job.destination)
+    }
+
+    func sampleService(for location: LocationRef) -> Service? {
+        guard case .connection(let id) = location else { return nil }
+        return connections.first { $0.id == id && $0.service.isSampleFixture }?.service
+    }
+
+    func isSampleFixture(_ location: LocationRef) -> Bool { sampleService(for: location) != nil }
+    func isDropboxSample(_ location: LocationRef) -> Bool { sampleService(for: location) == .dropboxSample }
+
+    func sampleConnection(for location: LocationRef) -> Connection? {
+        guard case .connection(let id) = location, let connection = connections.first(where: { $0.id == id }) else { return nil }
+        switch connection.service {
+        case .dropboxSample: return DropboxSample.admits(connection) ? connection : nil
+        case .oneDriveSample: return OneDriveSample.admits(connection) ? connection : nil
+        default: return nil
+        }
+    }
+
+    func oneDrivePreview(location: LocationRef, path: String) throws -> String {
+        guard sampleConnection(for: location)?.service == .oneDriveSample, OneDriveSample.canPreview(path: path),
+              let text = String(data: try oneDriveSample.content(path: path), encoding: .utf8) else {
+            throw OneDriveSample.unavailable()
+        }
+        return text
     }
 
     func dropboxConnection(for location: LocationRef) -> Connection? {
@@ -995,6 +1072,8 @@ final class AppModel: ObservableObject {
             switch connection.service {
             case .dropboxSample:
                 throw DropboxSample.unavailable()
+            case .oneDriveSample:
+                throw OneDriveSample.unavailable()
             case .email:
                 guard EmailEngine.enabled else { throw EmailEngine.failure("email_unavailable") }
                 return EngineSpec(kind: "email", user: id.uuidString)

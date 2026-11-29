@@ -162,7 +162,7 @@ struct RootView: View {
     }
 
     private var sampleConnectionIDs: Set<UUID> {
-        Set(model.visibleConnections.filter { $0.service == .dropboxSample }.map(\.id))
+        Set(model.visibleConnections.filter { $0.service.isSampleFixture }.map(\.id))
     }
 
     private func forgetConnectionRoute(_ id: UUID) {

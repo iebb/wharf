@@ -79,7 +79,7 @@ enum IconPolicy {
     /// The automatic picture for a connection row.
     static func automatic(service: Service, site: Data?, accountPhoto: Data?) -> PlaceIcon? {
         if service == .telegram { return accountPhoto.map { .chat($0) } }
-        if service == .dropboxSample { return nil }
+        if service.isSampleFixture { return nil }
         return site.map { .site($0) }
     }
 

@@ -29,6 +29,8 @@ struct FolderView: View {
     @State private var reloadID: UUID?
     @State private var loading = true
     @State private var failure: ListingPresentation?
+    @State private var nextSamplePage: URL?
+    @State private var samplePageFailed = false
     @State private var query = ""
     @State private var showNewFolder = false
     @State private var newName = ""
@@ -46,11 +48,19 @@ struct FolderView: View {
     @State private var listWidth: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var title: String { path.isEmpty ? model.title(for: location) : (path as NSString).lastPathComponent }
+    private var title: String {
+        if path.isEmpty { return model.title(for: location) }
+        if oneDriveSample { return OneDriveSample.folderName(path: path) ?? OneDriveSample.defaultName }
+        return (path as NSString).lastPathComponent
+    }
     private var route: FolderRoute { FolderRoute(location: location, path: path) }
     private var currentListing: Listing? { listing?.route == route ? listing : nil }
     private var items: [EngineItem] { currentListing?.items ?? [] }
-    private var sample: Bool { model.isDropboxSample(location) }
+    private var sample: Bool { model.isSampleFixture(location) }
+    private var oneDriveSample: Bool { model.sampleService(for: location) == .oneDriveSample }
+    private func canPreviewSample(_ item: EngineItem) -> Bool {
+        oneDriveSample ? OneDriveSample.canPreview(path: item.path) : DropboxSample.canPreview(path: item.path)
+    }
     private var presentedMediaKind: MediaKind? {
         // Show in Folder for a Download uses name-addressable native rows,
         // independently of the user's saved layout.
@@ -153,7 +163,7 @@ struct FolderView: View {
             }
             if loading && items.isEmpty {
                 ProgressView("Loading Files…").frame(maxWidth: .infinity)
-            } else if !loading && failure == nil && visible.isEmpty {
+            } else if !loading && failure == nil && !samplePageFailed && visible.isEmpty {
                 ContentUnavailableView {
                     Label(query.isEmpty ? "This Folder Is Empty" : "No Results", systemImage: query.isEmpty ? "folder" : "magnifyingglass")
                 } description: {
@@ -164,6 +174,10 @@ struct FolderView: View {
                             .labelStyle(.titleAndIcon).buttonStyle(.bordered).tint(colorScheme == .dark ? Color.blue : WharfColor.primaryAction).frame(minHeight: 44)
                     }
                 }
+            }
+            if oneDriveSample, failure == nil, currentListing != nil {
+                Text("You can’t save files to this location.")
+                    .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
             }
             if selecting {
                 Section {
@@ -191,6 +205,12 @@ struct FolderView: View {
                 .listRowSeparator(.hidden)
             } else {
                 ForEach(visible) { item in itemControl(item, grid: false).id(item.name) }
+            }
+            if currentListing != nil && samplePageFailed {
+                Section {
+                    Text(OneDriveSample.listingTitle).font(.headline)
+                    Button("Try Again") { retrySamplePage() }
+                }
             }
         }
         .listStyle(.plain)
@@ -247,7 +267,7 @@ struct FolderView: View {
         .alert(operationError?.title ?? "", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
             Button("OK") { operationError = nil }
         } message: { Text(operationError?.message ?? "") }
-        .sheet(item: $samplePreviewItem) { item in DropboxSamplePreview(location: location, item: item) }
+        .sheet(item: $samplePreviewItem) { item in SampleFilePreview(location: location, item: item) }
         .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
@@ -319,7 +339,7 @@ struct FolderView: View {
     private func itemActions(_ item: EngineItem) -> some View {
         if sample {
             if !item.isDir, failure == nil {
-                if DropboxSample.canPreview(path: item.path) { Button("Open") { open(item) }.disabled(loading) }
+                if canPreviewSample(item) { Button("Open") { open(item) }.disabled(loading) }
                 if offersDownload {
                     Button("Download…", systemImage: "arrow.down.to.line") {
                         guard offersDownload, !loading, failure == nil, items.contains(item) else { return }
@@ -387,7 +407,7 @@ struct FolderView: View {
                     .accessibilityAddTraits(selectedNames.contains(item.name) ? [.isSelected] : [])
                     .accessibilityHint("Double-tap to toggle selection")
             } else if item.isDir {
-                NavigationLink(value: FolderRoute(location: location, path: joined(item.name))) { itemLabel(item, grid: grid) }
+                NavigationLink(value: FolderRoute(location: location, path: oneDriveSample ? item.path : joined(item.name))) { itemLabel(item, grid: grid) }
                     .contextMenu { itemActions(item) }
             } else {
                 let openButton = Button { open(item) } label: { itemLabel(item, grid: grid) }
@@ -466,8 +486,12 @@ struct FolderView: View {
         guard !sample || (intent == .download && canDownloadSelection) else { return }
         let files = selectedFiles
         guard let first = files.first else { return }
-        transferPlan = TransferPlan(action: action, name: first.name, source: location, sourceDirectory: path,
-                                    additionalNames: files.dropFirst().map(\.name), intent: intent)
+        var plan = TransferPlan(action: action, name: first.name, source: location, sourceDirectory: path,
+                                additionalNames: files.dropFirst().map(\.name), intent: intent)
+        if oneDriveSample {
+            for file in files { plan.sourcePaths[file.name] = file.path }
+        }
+        transferPlan = plan
     }
 
     private func deleteSelection(_ targets: [EngineItem]) async {
@@ -500,7 +524,21 @@ struct FolderView: View {
         reloadID = request
         loading = true
         defer { if reloadID == request { loading = false } }
+        nextSamplePage = nil
+        samplePageFailed = false
         do {
+            if oneDriveSample {
+                let page = try model.oneDriveChildren(location: location, path: path, nextLink: nil)
+                guard reloadID == request, !Task.isCancelled, model.allowsFolderRoute(location) else { return }
+                setSampleListing(page, previous: [])
+                failure = nil
+                if nextSamplePage != nil {
+                    await Task.yield()
+                    guard reloadID == request, !Task.isCancelled else { return }
+                    retrySamplePage()
+                }
+                return
+            }
             let items = try await model.list(location: location, path: path)
             guard reloadID == request, !Task.isCancelled, model.allowsFolderRoute(location) else { return }
             let lyricsLinks = MusicLyricsLinks(listing: items, source: local ? .local : .connection)
@@ -510,9 +548,30 @@ struct FolderView: View {
         } catch {
             guard reloadID == request, !Task.isCancelled, model.allowsFolderRoute(location) else { return }
             failure = sample
-                ? ListingPresentation(title: DropboxSample.errorTitle, message: DropboxSample.errorDetail,
+                ? ListingPresentation(title: oneDriveSample ? OneDriveSample.listingTitle : DropboxSample.errorTitle, message: DropboxSample.errorDetail,
                                       offerEdit: false, offerGoUp: false, offerRetry: true, detail: nil)
                 : FileText.listing(error, name: model.title(for: location), isConnection: !local)
+        }
+    }
+
+    private func setSampleListing(_ page: OneDriveSample.Children, previous: [EngineItem]) {
+        let items = page.merging(into: previous)
+        listing = Listing(route: route, items: items, lyricsLinks: MusicLyricsLinks(listing: items, source: .connection))
+        nextSamplePage = page.nextLink
+    }
+
+    private func retrySamplePage() {
+        guard let nextSamplePage, let previous = currentListing?.items,
+              !Task.isCancelled, model.allowsFolderRoute(location) else { return }
+        do {
+            let page = try model.oneDriveChildren(location: location, path: path, nextLink: nextSamplePage)
+            setSampleListing(page, previous: previous)
+            samplePageFailed = false
+        } catch is CancellationError {
+            return
+        } catch {
+            // Keep route, rows, selection and the exact continuation for retry.
+            samplePageFailed = true
         }
     }
 
