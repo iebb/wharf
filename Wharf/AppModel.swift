@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import SwiftUI
@@ -32,6 +33,8 @@ enum BrowserLayout: String {
     case list, grid
 }
 
+enum TransferIntent: String, Codable { case download }
+
 struct TransferJob: Identifiable, Codable {
     var id: String
     var action: String
@@ -61,6 +64,94 @@ struct TransferJob: Identifiable, Codable {
     var eta: TimeInterval?
     /// Telegram chat (and topic) the file was sent to, for "To {chat}".
     var destinationChat: String?
+    var savedFileIdentity: DownloadFileIdentity? = nil
+    var intent: TransferIntent? = nil
+}
+
+/// A small, local filesystem signature. POSIX change time catches in-place
+/// replacement even when a copy preserves the original modification time.
+struct DownloadFileIdentity: Codable, Equatable {
+    let device: Int32
+    let inode: UInt64
+    let changedSeconds: Int64
+    let changedNanoseconds: Int64
+}
+
+/// Local-only Download paths are data, not display labels or security-scoped folders.
+enum DownloadDestination {
+    static func isComponent(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && !name.contains("\u{0}")
+    }
+
+    static func isRelativePath(_ path: String) -> Bool {
+        !path.isEmpty && path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { isComponent(String($0)) }
+    }
+
+    static func directoryURL(root: URL, path: String) -> URL? {
+        var url = root.resolvingSymlinksInPath()
+        func isDirectory(_ url: URL) -> Bool {
+            guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink == false
+        }
+        guard isDirectory(url) else { return nil }
+        if path.isEmpty { return url }
+        guard isRelativePath(path) else { return nil }
+        for part in path.split(separator: "/") {
+            url.append(path: String(part), directoryHint: .isDirectory)
+            guard isDirectory(url) else { return nil }
+        }
+        return url
+    }
+
+    private static func fileInfo(_ url: URL) -> stat? {
+        var info = stat()
+        let found = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            return Darwin.lstat(path, &info) == 0
+        }
+        return found ? info : nil
+    }
+
+    private static func regularFileInfo(_ url: URL) -> stat? {
+        guard let info = fileInfo(url), (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { return nil }
+        return info
+    }
+
+    static func hasExactRegularFile(named name: String, in folder: URL) -> Bool {
+        // A stat by itself can match a differently spelled entry on a
+        // case-insensitive volume. Without a fresh exact listing there is no Replace.
+        guard isComponent(name), let entries = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
+              entries.contains(where: { $0.utf8.elementsEqual(name.utf8) }) else { return false }
+        return regularFileInfo(folder.appending(path: name, directoryHint: .notDirectory)) != nil
+    }
+
+    static func entryExists(_ url: URL) -> Bool {
+        fileInfo(url) != nil // Includes dangling symlinks.
+    }
+
+    private static func completionTarget(_ job: TransferJob, root: URL) -> URL? {
+        guard job.intent == .download, job.destination == .local, job.action == "copy", job.state == "completed",
+              isComponent(job.destinationName), let folder = directoryURL(root: root, path: job.destinationDirectory) else { return nil }
+        return folder.appending(path: job.destinationName, directoryHint: .notDirectory)
+    }
+
+    private static func identity(at url: URL, size: Int64?) -> DownloadFileIdentity? {
+        guard let info = regularFileInfo(url) else { return nil }
+        if let size, info.st_size != size { return nil }
+        return DownloadFileIdentity(device: info.st_dev, inode: info.st_ino,
+                                    changedSeconds: Int64(info.st_ctimespec.tv_sec), changedNanoseconds: Int64(info.st_ctimespec.tv_nsec))
+    }
+
+    static func confirmedFileIdentity(_ job: TransferJob, root: URL) -> DownloadFileIdentity? {
+        guard let file = completionTarget(job, root: root) else { return nil }
+        return identity(at: file, size: job.total)
+    }
+
+    static func completedFile(_ job: TransferJob, root: URL) -> URL? {
+        guard let expected = job.savedFileIdentity, let file = completionTarget(job, root: root),
+              identity(at: file, size: job.total) == expected else { return nil }
+        return file
+    }
 }
 
 struct ListingPresentation: Identifiable {
@@ -171,6 +262,22 @@ enum FileText {
     static func transferFailure(code: String, message: String, toTelegram: Bool) -> String? {
         if code == "denied" && !toTelegram { return readOnlyLocation }
         return message.isEmpty ? nil : message
+    }
+
+    static func downloadFailure(code: String, message: String) -> String? {
+        switch code {
+        case "disk-full":
+            String(localized: "There isn’t enough free space on this device. Free up some space, then try again.")
+        case "source-denied":
+            String(localized: "You don’t have permission to copy this file.")
+        case "protected":
+            String(localized: "Telegram doesn't allow this file to be copied from this chat.")
+        case "destination-denied":
+            String(localized: "You can't add files to this folder.")
+        default:
+            // A generic Go copy refusal doesn't establish which side refused.
+            message.isEmpty ? nil : message
+        }
     }
 
     enum Change {
@@ -462,23 +569,87 @@ final class AppModel: ObservableObject {
         saveConnections()
     }
 
-    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil) async throws {
+    /// Uses only known permissions and listing metadata. The copy engine remains
+    /// authoritative about existence, readability and Telegram item protection.
+    func canDownload(source: LocationRef, isDirectory: Bool = false, sourcePath: String? = nil, isProtected: Bool = false) -> Bool {
+        guard !isDirectory, !isProtected else { return false }
+        return (try? validateDownloadSource(source, path: sourcePath)) != nil
+    }
+
+    func validateDownloadSource(_ source: LocationRef, path: String?) throws {
+        guard case .connection(let id) = source, let connection = connections.first(where: { $0.id == id }) else {
+            throw EngineFailure(code: "notfound", message: String(localized: "That connection is no longer available."), data: nil)
+        }
+        if let path, !DownloadDestination.isRelativePath(path) {
+            throw EngineFailure(code: "notfound", message: String(localized: "Open this file from its folder again."), data: nil)
+        }
+        guard connection.service == .telegram else { return }
+        guard !telegramCache.closing.contains(id) else {
+            throw EngineFailure(code: "auth", message: String(localized: "Sign in to Telegram, then try again."), data: nil)
+        }
+        guard let path, let route = try? TelegramRoute.decode(path), !route.topics, let media = route.media else {
+            throw EngineFailure(code: "notfound", message: String(localized: "Open this file from the Telegram listing again."), data: nil)
+        }
+        let chatPath = try TelegramRoute.folder(media.folder).component()
+        if telegramCachedChat(source, path: chatPath)?.isProtected == true {
+            throw EngineFailure(code: "protected", message: "", data: nil)
+        }
+    }
+
+    func validateDownloadFile(source: LocationRef, directory: String, name: String, sourcePath: String?) throws {
+        guard DownloadDestination.isComponent(name) else {
+            throw EngineFailure(code: "notfound", message: String(localized: "Open this file from its folder again."), data: nil)
+        }
+        let fallbackPath: String? = isTelegram(source) ? nil : joined(directory, name)
+        try validateDownloadSource(source, path: sourcePath ?? fallbackPath)
+    }
+
+    func canReplaceDownloadFile(named name: String, directory: String) -> Bool {
+        // A second Download must not replace the file while the first job's
+        // completion is still being confirmed and assigned an identity.
+        guard !transfers.contains(where: {
+            $0.intent == .download && $0.destination == .local && $0.destinationDirectory == directory &&
+                $0.destinationName == name && ["waiting", "copying"].contains($0.state)
+        }), let folder = DownloadDestination.directoryURL(root: localRoot, path: directory) else { return false }
+        return DownloadDestination.hasExactRegularFile(named: name, in: folder)
+    }
+
+    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil) async throws {
         guard !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
         }
+        let actualName = destinationName ?? name
+        let downloadDestination: EngineSpec?
+        if intent == .download {
+            try validateDownloadFile(source: source, directory: sourceDirectory, name: name, sourcePath: sourcePath)
+            guard action == "copy", destination == .local, DownloadDestination.isComponent(actualName),
+                  let localFolder = DownloadDestination.directoryURL(root: localRoot, path: destinationDirectory) else {
+                throw EngineFailure(code: "notfound", message: String(localized: "Choose a folder on this device and try again."), data: nil)
+            }
+            let file = localFolder.appending(path: actualName, directoryHint: .notDirectory)
+            if replace ? !canReplaceDownloadFile(named: actualName, directory: destinationDirectory) : DownloadDestination.entryExists(file) {
+                throw EngineFailure(code: "exists", message: String(localized: "The destination changed. Check this folder and try again."), data: nil)
+            }
+            downloadDestination = EngineSpec(kind: "local", root: localFolder.path)
+        } else {
+            downloadDestination = nil
+        }
         let actualDirectory = sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory
         let src = try spec(for: source, directory: actualDirectory == "." ? "" : actualDirectory)
-        let dst = try spec(for: destination, directory: destinationDirectory)
+        let destinationSpec = try downloadDestination ?? spec(for: destination, directory: destinationDirectory)
         let response = try await EngineClient.call(EngineRequest(
             op: "transferStart",
             action: action,
             src: src,
-            dst: dst,
+            dst: destinationSpec,
             srcPath: sourcePath.map { ($0 as NSString).lastPathComponent } ?? name,
-            dstPath: destinationName ?? name,
+            dstPath: actualName,
             replace: replace
         ))
-        guard let id = response.data?.id else { return }
+        guard let id = response.data?.id else {
+            if intent == .download { throw EngineFailure(code: "other", message: "", data: nil) }
+            return
+        }
         transfers.insert(TransferJob(
             id: id,
             action: action,
@@ -488,7 +659,7 @@ final class AppModel: ObservableObject {
             sourceLabel: title(for: source),
             destination: destination,
             destinationDirectory: destinationDirectory,
-            destinationName: destinationName ?? name,
+            destinationName: actualName,
             destinationLabel: title(for: destination),
             state: "waiting",
             bytes: 0,
@@ -499,7 +670,8 @@ final class AppModel: ObservableObject {
             destinationExists: nil,
             newNames: [],
             replace: replace,
-            destinationChat: destinationChat
+            destinationChat: destinationChat,
+            intent: intent
         ), at: 0)
         write(transfers, name: "transfers.json")
     }
@@ -511,6 +683,7 @@ final class AppModel: ObservableObject {
             guard state == "waiting" || state == "copying" || state == "moving" else { continue }
             guard let data = try? await EngineClient.call(EngineRequest(op: "transferStatus", id: id)).data,
                 let index = transfers.firstIndex(where: { $0.id == id }) else { continue }
+            if transfers[index].intent == .download, !["waiting", "copying"].contains(transfers[index].state) { continue }
             let previous = transfers[index].bytes
             let previousDate = transfers[index].sampleDate
             transfers[index].state = data.state ?? state
@@ -518,13 +691,23 @@ final class AppModel: ObservableObject {
             transfers[index].total = (data.hasTotal == true) ? data.total : nil
             transfers[index].message = data.error ?? ""
             transfers[index].code = data.code ?? ""
+            if transfers[index].intent == .download, transfers[index].state == "completed" {
+                if let identity = DownloadDestination.confirmedFileIdentity(transfers[index], root: localRoot) {
+                    transfers[index].savedFileIdentity = identity
+                } else {
+                    transfers[index].state = "failed"
+                    transfers[index].code = "download-unconfirmed"
+                    transfers[index].message = String(localized: "Wharf couldn’t confirm the local copy. Check the destination before retrying.")
+                }
+            }
             if isTelegram(transfers[index].destination), transfers[index].state == "completed" {
                 forgetTelegramFiles(transfers[index].destination, path: transfers[index].destinationDirectory)
             }
             if !isTelegram(transfers[index].destination) {
-                // The engine reports "denied" only for a refused write to the destination.
                 if transfers[index].state == "completed" { noteWrite(transfers[index].destination, path: transfers[index].destinationDirectory, refused: false) }
-                else if transfers[index].code == "denied" { noteWrite(transfers[index].destination, path: transfers[index].destinationDirectory, refused: true) }
+                else if transfers[index].code == (transfers[index].intent == .download ? "destination-denied" : "denied") {
+                    noteWrite(transfers[index].destination, path: transfers[index].destinationDirectory, refused: true)
+                }
             }
             transfers[index].sourcePresent = data.sourcePresent
             transfers[index].destinationExists = data.destinationExists
@@ -554,6 +737,9 @@ final class AppModel: ObservableObject {
     }
 
     func retry(_ job: TransferJob) async {
+        // Explicit downloads must return to their local picker and resolve
+        // collisions again; never reuse the original Replace decision.
+        guard job.intent != .download else { return }
         let directory = (job.sourcePath as NSString).deletingLastPathComponent
         let sourceDirectory = directory == "." ? "" : directory
         try? await startTransfer(

@@ -58,6 +58,15 @@ struct TelegramAdapterTests {
         #expect(throws: (any Error).self) { try TelegramRoute.decode("display name.mp4") }
     }
 
+    @Test(arguments: ["tg1-clip (2).mp4", "Archive/tg1-clip.mp4", "tg1-clip%20raw.mp4", ""])
+    func copyKeepsExplicitDestinationPath(_ path: String) {
+        #expect(TelegramEngineAdapter.copyDestinationPath(path, originalName: "clip.mp4") == path)
+    }
+
+    @Test func copyFallsBackToOriginalNameOnlyWithoutDestinationPath() {
+        #expect(TelegramEngineAdapter.copyDestinationPath(nil, originalName: "clip.mp4") == "clip.mp4")
+    }
+
     @Test func onlyNativeRequestsAreIntercepted() {
         #expect(TelegramEngineAdapter.handles(EngineRequest(op: "list", spec: EngineSpec(kind: "telegram"))))
         #expect(TelegramEngineAdapter.handles(EngineRequest(op: "transferStart", dst: EngineSpec(kind: "telegram"))))

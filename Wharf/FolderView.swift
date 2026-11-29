@@ -15,6 +15,9 @@ struct FolderView: View {
     let location: LocationRef
     let path: String
     var highlightedName: String? = nil
+    var revealDownloadedFile: Bool = false
+    @AccessibilityFocusState(for: .voiceOver) private var downloadedFileFocused: Bool
+    @State private var didFocusDownloadedFile = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @State private var selecting = false
@@ -46,9 +49,11 @@ struct FolderView: View {
     private var route: FolderRoute { FolderRoute(location: location, path: path) }
     private var currentListing: Listing? { listing?.route == route ? listing : nil }
     private var items: [EngineItem] { currentListing?.items ?? [] }
-    // A transfer's explicit Show in Folder must reveal the real file. Use
-    // native List rows for that entry intent without changing the saved view.
     private var presentedMediaKind: MediaKind? {
+        // Show in Folder for a Download uses name-addressable native rows,
+        // independently of the user's saved layout.
+        if revealDownloadedFile { return nil }
+        // Keep the existing reveal for linked lyrics hidden by Music.
         if media.mediaKind == .music, let highlightedName,
            failure == nil, currentListing?.lyricsLinks.hidesFile(named: highlightedName) == true { return nil }
         return media.mediaKind
@@ -63,21 +68,44 @@ struct FolderView: View {
     private var selectedItems: [EngineItem] { presentedItems.filter { selectedNames.contains($0.name) } }
     private var selectedCount: Int { presentedMediaKind == .music ? selectedItems.count : selectedNames.count }
     private var selectedFiles: [EngineItem] { selectedItems.filter { !$0.isDir } }
-    private var useGrid: Bool { media.current(fallback: model.layout) == .grid && !dynamicTypeSize.isAccessibilitySize }
+    private var offersDownload: Bool { viewer.canDownload(from: location) }
+    private var canDownloadSelection: Bool {
+        offersDownload && !loading && failure == nil && !deletingBatch && !selectedNames.isEmpty &&
+            selectedItems.count == selectedNames.count && selectedItems.allSatisfy { !$0.isDir }
+    }
+    private var useGrid: Bool {
+        !revealDownloadedFile && media.current(fallback: model.layout) == .grid && !dynamicTypeSize.isAccessibilitySize
+    }
 
     /// Selection actions sit above the same search and Transfers row.
     @ViewBuilder
     private var selectionActions: some View {
         if selecting {
-            HStack {
-                Button("Copy To…") { planSelection(action: "copy") }
-                    .disabled(selectedFiles.isEmpty || deletingBatch)
-                Spacer()
-                Menu("More") {
+            FileSelectionActions {
+                if offersDownload {
+                    Button {
+                        guard canDownloadSelection else { return }
+                        planSelection(action: "copy", intent: .download)
+                    } label: {
+                        Label("Download…", systemImage: "arrow.down.to.line").frame(minHeight: 44)
+                    }
+                    .disabled(!canDownloadSelection)
+                }
+                Button {
+                    planSelection(action: "copy")
+                } label: {
+                    Text("Copy To…").frame(minHeight: 44)
+                }
+                .disabled(selectedFiles.isEmpty || deletingBatch)
+            } other: {
+                Menu {
                     Button("Move To…") { planSelection(action: "move") }.disabled(selectedFiles.isEmpty)
                     Button("Delete", role: .destructive) { batchDeleting = selectedItems }.disabled(selectedItems.isEmpty)
-                }.disabled(deletingBatch)
-            }.frame(minHeight: 44)
+                } label: {
+                    Text("More").frame(minHeight: 44)
+                }
+                .disabled(deletingBatch)
+            }
         }
     }
 
@@ -172,7 +200,7 @@ struct FolderView: View {
             media.begin(model: model, location: location, path: path)
             await reload()
         }
-        .onChange(of: location) { _, _ in selecting = false; selectedNames = [] }
+        .onChange(of: route) { _, _ in selecting = false; selectedNames = [] }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if selecting { Button("Done") { selecting = false; selectedNames = [] } }
@@ -279,6 +307,13 @@ struct FolderView: View {
                 Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { playback.playNext(FileRef(item, location: location, directory: path)) }
                 Button("Add to Queue", systemImage: "text.append") { playback.addToQueue(FileRef(item, location: location, directory: path)) }
             }
+            if offersDownload && failure == nil {
+                Button("Download…", systemImage: "arrow.down.to.line") {
+                    guard offersDownload, !loading, failure == nil, items.contains(item) else { return }
+                    transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path, intent: .download)
+                }
+                .disabled(loading)
+            }
             Button("Copy To…") { transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path) }
             Button("Move To…") { transferPlan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path) }
             if local, let url = try? localDirectory().appendingPathComponent(item.name) { ShareLink(item: url) }
@@ -316,9 +351,24 @@ struct FolderView: View {
                 NavigationLink(value: FolderRoute(location: location, path: joined(item.name))) { itemLabel(item, grid: grid) }
                     .contextMenu { itemActions(item) }
             } else {
-                Button { open(item) } label: { itemLabel(item, grid: grid) }
+                let openButton = Button { open(item) } label: { itemLabel(item, grid: grid) }
                     .buttonStyle(.plain)
                     .contextMenu { itemActions(item) }
+                if revealDownloadedFile, !grid, item.name == highlightedName {
+                    openButton
+                        .accessibilityFocused($downloadedFileFocused)
+                        .task(id: loading) {
+                            guard !loading, failure == nil, !didFocusDownloadedFile else { return }
+                            // Let the List's scroll reveal materialize the row
+                            // before requesting VoiceOver focus in the sheet.
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            didFocusDownloadedFile = true
+                            downloadedFileFocused = true
+                        }
+                } else {
+                    openButton
+                }
             }
         }
         .listRowBackground((selectedNames.contains(item.name) || highlightedName == item.name) ? Color.accentColor.opacity(0.09) : Color.clear)
@@ -373,10 +423,11 @@ struct FolderView: View {
         else { selectedNames.insert(item.name) }
     }
 
-    private func planSelection(action: String) {
+    private func planSelection(action: String, intent: TransferIntent? = nil) {
         let files = selectedFiles
         guard let first = files.first else { return }
-        transferPlan = TransferPlan(action: action, name: first.name, source: location, sourceDirectory: path, additionalNames: files.dropFirst().map(\.name))
+        transferPlan = TransferPlan(action: action, name: first.name, source: location, sourceDirectory: path,
+                                    additionalNames: files.dropFirst().map(\.name), intent: intent)
     }
 
     private func deleteSelection(_ targets: [EngineItem]) async {
@@ -460,6 +511,37 @@ struct FolderView: View {
             }
             await reload()
         } catch { operationError = OperationProblem(.copy(current), "The file couldn't be imported. Check your access to both locations.") }
+    }
+}
+
+/// The dock keeps selection actions visible without squeezing labels at narrow
+/// widths or putting them behind another menu at accessibility text sizes.
+struct FileSelectionActions<Transfers: View, Other: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ViewBuilder var transfers: () -> Transfers
+    @ViewBuilder var other: () -> Other
+
+    var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            stacked
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    transfers()
+                    Spacer(minLength: 8)
+                    other()
+                }
+                stacked
+            }
+        }
+    }
+
+    private var stacked: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            transfers()
+            other()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
