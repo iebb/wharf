@@ -5,6 +5,7 @@ xcuserdata/
 
 Engine/src/
 Engine/out/
+Engine/qa-https-out/
 
 # Wharf/Generated/ (the embedded Telegram identity) is ignored through .git/info/exclude,
 # written by Engine/generate-telegram-identity.sh, not here: AirBuild does not upload

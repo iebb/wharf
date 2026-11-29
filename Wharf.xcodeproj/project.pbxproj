@@ -342,6 +342,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf.tests;
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator*]" = "$(inherited) DEBUG $(WHARF_SIM_APP_SWIFT_CONDITION)";
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Wharf.app/Wharf";
 			};
@@ -440,7 +441,7 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-force_load",
-					"$(SRCROOT)/Engine/out/$(PLATFORM_NAME)/libwharf.a",
+					"$(WHARF_DEBUG_ENGINE_ARCHIVE)",
 					"-framework",
 					CoreFoundation,
 					"-framework",
@@ -457,7 +458,11 @@
 				PRODUCT_BUNDLE_IDENTIFIER = ad.neko.wharf;
 				PRODUCT_NAME = Wharf;
 				SDKROOT = iphoneos;
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator*]" = "$(inherited) DEBUG $(WHARF_SIM_APP_SWIFT_CONDITION)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				WHARF_DEBUG_ENGINE_ARCHIVE = "$(SRCROOT)/Engine/out/$(PLATFORM_NAME)/libwharf.a";
+				"WHARF_DEBUG_ENGINE_ARCHIVE[sdk=iphonesimulator*]" = "$(SRCROOT)/Engine/$(WHARF_SIM_ENGINE_DIR)/iphonesimulator/libwharf.a";
+				WHARF_SIM_ENGINE_DIR = out;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;

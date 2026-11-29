@@ -82,16 +82,10 @@ cp Engine/core/*.go "$SRC/wharfbridge/engine/"
 cp Engine/bridge/main.go "$SRC/wharfbridge/main.go"
 cp Engine/verify/main.go "$SRC/wharfverify/main.go"
 
-if [[ -f Engine/out/STAMP && "$(cat Engine/out/STAMP)" == "$STAMP" && -f Engine/out/iphoneos/libwharf.a && -f Engine/out/iphonesimulator/libwharf.a && -f Engine/out/verify && -f Engine/out/fork-verification.json ]]; then
-  echo "wharf engine cache hit"
-  exit 0
-fi
-
-
 build_slice() {
-  local slice="$1" sdk="$2" target="$3"
-  local wrapper="$ROOT/Engine/out/cc-$slice"
-  mkdir -p "$ROOT/Engine/out/$slice"
+  local slice="$1" sdk="$2" target="$3" output="${4:-$ROOT/Engine/out}" tags="${5:-}"
+  local wrapper="$output/cc-$slice"
+  mkdir -p "$output/$slice"
   printf '#!/bin/bash\nexec %q -isysroot %q -target %q "$@"\n' \
     "$(xcrun --sdk "$sdk" --find clang)" \
     "$(xcrun --sdk "$sdk" --show-sdk-path)" \
@@ -100,11 +94,31 @@ build_slice() {
   (
     cd "$SRC"
     CGO_ENABLED=1 GOOS=ios GOARCH=arm64 CC="$wrapper" \
-      go build -trimpath -ldflags='-s -w' -buildmode=c-archive \
-      -o "$ROOT/Engine/out/$slice/libwharf.a" ./wharfbridge
+      go build -tags "$tags" -trimpath -ldflags='-s -w' -buildmode=c-archive \
+      -o "$output/$slice/libwharf.a" ./wharfbridge
   )
-  ls -lh "$ROOT/Engine/out/$slice/libwharf.a"
+  ls -lh "$output/$slice/libwharf.a"
 }
+
+build_https_fixture_slice() {
+  [[ "${WHARF_OFFLINE_HTTPS_QA:-}" == 1 ]] || return 0
+  # The tagged archive is never written into the normal cache or SDK slice paths.
+  local output="$ROOT/Engine/qa-https-out" tag=wharf_offline_https_qa
+  local stamp="$STAMP/$tag/GOOS=ios/iphonesimulator"
+  if [[ -f "$output/STAMP" && "$(cat "$output/STAMP")" == "$stamp" && -f "$output/iphonesimulator/libwharf.a" ]]; then
+    echo "wharf QA HTTPS Simulator engine cache hit (local only)"
+    return 0
+  fi
+  rm -f "$output/STAMP"
+  build_slice iphonesimulator iphonesimulator arm64-apple-ios26.0-simulator "$output" "$tag"
+  printf '%s\n' "$stamp" > "$output/STAMP"
+}
+
+if [[ -f Engine/out/STAMP && "$(cat Engine/out/STAMP)" == "$STAMP" && -f Engine/out/iphoneos/libwharf.a && -f Engine/out/iphonesimulator/libwharf.a && -f Engine/out/verify && -f Engine/out/fork-verification.json ]]; then
+  echo "wharf engine cache hit"
+  build_https_fixture_slice
+  exit 0
+fi
 
 build_slice iphoneos iphoneos arm64-apple-ios26.0
 build_slice iphonesimulator iphonesimulator arm64-apple-ios26.0-simulator
@@ -123,7 +137,7 @@ root, src = map(pathlib.Path, sys.argv[1:]); fork = (root/'Engine/third_party/go
 result = {'slices': {}, 'excludedModule': 'github.com/cloudsoda/sddl'}
 for slice_name in ('iphoneos', 'iphonesimulator'):
     env = dict(os.environ, GOOS='ios', GOARCH='arm64', CGO_ENABLED='1', CC=str(root/'Engine/out'/('cc-'+slice_name)))
-    raw = subprocess.check_output(['go','list','-deps','-json','./wharfbridge'], cwd=src, env=env).decode()
+    raw = subprocess.check_output(['go','list','-tags=','-deps','-json','./wharfbridge'], cwd=src, env=env).decode()
     (root/'Engine/out'/('fork-packages-'+slice_name+'.json')).write_text(raw)
     decoder=json.JSONDecoder(); pos=0; packages=[]
     while pos<len(raw):
@@ -147,3 +161,5 @@ if command -v airbuild-cache >/dev/null 2>&1; then
   airbuild-cache save --key wharf-go --path "$HOME/go/pkg/mod" --path "$HOME/Library/Caches/go-build" --path Engine/src || true
   airbuild-cache save --key wharf-lib --path Engine/out || true
 fi
+
+build_https_fixture_slice
