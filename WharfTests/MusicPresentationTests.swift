@@ -82,7 +82,7 @@ struct MusicPresentationTests {
             return result
         }
         let noCover = try track(1, artworkKey: nil)
-        let absent = await model.telegramMusicCover(location: location, directory: directory, item: noCover, session: session, network: .unmetered) { _, _, _, _, _ in
+        let absent = await model.telegramMusicCover(location: location, directory: directory, item: noCover, session: session, network: .unmetered, isOffline: { false }) { _, _, _, _, _ in
             Issue.record("A row without advertised artwork should not request a cover")
             return nil
         }
@@ -116,30 +116,30 @@ struct MusicPresentationTests {
         let next = try #require(model.telegramBrowseSession(location))
         #expect(next != session)
         let invalid = try track(6, artworkKey: "invalid-cover")
-        let miss = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .metered) { _, _, _, _, allowsRemote in
+        let miss = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .metered, isOffline: { false }) { _, _, _, _, allowsRemote in
             #expect(!allowsRemote)
             return nil
         }
         #expect(miss == nil)
         #expect(model.telegramCache.failedMusicCovers.isEmpty)
-        let cancelled = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .unmetered) { _, _, _, _, _ in
+        let cancelled = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .unmetered, isOffline: { false }) { _, _, _, _, _ in
             throw CancellationError()
         }
         #expect(cancelled == nil)
         #expect(model.telegramCache.failedMusicCovers.isEmpty)
-        let corrupt = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .metered) { _, _, _, _, _ in
+        let corrupt = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .metered, isOffline: { false }) { _, _, _, _, _ in
             Data([0, 1, 2])
         }
         #expect(corrupt == nil)
         #expect(model.telegramCache.failedMusicCovers.count == 1)
-        let repeated = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .unmetered) { _, _, _, _, _ in
+        let repeated = await model.telegramMusicCover(location: location, directory: directory, item: invalid, session: next, network: .unmetered, isOffline: { false }) { _, _, _, _, _ in
             Issue.record("Corrupt art should not retry on scroll")
             return data
         }
         #expect(repeated == nil)
 
         let edited = try track(2, artworkKey: "edited-cover")
-        let image = await model.telegramMusicCover(location: location, directory: directory, item: edited, session: next, network: .metered) { _, path, key, _, allowsRemote in
+        let image = await model.telegramMusicCover(location: location, directory: directory, item: edited, session: next, network: .metered, isOffline: { false }) { _, path, key, _, allowsRemote in
             // Metered networks may use inline/cached data, but must disallow RPC.
             #expect(!allowsRemote)
             #expect(path == edited.path && key == "edited-cover")
