@@ -139,7 +139,14 @@ enum EngineClient {
     }
 
     static func callGo(_ request: EngineRequest) async throws -> EngineResponse {
-        try await withCheckedThrowingContinuation { continuation in
+        if ["cacheStart", "cacheStatus", "cacheCancel"].contains(request.op) {
+            #if DEBUG && !WHARF_SHARE_EXTENSION && targetEnvironment(simulator)
+            guard OfflinePlaybackPilot.enabled else { throw EngineFailure(code: "denied", message: "", data: nil) }
+            #else
+            throw EngineFailure(code: "denied", message: "", data: nil)
+            #endif
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             (request.op == "readRange" ? readQueue : queue).async {
                 do {
                     continuation.resume(returning: try callSync(request))

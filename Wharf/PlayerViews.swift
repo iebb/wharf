@@ -37,13 +37,15 @@ struct VideoViewerScreen: View {
         // In the iPad column a bar fill would span under the floating sidebar
         // too; there it's clear (still with white ink) and the surround
         // behind the bar darkens only the pane.
-        ViewerChrome(title: playback.current?.name ?? "", inColumn: false, barBackground: presented ? WharfColor.playerSurround : .clear) {
+        ViewerChrome(title: playback.currentName ?? "", inColumn: false, barBackground: presented ? WharfColor.playerSurround : .clear) {
             viewer.closeVideo(for: itemID)
         } actions: {
             if let file = playback.current {
                 Button { viewer.share(file) } label: { Image(systemName: "square.and.arrow.up") }
                     .accessibilityLabel("Share")
                 FileActionsMenu(file: file, showQueue: { showQueue = true }, showsShare: false, videoItemID: itemID)
+            } else if playback.isOfflinePlayback {
+                FileActionsMenu(file: nil, videoItemID: itemID)
             }
         } content: {
             ZStack {
@@ -65,7 +67,7 @@ struct VideoViewerScreen: View {
                 }
             }
         }
-        .sheet(isPresented: $showQueue) { NavigationStack { UpNextView() } }
+        .sheet(isPresented: playback.queueSheet($showQueue)) { NavigationStack { UpNextView() } }
         .environment(\.colorScheme, .dark)
         .modifier(DarkPresentation(enabled: presented))
         .viewerActions(.video)
@@ -141,7 +143,7 @@ struct ViewerChrome<Content: View, Actions: View>: View {
 struct FileActionsMenu: View {
     @EnvironmentObject private var viewer: ViewerCenter
     @EnvironmentObject private var playback: PlaybackController
-    let file: FileRef
+    let file: FileRef?
     var showQueue: (() -> Void)? = nil
     var showsShare = true
     var videoItemID: UUID?
@@ -149,12 +151,11 @@ struct FileActionsMenu: View {
     var body: some View {
         Menu {
             if let showQueue { Button("Up Next", systemImage: "list.bullet", action: showQueue) }
-            if showsShare { Button("Share", systemImage: "square.and.arrow.up") { viewer.share(file) } }
-            if viewer.canDownload(from: file.location) {
-                Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }
+            if let file {
+                if showsShare { Button("Share", systemImage: "square.and.arrow.up") { viewer.share(file) } }
+                ViewerFileTransferActions(file: file)
+                Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
             }
-            Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
-            Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
             if let videoItemID {
                 if playback.phase == .ready && playback.hasVideo {
                     Toggle(isOn: Binding(
@@ -173,47 +174,70 @@ struct FileActionsMenu: View {
     }
 }
 
+/// Normal browser files only. Offline Playback never yields a `FileRef`.
+private struct ViewerFileTransferActions: View {
+    @EnvironmentObject private var viewer: ViewerCenter
+    @EnvironmentObject private var model: AppModel
+    let file: FileRef
+
+    var body: some View {
+        if viewer.canDownload(from: file.location) {
+            Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }
+        }
+        if model.canCacheForOffline(file) {
+            Button("Cache for Offline Playback", systemImage: "play.rectangle") { model.cacheForOffline(file) }
+        }
+        Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
+    }
+}
+
 struct PlaybackFailureView: View {
     @EnvironmentObject private var playback: PlaybackController
     @EnvironmentObject private var viewer: ViewerCenter
     let failure: PlaybackFailure
 
     var body: some View {
-        let name = playback.current?.name ?? ""
+        let name = playback.currentName ?? ""
         ContentUnavailableView {
             switch failure {
             case .unsupported: Label("Can't Play “\(name)”", systemImage: "exclamationmark.circle")
+            case .cacheMissing: Label("No Longer Cached", systemImage: "exclamationmark.circle")
             case .read: Label("Couldn't Read “\(name)”", systemImage: "exclamationmark.circle")
             }
         } description: {
             switch failure {
             case .unsupported:
                 Text("This file's format isn't supported.")
+            case .cacheMissing:
+                Text("This item isn’t available offline. To play it offline again, reconnect and cache it from its original location.")
             case .read(let code):
                 VStack(spacing: 6) {
-                    Text(PlaybackText.readMessage(code: code))
+                    Text(playback.isOfflinePlayback ? PlaybackText.cachedReadMessage() : PlaybackText.readMessage(code: code))
                     if playback.elapsed > 0 { Text("Stopped at \(PlaybackText.time(playback.elapsed))") }
                 }
             }
         } actions: {
-            if let file = playback.current {
-                switch failure {
-                case .unsupported:
-                    if viewer.canDownload(from: file.location) {
-                        Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }.frame(minHeight: 44)
-                    }
-                    Button("Copy To…") { viewer.copy(file) }.frame(minHeight: 44)
-                case .read:
-                    Button("Try Again") { playback.retry() }.buttonStyle(.borderedProminent).frame(minHeight: 44)
+            if failure == .unsupported, let file = playback.current {
+                if viewer.canDownload(from: file.location) {
+                    Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }.frame(minHeight: 44)
                 }
-                if playback.hasNext { Button("Skip to Next File") { playback.next() }.frame(minHeight: 44) }
-                Button("Cancel", role: .cancel) {
-                    playback.close()
-                    viewer.surface = nil
-                }
-                .frame(minHeight: 44)
+                Button("Copy To…") { viewer.copy(file) }.frame(minHeight: 44)
+            }
+            if case .read = failure {
+                Button("Try Again") { playback.retry() }.buttonStyle(.borderedProminent).frame(minHeight: 44)
+            }
+            if playback.hasNext { Button("Skip to Next File") { playback.next() }.frame(minHeight: 44) }
+            if failure == .cacheMissing {
+                Button("OK", action: close).frame(minHeight: 44)
+            } else {
+                Button("Cancel", role: .cancel, action: close).frame(minHeight: 44)
             }
         }
+    }
+
+    private func close() {
+        playback.close()
+        viewer.surface = nil
     }
 }
 
@@ -246,10 +270,13 @@ struct NowPlayingView: View {
     @State private var showQueue = false
     @State private var documentScrollPhase = ScrollPhase.idle
     private var showLyrics: Bool { viewer.nowPlayingShowsLyrics }
-    private var canToggleLyrics: Bool { playback.phase == .ready && !playback.hasVideo }
+    private var canToggleLyrics: Bool {
+        playback.phase == .ready && !playback.hasVideo && (!playback.isOfflinePlayback || playback.offlineLyrics != nil)
+    }
 
     private var isReading: Bool {
-        showLyrics && !playback.hasVideo && (playback.phase == .ready || playback.phase == .loading)
+        if playback.isOfflinePlayback { return showLyrics && canToggleLyrics }
+        return showLyrics && !playback.hasVideo && (playback.phase == .ready || playback.phase == .loading)
     }
 
     var body: some View {
@@ -261,12 +288,9 @@ struct NowPlayingView: View {
                     .accessibilityLabel("Share")
             }
             Menu {
-                Button("Up Next", systemImage: "list.bullet") { showQueue = true }
+                if !playback.isOfflinePlayback { Button("Up Next", systemImage: "list.bullet") { showQueue = true } }
                 if let file = playback.current {
-                    if viewer.canDownload(from: file.location) {
-                        Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }
-                    }
-                    Button("Copy To…", systemImage: "doc.on.doc") { viewer.copy(file) }
+                    ViewerFileTransferActions(file: file)
                     Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
                 }
                 Button("Close Player", systemImage: "xmark", role: .destructive) {
@@ -285,14 +309,16 @@ struct NowPlayingView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { NowPlayingPalette.surface(colorScheme).ignoresSafeArea() }
         }
-        .sheet(isPresented: $showQueue) { NavigationStack { UpNextView() } }
+        .sheet(isPresented: playback.queueSheet($showQueue)) { NavigationStack { UpNextView() } }
         .presentationDetents([.large])
         .presentationBackground(NowPlayingPalette.surface(colorScheme))
         .viewerActions(.nowPlaying)
     }
 
     private var sourceLine: String? {
-        let location = playback.current.map { model.title(for: $0.location) }
+        let location = playback.isOfflinePlayback
+            ? String(localized: "Offline Playback")
+            : playback.current.map { model.title(for: $0.location) }
         if let artist = playback.artist, let location { return "\(artist) · \(location)" }
         return playback.artist ?? location
     }
@@ -341,12 +367,12 @@ struct NowPlayingView: View {
             }
             .onScrollPhaseChange { _, phase in documentScrollPhase = phase }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if isReading {
+                if isReading && !playback.isOfflinePlayback {
                     LyricsPanel.DocumentTools(lyrics: playback.lyrics, proxy: proxy, scrollPhase: documentScrollPhase)
-                        .id(playback.current?.id)
+                        .id(playback.itemID)
                 }
             }
-            .onChange(of: playback.current?.id) { _, _ in
+            .onChange(of: playback.itemID) { _, _ in
                 if isReading && !voiceOver { proxy.scrollTo(PlayerScrollAnchor.controls, anchor: .top) }
             }
         }
@@ -355,10 +381,18 @@ struct NowPlayingView: View {
     private enum PlayerScrollAnchor: Hashable { case controls }
 
     private func lyricsPanel(sharesPlayerScroll: Bool = false) -> some View {
-        LyricsPanel(lyrics: playback.lyrics, sharesPlayerScroll: sharesPlayerScroll)
-            .id(playback.current?.id)
-            .frame(maxWidth: 520, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        Group {
+            if playback.isOfflinePlayback {
+                if let lyrics = playback.offlineLyrics {
+                    OfflineLyricsPanel(lyrics: lyrics, sharesPlayerScroll: sharesPlayerScroll)
+                }
+            } else {
+                LyricsPanel(lyrics: playback.lyrics, sharesPlayerScroll: sharesPlayerScroll)
+            }
+        }
+        .id(playback.itemID)
+        .frame(maxWidth: 520, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var playerControls: some View {
@@ -587,6 +621,44 @@ struct NowPlayingView: View {
     }
 }
 
+/// The network-capable lyrics coordinator is never started for a cached item.
+/// Render only lyrics already embedded in the lease-backed asset.
+private struct OfflineLyricsPanel: View {
+    @EnvironmentObject private var playback: PlaybackController
+    let lyrics: TrackLyrics
+    let sharesPlayerScroll: Bool
+
+    var body: some View {
+        if sharesPlayerScroll {
+            lines
+        } else {
+            ScrollView { lines }
+        }
+    }
+
+    private var lines: some View {
+        let activeID = lyrics.activeLine(at: playback.elapsed)?.id
+        return LazyVStack(alignment: .leading, spacing: 8) {
+            Text(lyrics.source).font(.footnote).foregroundStyle(.secondary)
+            ForEach(lyrics.lines) { line in
+                if !line.text.isEmpty {
+                    if let time = line.time, playback.seekable {
+                        Button { playback.seek(to: time, exact: true) } label: {
+                            Text(line.text).fontWeight(activeID == line.id ? .semibold : .regular)
+                                .frame(minHeight: 44, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(activeID == line.id ? [.isSelected] : [])
+                    } else {
+                        Text(line.text)
+                    }
+                }
+            }
+        }
+        .multilineTextAlignment(.leading)
+    }
+}
+
 struct RoutePicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
@@ -635,7 +707,7 @@ struct MiniPlayerBar: View {
             .disabled(playback.phase != .ready)
             .accessibilityLabel(playback.isPlaying ? "Pause \(name)" : "Play \(name)")
             Menu {
-                if !isInPiP { Button("Up Next", systemImage: "list.bullet") { showQueue = true } }
+                if !isInPiP && !playback.isOfflinePlayback { Button("Up Next", systemImage: "list.bullet") { showQueue = true } }
                 if playback.videoPresentation != nil {
                     Button("Stop Playback", systemImage: "stop.fill", role: .destructive) { viewer.closeVideo(for: itemID) }
                 } else {
@@ -653,7 +725,7 @@ struct MiniPlayerBar: View {
         // Like system bars: capped text size, long-press shows the large content viewer.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .accessibilityShowsLargeContentViewer()
-        .sheet(isPresented: $showQueue) { NavigationStack { UpNextView() } }
+        .sheet(isPresented: playback.queueSheet($showQueue)) { NavigationStack { UpNextView() } }
     }
 }
 
@@ -674,6 +746,14 @@ private struct MiniPlayerInset: ViewModifier {
                 MiniPlayerBar().padding(.horizontal, 20).padding(.bottom, 8)
             }
         }
+    }
+}
+
+private extension PlaybackController {
+    // There are no offline queue entries. Dismiss a previously open browser
+    // queue too if the source changes while that sheet is being presented.
+    func queueSheet(_ presented: Binding<Bool>) -> Binding<Bool> {
+        Binding(get: { !isOfflinePlayback && presented.wrappedValue }, set: { presented.wrappedValue = $0 })
     }
 }
 

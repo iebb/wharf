@@ -12,9 +12,9 @@ struct LocationsView: View {
     var isSidebar = false
     /// Home as the iPad content pane: opening a place selects it in the sidebar.
     var isPane = false
-    @Binding var phonePath: [FolderRoute]
+    @Binding var phonePath: NavigationPath
     @Binding var padPath: [FolderRoute]
-    @Binding var selected: LocationRef?
+    @Binding var selected: HomeDestination?
 
     @State private var query = ""
     @State private var showAdd = false
@@ -43,13 +43,11 @@ struct LocationsView: View {
     // MARK: Places
 
     private struct Place: Identifiable {
-        enum Target { case location(LocationRef), staleFolder(PickedFolder) }
-        var id: LocationRef
+        var id: HomeDestination
         var name: String
         var kind: PlaceKind
         var detail: String?
         var detailIsError = false
-        var target: Target
         var folder: PickedFolder?
         var connection: Connection?
     }
@@ -57,13 +55,17 @@ struct LocationsView: View {
     private var locationPlaces: [Place] {
         var places: [Place] = []
         if matches(model.deviceName) {
-            places.append(Place(id: .local, name: model.deviceName, kind: .device, target: .location(.local)))
+            places.append(Place(id: .location(.local), name: model.deviceName, kind: .device))
+        }
+        if OfflinePlaybackPilot.enabled {
+            let title = String(localized: "Offline Playback")
+            if matches(title) { places.append(Place(id: .offlinePlayback, name: title, kind: .device)) }
         }
         for folder in model.pickedFolders where matches(folder.name) {
             let stale = model.resolvedFolder(folder) == nil
-            places.append(Place(id: .folder(folder.id), name: folder.name, kind: .files,
+            places.append(Place(id: .location(.folder(folder.id)), name: folder.name, kind: .files,
                                 detail: stale ? String(localized: "Access Needed") : String(localized: "From Files"),
-                                detailIsError: stale, target: stale ? .staleFolder(folder) : .location(.folder(folder.id)), folder: folder))
+                                detailIsError: stale, folder: folder))
         }
         return places
     }
@@ -71,19 +73,43 @@ struct LocationsView: View {
     private var connectionPlaces: [Place] {
         model.connections.filter { matches($0.name) || matches(PlaceText.connectionDetail($0)) }.map { connection in
             let failed = model.failedConnections.contains(connection.id)
-            return Place(id: .connection(connection.id), name: connection.name, kind: PlaceKind(connection.service),
+            return Place(id: .location(.connection(connection.id)), name: connection.name, kind: PlaceKind(connection.service),
                          detail: failed ? String(localized: "Can't Connect") : PlaceText.connectionDetail(connection),
-                         detailIsError: failed, target: .location(.connection(connection.id)), connection: connection)
+                         detailIsError: failed, connection: connection)
         }
     }
 
     private var showsEmptyConnections: Bool { model.connections.isEmpty && query.isEmpty }
 
     private func activate(_ place: Place) {
-        switch place.target {
-        case .location(let location): open(location)
-        case .staleFolder(let folder): reauthorizeFolder = folder; importFolder = true
+        switch place.id {
+        case .location(let location):
+            if place.detailIsError, let folder = place.folder {
+                reauthorizeFolder = folder
+                importFolder = true
+            } else {
+                open(location)
+            }
+        case .offlinePlayback:
+            if isSidebar || isPane {
+                viewer.chooseHome { showOfflinePlayback() }
+            } else {
+                showOfflinePlayback()
+            }
         }
+    }
+
+    private func showOfflinePlayback() {
+        guard selected != .offlinePlayback else { return }
+        // Keep the app-only route selected through compact/wide transitions.
+        // Don't revive a provider's old compact stack when resizing this screen.
+        phonePath = NavigationPath([OfflinePlaybackRoute()])
+        padPath = []
+        selected = .offlinePlayback
+    }
+
+    private func leaveOfflinePlayback() {
+        if selected == .offlinePlayback { phonePath = NavigationPath() }
     }
 
     @ViewBuilder
@@ -100,7 +126,7 @@ struct LocationsView: View {
             } else {
                 Button("Remove Connection", role: .destructive) { pendingRemoval = connection }
             }
-        } else if place.id == .local {
+        } else if place.id == .location(.local) {
             Button("Change Icon") { iconEdit = makeIconEdit(place) }
         }
     }
@@ -108,7 +134,7 @@ struct LocationsView: View {
     private func icon(for place: Place) -> PlaceIcon {
         if let connection = place.connection { return model.placeIcon(connection: connection) }
         if let folder = place.folder { return model.placeIcon(folder: folder.id) }
-        if place.id == .local { return model.deviceIcon() }
+        if place.id == .location(.local) { return model.deviceIcon() }
         return .kind
     }
 
@@ -144,10 +170,11 @@ struct LocationsView: View {
 
     private func identifier(_ place: Place) -> String {
         switch place.id {
-        case .local: "on-my-device"
-        case .folder: "folder-\(place.name)"
-        case .connection: "connection-\(place.name)"
-        case .shareInbox: "share-inbox"
+        case .location(.local): "on-my-device"
+        case .location(.folder): "folder-\(place.name)"
+        case .location(.connection): "connection-\(place.name)"
+        case .location(.shareInbox): "share-inbox"
+        case .offlinePlayback: "offline-playback"
         }
     }
 
@@ -225,7 +252,7 @@ struct LocationsView: View {
     private func listRows(_ places: [Place]) -> some View {
         ForEach(Array(places.enumerated()), id: \.element.id) { index, place in
             if index > 0 { CardSeparator(leading: 62) }
-            Button { activate(place) } label: { HomeListRow(name: place.name, kind: place.kind, icon: icon(for: place), detail: place.detail, detailIsError: place.detailIsError) }
+            Button { activate(place) } label: { HomeListRow(name: place.name, kind: place.kind, icon: icon(for: place), offline: place.id == .offlinePlayback, detail: place.detail, detailIsError: place.detailIsError) }
                 .buttonStyle(HomePressStyle())
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: place.name))
@@ -278,7 +305,7 @@ struct LocationsView: View {
             ForEach(rows, id: \.first?.id) { row in
                 GridRow {
                     ForEach(row) { place in
-                        Button { activate(place) } label: { HomeGridTile(name: place.name, kind: place.kind, icon: icon(for: place), detail: place.detail, detailIsError: place.detailIsError) }
+                        Button { activate(place) } label: { HomeGridTile(name: place.name, kind: place.kind, icon: icon(for: place), offline: place.id == .offlinePlayback, detail: place.detail, detailIsError: place.detailIsError) }
                             .buttonStyle(HomePressStyle())
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(Text(verbatim: place.name))
@@ -384,6 +411,7 @@ struct LocationsView: View {
             Section {
                 Button {
                     viewer.chooseHome {
+                        leaveOfflinePlayback()
                         selected = nil
                         padPath = []
                     }
@@ -438,7 +466,7 @@ struct LocationsView: View {
         let isSelected = selected == place.id
         return Button { activate(place) } label: {
             HStack(spacing: 12) {
-                PlaceIconView(icon: icon(for: place), kind: place.kind, size: 28)
+                HomePlaceIcon(icon: icon(for: place), kind: place.kind, offline: place.id == .offlinePlayback, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: place.name).foregroundStyle(.primary)
                     if let detail = place.detail {
@@ -565,7 +593,8 @@ struct LocationsView: View {
             // The highlight moves only once an open viewer has closed, so
             // keeping an unsaved draft leaves it on the original location.
             viewer.chooseLocation(location) { stack in
-                selected = location
+                leaveOfflinePlayback()
+                selected = .location(location)
                 padPath = stack
             }
         }
@@ -588,11 +617,28 @@ enum HomeView: String, CaseIterable, Identifiable {
     }
 }
 
+private struct HomePlaceIcon: View {
+    let icon: PlaceIcon
+    let kind: PlaceKind
+    let offline: Bool
+    let size: CGFloat
+
+    var body: some View {
+        if offline {
+            SymbolSquare(fill: WharfColor.dynamic(light: 0x414A68, dark: 0x555E7A),
+                         symbol: OfflinePlaybackView.symbol, size: size)
+        } else {
+            PlaceIconView(icon: icon, kind: kind, size: size)
+        }
+    }
+}
+
 /// A List row: 32 pt kind square, name, detail, chevron (design rev. 2 §3).
 private struct HomeListRow: View {
     let name: String
     let kind: PlaceKind
     let icon: PlaceIcon
+    let offline: Bool
     let detail: String?
     let detailIsError: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -600,7 +646,7 @@ private struct HomeListRow: View {
     var body: some View {
         let large = dynamicTypeSize.isAccessibilitySize
         HStack(alignment: large ? .top : .center, spacing: 14) {
-            PlaceIconView(icon: icon, kind: kind, size: 32)
+            HomePlaceIcon(icon: icon, kind: kind, offline: offline, size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: name)
                     .font(.body)
@@ -632,12 +678,13 @@ private struct HomeGridTile: View {
     let name: String
     let kind: PlaceKind
     let icon: PlaceIcon
+    let offline: Bool
     let detail: String?
     let detailIsError: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            PlaceIconView(icon: icon, kind: kind, size: 40)
+            HomePlaceIcon(icon: icon, kind: kind, offline: offline, size: 40)
             Spacer(minLength: 12)
             Text(verbatim: name)
                 .font(.body.weight(.semibold))

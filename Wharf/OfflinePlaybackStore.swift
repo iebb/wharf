@@ -1,0 +1,621 @@
+import Darwin
+import Foundation
+import Observation
+
+enum OfflinePlaybackMediaKind: String, Codable, Sendable {
+    case audio, video
+}
+
+struct OfflinePlaybackEntry: Codable, Identifiable, Equatable, Sendable {
+    let id: UUID
+    let name: String
+    let mediaKind: OfflinePlaybackMediaKind
+    let byteCount: Int64
+    let scope: String
+    let revision: String
+    let insertedAt: Date
+    fileprivate(set) var lastPlayedAt: Date?
+}
+
+struct OfflinePlaybackReservation: Sendable {
+    let id: UUID
+    let directory: URL
+    let file: URL
+    let allowance: Int64
+}
+
+enum OfflinePlaybackStoreError: Error, Equatable {
+    case disabled, busy, duplicate, invalidRequest, exceedsLimit, insufficientRoom, insufficientSpace
+    case storageUnavailable, notCached, cancelled, invalidPayload
+}
+
+@MainActor
+final class OfflinePlaybackLease {
+    let url: URL
+    let entry: OfflinePlaybackEntry
+    var id: UUID { entry.id }
+
+    // Immutable and Sendable so deinit can enqueue release from any executor.
+    private nonisolated let releasePin: @MainActor @Sendable () -> Void
+    private let validate: @MainActor () throws -> Void
+
+    fileprivate init(url: URL, entry: OfflinePlaybackEntry, validate: @escaping @MainActor () throws -> Void,
+                     releasePin: @escaping @MainActor @Sendable () -> Void) {
+        self.url = url
+        self.entry = entry
+        self.validate = validate
+        self.releasePin = releasePin
+    }
+
+    func validatedURL() throws -> URL {
+        try validate()
+        return url
+    }
+
+    func release() { releasePin() }
+
+    deinit {
+        let release = releasePin
+        Task { @MainActor in release() }
+    }
+}
+
+/// One store owns this app-private cache. The worker writes only reservation.file, checks
+/// admission and allowance before writing, and calls finish or abort only after closing it.
+@MainActor
+@Observable
+final class OfflinePlaybackStore {
+    nonisolated static let defaultLimit: Int64 = 4_000_000_000
+
+    private(set) var entries: [OfflinePlaybackEntry] = []
+    private(set) var limitBytes: Int64
+    private(set) var loadFailed = false
+    var usedBytes: Int64? {
+        guard let completedBytes, active?.progressInvalid != true else { return nil }
+        let (total, overflow) = completedBytes.addingReportingOverflow(active?.written ?? 0)
+        return overflow ? nil : total
+    }
+    var pendingRemoval: Bool { clearRequested || !deleting.isEmpty || active?.admitted == false }
+    var canClear: Bool { loadFailed || pendingRemoval || active != nil || !entries.isEmpty }
+
+    private struct Writer {
+        let reservation: OfflinePlaybackReservation
+        let stageIdentity: DirectoryIdentity
+        let name: String
+        let mediaKind: OfflinePlaybackMediaKind
+        let scope: String
+        let revision: String
+        let expectedBytes: Int64?
+        var admitted = true
+        var written: Int64 = 0
+        var progressInvalid = false
+    }
+
+    private struct Key: Hashable {
+        let scope: String
+        let revision: String
+        init(_ entry: OfflinePlaybackEntry) { scope = entry.scope; revision = entry.revision }
+    }
+
+    private static let maximumLimit: Int64 = 8_000_000_000
+    private static let limitKey = "offlinePlaybackCacheLimitBytes"
+    private let root: URL
+    private let ownedParent: URL?
+    private let cachesAnchor: URL?
+    private let defaults: UserDefaults
+    private let clock: @MainActor () -> Date
+    private let capacity: @MainActor (URL) -> Int64?
+    private let files = FileManager.default
+    private var active: Writer?
+    private var completedBytes: Int64?
+    private var deleting: Set<UUID> = []
+    private var clearRequested = false
+    @ObservationIgnored private var pins: [UUID: Set<UUID>] = [:]
+
+    /// An injected root must be a dedicated cache directory under a trusted, existing parent.
+    init(root: URL? = nil, defaults: UserDefaults = .standard,
+         clock: @escaping @MainActor () -> Date = { Date() },
+         capacity: @escaping @MainActor (URL) -> Int64? = { url in
+             (try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity).map { Int64($0) }
+         }) {
+        if let root {
+            self.root = root.standardizedFileURL
+            ownedParent = nil
+            cachesAnchor = nil
+        } else {
+            let cachesURL = URL.cachesDirectory
+            let caches = cachesURL.deletingLastPathComponent().resolvingSymlinksInPath()
+                .appendingPathComponent(cachesURL.lastPathComponent, isDirectory: true)
+            cachesAnchor = caches
+            let wharf = caches.appendingPathComponent("Wharf", isDirectory: true)
+            ownedParent = wharf
+            self.root = wharf.appendingPathComponent("OfflinePlayback", isDirectory: true)
+        }
+        self.defaults = defaults
+        self.clock = clock
+        self.capacity = capacity
+        limitBytes = Self.clampedLimit((defaults.object(forKey: Self.limitKey) as? NSNumber)?.int64Value ?? Self.defaultLimit)
+        reconcile()
+    }
+
+    func setLimit(_ bytes: Int64) {
+        let newLimit = Self.clampedLimit(bytes)
+        if newLimit < limitBytes || newLimit == 0 { active?.admitted = false }
+        limitBytes = newLimit
+        defaults.set(newLimit, forKey: Self.limitKey)
+        reconcile()
+    }
+
+    func clear() {
+        active?.admitted = false
+        clearRequested = true
+        reconcile()
+    }
+
+    func remove(_ id: UUID) {
+        guard entries.contains(where: { $0.id == id }) || deleting.contains(id) else { return }
+        deleting.insert(id)
+        reconcile()
+    }
+
+    func contains(scope: String, revision: String) -> Bool {
+        let revision = revision.lowercased()
+        guard let entry = entries.first(where: { $0.scope == scope && $0.revision == revision }) else { return false }
+        // Check without mutating observable state: this can be queried while rendering a menu.
+        let directory = entryDirectory(entry.id)
+        return (try? requireLayout()) != nil && (try? node(at: directory))?.isDirectory == true
+            && (try? regularSize(at: index(in: directory))) != nil
+            && (try? regularSize(at: payload(in: directory, name: entry.name))) == entry.byteCount
+    }
+
+    func isAdmitted(_ id: UUID) -> Bool { active?.reservation.id == id && active?.admitted == true }
+
+    /// Fence immediately, but leave the stage alone until the worker is terminal.
+    func cancel(_ id: UUID) {
+        if active?.reservation.id == id { active?.admitted = false }
+    }
+
+    /// Cumulative bytes successfully written, not estimated bytes or the reservation allowance.
+    /// Late reports from a fenced writer still count until its terminal callback.
+    func reportWritten(_ bytes: Int64, for id: UUID) {
+        guard let writer = active, writer.reservation.id == id, bytes >= writer.written else { return }
+        guard bytes <= writer.reservation.allowance else {
+            active?.admitted = false
+            active?.progressInvalid = true
+            return
+        }
+        active?.written = bytes
+    }
+
+    func begin(name: String, mediaKind: OfflinePlaybackMediaKind, scope: String, revision: String,
+               expectedBytes: Int64?) throws -> OfflinePlaybackReservation {
+        guard active == nil else { throw OfflinePlaybackStoreError.busy }
+        guard limitBytes > 0 else { throw OfflinePlaybackStoreError.disabled }
+        guard Self.validName(name), Self.validScope(scope), Self.validRevision(revision),
+              expectedBytes.map({ $0 > 0 }) ?? true else { throw OfflinePlaybackStoreError.invalidRequest }
+        if let expectedBytes, expectedBytes > limitBytes { throw OfflinePlaybackStoreError.exceedsLimit }
+        let revision = revision.lowercased()
+        // Refresh without cap eviction: rejection (especially for disk space) must not evict a good entry.
+        refresh(trim: false)
+        guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
+        guard !entries.contains(where: { $0.scope == scope && $0.revision == revision }) else { throw OfflinePlaybackStoreError.duplicate }
+        var victims: [OfflinePlaybackEntry] = []
+        let allowance: Int64
+        if let expectedBytes {
+            allowance = expectedBytes
+            var remaining = used
+            for entry in entries.reversed() where remaining > limitBytes - allowance && !isPinned(entry.id) {
+                victims.append(entry)
+                remaining -= entry.byteCount
+            }
+            guard remaining <= limitBytes - allowance else { throw OfflinePlaybackStoreError.insufficientRoom }
+            // Do not speculate that eviction will free disk space (APFS clones, other writes, etc.).
+            guard let free = capacity(staging), allowance <= free else { throw OfflinePlaybackStoreError.insufficientSpace }
+        } else {
+            // Unknown lengths never evict, and the entire allowance is reserved by this one writer.
+            let headroom = limitBytes - used
+            guard headroom > 0 else { throw OfflinePlaybackStoreError.insufficientRoom }
+            guard let free = capacity(staging), free > 0 else { throw OfflinePlaybackStoreError.insufficientSpace }
+            allowance = min(free, headroom)
+        }
+
+        let id = UUID()
+        let directory = stageDirectory(id)
+        let reservation = OfflinePlaybackReservation(id: id, directory: directory,
+                                                     file: directory.appendingPathComponent("payload"), allowance: allowance)
+        var created = false
+        let stageIdentity: DirectoryIdentity
+        do {
+            guard try node(at: entryDirectory(id)) == nil else { throw OfflinePlaybackStoreError.storageUnavailable }
+            guard mkdir(directory.path, 0o700) == 0 else { throw posixError() }
+            created = true
+            guard let stage = try node(at: directory), stage.isPrivateDirectory else {
+                throw OfflinePlaybackStoreError.storageUnavailable
+            }
+            stageIdentity = stage.identity
+            for victim in victims {
+                try discard(victim.id)
+            }
+        } catch {
+            if created { try? removeIfPresent(directory) }
+            refresh(trim: false)
+            loadFailed = true
+            throw OfflinePlaybackStoreError.storageUnavailable
+        }
+        let evicted = Set(victims.map(\.id))
+        entries.removeAll { evicted.contains($0.id) }
+        completedBytes = victims.reduce(used) { $0 - $1.byteCount }
+        active = Writer(reservation: reservation, stageIdentity: stageIdentity, name: name, mediaKind: mediaKind,
+                        scope: scope, revision: revision, expectedBytes: expectedBytes)
+        return reservation
+    }
+
+    /// A terminal callback. The transport verifies the digest and closes the file first;
+    /// the store separately checks the exact length and file type before atomic publication.
+    func finish(_ id: UUID, verifiedBytes: Int64) throws -> OfflinePlaybackEntry {
+        guard let writer = active, writer.reservation.id == id else { throw OfflinePlaybackStoreError.cancelled }
+        var promoted = false
+        defer { if !promoted { abort(id) } }
+        guard writer.admitted else { throw OfflinePlaybackStoreError.cancelled }
+        guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
+        guard verifiedBytes > 0, verifiedBytes <= writer.reservation.allowance,
+              verifiedBytes >= writer.written, used <= limitBytes - verifiedBytes,
+              writer.expectedBytes.map({ $0 == verifiedBytes }) ?? true else {
+            throw OfflinePlaybackStoreError.invalidPayload
+        }
+        let entry = OfflinePlaybackEntry(id: id, name: writer.name, mediaKind: writer.mediaKind,
+                                         byteCount: verifiedBytes, scope: writer.scope, revision: writer.revision,
+                                         insertedAt: clock(), lastPlayedAt: nil)
+        let source = writer.reservation.directory
+        let destination = entryDirectory(id)
+        do {
+            try requireLayout()
+            guard let stage = try node(at: source), stage.isPrivateDirectory, stage.identity == writer.stageIdentity,
+                  try regularSize(at: writer.reservation.file) == verifiedBytes,
+                  try children(of: source).map(\.lastPathComponent) == [writer.reservation.file.lastPathComponent] else {
+                throw OfflinePlaybackStoreError.invalidPayload
+            }
+            try moveExclusively(writer.reservation.file, to: payload(in: source, name: writer.name))
+            try writeIndex(entry, in: source)
+            // Same-volume, no clobber and no copy fallback. Payload and metadata appear together.
+            try moveExclusively(source, to: destination)
+        } catch let error as OfflinePlaybackStoreError where error == .invalidPayload {
+            throw error
+        } catch {
+            // Clean only the stage we own; never clean the destination of a failed promotion here.
+            endWriter(writer, failure: true)
+            throw OfflinePlaybackStoreError.storageUnavailable
+        }
+        promoted = true
+        active = nil
+        completedBytes = used + verifiedBytes
+        entries.append(entry)
+        sortEntries()
+        return entry
+    }
+
+    func abort(_ id: UUID) {
+        guard let writer = active, writer.reservation.id == id else { return }
+        endWriter(writer)
+    }
+
+    func acquire(_ id: UUID) throws -> OfflinePlaybackLease {
+        reconcile()
+        guard let entry = entries.first(where: { $0.id == id }) else {
+            throw loadFailed ? OfflinePlaybackStoreError.storageUnavailable : OfflinePlaybackStoreError.notCached
+        }
+        let directory = entryDirectory(id)
+        let url = payload(in: directory, name: entry.name)
+        try requireLayout()
+        guard let parent = try node(at: directory), parent.isPrivateDirectory,
+              let leaf = try node(at: url), leaf.isRegular, leaf.singleLink, leaf.size == entry.byteCount else {
+            reconcile()
+            throw OfflinePlaybackStoreError.notCached
+        }
+        let token = UUID()
+        pins[id, default: []].insert(token)
+        return OfflinePlaybackLease(url: url, entry: entry, validate: { [self] in
+            try requireLayout()
+            guard pins[id]?.contains(token) == true,
+                  let currentParent = try node(at: directory), currentParent.isPrivateDirectory,
+                  currentParent.identity == parent.identity,
+                  let current = try node(at: url), current.isRegular, current.singleLink,
+                  current.identity == leaf.identity, current.size == leaf.size else {
+                throw OfflinePlaybackStoreError.notCached
+            }
+        }, releasePin: { [self] in
+            releasePin(for: id, token: token)
+        })
+    }
+
+    func markPlayed(_ id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        var entry = entries[index]
+        entry.lastPlayedAt = max(entry.lastPlayedAt ?? entry.insertedAt, clock())
+        do {
+            try requireLayout()
+            let directory = entryDirectory(id)
+            guard try node(at: directory)?.isDirectory == true,
+                  try regularSize(at: index(in: directory)) != nil,
+                  try regularSize(at: payload(in: directory, name: entry.name)) == entry.byteCount else {
+                reconcile()
+                return
+            }
+            try writeIndex(entry, in: directory)
+            entries[index] = entry
+            sortEntries()
+        } catch {
+            reconcile()
+            loadFailed = true
+        }
+    }
+
+    func reconcile() { refresh(trim: true) }
+
+    private var staging: URL { root.appendingPathComponent(".staging", isDirectory: true) }
+    private var published: URL { root.appendingPathComponent("entries", isDirectory: true) }
+    private func stageDirectory(_ id: UUID) -> URL { staging.appendingPathComponent(id.uuidString, isDirectory: true) }
+    private func entryDirectory(_ id: UUID) -> URL { published.appendingPathComponent(id.uuidString, isDirectory: true) }
+    private func index(in directory: URL) -> URL { directory.appendingPathComponent("entry.json") }
+
+    private func payload(in directory: URL, name: String) -> URL {
+        // The display name is never used as a path. Preserve a small, safe extension for AVFoundation.
+        let suffix = name.lastIndex(of: ".").map { String(name[name.index(after: $0)...]) } ?? ""
+        let safe = !suffix.isEmpty && suffix.utf8.count <= 16 && suffix.utf8.allSatisfy(Self.isASCIIAlphanumeric)
+        return directory.appendingPathComponent(safe ? "media.\(suffix.lowercased())" : "media")
+    }
+
+    private func isPinned(_ id: UUID) -> Bool { pins[id]?.isEmpty == false }
+
+    private func releasePin(for id: UUID, token: UUID) {
+        guard pins[id]?.remove(token) != nil, !isPinned(id) else { return }
+        pins[id] = nil
+        if deleting.contains(id) || clearRequested || loadFailed { reconcile() }
+    }
+
+    private func endWriter(_ writer: Writer, failure: Bool = false) {
+        active = nil
+        do {
+            // A purge may already have removed the entire stage hierarchy.
+            // Check all ancestors before inspecting the stage itself.
+            if try validatedStageParent(), let stage = try node(at: writer.reservation.directory) {
+                guard stage.identity == writer.stageIdentity else { throw OfflinePlaybackStoreError.storageUnavailable }
+                try removeIfPresent(writer.reservation.directory)
+            }
+        } catch {
+            completedBytes = nil
+            loadFailed = true
+            return
+        }
+        if failure {
+            // In particular a destination collision must not be treated as a successful publication.
+            completedBytes = nil
+            loadFailed = true
+        } else {
+            reconcile()
+        }
+    }
+
+    private nonisolated static func moreRecent(_ lhs: OfflinePlaybackEntry, _ rhs: OfflinePlaybackEntry) -> Bool {
+        let left = lhs.lastPlayedAt ?? lhs.insertedAt
+        let right = rhs.lastPlayedAt ?? rhs.insertedAt
+        if left != right { return left > right }
+        if lhs.insertedAt != rhs.insertedAt { return lhs.insertedAt > rhs.insertedAt }
+        return lhs.id.uuidString < rhs.id.uuidString
+    }
+
+    private func sortEntries() { entries.sort(by: Self.moreRecent) }
+
+    private func refresh(trim: Bool) {
+        var visible: [OfflinePlaybackEntry] = []
+        var evicted: Set<UUID> = []
+        var retiredBytes: Int64 = 0
+        var total: Int64 = 0
+        var failed = false
+        do {
+            if let cachesAnchor { try ensureDirectory(cachesAnchor) }
+            if let ownedParent { try ensureDirectory(ownedParent, requirePrivate: true) }
+            try ensureDirectory(root, requirePrivate: ownedParent != nil)
+            try ensureDirectory(published)
+            // Never traverse the active stage, including after fencing or a reconcile on foregrounding.
+            if active != nil, try node(at: staging) == nil { active?.admitted = false }
+            try ensureDirectory(staging, requirePrivate: true)
+            for directory in try children(of: staging) {
+                if let writer = active, UUID(uuidString: directory.lastPathComponent) == writer.reservation.id { continue }
+                do { try removeIfPresent(directory) } catch { failed = true }
+            }
+
+            var seenIDs: Set<UUID> = []
+            var seenKeys: Set<Key> = []
+            let directories = try children(of: published).sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for directory in directories {
+                do {
+                    guard let id = UUID(uuidString: directory.lastPathComponent), directory.lastPathComponent == id.uuidString else {
+                        try removeIfPresent(directory)
+                        continue
+                    }
+                    seenIDs.insert(id)
+                    if limitBytes == 0 || clearRequested || deleting.contains(id) {
+                        let remaining = try discard(id)
+                        try add(remaining, to: &retiredBytes)
+                    } else if let entry = try readEntry(id), seenKeys.insert(Key(entry)).inserted {
+                        visible.append(entry)
+                    } else {
+                        let remaining = try discard(id)
+                        try add(remaining, to: &retiredBytes)
+                    }
+                } catch {
+                    failed = true
+                }
+            }
+            deleting.formIntersection(seenIDs)
+            if !failed { clearRequested = false }
+
+            visible.sort(by: Self.moreRecent)
+            total = retiredBytes
+            for entry in visible { try add(entry.byteCount, to: &total) }
+            if trim && !failed {
+                // Pending bytes still count for admission and display, but will be reclaimed
+                // without evicting additional files. Trim what can go now before deferring pins.
+                var eventualTotal = total - retiredBytes
+                for pinned in [false, true] {
+                    for entry in visible.reversed() where eventualTotal > limitBytes && isPinned(entry.id) == pinned {
+                        evicted.insert(entry.id)
+                        let remaining = try discard(entry.id)
+                        eventualTotal -= entry.byteCount
+                        total -= entry.byteCount
+                        try add(remaining, to: &total)
+                    }
+                }
+            }
+        } catch {
+            failed = true
+        }
+        entries = visible.filter { !deleting.contains($0.id) && !evicted.contains($0.id) }
+        completedBytes = failed ? nil : total
+        loadFailed = failed
+        if failed || total > limitBytes - (active?.reservation.allowance ?? 0) { active?.admitted = false }
+    }
+
+    /// Retire index first so a restart never rediscovers a pending pinned snapshot.
+    /// Keep the directory and local URL in place until the last reader releases.
+    private func discard(_ id: UUID) throws -> Int64 {
+        deleting.insert(id)
+        let directory = entryDirectory(id)
+        let isDirectory = try node(at: directory)?.isDirectory == true
+        if isDirectory { try removeIfPresent(index(in: directory)) }
+        if isDirectory, isPinned(id) {
+            var remaining: Int64 = 0
+            for child in try children(of: directory) {
+                if let item = try node(at: child), item.isRegular { try add(item.size, to: &remaining) }
+            }
+            return remaining
+        }
+        try removeIfPresent(directory)
+        deleting.remove(id)
+        return 0
+    }
+
+    private func readEntry(_ id: UUID) throws -> OfflinePlaybackEntry? {
+        let directory = entryDirectory(id)
+        guard try node(at: directory)?.isDirectory == true,
+              let size = try regularSize(at: index(in: directory)), size > 0, size <= 16_384 else { return nil }
+        let data = try Data(contentsOf: index(in: directory))
+        guard let entry = try? JSONDecoder().decode(OfflinePlaybackEntry.self, from: data), entry.id == id,
+              Self.validName(entry.name), Self.validScope(entry.scope), Self.validRevision(entry.revision),
+              entry.revision == entry.revision.lowercased(), entry.byteCount > 0 else { return nil }
+        let file = payload(in: directory, name: entry.name)
+        guard try regularSize(at: file) == entry.byteCount else { return nil }
+        // A promotion contains only these two files. Remove interrupted atomic index-write artifacts.
+        for child in try children(of: directory) where child.lastPathComponent != file.lastPathComponent
+            && child.lastPathComponent != index(in: directory).lastPathComponent {
+            try removeIfPresent(child)
+        }
+        return entry
+    }
+
+    private func moveExclusively(_ source: URL, to destination: URL) throws {
+        guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
+    }
+
+    private func writeIndex(_ entry: OfflinePlaybackEntry, in directory: URL) throws {
+        try JSONEncoder().encode(entry).write(to: index(in: directory), options: .atomic)
+    }
+
+    private func add(_ bytes: Int64, to total: inout Int64) throws {
+        let (next, overflow) = total.addingReportingOverflow(bytes)
+        guard bytes >= 0, !overflow else { throw OfflinePlaybackStoreError.storageUnavailable }
+        total = next
+    }
+
+    private func validatedStageParent() throws -> Bool {
+        if let cachesAnchor, try node(at: cachesAnchor)?.isDirectory != true { return false }
+        if let ownedParent, try node(at: ownedParent)?.isPrivateDirectory != true { return false }
+        guard let rootNode = try node(at: root), rootNode.isDirectory,
+              ownedParent == nil || rootNode.isPrivateDirectory else { return false }
+        return try node(at: staging)?.isPrivateDirectory == true
+    }
+
+    private func requireLayout() throws {
+        guard try validatedStageParent(), try node(at: published)?.isDirectory == true else {
+            throw OfflinePlaybackStoreError.storageUnavailable
+        }
+    }
+
+    private func ensureDirectory(_ url: URL, requirePrivate: Bool = false) throws {
+        if try node(at: url) == nil {
+            try files.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        guard let item = try node(at: url), item.isDirectory, !requirePrivate || item.isPrivateDirectory else {
+            throw OfflinePlaybackStoreError.storageUnavailable
+        }
+    }
+
+    private func children(of url: URL) throws -> [URL] {
+        try files.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+    }
+
+    private func removeIfPresent(_ url: URL) throws {
+        guard let item = try node(at: url) else { return }
+        if !item.isDirectory {
+            if unlink(url.path) != 0 && errno != ENOENT { throw posixError() }
+            return
+        }
+        do { try files.removeItem(at: url) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError { }
+    }
+
+    private struct DirectoryIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    private struct Node {
+        let mode: mode_t
+        let size: Int64
+        let singleLink: Bool
+        let identity: DirectoryIdentity
+        let owner: uid_t
+        var isPrivateDirectory: Bool { isDirectory && owner == geteuid() && mode & 0o077 == 0 }
+        var isDirectory: Bool { mode & mode_t(S_IFMT) == mode_t(S_IFDIR) }
+        var isRegular: Bool { mode & mode_t(S_IFMT) == mode_t(S_IFREG) }
+    }
+
+    private func node(at url: URL) throws -> Node? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw posixError()
+        }
+        return Node(mode: info.st_mode, size: info.st_size, singleLink: info.st_nlink == 1,
+                    identity: DirectoryIdentity(device: info.st_dev, inode: info.st_ino), owner: info.st_uid)
+    }
+
+    private func regularSize(at url: URL) throws -> Int64? {
+        guard let item = try node(at: url), item.isRegular, item.singleLink else { return nil }
+        return item.size
+    }
+
+    private func posixError() -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+
+    private static func clampedLimit(_ bytes: Int64) -> Int64 { min(maximumLimit, max(0, bytes)) }
+
+    private static func validName(_ value: String) -> Bool {
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value != "." && value != ".."
+            && value.utf8.count <= 255 && !value.contains("/") && !value.contains("\\")
+            && !value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+
+    private static func validScope(_ value: String) -> Bool {
+        // Accept opaque token encodings; the caller must hash the source identity, never pass it raw.
+        (1...128).contains(value.utf8.count) && value.utf8.allSatisfy { isASCIIAlphanumeric($0) || $0 == 45 || $0 == 95 }
+    }
+
+    private static func validRevision(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+    }
+
+    private nonisolated static func isASCIIAlphanumeric(_ byte: UInt8) -> Bool {
+        (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+    }
+}
