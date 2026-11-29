@@ -364,6 +364,7 @@ final class AppModel: ObservableObject {
     @Published var layout: BrowserLayout = .list
     @Published private(set) var offline = false
 
+    private let googleDriveSample: GoogleDriveSample
     private let oneDriveSample: OneDriveSample
     private let dropboxSample: DropboxSample
     let localRoot: URL
@@ -379,7 +380,9 @@ final class AppModel: ObservableObject {
     /// Connections whose automatic icon has been asked for this launch.
     var iconFetches: Set<UUID> = []
 
-    init(isolatedRoot: URL? = nil, dropboxSample: DropboxSample = DropboxSample(), oneDriveSample: OneDriveSample = OneDriveSample()) {
+    init(isolatedRoot: URL? = nil, dropboxSample: DropboxSample = DropboxSample(), oneDriveSample: OneDriveSample = OneDriveSample(),
+         googleDriveSample: GoogleDriveSample = GoogleDriveSample()) {
+        self.googleDriveSample = googleDriveSample
         self.oneDriveSample = oneDriveSample
         self.dropboxSample = dropboxSample
         if let isolatedRoot {
@@ -516,6 +519,34 @@ final class AppModel: ObservableObject {
         return try oneDriveSample.children(path: path, nextLink: nextLink)
     }
 
+    func connectGoogleDriveSample(name: String) throws {
+        let connection = GoogleDriveSample.connection(name: name)
+        guard GoogleDriveSample.admits(connection), !connections.contains(where: { $0.id == connection.id }) else {
+            throw GoogleDriveSample.unavailable()
+        }
+        _ = try googleDriveSample.page(in: connection, directory: "", token: nil)
+        try Task.checkCancellation()
+        try persistSampleChange(connections + [connection])
+    }
+
+    func googleDrivePage(location: LocationRef, directory: String, token: GoogleDriveSample.Token?) throws -> GoogleDriveSample.Page {
+        guard let connection = sampleConnection(for: location), connection.service == .googleDriveSample else { throw GoogleDriveSample.unavailable() }
+        return try googleDriveSample.page(in: connection, directory: directory, token: token)
+    }
+
+    func googleDriveFile(location: LocationRef, directory: String, path: String) -> GoogleDriveSample.Metadata? {
+        guard let connection = sampleConnection(for: location), connection.service == .googleDriveSample else { return nil }
+        return GoogleDriveSample.file(in: connection, directory: directory, path: path)
+    }
+
+    func readGoogleDriveFile(location: LocationRef, directory: String, path: String, pdf: Bool) throws -> Data {
+        guard let connection = sampleConnection(for: location), connection.service == .googleDriveSample else { throw GoogleDriveSample.unavailable() }
+        if pdf {
+            return try googleDriveSample.export(in: connection, directory: directory, path: path, mimeType: GoogleDriveSample.pdfMIMEType)
+        }
+        return try googleDriveSample.media(in: connection, directory: directory, path: path)
+    }
+
     private func persistSampleChange(_ updated: [Connection]) throws {
         try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("connections.json"), options: .atomic)
         connections = updated
@@ -635,6 +666,13 @@ final class AppModel: ObservableObject {
             guard sampleConnection(for: location) != nil else { throw OneDriveSample.unavailable() }
             return try oneDriveSample.list(path: path)
         }
+        if sampleService(for: location) == .googleDriveSample {
+            var pager = GoogleDriveSample.Pager()
+            while !pager.finished {
+                try pager.advance { try googleDrivePage(location: location, directory: path, token: $0) }
+            }
+            return pager.items
+        }
         if offline, case .connection = location {
             throw EngineFailure(code: "offline", message: "", data: nil)
         }
@@ -712,6 +750,11 @@ final class AppModel: ObservableObject {
             }
             return
         }
+        if connection.service == .googleDriveSample {
+            // Only the scoped overload below can validate a selected Drive file.
+            guard GoogleDriveSample.admits(connection), path == nil else { throw GoogleDriveSample.unavailable() }
+            return
+        }
         // Email uses an opaque handle and an asynchronous staging step; keep it on Copy.
         guard connection.service != .email else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
@@ -732,9 +775,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func validateDownloadFile(source: LocationRef, directory: String, name: String, sourcePath: String?) throws {
+    func validateDownloadFile(source: LocationRef, directory: String, name: String, sourcePath: String?, googleDrivePDF: Bool = false) throws {
         guard DownloadDestination.isComponent(name) else {
             throw EngineFailure(code: "notfound", message: String(localized: "Open this file from its folder again."), data: nil)
+        }
+        if sampleService(for: source) == .googleDriveSample || googleDrivePDF {
+            guard let sourcePath, let file = googleDriveFile(location: source, directory: directory, path: sourcePath),
+                  file.name == name, file.kind == (googleDrivePDF ? .document : .media) else { throw GoogleDriveSample.unavailable() }
+            return
         }
         if isDropboxSample(source) {
             let exact = directory.isEmpty ? name : directory + "/" + name
@@ -763,19 +811,20 @@ final class AppModel: ObservableObject {
         return DownloadDestination.hasExactRegularFile(named: name, in: folder)
     }
 
-    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil) async throws {
+    func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String, destination: LocationRef, destinationDirectory: String, replace: Bool, destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil, intent: TransferIntent? = nil, googleDrivePDF: Bool = false) async throws {
         let emailSource = isEmail(source)
         let sampleSource = isSampleFixture(source)
-        guard !isSampleFixture(destination), !sampleSource || (intent == .download && action == "copy" && destination == .local && !replace),
+        guard !googleDrivePDF || intent == .download, !isSampleFixture(destination), !sampleSource || (intent == .download && action == "copy" && destination == .local && !replace),
               !isEmail(destination), !emailSource || (action == "copy" && sourcePath?.isEmpty == false && !isTelegram(destination)),
               !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
         }
-        let actualName = destinationName ?? name
+        let actualName = destinationName ?? (googleDrivePDF ? GoogleDriveSample.pdfName(name) : name)
         let downloadDestination: EngineSpec?
         if intent == .download {
-            try validateDownloadFile(source: source, directory: sourceDirectory, name: name, sourcePath: sourcePath)
-            guard action == "copy", destination == .local, DownloadDestination.isComponent(actualName),
+            try validateDownloadFile(source: source, directory: sourceDirectory, name: name, sourcePath: sourcePath, googleDrivePDF: googleDrivePDF)
+            guard !googleDrivePDF || GoogleDriveSample.pdfName(actualName) == actualName,
+                  action == "copy", destination == .local, DownloadDestination.isComponent(actualName),
                   let localFolder = DownloadDestination.directoryURL(root: localRoot, path: destinationDirectory) else {
                 throw EngineFailure(code: "notfound", message: String(localized: "Choose a folder on this device and try again."), data: nil)
             }
@@ -796,7 +845,13 @@ final class AppModel: ObservableObject {
             try Task.checkCancellation()
             let folder = URL(fileURLWithPath: downloadDestination.root, isDirectory: true)
             let bytes: Data
-            if sampleService(for: source) == .oneDriveSample {
+            if sampleService(for: source) == .googleDriveSample {
+                guard let sourcePath else { throw GoogleDriveSample.unavailable() }
+                bytes = try readGoogleDriveFile(location: source, directory: sourceDirectory, path: sourcePath, pdf: googleDrivePDF)
+                try Task.checkCancellation()
+                installedSample = try DownloadDestination.installGoogleDriveSample(bytes, in: folder, name: actualName)
+                id = (googleDrivePDF ? GoogleDriveSample.exportPrefix : GoogleDriveSample.downloadPrefix) + UUID().uuidString
+            } else if sampleService(for: source) == .oneDriveSample {
                 guard let sourcePath else { throw OneDriveSample.unavailable() }
                 bytes = try oneDriveSample.content(path: sourcePath)
                 try Task.checkCancellation()
@@ -971,6 +1026,7 @@ final class AppModel: ObservableObject {
             switch $0.service {
             case .dropboxSample: DropboxSample.admits($0)
             case .oneDriveSample: OneDriveSample.admits($0)
+            case .googleDriveSample: GoogleDriveSample.admits($0)
             default: EmailEngine.permits($0.service)
             }
         }
@@ -984,10 +1040,12 @@ final class AppModel: ObservableObject {
         let services = [sampleService(for: job.source), sampleService(for: job.destination)]
         return (DropboxSample.enabled || (!job.id.hasPrefix(DropboxSample.downloadPrefix) && !services.contains(.dropboxSample)))
             && (OneDriveSample.enabled || (!job.id.hasPrefix(OneDriveSample.downloadPrefix) && !services.contains(.oneDriveSample)))
+            && (GoogleDriveSample.enabled || (!job.id.hasPrefix(GoogleDriveSample.downloadPrefix) && !services.contains(.googleDriveSample)))
     }
 
     func isSampleHistory(_ job: TransferJob) -> Bool {
         job.id.hasPrefix(DropboxSample.downloadPrefix) || job.id.hasPrefix(OneDriveSample.downloadPrefix)
+            || job.id.hasPrefix(GoogleDriveSample.downloadPrefix)
             || isSampleFixture(job.source) || isSampleFixture(job.destination)
     }
 
@@ -1004,6 +1062,7 @@ final class AppModel: ObservableObject {
         switch connection.service {
         case .dropboxSample: return DropboxSample.admits(connection) ? connection : nil
         case .oneDriveSample: return OneDriveSample.admits(connection) ? connection : nil
+        case .googleDriveSample: return GoogleDriveSample.admits(connection) ? connection : nil
         default: return nil
         }
     }
@@ -1074,6 +1133,8 @@ final class AppModel: ObservableObject {
                 throw DropboxSample.unavailable()
             case .oneDriveSample:
                 throw OneDriveSample.unavailable()
+            case .googleDriveSample:
+                throw GoogleDriveSample.unavailable()
             case .email:
                 guard EmailEngine.enabled else { throw EmailEngine.failure("email_unavailable") }
                 return EngineSpec(kind: "email", user: id.uuidString)

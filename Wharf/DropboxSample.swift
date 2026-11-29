@@ -151,6 +151,11 @@ extension DownloadDestination {
         return try installSample(bytes, in: folder, name: name)
     }
 
+    static func installGoogleDriveSample(_ bytes: Data, in folder: URL, name: String) throws -> DownloadFileIdentity? {
+        guard GoogleDriveSample.enabled else { throw GoogleDriveSample.unavailable() }
+        return try installSample(bytes, in: folder, name: name)
+    }
+
     private static func installSample(_ bytes: Data, in folder: URL, name: String) throws -> DownloadFileIdentity? {
         guard isComponent(name) else { throw DropboxSample.unavailable() }
         let target = folder.appending(path: name, directoryHint: .notDirectory)

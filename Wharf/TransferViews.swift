@@ -14,6 +14,7 @@ struct TransferPlan: Identifiable {
     var retryDirectory: String? = nil
     var retryName: String? = nil
     var intent: TransferIntent? = nil
+    var googleDrivePDF = false
     var names: [String] { [name] + additionalNames }
 
     struct File: Equatable {
@@ -26,8 +27,13 @@ struct TransferPlan: Identifiable {
         names.enumerated().map { index, key in
             let actualName = intent == .download ? sourceFileNames[key] ?? key : key
             return File(name: actualName, path: sourcePaths[key],
-                        suggestedName: intent == .download && index == 0 ? retryName ?? actualName : actualName)
+                        suggestedName: googleDrivePDF ? GoogleDriveSample.pdfName(actualName) : (intent == .download && index == 0 ? retryName ?? actualName : actualName))
         }
+    }
+
+    static func googleDriveFile(_ item: EngineItem, source: LocationRef, directory: String, pdf: Bool) -> Self {
+        TransferPlan(action: "copy", name: item.name, source: source, sourceDirectory: directory,
+                     sourcePaths: [item.name: item.path], intent: .download, googleDrivePDF: pdf)
     }
 
     static func retrying(_ job: TransferJob) -> TransferPlan {
@@ -90,6 +96,7 @@ struct DestinationPicker: View {
     @State private var loaded = false
     @State private var message: String?
     @State private var sampleContentFailed = false
+    @State private var terminalPDFProblem: GoogleDriveSample.PDFProblem?
     @State private var terminalDownloadIssue: DropboxSampleDownloadIssue?
     @State private var conflict: ConflictDecision?
     @State private var continueDecisions = false
@@ -159,7 +166,7 @@ struct DestinationPicker: View {
     }
     private var primary: DestinationPrimaryState {
         // Send Here only inside a chat or topic.
-        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting && terminalDownloadIssue == nil && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting && terminalDownloadIssue == nil && terminalPDFProblem == nil && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
         return .resolve(valid: valid, writability: writability)
     }
     private var sendTitle: String {
@@ -181,12 +188,14 @@ struct DestinationPicker: View {
     }
     private var pendingFiles: [TransferPlan.File] { remainingFiles ?? plan.files }
     private var pickerTitle: String {
+        if plan.googleDrivePDF { return String(localized: "Export PDF To") }
         if downloading { return String(localized: "Download To") }
         let verb = plan.action == "move" ? "Move" : "Copy"
         return plan.names.count == 1 ? "\(verb) “\(plan.name)” To" : "\(verb) \(plan.names.count) Items To"
     }
 
     private var primaryTitle: LocalizedStringKey {
+        if plan.googleDrivePDF { return "Export Here" }
         if downloading { return "Download Here" }
         return telegram ? "Send Here" : (plan.action == "move" ? "Move Here" : "Copy Here")
     }
@@ -215,6 +224,7 @@ struct DestinationPicker: View {
         .buttonStyle(.borderedProminent)
         .disabled(!primary.enabled)
         .accessibilityHint(primaryHint)
+        .accessibilityIdentifier("google-drive-sample-export-here", isEnabled: plan.googleDrivePDF)
     }
 
     private var sameParent: Bool { location == plan.source && directory == plan.sourceDirectory }
@@ -299,7 +309,7 @@ struct DestinationPicker: View {
                 if cancelBatch { dismiss() }
                 else if continueDecisions { continueDecisions = false; advanceDecisions() }
             }) { decision in
-                FileConflictSheet(name: decision.name, proposedName: decision.proposedName, canReplace: decision.canReplace) { answer in
+                FileConflictSheet(name: decision.name, proposedName: decision.proposedName, canReplace: decision.canReplace, keepBothOrCancel: plan.googleDrivePDF) { answer in
                     switch answer {
                     case .replace: decide(decision, name: decision.name, replace: true)
                     case .keepBoth: decide(decision, name: decision.proposedName, replace: false)
@@ -314,6 +324,13 @@ struct DestinationPicker: View {
                 Button("Done") { dismiss() }
             } message: { issue in
                 Text(issue.message)
+            }
+            .alert(GoogleDriveSample.pdfExportFailure, isPresented: Binding(
+                get: { terminalPDFProblem != nil }, set: { if !$0 { terminalPDFProblem = nil; dismiss() } }
+            ), presenting: terminalPDFProblem) { _ in
+                Button("Done") { dismiss() }
+            } message: { problem in
+                Text(problem.message)
             }
             .alert("New Folder", isPresented: $showNewFolder) {
                 TextField("Name", text: $newFolderName)
@@ -442,7 +459,11 @@ struct DestinationPicker: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityFocused($destinationFocused)
-            if pendingFiles.count == 1 {
+            if plan.googleDrivePDF, let file = pendingFiles.first {
+                Text("Wharf saves a PDF copy on this device. The Google Doc stays unchanged.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                Text(verbatim: file.suggestedName).font(.subheadline)
+                    .accessibilityIdentifier("google-drive-sample-export-filename")
+            } else if pendingFiles.count == 1 {
                 Text("Wharf saves a copy on this device. The original stays where it is.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                 Text(verbatim: pendingFiles[0].name).font(.subheadline)
                 if let retryName = plan.retryName, retryName != pendingFiles[0].name {
@@ -588,7 +609,7 @@ struct DestinationPicker: View {
             // Validate the complete planned selection before deciding conflicts;
             // known blocked items must not be silently omitted from a batch.
             for file in pendingFiles {
-                do { try model.validateDownloadFile(source: plan.source, directory: plan.sourceDirectory, name: file.name, sourcePath: file.path) }
+                do { try model.validateDownloadFile(source: plan.source, directory: plan.sourceDirectory, name: file.name, sourcePath: file.path, googleDrivePDF: plan.googleDrivePDF) }
                 catch { showDownloadStartFailure(file.name, error: error); return }
             }
         }
@@ -691,7 +712,7 @@ struct DestinationPicker: View {
                 try await model.startTransfer(action: plan.action, name: choice.file.name, source: plan.source,
                                               sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: targetDirectory,
                                               replace: choice.replace, destinationName: choice.destinationName, sourcePath: choice.file.path,
-                                              destinationChat: telegram ? destinationTitle : nil, intent: plan.intent)
+                                              destinationChat: telegram ? destinationTitle : nil, intent: plan.intent, googleDrivePDF: plan.googleDrivePDF)
                 guard batchID == id else { return }
                 remainingFiles?.removeFirst()
             } catch is CancellationError where sampleDownload {
@@ -725,6 +746,17 @@ struct DestinationPicker: View {
 
     private func showDownloadStartFailure(_ filename: String, error: Error) {
         let failure = error as? EngineFailure
+        if plan.googleDrivePDF {
+            if let problem = error as? GoogleDriveSample.PDFProblem {
+                terminalPDFProblem = problem
+                return
+            }
+            let code = failure?.code == "low-space" ? "disk-full" : failure?.code ?? ""
+            let detail = FileText.downloadFailure(code: code, message: failure?.message ?? "") ?? DropboxSample.errorDetail
+            message = "\(GoogleDriveSample.pdfExportFailure)\n\(detail)"
+            sampleContentFailed = true
+            return
+        }
         if failure?.code == "sample-content", model.sampleService(for: plan.source) == .oneDriveSample {
             sampleContentFailed = true
             message = OneDriveSample.openTitle(filename)
@@ -783,8 +815,11 @@ struct TransfersView: View {
                 if let job = model.offlineCacheJob, job.active { cacheRow(job) }
                 ForEach(orderedJobs) { job in
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(job.name).font(.headline)
-                        if job.intent == .download {
+                        let pdfExport = job.id.hasPrefix(GoogleDriveSample.exportPrefix)
+                        Text(pdfExport ? job.destinationName : job.name).font(.headline)
+                        if pdfExport {
+                            if isActive(job) { Text("Exporting “\(job.destinationName)”").font(.subheadline) }
+                        } else if job.intent == .download {
                             if isActive(job) { Text("Downloading “\(job.name)”").font(.subheadline) }
                         } else {
                             Text(model.isTelegram(job.destination) ? "Sending “\(job.name)”" : (job.action == "move" ? "Move" : "Copy")).font(.subheadline)
@@ -902,7 +937,7 @@ struct TransfersView: View {
     }
 
     private func sourceLine(_ job: TransferJob) -> String {
-        if EmailCopyAdapter.owns(job.id) || job.id.hasPrefix(OneDriveSample.downloadPrefix) {
+        if EmailCopyAdapter.owns(job.id) || job.id.hasPrefix(OneDriveSample.downloadPrefix) || job.id.hasPrefix(GoogleDriveSample.downloadPrefix) {
             return String(localized: "From: \(job.sourceLabel)")
         }
         if job.source == .shareInbox { return String(localized: "From Save to Wharf") }

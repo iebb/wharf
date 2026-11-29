@@ -153,8 +153,9 @@ enum EngineClient {
     }
 
     static func rejectsSampleFixture(_ request: EngineRequest) -> Bool {
-        rejectsDropboxSample(request) || [request.spec, request.src, request.dst].contains { $0?.kind == "oneDriveSample" }
+        rejectsDropboxSample(request) || [request.spec, request.src, request.dst].contains { ["oneDriveSample", "googleDriveSample"].contains($0?.kind ?? "") }
             || request.id?.hasPrefix("onedrive-sample-") == true
+            || request.id?.hasPrefix("google-drive-sample-") == true
     }
 
     static func call(_ request: EngineRequest) async throws -> EngineResponse {

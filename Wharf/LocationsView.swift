@@ -82,6 +82,11 @@ struct LocationsView: View {
         }
     }
 
+    private func spokenDetail(_ place: Place) -> String {
+        if place.kind == .googleDriveSample, place.name == place.detail { return "" }
+        return place.detail ?? ""
+    }
+
     private var showsEmptyConnections: Bool { model.visibleConnections.isEmpty && query.isEmpty }
 
     private func activate(_ place: Place) {
@@ -266,7 +271,7 @@ struct LocationsView: View {
                 .buttonStyle(HomePressStyle())
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: place.name))
-                .accessibilityValue(Text(verbatim: place.detail ?? ""))
+                .accessibilityValue(Text(verbatim: spokenDetail(place)))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityIdentifier(identifier(place))
                 .contextMenu { placeMenu(place) }
@@ -319,7 +324,7 @@ struct LocationsView: View {
                             .buttonStyle(HomePressStyle())
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(Text(verbatim: place.name))
-                            .accessibilityValue(Text(verbatim: place.detail ?? ""))
+                            .accessibilityValue(Text(verbatim: spokenDetail(place)))
                             .accessibilityAddTraits(.isButton)
                             .accessibilityIdentifier(identifier(place))
                             .contextMenu { placeMenu(place) }
@@ -494,7 +499,7 @@ struct LocationsView: View {
         .tag(place.id)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: place.name))
-        .accessibilityValue(Text(verbatim: place.detail ?? ""))
+        .accessibilityValue(Text(verbatim: spokenDetail(place)))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
         .accessibilityIdentifier(identifier(place))
         .contextMenu { placeMenu(place) }
