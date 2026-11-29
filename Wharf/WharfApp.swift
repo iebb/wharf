@@ -28,16 +28,39 @@ struct WharfApp: App {
     }
 }
 
+/// Home-only destinations. Offline playback is not a LocationRef and cannot be written to.
+enum HomeDestination: Hashable {
+    case location(LocationRef)
+    case offlinePlayback
+}
+
+/// The compact stack accepts this marker alongside its existing FolderRoutes.
+struct OfflinePlaybackRoute: Hashable { }
+
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("appearance") private var appearance = "system"
-    @State private var phonePath: [FolderRoute] = []
+    @State private var phonePath = NavigationPath()
     @State private var padPath: [FolderRoute] = []
     /// iPad starts on Home in the content pane; choosing a place selects it.
-    @State private var selected: LocationRef?
+    @State private var selected: HomeDestination?
+    @State private var offlinePlayerReturn: OfflinePlaybackView.ReturnAnchor?
+
+    private func offlinePlayback(inlineTitle: Bool) -> some View {
+        OfflinePlaybackView(store: model.offlinePlayback, inlineTitle: inlineTitle,
+                            playerPresented: viewer.surface != nil, playerReturn: $offlinePlayerReturn) { id in
+            try viewer.openOffline(id)
+        }
+    }
+
+    private var presentsOfflineCacheIssue: Binding<Bool> {
+        Binding(get: {
+            OfflinePlaybackPilot.enabled && model.offlineCacheIssue != nil && (viewer.columnMode || viewer.surface == nil)
+        }, set: { if !$0 { model.offlineCacheIssue = nil } })
+    }
 
     var body: some View {
         Group {
@@ -46,6 +69,9 @@ struct RootView: View {
                     LocationsView(phonePath: $phonePath, padPath: $padPath, selected: $selected)
                         .navigationDestination(for: FolderRoute.self) { route in
                             FolderView(location: route.location, path: route.path)
+                        }
+                        .navigationDestination(for: OfflinePlaybackRoute.self) { _ in
+                            if OfflinePlaybackPilot.enabled { offlinePlayback(inlineTitle: false) }
                         }
                 }
             } else {
@@ -60,9 +86,11 @@ struct RootView: View {
                         // the list. Keeping a hidden NavigationStack here lets its
                         // toolbar preferences suppress the viewer's own bar.
                         NavigationStack(path: $padPath) {
-                            if let selected {
-                                FolderView(location: selected, path: "")
-                                    .id(selected)
+                            if OfflinePlaybackPilot.enabled, selected == .offlinePlayback {
+                                offlinePlayback(inlineTitle: true)
+                            } else if case .location(let location)? = selected {
+                                FolderView(location: location, path: "")
+                                    .id(location)
                                     .navigationDestination(for: FolderRoute.self) { child in
                                         FolderView(location: child.location, path: child.path)
                                     }
@@ -77,9 +105,31 @@ struct RootView: View {
         }
         .tint(.blue)
         .viewerRoot()
+        .overlay {
+            // A separate host avoids replacing viewer, conflict, or folder alerts.
+            // A compact modal viewer owns presentation until it closes.
+            if OfflinePlaybackPilot.enabled {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .alert(Text(verbatim: model.offlineCacheIssue?.title ?? ""),
+                           isPresented: presentsOfflineCacheIssue, presenting: model.offlineCacheIssue) { _ in
+                        Button("OK", role: .cancel) { model.offlineCacheIssue = nil }
+                    } message: { issue in
+                        Text(verbatim: issue.message)
+                    }
+            }
+        }
+        .onChange(of: phonePath.isEmpty) { _, isEmpty in
+            if sizeClass == .compact, isEmpty, selected == .offlinePlayback { selected = nil }
+        }
         .onChange(of: sizeClass, initial: true) { _, size in viewer.regularWidth = size == .regular }
         .onChange(of: scenePhase, initial: true) { _, phase in
             viewer.playback.updateScenePhase(phase)
+            if OfflinePlaybackPilot.enabled {
+                if phase == .active { model.offlinePlayback.reconcile() }
+                if phase == .background { model.suspendOfflineFill() }
+            }
             // Telegram sends Save to Wharf handed over.
             if phase == .active { Task { await ShareInbox.process(model) } }
         }

@@ -7,6 +7,8 @@ import SwiftUI
 enum PlaybackFailure: Equatable {
     /// AVFoundation verified it can't play this file's format.
     case unsupported
+    /// The app-private snapshot disappeared before or during the read.
+    case cacheMissing
     /// Reading the file failed; the code is the engine's mapped cause.
     case read(code: String)
 }
@@ -21,6 +23,10 @@ enum PlaybackText {
         case "denied": String(localized: "You don't have permission to open this file.")
         default: String(localized: "Check the connection and try again.")
         }
+    }
+
+    static func cachedReadMessage() -> String {
+        String(localized: "Wharf couldn’t read this cached file.")
     }
 
     static func time(_ seconds: Double) -> String {
@@ -142,6 +148,17 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var rate: Float = 1
 
     @Published private(set) var backgroundAudioEnabled = false
+    @Published private(set) var offlineLyrics: TrackLyrics?
+
+    private enum Source {
+        case file(FileRef)
+        case offline(OfflinePlaybackLease)
+    }
+
+    // The player owns the pin, not the viewer. Offline Playback is a single-item
+    // pilot: the browser queue is never reachable while an offline lease is active.
+    private var offlineLease: OfflinePlaybackLease?
+    private var recordedOfflineStart = false
 
     let player = AVPlayer()
     /// Lyrics for the current audio track; cancelled whenever the track changes.
@@ -152,7 +169,8 @@ final class PlaybackController: ObservableObject {
     private(set) var videoPresentation: VideoPlaybackPresentation?
     private var scenePhase: ScenePhase = .active
     private var continuingThroughBuffering = false
-    private var artworkTask: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
+    private var enrichmentTask: Task<Void, Never>?
     private var timeObserver: Any?
     private var playerObservation: NSKeyValueObservation?
     private var itemObservation: NSKeyValueObservation?
@@ -177,7 +195,12 @@ final class PlaybackController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 // Read the current status, not a notification from a prior item.
-                let playing = self.phase == .ready && self.player.timeControlStatus != .paused
+                let status = self.player.timeControlStatus
+                if status == .playing, self.phase == .ready, let id = self.offlineEntryID, !self.recordedOfflineStart {
+                    self.recordedOfflineStart = true
+                    self.model.offlinePlayback.markPlayed(id)
+                }
+                let playing = self.phase == .ready && status != .paused
                 self.updateVideoBackgroundPolicy()
                 guard self.isPlaying != playing else { return }
                 self.isPlaying = playing
@@ -206,20 +229,26 @@ final class PlaybackController: ObservableObject {
     }
 
     var current: FileRef? { index.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
+    var offlineEntryID: UUID? { offlineLease?.entry.id }
+    var isOfflinePlayback: Bool { offlineLease != nil }
+    var currentName: String? { offlineLease?.entry.name ?? current?.name }
     var upNext: [FileRef] { index.map { Array(queue.dropFirst($0 + 1)) } ?? [] }
     var hasNext: Bool { index.map { $0 + 1 < queue.count } ?? false }
     var title: String {
-        guard let current else { return "" }
-        return hasVideo ? embeddedTitle ?? current.name : MusicTitle.display(metadata: embeddedTitle, filename: current.name)
+        guard let name = currentName else { return "" }
+        return hasVideo || (isOfflinePlayback && isRoutedVideo)
+            ? embeddedTitle ?? name
+            : MusicTitle.display(metadata: embeddedTitle, filename: name)
     }
-    var isActive: Bool { phase != .idle && current != nil }
+    var isActive: Bool { phase != .idle && currentName != nil }
 
     // MARK: Video continuation
 
     /// The same route that owns the video viewer (including UTType movie
     /// fallbacks). An audio file with visual metadata must keep music behavior.
     var isRoutedVideo: Bool {
-        current.map { ViewerRouter.route(for: $0.name) == .video } ?? false
+        if let offlineLease { return offlineLease.entry.mediaKind == .video }
+        return current.map { ViewerRouter.route(for: $0.name) == .video } ?? false
     }
 
     private var isContinuingInPiP: Bool { videoPresentation?.pictureInPicture.isContinuing == true }
@@ -281,13 +310,21 @@ final class PlaybackController: ObservableObject {
         load(min(max(0, start), files.count - 1))
     }
 
+    func startOffline(_ lease: OfflinePlaybackLease) {
+        queue = []
+        recordedOfflineStart = false
+        load(.offline(lease), at: nil)
+    }
+
     func playNext(_ file: FileRef) {
+        guard !isOfflinePlayback else { return }
         guard let index else { start([file], at: 0); return }
         queue.insert(file, at: index + 1)
         updateCommands()
     }
 
     func addToQueue(_ file: FileRef) {
+        guard !isOfflinePlayback else { return }
         guard index != nil else { start([file], at: 0); return }
         queue.append(file)
         updateCommands()
@@ -323,8 +360,11 @@ final class PlaybackController: ObservableObject {
     }
 
     func retry() {
-        guard let index else { return }
-        load(index, resumeAt: elapsed)
+        if let offlineLease {
+            load(.offline(offlineLease), at: nil, resumeAt: elapsed)
+        } else if let index {
+            load(index, resumeAt: elapsed)
+        }
     }
 
     // MARK: Transport
@@ -387,6 +427,7 @@ final class PlaybackController: ObservableObject {
         itemID = UUID()
         lyrics.cancel()
         teardownItem()
+        offlineLease = nil
         queue = []
         index = nil
         phase = .idle
@@ -401,13 +442,21 @@ final class PlaybackController: ObservableObject {
 
     private func load(_ position: Int, resumeAt: Double = 0) {
         guard queue.indices.contains(position) else { return }
+        load(.file(queue[position]), at: position, resumeAt: resumeAt)
+    }
+
+    private func load(_ source: Source, at position: Int?, resumeAt: Double = 0) {
         let id = UUID()
         itemID = id
         lyrics.cancel()
         teardownItem()
+        switch source {
+        case .offline(let lease): offlineLease = lease
+        case .file: offlineLease = nil
+        }
         index = position
-        let file = queue[position]
         phase = .loading
+        isPlaying = false
         elapsed = resumeAt
         duration = nil
         embeddedTitle = nil
@@ -417,35 +466,55 @@ final class PlaybackController: ObservableObject {
         installCommands(for: id)
         updateVideoBackgroundPolicy()
         publishNowPlaying()
-        Task {
+        loadTask = Task {
             do {
-                let spec = try model.spec(for: file.location, directory: file.directory)
+                guard id == itemID, !Task.isCancelled else { return }
                 let url: URL
+                let options: [String: Any]?
+                let folderSource: (file: FileRef, spec: EngineSpec)?
                 var opened: StreamSession?
-                if spec.kind == "local" {
-                    url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
-                } else {
-                    let stream = try await StreamSession.open(spec: spec, path: file.openPath)
-                    opened = stream
-                    url = stream.url
+                switch source {
+                case .offline(let lease):
+                    // No FileRef or provider context exists for this route. Even a
+                    // file-backed container must not pull in referenced assets.
+                    url = try lease.validatedURL()
+                    options = [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)]
+                    folderSource = nil
+                case .file(let file):
+                    let spec = try model.spec(for: file.location, directory: file.directory)
+                    folderSource = (file, spec)
+                    options = nil
+                    if spec.kind == "local" {
+                        url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
+                    } else {
+                        let stream = try await StreamSession.open(spec: spec, path: file.openPath)
+                        opened = stream
+                        url = stream.url
+                    }
                 }
-                guard id == itemID else { await opened?.close(); return }
+                guard id == itemID, !Task.isCancelled else { await opened?.close(); return }
                 session = opened
                 seekable = opened?.seekable ?? true
                 // An AirPlay receiver can't reach this device's loopback bridge,
                 // so remote video plays here and only its audio may be routed.
                 player.allowsExternalPlayback = opened == nil
-                let asset = AVURLAsset(url: url)
+                let asset = AVURLAsset(url: url, options: options)
+                let protected: Bool
+                if case .offline = source { protected = try await asset.load(.hasProtectedContent) }
+                else { protected = false }
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
-                guard id == itemID else { return }
-                guard playable else {
+                guard id == itemID, !Task.isCancelled else { return }
+                guard playable && !protected else {
                     // AVFoundation can return false instead of throwing when a remote read failed.
                     await fail(NSError(domain: AVFoundationErrorDomain, code: AVError.Code.fileFormatNotRecognized.rawValue), id: id)
                     return
                 }
                 let visual = (try? await asset.loadTracks(withMediaCharacteristic: .visual)) ?? []
                 let metadata = await SongMetadata.load(from: asset)
-                guard id == itemID else { return }
+                guard id == itemID, !Task.isCancelled else { return }
+                // AV property loading suspended above. Recheck the same lease
+                // before installing the item and letting AVPlayer reopen it.
+                if case .offline(let lease) = source { _ = try lease.validatedURL() }
                 hasVideo = !visual.isEmpty
                 if time.isNumeric, time.seconds > 0 { duration = time.seconds }
                 embeddedTitle = metadata.title
@@ -466,6 +535,12 @@ final class PlaybackController: ObservableObject {
                 multipleRoutes = routeDetector.multipleRoutesDetected
                 play()
                 publishNowPlaying()
+                guard let (file, spec) = folderSource else {
+                    if case .offline(let lease) = source {
+                        enrichOffline(asset: asset, metadata: metadata, lease: lease, id: id)
+                    }
+                    return
+                }
                 let isVideo = hasVideo
                 // Decode off the playback startup path. The remote fallback
                 // is only for this opened track, not other files in its folder.
@@ -477,7 +552,7 @@ final class PlaybackController: ObservableObject {
                     let sizeChanged = webDAVFLAC != nil && file.size != nil && file.size != opened?.size
                     let cacheKey = isVideo || spec.kind == "telegram" || sizeChanged ? nil : file.musicCacheKey
                     let remoteOnline: @MainActor @Sendable () -> Bool = { [weak model = self.model] in model?.offline == false }
-                    artworkTask = Task { [weak self] in
+                    enrichmentTask = Task { [weak self] in
                         let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: url, cacheKey: cacheKey,
                                                                   allowHeaderFallback: !isVideo, webDAVFLAC: webDAVFLAC,
                                                                   remoteOnline: remoteOnline)
@@ -497,14 +572,58 @@ final class PlaybackController: ObservableObject {
         }
     }
 
+    private func enrichOffline(asset: AVURLAsset, metadata: SongMetadata, lease: OfflinePlaybackLease, id: UUID) {
+        let readLyrics = !isRoutedVideo && !hasVideo
+        enrichmentTask = Task { [weak self] in
+            // Keep the pin until in-flight reads of this asset finish, including after cancellation.
+            defer { withExtendedLifetime(lease) {} }
+            let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: asset.url, cacheKey: nil,
+                                                       allowHeaderFallback: false)
+            guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
+            self.artwork = cover
+            self.publishNowPlaying()
+            guard readLyrics else { return }
+            do {
+                _ = try lease.validatedURL()
+            } catch {
+                await self.fail(error, id: id)
+                return
+            }
+            guard let text = await EmbeddedLyricsReader.read(from: asset),
+                  !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
+            self.offlineLyrics = TrackLyrics(contents: text, source: String(localized: "Song file"))
+        }
+    }
+
     private func fail(_ error: Error, id: UUID) async {
         guard id == itemID else { return }
-        var streamCode: String?
-        if !(error is EngineFailure) { streamCode = await session?.stats()?.code }
-        let failure = PlaybackText.failure(for: error, streamCode: streamCode)
-        guard id == itemID else { return }
+        let failure: PlaybackFailure
+        if let offlineLease {
+            // A decoder/read error alone doesn't mean the snapshot is gone.
+            // Let the store distinguish a missing/replaced payload from I/O errors.
+            if let validationError = error as? OfflinePlaybackStoreError {
+                failure = validationError == .notCached ? .cacheMissing : .read(code: "other")
+            } else {
+                do {
+                    _ = try offlineLease.validatedURL()
+                    failure = PlaybackText.failure(for: error, streamCode: nil)
+                } catch {
+                    failure = (error as? OfflinePlaybackStoreError) == .notCached ? .cacheMissing : .read(code: "other")
+                }
+            }
+            if failure == .cacheMissing {
+                // Retire the stale row without dropping this lease. A fresh
+                // acquire must not bless a same-sized replacement at its path.
+                model.offlinePlayback.remove(offlineLease.entry.id)
+            }
+        } else {
+            var streamCode: String?
+            if !(error is EngineFailure) { streamCode = await session?.stats()?.code }
+            guard id == itemID else { return }
+            failure = PlaybackText.failure(for: error, streamCode: streamCode)
+        }
         lyrics.cancel()
-        clearArtwork()
+        clearEnrichment()
         let wasInPiP = isContinuingInPiP
         releaseVideoPresentation()
         player.pause()
@@ -537,10 +656,11 @@ final class PlaybackController: ObservableObject {
         })
     }
 
-    private func clearArtwork() {
-        artworkTask?.cancel()
-        artworkTask = nil
+    private func clearEnrichment() {
+        enrichmentTask?.cancel()
+        enrichmentTask = nil
         artwork = nil
+        offlineLyrics = nil
     }
 
     private func releaseVideoPresentation() {
@@ -552,9 +672,11 @@ final class PlaybackController: ObservableObject {
     }
 
     private func teardownItem() {
+        loadTask?.cancel()
+        loadTask = nil
         removeCommands()
         releaseVideoPresentation()
-        clearArtwork()
+        clearEnrichment()
         player.pause()
         player.replaceCurrentItem(with: nil)
         itemObservation = nil
@@ -575,7 +697,7 @@ final class PlaybackController: ObservableObject {
     // MARK: Now Playing and remote commands
 
     private func publishNowPlaying() {
-        guard current != nil else {
+        guard currentName != nil else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
@@ -586,9 +708,9 @@ final class PlaybackController: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: (hasVideo ? MPNowPlayingInfoMediaType.video : .audio).rawValue,
-            MPNowPlayingInfoPropertyPlaybackQueueCount: queue.count,
+            MPNowPlayingInfoPropertyPlaybackQueueCount: isOfflinePlayback ? 1 : queue.count,
         ]
-        if let index { info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = index }
+        if let position = isOfflinePlayback ? 0 : index { info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = position }
         if let artist { info[MPMediaItemPropertyArtist] = artist }
         if let duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
         if let artwork { info[MPMediaItemPropertyArtwork] = Self.nowPlayingArtwork(artwork) }

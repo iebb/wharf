@@ -123,7 +123,7 @@ final class ViewerCenter: ObservableObject {
     @Published var surface: Surface? {
         didSet {
             if oldValue == .video, surface != .video,
-               let current = playback.current, ViewerRouter.route(for: current.name) == .video,
+               playback.isRoutedVideo,
                !handingVideoToPiP {
                 playback.close()
             }
@@ -174,8 +174,8 @@ final class ViewerCenter: ObservableObject {
 
     private func followQueue() {
         guard surface == .video || surface == .nowPlaying else { return }
-        guard let file = playback.current else { surface = nil; return }
-        let wanted: Surface = ViewerRouter.route(for: file.name) == .video ? .video : .nowPlaying
+        guard playback.isActive else { surface = nil; return }
+        let wanted: Surface = playback.isRoutedVideo ? .video : .nowPlaying
         if surface != wanted { surface = wanted }
     }
 
@@ -279,6 +279,17 @@ final class ViewerCenter: ObservableObject {
 
     func open(_ item: EngineItem, location: LocationRef, directory: String, siblings: [EngineItem]) {
         whenEditorReleased { self.route(item, location: location, directory: directory, siblings: siblings) }
+    }
+
+    /// An opaque cache ID is not a FileRef or a writable location. Acquire
+    /// before changing the player or its surface, so a stale row cannot
+    /// disturb current playback or fall through to the original connection.
+    func openOffline(_ id: UUID) throws {
+        let lease = try model.offlinePlayback.acquire(id)
+        whenEditorReleased {
+            self.playback.startOffline(lease)
+            self.surface = self.playback.isRoutedVideo ? .video : .nowPlaying
+        }
     }
 
     private func route(_ item: EngineItem, location: LocationRef, directory: String, siblings: [EngineItem]) {
@@ -527,6 +538,12 @@ private struct ViewerActionsModifier: ViewModifier {
     let host: ViewerHost
 
     private var active: Bool { viewer.frontHost == host }
+    // The root covers browser and column actions. A compact viewer presents
+    // its own admission error so the user needn't leave the player to see it.
+    private var cacheIssuePresented: Binding<Bool> {
+        Binding(get: { active && host != .root && model.offlineCacheIssue != nil },
+                set: { if !$0 && active { model.offlineCacheIssue = nil } })
+    }
 
     private func binding<T>(_ keyPath: ReferenceWritableKeyPath<ViewerCenter, T?>) -> Binding<T?> {
         Binding(
@@ -547,6 +564,19 @@ private struct ViewerActionsModifier: ViewModifier {
                 Button("OK", role: .cancel) { }
             } message: {
                 Text(viewer.fetchError ?? "")
+            }
+            .background {
+                if host != .root {
+                    Color.clear
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .alert(Text(verbatim: model.offlineCacheIssue?.title ?? ""),
+                               isPresented: cacheIssuePresented, presenting: model.offlineCacheIssue) { _ in
+                            Button("OK", role: .cancel) { model.offlineCacheIssue = nil }
+                        } message: { issue in
+                            Text(verbatim: issue.message)
+                        }
+                }
             }
             .overlay {
                 if active, let fetch = viewer.fetching {

@@ -683,9 +683,10 @@ struct TransfersView: View {
                 Section {
                     Text("Keep Wharf open while transferring. Retry starts a new copy from the beginning.").font(.footnote).foregroundStyle(.secondary)
                 }
-                if model.transfers.isEmpty {
+                if model.transfers.isEmpty && model.offlineCacheJob == nil {
                     ContentUnavailableView("No Transfers", systemImage: "arrow.left.arrow.right", description: Text("Copies and moves appear here."))
                 }
+                if let job = model.offlineCacheJob, job.active { cacheRow(job) }
                 ForEach(orderedJobs) { job in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(job.name).font(.headline)
@@ -727,10 +728,14 @@ struct TransfersView: View {
                         }
                     }.padding(.vertical, 6)
                 }
+                if let job = model.offlineCacheJob, !job.active { cacheRow(job) }
             }
             .navigationTitle("Transfers")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Clear Finished") { model.clearFinished() }.disabled(model.transfers.isEmpty) }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Clear Finished") { model.clearFinished() }
+                        .disabled(model.transfers.isEmpty && model.offlineCacheJob?.active != false)
+                }
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .navigationDestination(for: CompletedFileRoute.self) { route in
@@ -749,6 +754,42 @@ struct TransfersView: View {
             .sheet(item: $retryPlan) { plan in DestinationPicker(plan: plan) }
         }
         .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+    }
+
+    private func cacheRow(_ job: OfflineCacheJob) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if job.active {
+                Text("Caching “\(job.file.name)”").font(.headline)
+            } else if job.state == .failed {
+                Text("Couldn’t Cache “\(job.file.name)”").font(.headline)
+            } else {
+                Text(verbatim: job.file.name).font(.headline)
+            }
+            Text("Offline Playback").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+            if job.active {
+                if job.state == .waiting && !job.canceling { Label("Waiting", systemImage: "clock") }
+                if job.state == .copying && !job.canceling {
+                    ProgressView(value: Double(job.copied), total: Double(job.fixture.bytes))
+                    Text("\(FileText.bytes(job.copied)) of \(FileText.bytes(job.fixture.bytes))").font(.caption)
+                } else { ProgressView() }
+                Button("Cancel Transfer", role: .destructive) { model.suspendOfflineFill() }
+                    .frame(minHeight: 44).disabled(job.canceling).accessibilityLabel("Cancel Transfer for \(job.file.name)")
+            } else if job.state == .completed {
+                if model.offlinePlayback.contains(scope: job.scope, revision: job.fixture.sha256) {
+                    Label("Ready to Play Offline", systemImage: "checkmark.circle")
+                } else { Label("Completed", systemImage: "checkmark.circle") }
+            } else {
+                if job.state == .canceled { Label("Canceled", systemImage: "xmark.circle") }
+                if let failure = job.failure, job.state == .failed {
+                    Text(verbatim: OfflineCacheIssue.make(failure, limit: model.offlinePlayback.limitBytes).message)
+                        .font(.footnote)
+                }
+                if job.failure != "status-unknown", model.canCacheForOffline(job.file) {
+                    Button("Retry") { model.retryOfflineFill(job) }.frame(minHeight: 44)
+                }
+            }
+        }
+        .padding(.vertical, 6)
     }
 
     private func canShowInFolder(_ job: TransferJob) -> Bool {

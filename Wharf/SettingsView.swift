@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SettingsView: View {
+    @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("appearance") private var appearance = "system"
@@ -46,6 +47,9 @@ struct SettingsView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sheetWidth = $0 }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: PlaybackCacheLimitRoute.self) { _ in
+                if OfflinePlaybackPilot.enabled { PlaybackCacheLimitView(store: model.offlinePlayback) }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }.fontWeight(.semibold)
@@ -142,10 +146,25 @@ struct SettingsView: View {
     private func storageCard(beside: Bool, footerInside: Bool) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                MediaStorageSection(sizeBeside: beside, footerInside: footerInside)
+                MediaStorageSection(sizeBeside: beside, footerInside: footerInside || OfflinePlaybackPilot.enabled)
+                if OfflinePlaybackPilot.enabled {
+                    settingsSeparator()
+                    PlaybackCacheControls(store: model.offlinePlayback)
+                    if footerInside {
+                        playbackCacheFooter
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+                            .padding(.bottom, 16)
+                    }
+                }
             }
             .wharfCard()
-            if !footerInside {
+            if !footerInside && OfflinePlaybackPilot.enabled {
+                playbackCacheFooter
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 2)
+            } else if !footerInside {
                 Text("Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files.")
                     .font(.footnote)
                     .foregroundStyle(SettingsColor.footer)
@@ -155,6 +174,14 @@ struct SettingsView: View {
                     .padding(.top, 4)
             }
         }
+    }
+
+    private var playbackCacheFooter: some View {
+        Text("Wharf may remove items you haven’t played recently to make room. iOS can also clear cached media. Files saved with Download… aren’t affected.")
+            .font(.footnote)
+            .foregroundStyle(SettingsColor.footer)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var aboutCard: some View {
@@ -206,6 +233,174 @@ struct SettingsView: View {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         return "\(short) (\(build))"
+    }
+}
+
+private struct PlaybackCacheLimitRoute: Hashable { }
+
+private enum PlaybackCacheLimit {
+    static let choices: [Int64] = [0, 1_000_000_000, 4_000_000_000, 8_000_000_000]
+
+    static func label(_ bytes: Int64) -> Text {
+        if bytes == 0 { return Text("Off") }
+        return Text(verbatim: formattedBytes(bytes))
+    }
+
+    static func formattedBytes(_ bytes: Int64) -> String {
+        if bytes != 0 { return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .decimal) }
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .decimal
+        formatter.allowedUnits = .useBytes
+        formatter.allowsNonnumericFormatting = false
+        return formatter.string(fromByteCount: bytes)
+    }
+}
+
+private struct PlaybackCacheLimitView: View {
+    @Environment(\.dismiss) private var dismiss
+    let store: OfflinePlaybackStore
+
+    var body: some View {
+        Form {
+            Picker("Playback Cache Limit", selection: Binding(get: { store.limitBytes }, set: { bytes in
+                store.setLimit(bytes)
+                dismiss()
+            })) {
+                ForEach(PlaybackCacheLimit.choices, id: \.self) { bytes in
+                    PlaybackCacheLimit.label(bytes).tag(bytes)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        }
+        .navigationTitle("Playback Cache Limit")
+        .navigationBarTitleDisplayMode(.inline)
+        .tint(WharfColor.accent)
+    }
+}
+
+private struct PlaybackCacheControls: View {
+    let store: OfflinePlaybackStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @AccessibilityFocusState private var focus: Focus?
+    @State private var confirmingClear = false
+    @State private var clearConfirmed = false
+
+    private enum Focus: Hashable { case clear, usage }
+
+    // Retry is meaningful after an error, but not while already-scheduled cleanup
+    // is the only remaining work. New clearable entries can still be removed.
+    private var canClear: Bool {
+        store.canClear && (!store.pendingRemoval || !store.entries.isEmpty || store.loadFailed)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            settingsHeader("Playback Cache")
+            NavigationLink(value: PlaybackCacheLimitRoute()) {
+                HStack(spacing: 8) {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        stackedLimit
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                Text("Playback Cache Limit").fixedSize()
+                                Spacer(minLength: 8)
+                                limitValue.fixedSize()
+                            }
+                            stackedLimit
+                        }
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .font(.body)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Playback Cache Limit")
+            .accessibilityValue(PlaybackCacheLimit.label(store.limitBytes))
+            .accessibilityIdentifier("playback-cache-limit")
+            settingsSeparator()
+            Group {
+                if let bytes = store.usedBytes {
+                    Text("\(PlaybackCacheLimit.formattedBytes(bytes)) used")
+                } else {
+                    Text(verbatim: "—")
+                        .accessibilityLabel("Playback cache usage unavailable")
+                }
+            }
+            .font(.body)
+            .foregroundStyle(SettingsColor.value)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .accessibilityFocused($focus, equals: .usage)
+            .accessibilityIdentifier("playback-cache-usage")
+            settingsSeparator()
+            Button(role: .destructive) { confirmingClear = true } label: {
+                Text("Clear Playback Cache")
+                    .foregroundStyle(canClear ? WharfColor.dynamic(light: 0xB42320, dark: 0xFF857F) : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canClear)
+            .accessibilityFocused($focus, equals: .clear)
+            .accessibilityIdentifier("clear-playback-cache")
+            if store.loadFailed {
+                Text("Couldn't Load Files")
+                    .font(.footnote)
+                    .foregroundStyle(SettingsColor.footer)
+                    .padding(.horizontal, 16)
+                Button("Try Again") { store.reconcile() }
+                    .frame(minHeight: 44)
+                    .padding(.horizontal, 16)
+            } else if store.pendingRemoval {
+                Text("Playback cache cleanup is pending.")
+                    .font(.footnote)
+                    .foregroundStyle(SettingsColor.footer)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+        }
+        .alert("Clear Playback Cache?", isPresented: $confirmingClear) {
+            Button("Clear Playback Cache", role: .destructive) {
+                clearConfirmed = true
+                store.clear()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("This removes cached music and videos from Offline Playback. Files saved with Download… stay where they are.")
+        }
+        .onChange(of: confirmingClear) { _, presenting in
+            guard !presenting, clearConfirmed else { return }
+            clearConfirmed = false
+            Task { @MainActor in
+                await Task.yield()
+                focus = canClear ? .clear : .usage
+            }
+        }
+    }
+
+    private var limitValue: some View {
+        PlaybackCacheLimit.label(store.limitBytes).foregroundStyle(SettingsColor.value)
+    }
+
+    private var stackedLimit: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Playback Cache Limit")
+            limitValue
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

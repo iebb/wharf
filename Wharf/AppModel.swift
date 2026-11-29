@@ -335,6 +335,11 @@ final class AppModel: ObservableObject {
     @Published var pickedFolders: [PickedFolder] = []
     @Published var failedConnections: Set<UUID> = []
     @Published var transfers: [TransferJob] = []
+    // This is deliberately not part of transfer-history persistence or any
+    // destination in the Share extension. Ready state comes from the store.
+    @Published var offlineCacheJob: OfflineCacheJob?
+    @Published var offlineCacheIssue: OfflineCacheIssue?
+    lazy var offlinePlayback = OfflinePlaybackStore()
     @Published var sortKey: SortKey = .name
     @Published var sortDirection: SortDirection = .ascending
     @Published var layout: BrowserLayout = .list
@@ -392,7 +397,7 @@ final class AppModel: ObservableObject {
     }
 
     var activeTransferCount: Int {
-        transfers.filter { ["waiting", "copying", "moving"].contains($0.state) }.count
+        transfers.filter { ["waiting", "copying", "moving"].contains($0.state) }.count + (offlineCacheJob?.active == true ? 1 : 0)
     }
 
     func title(for location: LocationRef) -> String {
@@ -757,6 +762,7 @@ final class AppModel: ObservableObject {
     func saveTransfers() { write(transfers, name: "transfers.json") }
 
     func clearFinished() {
+        if offlineCacheJob?.active != true { offlineCacheJob = nil }
         transfers.removeAll { !["waiting", "copying", "moving"].contains($0.state) }
         write(transfers, name: "transfers.json")
     }

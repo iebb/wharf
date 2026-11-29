@@ -209,6 +209,8 @@ func Call(raw string) string {
 		return streamClose(req.ID)
 	case "readRange":
 		return readRange(req)
+	case "cacheStart", "cacheStatus", "cacheCancel":
+		return offlinePlayback.call(raw)
 	default:
 		return fail("other", "unknown operation", nil)
 	}

@@ -303,7 +303,7 @@ struct FolderView: View {
         if !item.isDir {
             Button("Open") { open(item) }
             if EditorRoute.file(for: item, location: location, directory: path) != nil { Button("Edit") { open(item) } }
-            if playback.isActive && ViewerRouter.isPlayable(item.name) {
+            if playback.isActive && !playback.isOfflinePlayback && ViewerRouter.isPlayable(item.name) {
                 Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { playback.playNext(FileRef(item, location: location, directory: path)) }
                 Button("Add to Queue", systemImage: "text.append") { playback.addToQueue(FileRef(item, location: location, directory: path)) }
             }
@@ -311,6 +311,13 @@ struct FolderView: View {
                 Button("Download…", systemImage: "arrow.down.to.line") {
                     guard offersDownload, !loading, failure == nil, items.contains(item) else { return }
                     transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path, intent: .download)
+                }
+                .disabled(loading)
+            }
+            if failure == nil, model.canCacheForOffline(FileRef(item, location: location, directory: path)) {
+                Button("Cache for Offline Playback", systemImage: "play.rectangle") {
+                    guard !loading, failure == nil, items.contains(item) else { return }
+                    model.cacheForOffline(FileRef(item, location: location, directory: path))
                 }
                 .disabled(loading)
             }
