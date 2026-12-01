@@ -5,10 +5,14 @@ import importlib.util
 import io
 import os
 import plistlib
-import re
+import stat
+import struct
 import subprocess
 import tempfile
 import unittest
+import warnings
+import zipfile
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,6 +24,12 @@ PLACEHOLDER_ID = "12345"
 PLACEHOLDER_HASH = "abcdef0123456789" * 2
 PLACEHOLDER_CERT = b"synthetic certificate"
 SHARE = Path("PlugIns/WharfShare.appex")
+PAYLOAD = "Payload/Wharf.app/"
+
+
+class Unseekable(io.BytesIO):
+    def seek(self, *args):
+        raise io.UnsupportedOperation("not seekable")
 
 
 def write_plist(path, **changes):
@@ -33,7 +43,11 @@ class ExportGate(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
         self.raw = root / "Raw.xcarchive/Products/Applications/Wharf.app"
-        self.signed = root / "Export/Wharf.app"
+        self.signed = root / "Bundle-Fixture/Wharf.app"
+        self.export = root / "Private-Export"
+        self.export.mkdir()
+        self.ipa = self.export / "Wharf.ipa"
+        self.extractions = []
         self.identity = root / "Generated.swift"
         plain = f"{PLACEHOLDER_ID}:{PLACEHOLDER_HASH}".encode()
         self.key = bytes(range(0x80, 0x80 + len(plain)))
@@ -47,7 +61,7 @@ class ExportGate(unittest.TestCase):
         )
         project = root / "project.pbxproj"
         project.write_text("MARKETING_VERSION = 1.0;\nCURRENT_PROJECT_VERSION = 8;\n" * 2)
-        self.env = dict(CI_ARCHIVE_PATH=str(self.raw.parents[2]), CI_APP_STORE_SIGNED_APP_PATH=str(self.signed),
+        self.env = dict(CI_ARCHIVE_PATH=str(self.raw.parents[2]), CI_APP_STORE_SIGNED_APP_PATH=str(self.export),
                         CI_BUILD_NUMBER="1", CI_TEAM_ID=gate.TEAM, WHARF_TELEGRAM_API_ID=PLACEHOLDER_ID,
                         WHARF_TELEGRAM_API_HASH=PLACEHOLDER_HASH)
         self.calls, self.ents, self.bad_signature = [], {}, None
@@ -60,6 +74,7 @@ class ExportGate(unittest.TestCase):
                             **({"NSExtension": {"NSExtensionPointIdentifier": "com.apple.share-services"}}
                                if suffix else {"ITSAppUsesNonExemptEncryption": False}))
                 (bundle / executable).write_bytes(b"synthetic binary" + (b"" if suffix else self.sealed + b"\0" + self.key))
+                (bundle / executable).chmod(0o755)
                 groups = [f"{gate.TEAM}.{gate.HOST_ID}.shared"]
                 if not suffix:
                     groups.append(f"{gate.TEAM}.{gate.HOST_ID}")
@@ -78,122 +93,278 @@ class ExportGate(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def package(self, extra=(), *, descriptors=False, implicit=False, comment=b""):
+        data = Unseekable() if descriptors else io.BytesIO()
+        with zipfile.ZipFile(data, "w", allowZip64=False) as ipa:
+            ipa.comment = comment
+
+            def add(name, mode, content=b"", method=zipfile.ZIP_STORED):
+                entry = zipfile.ZipInfo(name)
+                entry.create_system = 3
+                entry.external_attr = mode << 16
+                entry.extra = struct.pack("<HHII", 0x5855, 8, 0, 0)
+                ipa.writestr(entry, content, compress_type=method)
+
+            if not implicit:
+                add("Payload/", stat.S_IFDIR | 0o755)
+            for path in sorted(self.signed.rglob("*")):
+                name = PAYLOAD + path.relative_to(self.signed).as_posix()
+                if path.is_dir():
+                    if not implicit:
+                        add(name + "/", stat.S_IFDIR | 0o755)
+                else:
+                    method = zipfile.ZIP_DEFLATED if descriptors else zipfile.ZIP_STORED
+                    add(name, stat.S_IFREG | stat.S_IMODE(path.stat().st_mode), path.read_bytes(), method)
+            for name, mode, content in extra:
+                add(name, mode, content)
+        self.ipa.write_bytes(data.getvalue())
+
     def tool(self, args, **kwargs):
         self.assertNotIn("WHARF_TELEGRAM_API_ID", os.environ)
         self.assertNotIn("WHARF_TELEGRAM_API_HASH", os.environ)
+        self.assertEqual(kwargs["timeout"], gate.TOOL_TIMEOUT_SECONDS)
         self.calls.append(args)
         path = Path(args[-1])
+        host = path if path.name == "Wharf.app" else path.parents[1]
+        logical = path if host == self.raw else self.signed / path.relative_to(host)
         if args[:2] == ["codesign", "--display"] and args[2].startswith("--extract-certificates="):
             prefix = args[2].split("=", 1)[1]
             Path(prefix + "0").write_bytes(PLACEHOLDER_CERT)
             return subprocess.CompletedProcess(args, 0, b"")
         if args[:2] == ["codesign", "--display"]:
             self.assertEqual(args[2:-1], ["--entitlements", "-", "--xml"])
-            return subprocess.CompletedProcess(args, 0, plistlib.dumps(self.ents[path]))
+            return subprocess.CompletedProcess(args, 0, plistlib.dumps(self.ents[logical]))
         if args[:2] == ["codesign", "--verify"]:
             self.assertIn("--strict", args)
-            self.assertEqual("--deep" in args, path == self.signed)
-            self.assertTrue(any(arg.startswith("-R=anchor apple generic") for arg in args))
-            return subprocess.CompletedProcess(args, int(path == self.bad_signature), b"", b"tool output is private")
+            self.assertEqual("--deep" in args, path == host)
+            self.assertIn(f'-R=anchor apple generic and certificate leaf[subject.OU] = "{gate.TEAM}" '
+                          'and certificate leaf[field.1.2.840.113635.100.6.1.4] exists', args)
+            self.assertNotEqual(host, self.raw)
+            self.assertNotEqual(host, self.signed)
+            root = host.parents[1]
+            self.extractions.append(root)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+            self.assertEqual({p.name for p in root.iterdir()}, {"Payload"})
+            self.assertEqual(stat.S_IMODE((path / ("Wharf" if path == host else "WharfShare")).stat().st_mode), 0o755)
+            return subprocess.CompletedProcess(args, int(logical == self.bad_signature), b"", b"tool output is private")
         self.assertEqual(args[:-1], ["security", "cms", "-D", "-i"])
         return subprocess.CompletedProcess(args, 0, path.read_bytes())
 
-    def verify(self, error=None):
+    def verify(self, error=None, *, package=True):
+        if package:
+            self.package()
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
             if error:
                 with self.assertRaisesRegex(SystemExit, error) as raised:
                     gate.main(self.identity)
                 self.assertNotIn(PLACEHOLDER_HASH, str(raised.exception))
-                self.assertNotIn("tool output is private", str(raised.exception))
+                for marker in ("tool output is private", "private-tool-arg", "private malformed fixture"):
+                    self.assertNotIn(marker, str(raised.exception))
+                self.assertNotIn(str(self.export.parent), str(raised.exception))
             else:
                 gate.main(self.identity)
+        self.assertNotIn(str(self.export.parent), out.getvalue())
+        self.assertFalse(any(path.exists() for path in self.extractions))
         return out.getvalue()
 
     def test_raw_ad_hoc_source_build_then_distribution_cloud_build(self):
         out = self.verify()
-        self.assertIn("raw archive: Wharf 1.0 (8)", out)
-        self.assertEqual(out.splitlines()[1], "Signed path type: expected-app-directory")
-        self.assertIn("App Store signed export: Wharf 1.0 (1)", out)
-        self.assertEqual([Path(cmd[-1]) for cmd in self.calls if cmd[1] == "--verify"],
-                         [self.signed, self.signed / SHARE])
+        self.assertEqual(out.splitlines(), [
+            "Verified raw archive: Wharf 1.0 (8) and Share.",
+            "Verified App Store signed export: Wharf 1.0 (1) and Share.",
+        ])
+        self.assertEqual([Path(cmd[-1]).name for cmd in self.calls if cmd[1] == "--verify"],
+                         ["Wharf.app", "WharfShare.appex"])
+
+    def test_descriptor_deflate_preserves_nested_files_and_validates_symbols(self):
+        resource = self.signed / "Frameworks/Dummy.framework/Nested"
+        resource.mkdir(parents=True)
+        content = bytes(range(256)) * 1024
+        (resource / "Sample").write_bytes(content)
+        (resource / "Sample").chmod(0o6775)
+        self.package((("Symbols/", stat.S_IFDIR | 0o755, b""),
+                      ("Symbols/Example.symbols", stat.S_IFREG | 0o644, b"sample symbols")), descriptors=True)
+        with zipfile.ZipFile(self.ipa) as ipa:
+            self.assertTrue(any(x.flag_bits & 8 and x.compress_type == zipfile.ZIP_DEFLATED for x in ipa.infolist()))
+        original_tool = self.tool
+
+        def tool(args, **kwargs):
+            if args[:2] == ["codesign", "--verify"] and "--deep" in args:
+                file = Path(args[-1]) / "Frameworks/Dummy.framework/Nested/Sample"
+                self.assertEqual(file.read_bytes(), content)
+                self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o755)
+            return original_tool(args, **kwargs)
+
+        with patch.object(gate.subprocess, "run", tool):
+            self.verify(package=False)
+
+    def test_implicit_directories_are_created_once_and_existing_dirs_fail(self):
+        self.package(implicit=True, comment=b"opaque synthetic ZIP comment")
+        self.verify(package=False)
+        with tempfile.TemporaryDirectory() as temp, self.ipa.open("rb") as source:
+            root = Path(temp)
+            (root / "Payload").mkdir()
+            members = gate.read_ipa_directory(source, self.ipa.stat().st_size)
+            with self.assertRaisesRegex(SystemExit, "conflicting Wharf.ipa paths on this filesystem"):
+                gate.extract_app(source, members, root)
+            self.assertEqual(list((root / "Payload").iterdir()), [])
 
     def test_missing_signed_output_does_not_short_circuit_raw(self):
         del self.env["CI_APP_STORE_SIGNED_APP_PATH"]
         self.assertEqual(self.verify("CI_APP_STORE_SIGNED_APP_PATH is unset").splitlines(), [
             "Verified raw archive: Wharf 1.0 (8) and Share.",
-            "Signed path type: empty-or-unset",
         ])
         write_plist(self.raw / "Info.plist", CFBundleVersion="1")
         self.assertEqual(self.verify("source build number"), "")
 
     def test_unexpected_signed_paths(self):
-        root = self.signed.parents[1]
-        alias = root / "alias"
-        alias.symlink_to(self.raw.parent, target_is_directory=True)
-        export_alias = root / "linked-export"
-        export_alias.symlink_to(self.signed.parent, target_is_directory=True)
-        direct = root / "Wharf.app"
-        direct.symlink_to(self.signed, target_is_directory=True)
-        ipa = root / "Wharf.ipa"
-        ipa.write_bytes(b"not an app")
-        for path, error in ((self.raw, "points into an archive"), (alias / "Wharf.app", "points into an archive"),
-                            (export_alias / "Wharf.app", "linked ancestor"), (self.signed.parent, "direct Wharf.app"), (direct, "direct Wharf.app"),
-                            (ipa, "direct Wharf.app"), (root / "missing/Wharf.app", "direct Wharf.app")):
-            with self.subTest(path=path):
-                self.env["CI_APP_STORE_SIGNED_APP_PATH"] = str(path)
-                self.verify(error)
-
-    def test_signed_path_diagnostic_is_label_only_and_does_not_admit_new_shapes(self):
-        root = self.signed.parents[1]
-        export = root / "sample-private-export"
-        export.mkdir()
-        (export / "Wharf.ipa").write_bytes(b"sample-private-content")
-        sibling = root / "sample-private-sibling.app"
-        sibling.mkdir()
-        (sibling / "different.ipa").touch()  # Only the fixed child is inspected.
-        linked_child = root / "sample-private-linked-child"
-        linked_child.mkdir()
-        (linked_child / "Wharf.ipa").symlink_to(export / "Wharf.ipa")
-        app_link = root / "Wharf.app"
-        app_link.symlink_to(self.signed, target_is_directory=True)
-        ipa_link = root / "sample-private-link.ipa"
-        ipa_link.symlink_to(export / "Wharf.ipa")
-        dangling = root / "sample-private-dangling"
-        dangling.symlink_to(root / "missing")
-        self.env["TEST_UNRELATED"] = "sample-private-environment"
-        for value, label in (
-            ("", "empty-or-unset"),
-            ("sample-private-relative\nforged log line", "relative"),
-            (root / "sample-private-missing", "missing-unreadable-or-other"),
-            (self.identity, "missing-unreadable-or-other"),
-            (sibling, "other-directory"),
-            (linked_child, "other-directory"),
-            (export, "directory-with-ipa"),
-            (export / "Wharf.ipa", "ipa-file"),
-            (f"{app_link}/", "app-symlink"),
-            (ipa_link, "ipa-symlink"),
-            (dangling, "symlink"),
+        self.package()
+        root = self.export.parent
+        linked_export = root / "Linked-Export"
+        linked_export.symlink_to(self.export, target_is_directory=True)
+        linked_root = root / "Linked-Root"
+        linked_root.symlink_to(root, target_is_directory=True)
+        alternate = root / "Alternate"
+        alternate.mkdir()
+        (alternate / "Other.ipa").write_bytes(self.ipa.read_bytes())
+        for value, error in (
+            (self.raw, "points into an archive"),
+            (self.signed, "exact Wharf.ipa child"),
+            (self.ipa, "exact Wharf.ipa child"),
+            (linked_export, "without following links"),
+            (linked_root / self.export.name, "without following links"),
+            (alternate, "exact Wharf.ipa child"),
+            (root / "missing", "exact Wharf.ipa child"),
+            ("private-relative", "canonical absolute export directory"),
+            (f"{self.export}/", "canonical absolute export directory"),
+            (f"{root}/./{self.export.name}", "canonical absolute export directory"),
+            (f"{root}//{self.export.name}", "canonical absolute export directory"),
+            (f"{self.export}/../{self.export.name}", "canonical absolute export directory"),
         ):
-            with self.subTest(label=label):
+            with self.subTest(error=error, value=value):
                 self.env["CI_APP_STORE_SIGNED_APP_PATH"] = str(value)
-                error = ("CI_APP_STORE_SIGNED_APP_PATH must point to an existing, direct Wharf.app"
-                         if value else "CI_APP_STORE_SIGNED_APP_PATH is unset; cannot verify the signed export")
-                out = self.verify(r"^error: Wharf Xcode Cloud: " + re.escape(error) + r"\Z")
-                self.assertEqual(out.splitlines(), [
-                    "Verified raw archive: Wharf 1.0 (8) and Share.",
-                    f"Signed path type: {label}",
-                ])
-        self.assertFalse(any(cmd[1] == "--verify" for cmd in self.calls))
+                self.verify(error, package=False)
+        self.assertFalse(self.extractions)
 
-    def test_signed_path_diagnostic_contains_metadata_errors(self):
-        with patch.object(Path, "lstat", side_effect=PermissionError("sample-private-metadata-error")):
-            self.assertEqual(gate.signed_path_type(str(self.signed)), "missing-unreadable-or-other")
+    def test_fixed_child_must_have_exact_spelling(self):
+        self.package()
+        different = self.export / "wharf.ipa"
+        # Use an intermediate name for macOS case-insensitive filesystems.
+        intermediate = self.export / "intermediate.ipa"
+        self.ipa.rename(intermediate)
+        intermediate.rename(different)
+        self.verify("exact Wharf.ipa (child|filename)", package=False)
 
-    def test_signed_files_cannot_alias_raw_files(self):
-        binary = self.signed / "Wharf"
-        binary.unlink()
-        os.link(self.raw / "Wharf", binary)
-        self.verify("aliases a raw archive file")
+    def test_fixed_child_must_be_an_ordinary_unlinked_file(self):
+        self.ipa.symlink_to(self.raw / "Wharf")
+        self.verify("ordinary Wharf.ipa file", package=False)
+        self.ipa.unlink()
+        os.mkfifo(self.ipa)
+        self.verify("ordinary Wharf.ipa file", package=False)
+        self.ipa.unlink()
+        self.ipa.mkdir()
+        self.verify("ordinary Wharf.ipa file", package=False)
+        self.ipa.rmdir()
+        os.link(self.raw / "Wharf", self.ipa)
+        self.verify("must not be hard-linked", package=False)
+        self.assertFalse(self.extractions)
+
+    def test_raw_member_names_are_not_sanitized(self):
+        for name in (b"", b"Payload//Wharf.app", b"/Payload", b"Payload/../Notes", b"Payload/./Notes",
+                     b"Payload\\Notes", b"Payload:Notes", b"Payload/Notes\0.txt", b"Payload/Notes\n.txt",
+                     b"Payload/.git/config", b".AIRBUILD/Notes", b"__MACOSX/Notes", b"Payload/._Notes"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(SystemExit, "unsafe Wharf.ipa member name"):
+                    gate.member_path(name, 0)
+
+    def test_ambiguous_or_conflicting_member_paths(self):
+        regular = stat.S_IFREG | 0o644
+        results = (
+            (PAYLOAD + "One", PAYLOAD + "One"),
+            (PAYLOAD + "One", PAYLOAD + "one"),
+            (PAYLOAD + "Café/One", PAYLOAD + "Cafe\u0301/Two"),
+            (PAYLOAD + "Node", PAYLOAD + "Node/Child"),
+            (PAYLOAD + "Folder/Child", PAYLOAD + "Folder"),
+        )
+        for first, second in results:
+            with self.subTest(names=(first, second)), warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)  # Expected duplicate fixture only.
+                self.package(((first, regular, b"one"), (second, regular, b"two")))
+                self.verify("duplicate or conflicting Wharf.ipa paths", package=False)
+        self.assertFalse(self.extractions)
+
+    def test_other_apps_extensions_and_special_entries_are_rejected(self):
+        for name, mode, error in (
+            ("Payload/Other.app/Info.plist", stat.S_IFREG, "exactly Payload/Wharf.app"),
+            ("Alternate.app/Info.plist", stat.S_IFREG, "unexpected app or extension"),
+            (PAYLOAD + "PlugIns/Other.appex/Info.plist", stat.S_IFREG, "exactly the tracked Share"),
+            (PAYLOAD + "Hidden/Other.appex/Info.plist", stat.S_IFREG, "unexpected app or extension"),
+            ("Symbols/BundleLink", stat.S_IFLNK, "only ordinary files and directories"),
+            (PAYLOAD + "FixtureFIFO", stat.S_IFIFO, "only ordinary files and directories"),
+            (PAYLOAD + "TypeMismatch/", stat.S_IFREG, "only ordinary files and directories"),
+        ):
+            with self.subTest(name=name):
+                self.package(((name, mode | 0o644, b""),))
+                self.verify(error, package=False)
+        self.assertFalse(self.extractions)
+
+    def test_bounds_and_malformed_directory(self):
+        self.package()
+        intact = self.ipa.read_bytes()
+        for limit, error in (("MAX_IPA_BYTES", "input size"), ("MAX_DIRECTORY_BYTES", "directory is out of bounds"),
+                             ("MAX_ENTRIES", "directory is out of bounds"), ("MAX_NODES", "directory is out of bounds"),
+                             ("MAX_ENTRY_BYTES", "expanded size"), ("MAX_EXPANDED_BYTES", "expanded size")):
+            with self.subTest(limit=limit), patch.object(gate, limit, 1):
+                self.verify(error, package=False)
+        for contents in (intact[:-4], intact + b"trailer", b"not a ZIP" * 4):
+            self.ipa.write_bytes(contents)
+            self.verify("malformed or unsupported", package=False)
+        self.assertFalse(self.extractions)
+
+    def test_crc_failure_in_ignored_symbols_cleans_up(self):
+        self.package((("Symbols/Notes", stat.S_IFREG | 0o644, b"sample fixture CRC marker"),))
+        data = self.ipa.read_bytes()
+        self.ipa.write_bytes(data.replace(b"sample fixture CRC marker", b"Sample fixture CRC marker", 1))
+        staged = []
+        make_temp = gate.TemporaryDirectory
+
+        def track(*args, **kwargs):
+            directory = make_temp(*args, **kwargs)
+            staged.append(Path(directory.name))
+            return directory
+
+        with patch.object(gate, "TemporaryDirectory", track):
+            self.verify("member size or CRC", package=False)
+        self.assertEqual(len(staged), 1)
+        self.assertFalse(staged[0].exists())
+        self.assertFalse(self.extractions)
+
+    def test_incomplete_deflate_stream_is_rejected(self):
+        content = b"ordinary synthetic compression fixture" * 100
+        compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        compressed = (compressor.compress(content) + compressor.flush())[:-1]
+        member = gate.Member(("Symbols", "Notes"), 0o644, False, 8, zlib.crc32(content), len(compressed), len(content), 0)
+        with self.assertRaisesRegex(SystemExit, "invalid Wharf.ipa compression stream"):
+            gate.verify_member(io.BytesIO(compressed), member, None)
+
+    def test_oversized_signing_metadata_is_refused_before_tool_use(self):
+        limit = gate.MAX_SIGNING_METADATA_BYTES
+        for path in (self.signed / "Info.plist", self.signed / SHARE / "embedded.mobileprovision"):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(b" " * (limit + 1))
+                self.verify("oversized Info.plist or provisioning profile in Wharf.ipa")
+                path.write_bytes(original)
+        self.assertFalse(self.extractions)
+        (self.raw / "Info.plist").write_bytes(b" " * (limit + 1))
+        self.verify("oversized Info.plist in raw archive")
+
+    def test_malformed_plist_and_tool_timeout_have_fixed_diagnostics(self):
+        path = self.signed / SHARE / "Info.plist"
+        path.write_bytes(b'<?xml version="1.0"?><plist><dict><key>private malformed fixture</key></plist>')
+        self.verify("missing or invalid Info.plist for signed export WharfShare.appex")
+        with patch.object(gate.subprocess, "run", side_effect=subprocess.TimeoutExpired(["private-tool-arg"], 120)):
+            self.verify(r"cannot read entitlements for raw archive Wharf.app \(timed out\)")
 
     def test_signed_build_and_source_marketing_version(self):
         path = self.signed / SHARE / "Info.plist"
@@ -204,6 +375,9 @@ class ExportGate(unittest.TestCase):
 
     def test_signed_shape_and_compliance(self):
         extra = self.signed / "PlugIns/Unexpected.appex"
+        write_plist(self.signed / SHARE / "Info.plist", NSExtension={"NSExtensionPointIdentifier": "unexpected"})
+        self.verify("wrong extension point")
+        write_plist(self.signed / SHARE / "Info.plist", NSExtension={"NSExtensionPointIdentifier": "com.apple.share-services"})
         extra.mkdir()
         self.verify("exactly the tracked Share")
         extra.rmdir()
