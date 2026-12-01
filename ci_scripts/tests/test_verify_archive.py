@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 import plistlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -111,13 +112,17 @@ class ExportGate(unittest.TestCase):
     def test_raw_ad_hoc_source_build_then_distribution_cloud_build(self):
         out = self.verify()
         self.assertIn("raw archive: Wharf 1.0 (8)", out)
+        self.assertEqual(out.splitlines()[1], "Signed path type: expected-app-directory")
         self.assertIn("App Store signed export: Wharf 1.0 (1)", out)
         self.assertEqual([Path(cmd[-1]) for cmd in self.calls if cmd[1] == "--verify"],
                          [self.signed, self.signed / SHARE])
 
     def test_missing_signed_output_does_not_short_circuit_raw(self):
         del self.env["CI_APP_STORE_SIGNED_APP_PATH"]
-        self.assertIn("Verified raw archive", self.verify("CI_APP_STORE_SIGNED_APP_PATH is unset"))
+        self.assertEqual(self.verify("CI_APP_STORE_SIGNED_APP_PATH is unset").splitlines(), [
+            "Verified raw archive: Wharf 1.0 (8) and Share.",
+            "Signed path type: empty-or-unset",
+        ])
         write_plist(self.raw / "Info.plist", CFBundleVersion="1")
         self.assertEqual(self.verify("source build number"), "")
 
@@ -137,6 +142,52 @@ class ExportGate(unittest.TestCase):
             with self.subTest(path=path):
                 self.env["CI_APP_STORE_SIGNED_APP_PATH"] = str(path)
                 self.verify(error)
+
+    def test_signed_path_diagnostic_is_label_only_and_does_not_admit_new_shapes(self):
+        root = self.signed.parents[1]
+        export = root / "sample-private-export"
+        export.mkdir()
+        (export / "Wharf.ipa").write_bytes(b"sample-private-content")
+        sibling = root / "sample-private-sibling.app"
+        sibling.mkdir()
+        (sibling / "different.ipa").touch()  # Only the fixed child is inspected.
+        linked_child = root / "sample-private-linked-child"
+        linked_child.mkdir()
+        (linked_child / "Wharf.ipa").symlink_to(export / "Wharf.ipa")
+        app_link = root / "Wharf.app"
+        app_link.symlink_to(self.signed, target_is_directory=True)
+        ipa_link = root / "sample-private-link.ipa"
+        ipa_link.symlink_to(export / "Wharf.ipa")
+        dangling = root / "sample-private-dangling"
+        dangling.symlink_to(root / "missing")
+        self.env["TEST_UNRELATED"] = "sample-private-environment"
+        for value, label in (
+            ("", "empty-or-unset"),
+            ("sample-private-relative\nforged log line", "relative"),
+            (root / "sample-private-missing", "missing-unreadable-or-other"),
+            (self.identity, "missing-unreadable-or-other"),
+            (sibling, "other-directory"),
+            (linked_child, "other-directory"),
+            (export, "directory-with-ipa"),
+            (export / "Wharf.ipa", "ipa-file"),
+            (f"{app_link}/", "app-symlink"),
+            (ipa_link, "ipa-symlink"),
+            (dangling, "symlink"),
+        ):
+            with self.subTest(label=label):
+                self.env["CI_APP_STORE_SIGNED_APP_PATH"] = str(value)
+                error = ("CI_APP_STORE_SIGNED_APP_PATH must point to an existing, direct Wharf.app"
+                         if value else "CI_APP_STORE_SIGNED_APP_PATH is unset; cannot verify the signed export")
+                out = self.verify(r"^error: Wharf Xcode Cloud: " + re.escape(error) + r"\Z")
+                self.assertEqual(out.splitlines(), [
+                    "Verified raw archive: Wharf 1.0 (8) and Share.",
+                    f"Signed path type: {label}",
+                ])
+        self.assertFalse(any(cmd[1] == "--verify" for cmd in self.calls))
+
+    def test_signed_path_diagnostic_contains_metadata_errors(self):
+        with patch.object(Path, "lstat", side_effect=PermissionError("sample-private-metadata-error")):
+            self.assertEqual(gate.signed_path_type(str(self.signed)), "missing-unreadable-or-other")
 
     def test_signed_files_cannot_alias_raw_files(self):
         binary = self.signed / "Wharf"

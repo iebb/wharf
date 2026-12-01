@@ -4,6 +4,7 @@ import mmap
 import os
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -163,6 +164,33 @@ def verify_identity(binaries, identity, stage):
                     f"generated Telegram identity {'missing from host' if host else 'found in Share'} in {stage}")
 
 
+def signed_path_type(value):
+    """Classify shape only; never resolve or follow the leaf or the fixed child."""
+    if not value:
+        return "empty-or-unset"
+    path = Path(value)
+    if not path.is_absolute():
+        return "relative"
+    try:
+        mode = path.lstat().st_mode
+    except (OSError, ValueError):
+        return "missing-unreadable-or-other"
+    if stat.S_ISLNK(mode):
+        return {".app": "app-symlink", ".ipa": "ipa-symlink"}.get(path.suffix.lower(), "symlink")
+    if stat.S_ISDIR(mode):
+        if path.name == "Wharf.app":
+            return "expected-app-directory"
+        try:
+            if stat.S_ISREG((path / "Wharf.ipa").lstat().st_mode):
+                return "directory-with-ipa"
+        except OSError:
+            pass
+        return "other-directory"
+    if stat.S_ISREG(mode) and path.suffix.lower() == ".ipa":
+        return "ipa-file"
+    return "missing-unreadable-or-other"
+
+
 def main(identity_path):
     identity = identity_bytes(identity_path)
     project = PROJECT.read_text()
@@ -179,6 +207,7 @@ def main(identity_path):
     print(f"Verified raw archive: Wharf {version} ({build}) and Share.", flush=True)
 
     value = os.environ.get("CI_APP_STORE_SIGNED_APP_PATH")
+    print(f"Signed path type: {signed_path_type(value)}", flush=True)
     require(value, "CI_APP_STORE_SIGNED_APP_PATH is unset; cannot verify the signed export")
     candidate = Path(value)
     # Accept only a direct Wharf.app, not an IPA, wrapper directory or symlink.
