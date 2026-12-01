@@ -492,7 +492,10 @@ def main(identity_path):
 
     cloud_build = os.environ.get("CI_BUILD_NUMBER", "")
     require(re.fullmatch(r"[1-9][0-9]*", cloud_build), "CI_BUILD_NUMBER is missing or invalid")
-    require(os.environ.get("CI_TEAM_ID") == TEAM, "CI_TEAM_ID does not match the expected distribution team")
+    if os.environ.get("CI_TEAM_ID") != TEAM:
+        # Cloud metadata is advisory. The signed IPA must still prove the pinned team.
+        print("warning: Wharf Xcode Cloud: CI_TEAM_ID is missing or different; checking the signed package.",
+              file=sys.stderr, flush=True)
     verify_export(os.environ.get("CI_APP_STORE_SIGNED_APP_PATH"), archive, (version, cloud_build), identity)
     print(f"Verified App Store signed export: Wharf {version} ({cloud_build}) and Share.")
 

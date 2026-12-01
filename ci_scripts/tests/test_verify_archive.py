@@ -23,6 +23,8 @@ spec.loader.exec_module(gate)
 PLACEHOLDER_ID = "12345"
 PLACEHOLDER_HASH = "abcdef0123456789" * 2
 PLACEHOLDER_CERT = b"synthetic certificate"
+OTHER_TEAM = "WRONGTEAM0"
+TEAM_WARNING = "warning: Wharf Xcode Cloud: CI_TEAM_ID is missing or different; checking the signed package.\n"
 SHARE = Path("PlugIns/WharfShare.appex")
 PAYLOAD = "Payload/Wharf.app/"
 
@@ -65,6 +67,7 @@ class ExportGate(unittest.TestCase):
                         CI_BUILD_NUMBER="1", CI_TEAM_ID=gate.TEAM, WHARF_TELEGRAM_API_ID=PLACEHOLDER_ID,
                         WHARF_TELEGRAM_API_HASH=PLACEHOLDER_HASH)
         self.calls, self.ents, self.bad_signature = [], {}, None
+        self.signer_teams = {}
         for app, build in ((self.raw, "8"), (self.signed, "1")):
             for bundle, executable, suffix in ((app, "Wharf", ""), (app / SHARE, "WharfShare", ".share")):
                 identifier = gate.HOST_ID + suffix
@@ -146,14 +149,17 @@ class ExportGate(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
             self.assertEqual({p.name for p in root.iterdir()}, {"Payload"})
             self.assertEqual(stat.S_IMODE((path / ("Wharf" if path == host else "WharfShare")).stat().st_mode), 0o755)
-            return subprocess.CompletedProcess(args, int(logical == self.bad_signature), b"", b"tool output is private")
+            wrong_signer = self.signer_teams.get(logical, gate.TEAM) != gate.TEAM
+            return subprocess.CompletedProcess(args, int(wrong_signer or logical == self.bad_signature),
+                                               b"", b"tool output is private")
         self.assertEqual(args[:-1], ["security", "cms", "-D", "-i"])
         return subprocess.CompletedProcess(args, 0, path.read_bytes())
 
-    def verify(self, error=None, *, package=True):
+    def verify(self, error=None, *, package=True, team_warning=False):
         if package:
             self.package()
-        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
+        with (patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out,
+              contextlib.redirect_stderr(io.StringIO()) as err):
             if error:
                 with self.assertRaisesRegex(SystemExit, error) as raised:
                     gate.main(self.identity)
@@ -164,6 +170,8 @@ class ExportGate(unittest.TestCase):
             else:
                 gate.main(self.identity)
         self.assertNotIn(str(self.export.parent), out.getvalue())
+        self.assertNotIn(OTHER_TEAM, out.getvalue())
+        self.assertEqual(err.getvalue(), TEAM_WARNING if team_warning else "")
         self.assertFalse(any(path.exists() for path in self.extractions))
         return out.getvalue()
 
@@ -175,6 +183,38 @@ class ExportGate(unittest.TestCase):
         ])
         self.assertEqual([Path(cmd[-1]).name for cmd in self.calls if cmd[1] == "--verify"],
                          ["Wharf.app", "WharfShare.appex"])
+
+    def test_team_metadata_missing_empty_or_different_does_not_replace_ipa_verification(self):
+        for reported in (None, "", OTHER_TEAM):
+            with self.subTest(reported=reported):
+                if reported is None:
+                    self.env.pop("CI_TEAM_ID", None)
+                else:
+                    self.env["CI_TEAM_ID"] = reported
+                self.calls.clear()
+                self.assertIn("Verified App Store signed export", self.verify(team_warning=True))
+                self.assertEqual([Path(cmd[-1]).name for cmd in self.calls if cmd[1] == "--verify"],
+                                 ["Wharf.app", "WharfShare.appex"])
+                self.assertEqual(sum(cmd[0] == "security" for cmd in self.calls), 2)
+        del self.env["CI_APP_STORE_SIGNED_APP_PATH"]
+        self.verify("CI_APP_STORE_SIGNED_APP_PATH is unset", team_warning=True)
+
+    def test_team_metadata_cannot_authorize_wrong_signer_or_profile(self):
+        self.env["CI_TEAM_ID"] = OTHER_TEAM
+        for bundle in (self.signed, self.signed / SHARE):
+            with self.subTest(bundle=bundle.name):
+                self.signer_teams[bundle] = OTHER_TEAM
+                out = self.verify(f"strict distribution signature verification failed.*{bundle.name}",
+                                  team_warning=True)
+                self.assertNotIn("Verified App Store signed export", out)
+                del self.signer_teams[bundle]
+
+                profile = bundle / "embedded.mobileprovision"
+                original = profile.read_bytes()
+                write_plist(profile, TeamIdentifier=[OTHER_TEAM])
+                out = self.verify(f"wrong App Store provisioning profile team.*{bundle.name}", team_warning=True)
+                self.assertNotIn("Verified App Store signed export", out)
+                profile.write_bytes(original)
 
     def test_descriptor_deflate_preserves_nested_files_and_validates_symbols(self):
         resource = self.signed / "Frameworks/Dummy.framework/Nested"
@@ -397,9 +437,6 @@ class ExportGate(unittest.TestCase):
             self.bad_signature = bundle
             self.verify("strict distribution signature verification failed")
         self.bad_signature = None
-        self.env["CI_TEAM_ID"] = "WRONGTEAM0"
-        self.verify("CI_TEAM_ID does not match")
-        self.env["CI_TEAM_ID"] = gate.TEAM
         for key, value, error in (("application-identifier", f"{gate.TEAM}.*", "wrong signed application ID"),
                                   ("com.apple.developer.team-identifier", "WRONGTEAM0", "wrong signed application ID"),
                                   ("get-task-allow", True, "wrong signed application ID"),
