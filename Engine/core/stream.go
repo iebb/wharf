@@ -283,8 +283,10 @@ func streamStats(id string) string {
 func streamClose(id string) string {
 	streamMu.Lock()
 	s := streams[id]
-	if musicSlot != nil && musicSlot.id == id {
-		musicSlot.reject(proofAbort)
+	var capture *musicCapture
+	if s != nil && musicSlot != nil && musicSlot.id == id && musicSlot.session == s {
+		capture = musicSlot
+		capture.reject(proofAbort)
 	}
 	delete(streams, id)
 	var srv *http.Server
@@ -301,7 +303,15 @@ func streamClose(id string) string {
 	if srv != nil {
 		_ = srv.Close()
 	}
-	MusicCaptureEnd(id)
+	if capture != nil {
+		// Don't hold up the next stream open on a pending disk operation.
+		select {
+		case <-capture.done:
+			capture.join()
+		default:
+			go capture.join()
+		}
+	}
 	return okData(map[string]any{})
 }
 

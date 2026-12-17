@@ -171,6 +171,12 @@ func MusicCaptureEnd(id string) {
 	}
 	c.reject(proofAbort)
 	streamMu.Unlock()
+	c.join()
+}
+
+// End must join the fd owner even if streamClose is already joining it.
+// Only release this capture's slot, never a subsequent attachment.
+func (c *musicCapture) join() {
 	<-c.done
 	c.mu.Lock()
 	c.snapshot = nil

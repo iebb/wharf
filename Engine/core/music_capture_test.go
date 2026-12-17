@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -100,6 +101,8 @@ func attachMusic(t *testing.T, s *streamSession) (*musicCapture, int, string) {
 	if !MusicCaptureBegin(s.token, fd, s.size) {
 		t.Fatal("did not attach")
 	}
+	// Join before TempDir cleanup removes the stage and before the next test.
+	t.Cleanup(func() { MusicCaptureEnd(s.token) })
 	return musicForID(s.token), fd, name
 }
 
@@ -486,6 +489,56 @@ func TestStreamMusicEndDuringOpenPreservesPlayback(t *testing.T) {
 	checkMusicStatus(t, c, "failed")
 	if *opens != 1 || s.ctx.Err() != nil || s.bytes.Load() != s.size {
 		t.Fatal("ending capture interfered with playback")
+	}
+}
+
+func TestStreamMusicCloseDoesNotWaitForWorker(t *testing.T) {
+	s, _ := musicFixture(t, nil)
+	c, fd, _ := attachMusic(t, s)
+	var next *streamSession
+	func() {
+		// Hold the worker at its final queue cleanup, before it signals done.
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		closed := make(chan struct{})
+		go func() {
+			streamClose(s.token)
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatal("stream close waited for the worker")
+		}
+		if lookupStream(s.token) != nil || s.ctx.Err() == nil || c.ctx.Err() == nil ||
+			musicForID(s.token) != c || MusicCaptureCommit(s.token) {
+			t.Fatal("close did not fence the capture and retain its slot")
+		}
+		// Even a fresh session reusing the fixture token cannot attach yet.
+		next, _ = musicFixture(t, nil)
+		other, _ := musicFD(t)
+		if MusicCaptureBegin(next.token, other, next.size) || unix.Fstat(other, &unix.Stat_t{}) != unix.EBADF {
+			t.Fatal("admitted another writer or leaked its descriptor")
+		}
+	}()
+
+	// Close alone must eventually release the slot, without an explicit End.
+	deadline := time.After(5 * time.Second)
+	for musicForID(s.token) != nil {
+		select {
+		case <-deadline:
+			t.Fatal("close leaked the capture slot")
+		default:
+			runtime.Gosched()
+		}
+	}
+	if unix.Fstat(fd, &unix.Stat_t{}) != unix.EBADF || MusicCaptureCommit(s.token) {
+		t.Fatal("closed capture retained a writer or allowed publication")
+	}
+	fresh, _, _ := attachMusic(t, next)
+	c.join() // a late join of the old capture must not clear the new slot
+	if musicForID(next.token) != fresh {
+		t.Fatal("stale cleanup detached the next capture")
 	}
 }
 
