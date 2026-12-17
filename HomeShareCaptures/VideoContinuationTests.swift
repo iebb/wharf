@@ -24,7 +24,9 @@ final class VideoContinuationTests: XCTestCase {
         openVideoFolder(in: app)
         let tile = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "\(title), video")).firstMatch
         let done = app.navigationBars[title].buttons["Done"].firstMatch
-        visible(tile).tap()
+        visible(tile)
+        capture("video-folder", XCUIScreen.main.screenshot())
+        tile.tap()
         visible(done)
         let first = try await frame()
         XCTAssertLessThan(first.seconds, 4, "First play must open at the beginning")
@@ -109,6 +111,7 @@ final class VideoContinuationTests: XCTestCase {
             let remaining = target - (last?.seconds ?? target)
             try await Task.sleep(for: .seconds(min(3, max(0.3, remaining))))
         } while Date() < deadline
+        if last == nil { capture("unrecognized-frame", XCUIScreen.main.screenshot()) }
         let observed = try XCTUnwrap(last, "Could not locate the moving disc in Tide Turning")
         XCTAssertGreaterThanOrEqual(observed.seconds, target, "Video did not advance")
         return observed
@@ -158,8 +161,9 @@ final class VideoContinuationTests: XCTestCase {
 
     @MainActor @discardableResult
     private func visible(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
-        XCTAssertTrue(element.waitForExistence(timeout: 15) && element.wait(for: \.isHittable, toEqual: true, timeout: 5),
-                      "Expected visible \(element)", file: file, line: line)
+        let ready = element.waitForExistence(timeout: 15) && element.wait(for: \.isHittable, toEqual: true, timeout: 5)
+        if !ready { capture("unexpected-video", XCUIScreen.main.screenshot()) }
+        XCTAssertTrue(ready, "Expected visible \(element)", file: file, line: line)
         return element
     }
 

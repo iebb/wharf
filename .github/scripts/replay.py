@@ -23,7 +23,10 @@ import uuid
 import wave
 
 
-DEADLINE = time.monotonic() + 210  # reserve the rest of four minutes for disposal
+# The initial simulator install alone took over 7 minutes on a cold Xcode 27
+# runner. Keep these infrastructure allowances independent of the player
+# deadlines enforced inside WebDAVReplayTests, and leave time for cleanup.
+DEADLINE = time.monotonic() + 15 * 60
 HOST = '127.0.0.1'
 OPENSSL = next((p for p in ('/opt/homebrew/opt/openssl@3/bin/openssl',
                             '/usr/local/opt/openssl@3/bin/openssl') if Path(p).is_file()), 'openssl')
@@ -39,16 +42,24 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
+def report_checkpoint(output):
+    steps = re.findall(rb'WHARF_REPLAY_STEP ([a-z]+)\b', output)
+    print('Last observed test step:', steps[-1].decode() if steps else 'no test marker', flush=True)
+
+
 def command(*args, **kwargs):
     # No command takes a private key value, password or authorization header as an argument.
     remaining = DEADLINE - time.monotonic()
     require(remaining > 0, 'Replay deadline reached')
-    result = subprocess.run(args, capture_output=True, timeout=remaining, **kwargs)
+    # Print only our allowlisted test markers, never a raw command, key,
+    # HTTP header, launch environment, Xcode output or result bundle.
+    try:
+        result = subprocess.run(args, capture_output=True, timeout=remaining, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        report_checkpoint((exc.stdout or b'') + (exc.stderr or b''))
+        raise RuntimeError(f'{Path(args[0]).name} {args[1]} reached replay deadline') from None
     if result.returncode:
-        # Emit only an allowlisted diagnostic; never dump Xcode output, HTTP headers or raw results.
-        steps = re.findall(rb'WHARF_REPLAY_STEP ([a-z]+)\b', result.stdout + result.stderr)
-        if steps:
-            print('Last observed test step:', steps[-1].decode(), flush=True)
+        report_checkpoint(result.stdout + result.stderr)
         raise RuntimeError(f'{Path(args[0]).name} {args[1]} failed ({result.returncode})')
     return result.stdout.decode(errors='replace').strip()
 
@@ -312,7 +323,9 @@ def main():
                          'com.apple.CoreSimulator.SimRuntime.iOS-' + runtime)
         uuid.UUID(device)
         try:
+            print('Preparing disposable simulator', flush=True)
             command(*SIM, 'bootstatus', device, '-b')
+            print('Simulator booted; creating local media and disposable TLS identity', flush=True)
             run(Path(root), device, nonce)
         finally:
             for action in ['shutdown', 'delete']:
