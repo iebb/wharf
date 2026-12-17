@@ -566,10 +566,8 @@ struct NowPlayingView: View {
             }
             scrubber
             transport
-            PlayerSectionPicker(sections: sections, selection: Binding(
-                get: { section }, set: { viewer.playerSection = $0 }
-            ))
-            .id(PlayerScrollAnchor.reader)
+            PlayerSectionPicker(sections: sections)
+                .id(PlayerScrollAnchor.reader)
         }
         .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)

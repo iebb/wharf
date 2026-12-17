@@ -63,6 +63,10 @@ final class MediaNavigationTests: XCTestCase {
 
         let upNext = visible(app.buttons["Up Next"].firstMatch, "Up Next segment")
         upNext.tap()
+        guard upNext.wait(for: \.isSelected, toEqual: true, timeout: 6) else {
+            capture("unselected-queue")
+            return XCTFail("One tap on Up Next while playing must select the queue")
+        }
         visible(app.buttons["Edit Up Next"].firstMatch, "Nonempty queue")
         let firstQueued = app.buttons.matching(
             NSPredicate(format: "label CONTAINS 'Mudflats' AND value BEGINSWITH '1 of '")
