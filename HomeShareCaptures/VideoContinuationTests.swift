@@ -46,9 +46,15 @@ final class VideoContinuationTests: XCTestCase {
 
         visible(videos).tap()
         visible(app.staticTexts["Continue Watching"].firstMatch)
-        let resume = visible(app.buttons[title].firstMatch)
-        let restart = app.buttons["Start Over, \(title)"].firstMatch
+        let resume = visible(app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'history-videos-play-'")
+        ).firstMatch)
+        XCTAssertEqual(resume.label, title)
+        let restart = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'history-videos-start-over-'")
+        ).firstMatch
         visible(restart)
+        XCTAssertEqual(restart.label, "Start Over, \(title)")
         let detail = try XCTUnwrap(resume.value as? String)
         XCTAssertTrue(detail.contains("seconds played") && detail.contains("left"), detail)
         let bookmark = try XCTUnwrap(detail.split(whereSeparator: { !$0.isNumber }).first.flatMap { Double($0) }, detail)
@@ -75,7 +81,7 @@ final class VideoContinuationTests: XCTestCase {
         capture("start-over", replay.shot)
         done.tap()
         visible(app.staticTexts["Recently Played"].firstMatch)
-        visible(app.buttons["\(title), video"].firstMatch)
+        XCTAssertEqual(visible(resume).label, "\(title), video")
         XCTAssertFalse(restart.exists)
     }
 

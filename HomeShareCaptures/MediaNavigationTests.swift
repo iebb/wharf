@@ -86,9 +86,12 @@ final class MediaNavigationTests: XCTestCase {
         app.launch()
         visible(app.buttons["media-music"].firstMatch, "Music after relaunch").tap()
         let lastPlayed = app.buttons.matching(
-            NSPredicate(format: "label == 'Play Lantern Row' AND value BEGINSWITH 'Last Played'")
+            NSPredicate(format: "identifier BEGINSWITH 'history-music-play-'")
         ).firstMatch
-        visible(lastPlayed, "Only the track that actually played should be Last Played")
+        visible(lastPlayed, "Last Played button after relaunch")
+        XCTAssertEqual(lastPlayed.label, "Play Lantern Row")
+        let detail = try XCTUnwrap(lastPlayed.value as? String)
+        XCTAssertTrue(detail.hasPrefix("Last Played, The Moorings"), "Expected title and artist of the played recording")
         capture("last-played")
 
         // This second Lantern Row must not contribute to the history check above.
