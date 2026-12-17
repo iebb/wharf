@@ -1,0 +1,140 @@
+#if DEBUG && targetEnvironment(simulator)
+import AVFoundation
+import CryptoKit
+import Foundation
+import Testing
+@testable import Wharf
+
+/// One phase per test-host process, on the disposable simulator in replay.sh.
+/// No cache writer, manual fixture route, player seek or extra content read online.
+@Suite(.enabled(if: ProcessInfo.processInfo.environment["WHARF_REPLAY_PHASE"] != nil), .timeLimit(.minutes(1)))
+@MainActor
+struct WebDAVReplayTests {
+    private enum Failure: Error {
+        case environment, policy, initialState, credentials, listing, stream, player, progress, commit, identity, replay
+    }
+
+    private struct Observation: Codable {
+        let id: UUID
+        let progress: Double
+        let requests: Int64?
+        let ranged: Int64?
+        let bytes: Int64?
+    }
+
+    private struct Report: Codable {
+        let phase: String
+        let pid: Int32
+        var songs: [String: Observation] = [:]
+    }
+
+    @Test func play() async throws {
+        print("WHARF_REPLAY_STEP environment")
+        let env = ProcessInfo.processInfo.environment
+        guard let phase = env["WHARF_REPLAY_PHASE"], ["capture", "offline"].contains(phase),
+              let device = env["SIMULATOR_UDID"], device.uppercased() == env["WHARF_REPLAY_DEVICE"]?.uppercased(),
+              let run = env["WHARF_REPLAY_RUN"], let id = UUID(uuidString: run),
+              let port = UInt16(env["WHARF_REPLAY_PORT"] ?? ""), port > 1024 else { throw Failure.environment }
+        guard PlayedMusicPolicy.available, !LyricsPreferences.shared.lookUpOnline else { throw Failure.policy }
+        print("WHARF_REPLAY_STEP storage")
+        let model = AppModel()
+        guard !model.offlinePlayback.loadFailed,
+              model.offlinePlayback.limitBytes == OfflinePlaybackStore.defaultLimit else { throw Failure.initialState }
+        let playback = PlaybackController(model: model)
+        playback.player.isMuted = true
+        defer { playback.close() }
+        let connection = Connection(id: id, name: "Synthetic", service: .webdav,
+                                    address: "https://127.0.0.1:\(port)/", port: nil, user: "fixture",
+                                    share: "", startFolder: "", guest: false, usesPrivateKey: false,
+                                    hostKey: "", fingerprint: "")
+        var report = Report(phase: phase, pid: ProcessInfo.processInfo.processIdentifier)
+        let location = LocationRef.connection(id)
+        if phase == "capture" {
+            guard model.connections.isEmpty, model.offlinePlayback.entries.isEmpty else { throw Failure.initialState }
+            // The only password is a single-use synthetic fixture value. Never put it in a test assertion.
+            print("WHARF_REPLAY_STEP credentials")
+            guard let path = env["WHARF_REPLAY_AUTH_FILE"],
+                  let password = try? String(contentsOfFile: path, encoding: .utf8),
+                  password.count == 32, password.allSatisfy(\.isHexDigit) else { throw Failure.credentials }
+            try model.upsert(connection, password: password, keyPEM: nil, passphrase: nil)
+        } else {
+            guard model.connections == [connection], model.cachedMusicEntries.count == 2 else { throw Failure.initialState }
+            let rows = CachedMusicTrack.rows(from: model.cachedMusicEntries)
+            guard Set(rows.map(\.spokenIdentity)).count == 2 else { throw Failure.identity }
+        }
+
+        for folder in ["East", "West"] {
+            guard let digest = env["WHARF_REPLAY_" + folder.uppercased()], digest.count == 64 else { throw Failure.environment }
+            if phase == "capture" {
+                print("WHARF_REPLAY_STEP listing")
+                let items = try await model.list(location: location, path: folder)
+                guard items.count == 1, let item = items.first, item.name == "Track.m4a" else { throw Failure.listing }
+                let file = FileRef(item, location: location, directory: folder)
+                print("WHARF_REPLAY_STEP streaming")
+                guard playback.start([file], at: 0) else { throw Failure.stream }
+                let advance = try await progress(playback)
+                guard let stream = playback.session, playback.current == file, !playback.isOfflinePlayback,
+                      (playback.player.currentItem?.asset as? AVURLAsset)?.url == stream.url else { throw Failure.stream }
+                print("WHARF_REPLAY_STEP commit")
+                let deadline = ContinuousClock.now + .seconds(10)
+                while !model.cachedMusicEntries.contains(where: { $0.revision == digest }),
+                      model.musicCapture != nil, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                guard let entry = model.cachedMusicEntries.first(where: { $0.revision == digest }),
+                      let owner = model.musicOwner(id), entry.scope == PlayedMusicPolicy.scope(owner: owner, file: file),
+                      entry.name == file.name, entry.byteCount == file.size else { throw Failure.commit }
+                print("WHARF_REPLAY_STEP counters")
+                guard let stats = await stream.stats(), let requests = stats.requests, let ranged = stats.ranged,
+                      let bytes = stats.bytes, bytes >= entry.byteCount, requests >= ranged, ranged > 0 else { throw Failure.stream }
+                report.songs[folder] = Observation(id: entry.id, progress: advance, requests: requests, ranged: ranged, bytes: bytes)
+            } else {
+                // Pick by the persisted row's distinguishing duration, not by order or by a path.
+                print("WHARF_REPLAY_STEP identity")
+                let seconds: Double = folder == "East" ? 12 : 17
+                let rows = CachedMusicTrack.rows(from: model.cachedMusicEntries)
+                guard let row = rows.first(where: { $0.seconds == seconds }),
+                      let entry = model.cachedMusicEntries.first(where: { $0.id == row.id }),
+                      entry.name == "Track.m4a", entry.revision == digest else { throw Failure.identity }
+                print("WHARF_REPLAY_STEP opening")
+                let viewer = ViewerCenter(model: model, playback: playback)
+                try await viewer.openCachedMusic(row.id)
+                let advance = try await progress(playback)
+                print("WHARF_REPLAY_STEP verifying")
+                guard playback.isActive, playback.offlineEntryID == row.id, playback.title == row.title,
+                      playback.session == nil, playback.current == nil, playback.lyrics.state == .idle,
+                      let asset = playback.player.currentItem?.asset as? AVURLAsset, asset.url.isFileURL,
+                      asset.url.deletingLastPathComponent().lastPathComponent == entry.id.uuidString else { throw Failure.replay }
+                // Independently verify the exact file in AVPlayer, not just the cache index.
+                let bytes = try Data(contentsOf: asset.url)
+                let actual = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                guard bytes.count == Int(entry.byteCount), actual == digest else { throw Failure.replay }
+                report.songs[folder] = Observation(id: row.id, progress: advance, requests: nil, ranged: nil, bytes: nil)
+            }
+            playback.close()
+        }
+        guard !LyricsPreferences.shared.lookUpOnline, model.cachedMusicEntries.count == 2 else { throw Failure.policy }
+        let url = URL.cachesDirectory.appending(path: "Replay-\(run)-\(phase).json")
+        try JSONEncoder().encode(report).write(to: url, options: .withoutOverwriting)
+    }
+
+    private func progress(_ playback: PlaybackController) async throws -> Double {
+        let deadline = ContinuousClock.now + .seconds(13)
+        var first: Double?
+        let id = playback.itemID
+        while ContinuousClock.now < deadline {
+            if case .failed = playback.phase { throw Failure.player }
+            guard id == playback.itemID else { throw Failure.player }
+            let player = playback.player
+            let time = player.currentTime().seconds
+            if playback.phase == .ready, player.timeControlStatus == .playing, player.rate > 0,
+               player.currentItem?.status == .readyToPlay, time.isFinite, time >= 0 {
+                if let first, time - first >= 0.75 { return time - first }
+                if first == nil { first = time }
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw Failure.progress
+    }
+}
+#endif
