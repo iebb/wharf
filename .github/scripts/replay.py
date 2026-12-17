@@ -29,6 +29,7 @@ import wave
 # runner. Keep these infrastructure allowances independent of the player
 # deadlines enforced inside WebDAVReplayTests, and leave time for cleanup.
 TAGGED = sys.argv[1:] == ['--tagged']
+SHORT_CONTROL = sys.argv[1:] == ['--short-control']
 # Only the opt-in follow-up installs twice (fresh cache-off and cache-on devices).
 DEADLINE = time.monotonic() + (25 if TAGGED else 15) * 60
 HOST = '127.0.0.1'
@@ -333,7 +334,14 @@ def offline(root, env, address):
 
 
 def run(root, device, nonce, files, baseline):
-    if not TAGGED:
+    if SHORT_CONTROL:
+        # Distinguish rejection after an interrupted range from failure on
+        # clean streams small enough for one 32 KiB read. This is NOT a retry
+        # or a substitute for the ordinary M4As, which remain a blocking test.
+        print('Diagnostic only: two short AAC clips below 32 KiB', flush=True)
+        files = {'/East/Track.m4a': tone(root, 'East', 330, 2), '/West/Track.m4a': tone(root, 'West', 550, 3)}
+        require(all(0 < len(data) < 32768 for data in files.values()), 'Short control outside its size class')
+    elif not TAGGED:
         files = {'/East/Track.m4a': tone(root, 'East', 330, 12), '/West/Track.m4a': tone(root, 'West', 550, 17)}
     context = tls(root, device)
     password = secrets.token_hex(16)
@@ -341,6 +349,8 @@ def run(root, device, nonce, files, baseline):
     env = dict(DEVICE=device, RUN=nonce)
     if TAGGED:
         env['TAGGED'] = '1'
+    if SHORT_CONTROL:
+        env['SHORT_CONTROL'] = '1'
     with Origin((HOST, 0), DAV) as server:
         server.filename, server.mime = ('Track.flac', 'audio/flac') if TAGGED else ('Track.m4a', 'audio/mp4')
         server.context = context
@@ -437,15 +447,14 @@ def fresh(temp, files=None, baseline=False):
 
 
 def main():
-    require(not sys.argv[1:] or TAGGED, 'Unexpected replay arguments')
+    require(not sys.argv[1:] or TAGGED or SHORT_CONTROL, 'Unexpected replay arguments')
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     temp = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
     require(Path.cwd() not in (temp, *temp.parents), 'Runner temp must be outside checkout')
     if not TAGGED:
         return fresh(temp)
 
-    # This step runs directly with python3 -I -B, not through replay.sh.
-    os.umask(0o077)
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix='wharf-songs-', dir=temp) as root:
         files = {
             '/East/Track.flac': tagged_flac(Path(root), 'East', 'First Light', 'Reed Trio',
