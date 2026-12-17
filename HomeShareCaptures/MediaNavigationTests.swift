@@ -28,7 +28,8 @@ final class MediaNavigationTests: XCTestCase {
         }
         visible(music, "Music on Home or in the sidebar").tap()
         captureEmptyLibrary("Music", in: app)
-        openMusicFolder(in: app, device: pad ? "On My iPad" : "On My iPhone")
+        let device = pad ? "On My iPad" : "On My iPhone"
+        openMusicFolder("Harbour Music", in: app, device: device)
 
         // Default filename order starts with 01 Lantern Row and 01 Mudflats.
         // Wait for the tags from both generated albums, not just file names.
@@ -87,6 +88,71 @@ final class MediaNavigationTests: XCTestCase {
         ).firstMatch
         visible(lastPlayed, "Only the track that actually played should be Last Played")
         capture("last-played")
+
+        // This second Lantern Row must not contribute to the history check above.
+        openMusicFolder("Player Lyrics Check", in: app, device: device)
+        try checkPausedLyrics(in: app, device: device)
+    }
+
+    @MainActor
+    private func checkPausedLyrics(in app: XCUIApplication, device: String) throws {
+        let track = "Lantern Row, Wharf Test Tones"
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", track)).firstMatch
+        visible(row, "Timed Lantern Row in Player Lyrics Check")
+        visible(app.buttons["Play All"].firstMatch, "Queue both lyrics fixtures").tap()
+
+        let summary = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@", "\(track), From \(device)")
+        ).firstMatch
+        visible(summary, "Now Playing the timed recording")
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == 'Playing'"), object: summary)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 8), .completed, "Timed Lantern Row did not start")
+        visible(app.buttons["Pause Lantern Row"].firstMatch, "Pause timed Lantern Row").tap()
+        let play = app.buttons["Play Lantern Row"].firstMatch
+        visible(play, "Paused timed Lantern Row")
+
+        // Bring the 0:35 cue into the viewport on both devices, independent of
+        // how long startup took. The lyric button itself performs an exact seek.
+        let position = app.descendants(matching: .any)["Playback Position"].firstMatch
+        func waitForElapsed(_ seconds: Int) {
+            let elapsed = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "value BEGINSWITH %@", "\(seconds) seconds of "), object: position
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [elapsed], timeout: 8), .completed, "Expected \(seconds)s on the player clock")
+        }
+        for (action, seconds) in [("Restart Track", 0), ("Forward 15 Seconds", 15), ("Forward 15 Seconds", 30)] {
+            visible(app.buttons[action].firstMatch, action).tap()
+            waitForElapsed(seconds)
+        }
+        let lyrics = app.buttons["Lyrics"].firstMatch
+        visible(lyrics, "Lyrics segment").tap()
+        let cue = app.buttons["Blue lantern at thirty-five"].firstMatch
+        visible(cue, "Timed lyric at 0:35").tap()
+        XCTAssertTrue(cue.wait(for: \.isSelected, toEqual: true, timeout: 8), "Lyric seek did not finish")
+        waitForElapsed(35)
+        let pausedPosition = try XCTUnwrap(position.value as? String)
+
+        func assertPaused(on segment: XCUIElement) {
+            XCTAssertTrue(segment.isSelected, "Expected \(segment.label) to be selected")
+            XCTAssertEqual(visible(summary, track).value as? String, "Paused", segment.label)
+            XCTAssertTrue(visible(play, "Resume Lantern Row").isEnabled, segment.label)
+            XCTAssertEqual(position.value as? String, pausedPosition, "Playback moved on \(segment.label)")
+        }
+        assertPaused(on: lyrics)
+        capture("lyrics")
+
+        let upNext = visible(app.buttons["Up Next"].firstMatch, "Up Next segment")
+        upNext.tap()
+        let queued = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH 'Untitled Test Tone' AND value == '1 of 1'")
+        ).firstMatch
+        visible(queued, "Untitled Test Tone next after timed Lantern Row")
+        assertPaused(on: upNext)
+        capture("queue")
+
+        visible(lyrics, "Return to Lyrics").tap()
+        XCTAssertTrue(visible(cue, "Original timed lyric").isSelected, "The same lyric should still be current")
+        assertPaused(on: lyrics)
     }
 
     @MainActor
@@ -100,8 +166,8 @@ final class MediaNavigationTests: XCTestCase {
     }
 
     @MainActor
-    private func openMusicFolder(in app: XCUIApplication, device: String) {
-        app.buttons["Browse Folders"].firstMatch.tap()
+    private func openMusicFolder(_ folder: String, in app: XCUIApplication, device: String) {
+        visible(app.buttons["Browse Folders"].firstMatch, "Browse Folders in Music").tap()
         // Exclude the iPad sidebar beneath the picker. Directory listings are
         // snapshots: reopen the root if the background writer is still busy.
         let local = app.buttons.matching(
@@ -118,8 +184,13 @@ final class MediaNavigationTests: XCTestCase {
             guard Date() < deadline else { return XCTFail("WHARF_UI_FIXTURES did not finish generating media") }
             visible(root.buttons.firstMatch, "Back to Browse Folders").tap()
         }
-        visible(app.buttons["Harbour Music"].firstMatch, "Harbour Music folder").tap()
-        XCTAssertTrue(app.navigationBars["Harbour Music"].waitForExistence(timeout: 10), "Selected Harbour Music")
+        // The seventh folder can fall below the bottom inset in the iPad sheet.
+        let target = app.buttons[folder].firstMatch
+        if folder == "Player Lyrics Check", !target.exists || !target.isHittable {
+            visible(app.buttons["Harbour Music"].firstMatch, "Local directory list").swipeUp()
+        }
+        visible(target, "\(folder) folder").tap()
+        XCTAssertTrue(app.navigationBars[folder].waitForExistence(timeout: 10), "Selected \(folder)")
         visible(app.buttons["Open in Music"].firstMatch, "Open in Music").tap()
     }
 
