@@ -307,11 +307,14 @@ struct MusicPresentationTests {
 
     #if DEBUG
     @Test @MainActor func nativeArtworkCatalogAndPlaybackFromInventedTracks() async throws {
-        let model = AppModel()
+        // Keep the native player path, but don't bootstrap shared app data or
+        // launch a second UI fixture generator when WHARF_UI_FIXTURES is set.
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let model = AppModel(isolatedRoot: sandbox)
         let directory = "MusicPresentationTests-" + UUID().uuidString
         let root = model.localRoot.appending(path: directory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
         let cache = MediaDetailsCache(directory: root.appending(path: "Cache"), capacity: 2 << 20)
         var files: [FileRef] = []
         let fixtures: [(String, Data?)] = [("Cover.m4a", cover(.orange)), ("No Cover.m4a", nil)]
@@ -354,6 +357,7 @@ struct MusicPresentationTests {
         #expect(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] == nil)
         playback.close()
         #expect(playback.artwork == nil)
+        await model.mediaHistory.waitForPersistence()
     }
 
     @MainActor

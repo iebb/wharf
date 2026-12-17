@@ -1,4 +1,5 @@
 #if DEBUG
+import Accelerate
 import AVFoundation
 import ImageIO
 import UIKit
@@ -224,11 +225,14 @@ enum DebugMediaFixtures {
             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
         ])
         writer.add(input)
-        writer.startWriting()
+        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         writer.startSession(atSourceTime: .zero)
         let frames = seconds * Int(fps)
         for frame in 0..<frames {
-            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
             guard let pool = adaptor.pixelBufferPool else { break }
             var buffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
@@ -246,7 +250,9 @@ enum DebugMediaFixtures {
                 context.fillEllipse(in: CGRect(x: 20 + progress * CGFloat(width - 80), y: CGFloat(height) * 0.6, width: 40, height: 40))
             }
             CVPixelBufferUnlockBaseAddress(buffer, [])
-            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: fps))
+            guard adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: fps)) else {
+                throw writer.error ?? CocoaError(.fileWriteUnknown)
+            }
         }
         input.markAsFinished()
         await writer.finishWriting()
@@ -254,6 +260,17 @@ enum DebugMediaFixtures {
 
     private static func writeVideo(to url: URL) async throws {
         let width = 640, height = 360, fps: Int32 = 30, frames = 12 * Int(fps)
+        // Reuse the static sky and the sea's 40-pixel repeating pattern rather
+        // than evaluating all 83 million pixels in a debug Swift loop.
+        func pixel(_ blue: Int, _ green: Int, _ red: Int) -> UInt32 {
+            (0xff000000 | UInt32(red) << 16 | UInt32(green) << 8 | UInt32(blue)).littleEndian
+        }
+        let horizon = height * 3 / 5
+        let sky = (0..<horizon).map { y in
+            Array(repeating: pixel(200 - y / 3, 140 + y / 4, 60), count: width)
+        }
+        let sea = (0..<(width + 40)).map { pixel(150, 90, 20 + $0 % 40) }
+        let sunlight = pixel(120, 220, 255)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
@@ -263,31 +280,42 @@ enum DebugMediaFixtures {
             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
         ])
         writer.add(input)
-        writer.startWriting()
+        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         writer.startSession(atSourceTime: .zero)
         for frame in 0..<frames {
-            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
             guard let pool = adaptor.pixelBufferPool else { break }
             var buffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
             guard let buffer else { break }
             CVPixelBufferLockBaseAddress(buffer, [])
-            let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+            let base = CVPixelBufferGetBaseAddress(buffer)!
             let stride = CVPixelBufferGetBytesPerRow(buffer)
-            let horizon = height * 3 / 5
+            func row(_ y: Int) -> UnsafeMutablePointer<UInt32> {
+                (base + y * stride).assumingMemoryBound(to: UInt32.self)
+            }
+            for y in 0..<horizon {
+                row(y).update(from: sky[y], count: width)
+            }
+            sea.withUnsafeBufferPointer { pattern in
+                let start = pattern.baseAddress! + (frame * 3) % 40
+                for y in horizon..<height { row(y).update(from: start, count: width) }
+            }
+            // Preserve the strict radius test, including clipping at each edge.
             let sun = (frame * 2) % width
-            for y in 0..<height {
-                for x in 0..<width {
-                    let p = base + y * stride + x * 4
-                    let inSun = (x - sun) * (x - sun) + (y - 90) * (y - 90) < 900
-                    if inSun { p[0] = 120; p[1] = 220; p[2] = 255 }
-                    else if y < horizon { p[0] = UInt8(200 - y / 3); p[1] = UInt8(140 + y / 4); p[2] = 60 }
-                    else { p[0] = 150; p[1] = 90; p[2] = UInt8(20 + (x + frame * 3) % 40) }
-                    p[3] = 255
+            for y in 61...119 {
+                let pixels = row(y)
+                for x in max(0, sun - 29)..<min(width, sun + 30) {
+                    if (x - sun) * (x - sun) + (y - 90) * (y - 90) < 900 { pixels[x] = sunlight }
                 }
             }
             CVPixelBufferUnlockBaseAddress(buffer, [])
-            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: fps))
+            guard adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: fps)) else {
+                throw writer.error ?? CocoaError(.fileWriteUnknown)
+            }
         }
         input.markAsFinished()
         await writer.finishWriting()
@@ -306,32 +334,44 @@ enum DebugMediaFixtures {
     static func writeAudio(to url: URL, seconds: Int, frequency: Double, tags: [AVMetadataItem]) async throws {
         let raw = url.deletingPathExtension().appendingPathExtension("raw.m4a")
         try? FileManager.default.removeItem(at: raw)
+        defer { try? FileManager.default.removeItem(at: raw) }
         let rate = 44_100.0
         let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
         do {
             let file = try AVAudioFile(forWriting: raw, settings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 128_000,
             ])
-            let chunk: AVAudioFrameCount = 44_100
+            defer { file.close() }
+            // Vectorize the original swelling sine in one-second blocks. The two
+            // stereo channels are identical, and the swell spans block boundaries.
+            let chunk = AVAudioFrameCount(rate)
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk)!
+            buffer.frameLength = chunk
+            let channels = buffer.floatChannelData!
+            let offsets = (0..<Int(chunk)).map { Double($0) / rate }
             for second in 0..<seconds {
-                let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk)!
-                buffer.frameLength = chunk
-                for channel in 0..<2 {
-                    let samples = buffer.floatChannelData![channel]
-                    for i in 0..<Int(chunk) {
-                        let t = Double(second) + Double(i) / rate
-                        let swell = 0.5 + 0.5 * sin(t * 0.7)
-                        samples[i] = Float(0.15 * swell * sin(2 * .pi * frequency * t))
-                    }
-                }
+                try Task.checkCancellation()
+                let time = vDSP.add(Double(second), offsets)
+                let swell = vDSP.add(0.5, vDSP.multiply(0.5, vForce.sin(vDSP.multiply(0.7, time))))
+                let tone = vForce.sin(vDSP.multiply(2 * Double.pi * frequency, time))
+                let samples = vDSP.multiply(vDSP.multiply(0.15, swell), tone)
+                vDSP_vdpsp(samples, 1, channels[0], 1, vDSP_Length(chunk))
+                channels[1].update(from: channels[0], count: Int(chunk))
                 try file.write(from: buffer)
             }
         }
+        // AVAudioFile already produced AAC in an M4A container. Only tagged
+        // tracks need the extra AVFoundation passthrough export.
+        if tags.isEmpty {
+            try FileManager.default.moveItem(at: raw, to: url)
+            return
+        }
         let asset = AVURLAsset(url: raw)
-        guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else { return }
+        guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
         export.metadata = tags
         try await export.export(to: url, as: .m4a)
-        try? FileManager.default.removeItem(at: raw)
     }
 }
 #endif
