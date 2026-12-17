@@ -72,9 +72,14 @@ jobs:
         timeout-minutes: 20
         run: bash .github/scripts/check-simulator.sh
       - name: Play two recordings, stop the local WebDAV server and replay in a new process
+        id: small_replay
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'playback'"
         timeout-minutes: 17
         run: bash .github/scripts/replay.sh
+      - name: Compare tagged FLAC playback with saving off and on, then verify offline replay
+        if: "!cancelled() && matrix.lane == 'playback' && steps.small_replay.outcome == 'success'"
+        timeout-minutes: 27
+        run: python3 -I -B .github/scripts/replay.py --tagged
       - name: Exercise Grid, Photos and selection controls
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
         timeout-minutes: 32
