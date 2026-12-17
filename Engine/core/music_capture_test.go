@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -39,19 +40,24 @@ func (b musicExactBody) Read(p []byte) (int, error) {
 // change, or production test switch. Drive the real loopback handler and fd.
 func musicFixture(t *testing.T, change func(*http.Response)) (*streamSession, *int) {
 	t.Helper()
+	return musicFixtureFor(t, "a b.mp3", musicSample, change)
+}
+
+func musicFixtureFor(t *testing.T, name, sample string, change func(*http.Response)) (*streamSession, *int) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &streamSession{token: t.Name(), size: int64(len(musicSample)), contentType: "audio/mpeg", ctx: ctx, cancel: cancel}
+	s := &streamSession{token: t.Name(), size: int64(len(sample)), contentType: contentTypeFor(name), ctx: ctx, cancel: cancel}
 	s.token = strings.ReplaceAll(s.token, "/", "-")
-	s.music = musicSourceFor(spec{Kind: "webdav", URL: "https://dav.invalid/dav", Root: "music", User: "test", Pass: "test"}, "a b.mp3", &webdav.Object{})
+	s.music = musicSourceFor(spec{Kind: "webdav", URL: "https://dav.invalid/dav", Root: "music", User: "test", Pass: "test"}, name, &webdav.Object{})
 	calls := 0
 	s.music.open = func(ctx context.Context, observe func(*http.Response), options ...fs.OpenOption) (io.ReadCloser, error) {
 		calls++
-		req, _ := http.NewRequestWithContext(ctx, "GET", "https://dav.invalid/dav/music/a%20b.mp3", nil)
+		req, _ := http.NewRequestWithContext(ctx, "GET", "https://dav.invalid/dav/music/"+url.PathEscape(name), nil)
 		req.SetBasicAuth("test", "test")
 		resp := &http.Response{Request: req, StatusCode: 200, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header), TLS: &tls.ConnectionState{
 			HandshakeComplete: true, Version: tls.VersionTLS13, VerifiedChains: [][]*x509.Certificate{{new(x509.Certificate)}},
 		}}
-		data := musicSample
+		data := sample
 		if len(options) > 0 {
 			r := options[0].(*fs.RangeOption)
 			req.Header.Set(r.Header())
@@ -61,7 +67,7 @@ func musicFixture(t *testing.T, change func(*http.Response)) (*streamSession, *i
 		}
 		resp.ContentLength = int64(len(data))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(data)))
-		resp.Header.Set("Content-Type", "audio/mpeg")
+		resp.Header.Set("Content-Type", s.contentType)
 		resp.Header.Set("Cache-Control", "public")
 		resp.Header.Set("ETag", `"v1"`)
 		resp.Body = io.NopCloser(musicExactBody{strings.NewReader(data)})
@@ -114,6 +120,11 @@ func checkMusicGET(t *testing.T, s *streamSession, header, want string) {
 
 func checkMusicStatus(t *testing.T, c *musicCapture, state string) {
 	t.Helper()
+	checkMusicPayloadStatus(t, c, state, musicSample)
+}
+
+func checkMusicPayloadStatus(t *testing.T, c *musicCapture, state, sample string) {
+	t.Helper()
 	if state != "pending" {
 		select {
 		case <-c.done:
@@ -126,7 +137,7 @@ func checkMusicStatus(t *testing.T, c *musicCapture, state string) {
 		t.Fatalf("want %s, got %s", state, status.State)
 	}
 	if state == "complete" {
-		if status.Bytes != int64(len(musicSample)) || status.Digest != fmt.Sprintf("%x", sha256.Sum256([]byte(musicSample))) {
+		if status.Bytes != int64(len(sample)) || status.Digest != fmt.Sprintf("%x", sha256.Sum256([]byte(sample))) {
 			t.Fatal("incorrect coverage or digest")
 		}
 	} else if status.Digest != "" {
@@ -160,6 +171,65 @@ func TestStreamMusicCapturePassivePlayback(t *testing.T) {
 			if err != nil || string(got) != musicSample || int64(*opens) != s.requests.Load() ||
 				(mode == "ranges" && s.bytes.Load() != 20) || (mode == "whole" && s.bytes.Load() != 10) {
 				t.Fatal("unexpected staged file, opens, or transfer count")
+			}
+		})
+	}
+}
+
+func TestStreamMusicCaptureBufferedM4ATail(t *testing.T) {
+	// AVPlayer's probe, full range and subsequent tail in the replay fixture.
+	// Force the difficult ordering: the stage is already verified and closed.
+	sample := strings.Repeat("0123456789abcdefg", 6000)[:99633]
+	tag := fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(sample)))
+	for _, mode := range []string{"same", "replacement", "overlap", "no EOF", "abort"} {
+		t.Run(mode, func(t *testing.T) {
+			var c *musicCapture
+			tail := sample[32768:]
+			if mode == "overlap" {
+				tail = tail[:len(tail)-1] + "X"
+			}
+			s, opens := musicFixtureFor(t, "Track.m4a", sample, func(r *http.Response) {
+				r.Header.Set("ETag", tag)
+				r.Header.Del("Cache-Control")
+				if r.Header.Get("Content-Range") != "bytes 32768-99632/99633" {
+					return
+				}
+				checkMusicStatus(t, c, "pending")
+				if MusicCaptureCommit(c.id) {
+					t.Fatal("committed while tail was still opening")
+				}
+				switch mode {
+				case "replacement":
+					r.Header.Set("ETag", `"v2"`)
+				case "overlap":
+					r.Body = io.NopCloser(musicExactBody{strings.NewReader(tail)})
+				case "no EOF":
+					r.Body = io.NopCloser(strings.NewReader(tail + "X"))
+				case "abort":
+					MusicCaptureEnd(c.id)
+				}
+			})
+			c, _, file := attachMusic(t, s)
+			checkMusicGET(t, s, "bytes=0-1", sample[:2])
+			checkMusicGET(t, s, "bytes=0-99632", sample)
+			checkMusicPayloadStatus(t, c, "complete", sample)
+			checkMusicGET(t, s, "bytes=32768-99632", tail)
+			if *opens != 3 || s.requests.Load() != 3 || s.ranged.Load() != 3 || s.bytes.Load() != 166500 {
+				t.Fatal("unexpected source reads or playback accounting")
+			}
+			if mode != "same" {
+				checkMusicStatus(t, c, "failed")
+				if MusicCaptureCommit(c.id) {
+					t.Fatal("committed after unverifiable tail")
+				}
+				return
+			}
+			checkMusicPayloadStatus(t, c, "complete", sample)
+			if !MusicCaptureCommit(c.id) || MusicCaptureCommit(c.id) {
+				t.Fatal("matching tail did not preserve exactly one commit")
+			}
+			if got, err := os.ReadFile(file); err != nil || string(got) != sample {
+				t.Fatal("tail changed the stage")
 			}
 		})
 	}
@@ -297,7 +367,12 @@ func (musicReplacement) Open(context.Context, ...fs.OpenOption) (io.ReadCloser, 
 func TestStreamMusicCommitFencesLateGET(t *testing.T) {
 	for _, phase := range []string{"verifying", "complete", "closed", "aborted"} {
 		t.Run(phase, func(t *testing.T) {
-			s, _ := musicFixture(t, nil)
+			replaced := false
+			s, _ := musicFixture(t, func(r *http.Response) {
+				if replaced {
+					r.Body = io.NopCloser(musicExactBody{strings.NewReader("abcdefghij")})
+				}
+			})
 			s.obj = musicReplacement{}
 			c, _, _ := attachMusic(t, s)
 			if MusicCaptureCommit(s.token) {
@@ -320,6 +395,7 @@ func TestStreamMusicCommitFencesLateGET(t *testing.T) {
 			default:
 				// A second, same-size object still plays normally but A must
 				// no longer be eligible for publication, even after Poll.
+				replaced = true
 				checkMusicGET(t, s, "", "abcdefghij")
 			}
 			checkMusicStatus(t, c, "failed")
@@ -394,6 +470,23 @@ func TestStreamMusicQueueDropDoesNotWaitForWorker(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("playback waited on a full queue")
+	}
+}
+
+func TestStreamMusicStageReadbackRejectsSnapshotMismatch(t *testing.T) {
+	fd, _ := musicFD(t)
+	stage := musicStage{fd: fd, scratch: make([]byte, musicBlockSize), snapshot: make([]byte, len(musicSample))}
+	defer func() {
+		if stage.fd >= 0 {
+			_ = unix.Close(stage.fd)
+		}
+	}()
+	if !stage.store(musicBlock{0, []byte(musicSample)}, int64(len(musicSample))) {
+		t.Fatal("write failed")
+	}
+	stage.snapshot[0] ^= 1
+	if stage.verify(context.Background()) != "" {
+		t.Fatal("published digest for mismatched overlap evidence")
 	}
 }
 

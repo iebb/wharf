@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -14,6 +15,8 @@ const (
 	musicSizeLimit = 8_000_000_000
 	musicBlockSize = 64 << 10
 	musicQueueSize = 64
+	// Bound the extra proof retained for small, fully buffered songs.
+	musicSnapshotLimit = 1 << 20
 )
 
 // streamMu protects attachment. Retain the slot even after streamClose
@@ -31,13 +34,14 @@ type musicCapture struct {
 	bytes   atomic.Int64
 	digest  string // published only via done, after closing the stage
 
-	// Never hold this mutex over disk, network, queue sends, or a join.
+	// Never hold this mutex over disk, network, blocking sends, or a join.
 	mu       sync.Mutex
 	tag      string
 	requests int
 	active   int // open GETs, excluding already served queued markers
 	inflight int // includes all markers not yet consumed by the worker
 	sealed   bool
+	snapshot []byte // immutable from seal through Commit/End, or nil for large files
 }
 
 type musicBlock struct {
@@ -127,6 +131,9 @@ func MusicCaptureEnd(id string) {
 	c.cancel()
 	streamMu.Unlock()
 	<-c.done
+	c.mu.Lock()
+	c.snapshot = nil
+	c.mu.Unlock()
 	streamMu.Lock()
 	if musicSlot == c {
 		musicSlot = nil
@@ -146,9 +153,15 @@ func MusicCapturePoll(id string) string {
 		status.Bytes = c.bytes.Load()
 		select {
 		case <-c.done:
+			c.mu.Lock()
 			if c.digest != "" && c.ctx.Err() == nil {
-				status = musicStatus{State: "complete", Bytes: c.size, Digest: c.digest}
+				if c.inflight == 0 {
+					status = musicStatus{State: "complete", Bytes: c.size, Digest: c.digest}
+				} else {
+					status.State = "pending"
+				}
 			}
+			c.mu.Unlock()
 		default:
 			status.State = "pending"
 		}
@@ -166,9 +179,11 @@ func (s *streamSession) startMusicReadLocked() *musicCapture {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Verification freezes the snapshot. Any further GET before Commit
-	// could play a replacement; abandon only the fill, not the new GET.
-	if c.sealed || c.ctx.Err() != nil || c.requests >= 4096 || c.active >= 8 {
+	// AVPlayer can re-request the tail after buffering the whole song. A
+	// sealed stage cannot be reopened: require independent overlap evidence
+	// or abandon just the fill. Register before opening even for duplicates.
+	if c.ctx.Err() != nil || c.requests >= 4096 || c.active >= 8 ||
+		(c.sealed && int64(len(c.snapshot)) != c.size) {
 		c.cancel()
 		return nil
 	}
@@ -194,8 +209,24 @@ func (c *musicCapture) accept(tag string) bool {
 func (c *musicCapture) offer(block musicBlock) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.sealed || c.ctx.Err() != nil {
+	if c.ctx.Err() != nil {
 		return false
+	}
+	if c.sealed {
+		// No queued writer remains. Compare each bounded block in memory;
+		// only serveStream's clean EOF/close marker can retire this GET.
+		if block.data == nil {
+			c.active--
+			c.inflight--
+			return true
+		}
+		end := block.offset + int64(len(block.data))
+		if block.offset < 0 || end < block.offset || end > int64(len(c.snapshot)) ||
+			!bytes.Equal(c.snapshot[block.offset:end], block.data) {
+			c.cancel()
+			return false
+		}
+		return true
 	}
 	select {
 	case c.queue <- block:
@@ -223,6 +254,9 @@ func (c *musicCapture) capture(offset int64, p []byte) {
 func (c *musicCapture) run(fd int) {
 	defer close(c.done)
 	stage := musicStage{fd: fd, scratch: make([]byte, musicBlockSize)}
+	if c.size <= musicSnapshotLimit {
+		stage.snapshot = make([]byte, c.size)
+	}
 	defer func() {
 		if stage.fd >= 0 {
 			_ = unix.Close(stage.fd)
@@ -249,7 +283,10 @@ func (c *musicCapture) run(fd int) {
 			c.mu.Lock()
 			c.inflight--
 			seal := c.inflight == 0 && stage.covered == c.size
-			c.sealed = seal
+			if seal {
+				c.sealed = true
+				c.snapshot = stage.snapshot
+			}
 			c.mu.Unlock()
 			if seal {
 				c.digest = stage.verify(c.ctx)
