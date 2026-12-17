@@ -21,10 +21,11 @@ type musicExtent struct {
 }
 
 type musicStage struct {
-	fd      int
-	scratch []byte
-	extents []musicExtent
-	covered int64
+	fd       int
+	scratch  []byte
+	extents  []musicExtent
+	covered  int64
+	snapshot []byte
 }
 
 func (s *musicStage) store(block musicBlock, size int64) bool {
@@ -64,6 +65,9 @@ func (s *musicStage) store(block musicBlock, size int64) bool {
 		if err != nil || n != len(part) {
 			return false
 		}
+		if s.snapshot != nil {
+			copy(s.snapshot[pos:limit], part)
+		}
 		s.extents[i-1].sum.Write(part)
 		s.extents[i-1].hi = limit
 		s.covered += int64(n)
@@ -100,7 +104,8 @@ func (s *musicStage) verify(ctx context.Context) string {
 			}
 			buf := s.scratch[:min(e.hi-pos, int64(len(s.scratch)))]
 			n, err := unix.Pread(reader, buf, pos)
-			if err != nil || n != len(buf) {
+			// Bind late overlap checks to the same bytes as the whole-file digest.
+			if err != nil || n != len(buf) || (s.snapshot != nil && !bytes.Equal(buf, s.snapshot[pos:pos+int64(n)])) {
 				return ""
 			}
 			actual.Write(buf)
