@@ -318,3 +318,76 @@ final class MediaNavigationTests: XCTestCase {
         add(attachment)
     }
 }
+
+extension MediaNavigationTests {
+    @MainActor
+    func testTabletFolderAndSidebar() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad only")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        let app = XCUIApplication()
+        app.launchEnvironment["WHARF_UI_FIXTURES"] = "1"
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                               "-appearance", "light", "-lyrics.onlineConsent.v1", "disabled"]
+        app.launch()
+        visible(app.buttons["sidebar-home"].firstMatch, "iPad sidebar")
+        let window = app.windows.firstMatch.frame
+        XCTAssertGreaterThan(window.width, window.height, "Expected landscape iPad")
+
+        let music = app.buttons["media-music"].firstMatch
+        visible(music, "Music in the sidebar").tap()
+        // Browse Folders works from both the empty library and the history toolbar.
+        openMusicFolder("Harbour Music", in: app, device: "On My iPad")
+        let folder = app.navigationBars["Harbour Music"].firstMatch
+        let options = folder.descendants(matching: .any)["Folder Options"].firstMatch
+        visible(options, "Harbour Music folder")
+        let track = "Lantern Row, The Moorings"
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", track)).firstMatch
+        visible(row, "Tagged Lantern Row in Harbour Music")
+        visible(app.buttons["Play All"].firstMatch, "Play All in Harbour Music").tap()
+
+        func assertPlaying() throws {
+            let playing = app.descendants(matching: .any).matching(NSPredicate(
+                format: "label == %@ AND value == 'Playing'", "\(track), From On My iPad"
+            )).firstMatch
+            visible(playing, "Playing Lantern Row from Harbour Music")
+            let position = app.descendants(matching: .any)["Playback Position"].firstMatch
+            XCTAssertTrue(position.waitForExistence(timeout: 8))
+            let start = try XCTUnwrap(position.value as? String)
+            let advanced = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "value != nil AND value != %@", start), object: position
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 8), .completed, "Lantern Row did not advance")
+        }
+
+        let minis = app.buttons.matching(NSPredicate(format: "label == 'Open Now Playing'"))
+        func playingMini() -> XCUIElement {
+            let mini = visible(minis.firstMatch, "Mini player title button")
+            XCTAssertEqual(minis.count, 1)
+            XCTAssertEqual(mini.value as? String, "\(track), Playing")
+            return mini
+        }
+
+        try assertPlaying()
+        visible(app.buttons["Done"].firstMatch, "Done in the player detail pane").tap()
+        visible(options, "Done returns to Harbour Music")
+        XCTAssertTrue(visible(music, "Music after Done").isSelected)
+        let folderMini = playingMini()
+        let search = visible(app.textFields["Search This Folder"].firstMatch, "Folder search")
+        XCTAssertLessThanOrEqual(folderMini.frame.maxY, search.frame.minY)
+        capture("tablet-mini")
+
+        folderMini.tap()
+        try assertPlaying()
+        let videos = visible(app.buttons["media-videos"].firstMatch, "Videos beside Now Playing")
+        videos.tap()
+        XCTAssertTrue(videos.wait(for: \.isSelected, toEqual: true, timeout: 8))
+        XCTAssertTrue(app.navigationBars["Videos"].firstMatch.waitForExistence(timeout: 8))
+        let videosMini = playingMini()
+        visible(app.buttons["Pause Lantern Row"].firstMatch, "Pause from Videos").tap()
+        visible(app.buttons["Play Lantern Row"].firstMatch, "Resume from Videos")
+        XCTAssertEqual(videosMini.value as? String, "\(track), Paused")
+        capture("tablet-paused")
+    }
+}
