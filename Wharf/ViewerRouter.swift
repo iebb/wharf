@@ -1072,7 +1072,10 @@ struct ViewerColumn: View {
     var body: some View {
         switch viewer.surface {
         case .video: VideoViewerScreen(presented: false)
-        case .nowPlaying: NowPlayingView(inColumn: true)
+        case .nowPlaying:
+            // The inline Done row doesn't supply a stack. Replace the browser's
+            // stack like video does, or its pushed folder can stay above the player.
+            NavigationStack { NowPlayingView(inColumn: true) }
         case .images: ViewerImages()
         case .editor: EditorViewerScreen()
         case nil: EmptyView()
