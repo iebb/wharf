@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run one native UI lane on a fresh, disposable GitHub-hosted Simulator.
 set -euo pipefail
-lane=${1:?specify grid, selection, phone, tablet, or video}
+lane=${1:?specify grid, phone, tablet, or video}
 case "$DESTINATION" in
   'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2') phone='iPhone 18 Pro'; runtime='com.apple.CoreSimulator.SimRuntime.iOS-27-2' ;;
   'platform=iOS Simulator,name=iPhone 17 Pro,OS=26.5') phone='iPhone 17 Pro'; runtime='com.apple.CoreSimulator.SimRuntime.iOS-26-5' ;;
@@ -12,22 +12,18 @@ case "$lane" in
     model="$phone"
     cases=(FolderErrorActionsTests FolderGridNavigationTests FolderTileMenuTests TelegramChatTileMenuTests SelectionSafetyTests)
     minimum=9 ;;
-  selection)
-    model="$phone"
-    cases=(SelectionSafetyTests/testMovedFileDoesNotSelectReplacementFolder)
-    minimum=1 ;;
   video)
     model="$phone"
     cases=(VideoContinuationTests)
     minimum=1 ;;
   phone|tablet)
     model="$phone"
-    cases=(MediaNavigationTests)
+    cases=(MediaNavigationTests/testLocalMusicPlaybackAndQueue MediaNavigationTests/testTimedLyricsAndPausedQueue)
     minimum=2
     if [[ "$lane" == tablet ]]; then
       model='iPad Pro 13-inch (M5)'
-      cases+=(TabletVideoTests)
-      minimum=3
+      cases+=(MediaNavigationTests/testTabletFolderAndSidebar MediaNavigationTests/testTabletToolbarActions TabletVideoTests)
+      minimum=6
     fi ;;
   *) exit 2 ;;
 esac
@@ -61,7 +57,7 @@ xcodebuild "$action" -jobs 3 -project Wharf.xcodeproj -scheme HomeShareCaptures 
   -destination "platform=iOS Simulator,id=$uuid" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
   -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
   -resultBundlePath "$result" "${suite_args[@]}" || status=$?
-if [[ "$lane" != grid && -d "$result" ]]; then
+if [[ -d "$result" ]]; then
   out="$RUNNER_TEMP/$lane-attachments"
   xcrun xcresulttool export attachments --path "$result" --output-path "$out"
   python3 .github/scripts/export-screens.py "$out" "$RUNNER_TEMP/WharfScreens/$lane"
