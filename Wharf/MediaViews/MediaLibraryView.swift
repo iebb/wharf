@@ -40,6 +40,7 @@ struct MediaLibraryView: View {
     @State private var opening: Task<Void, Never>?
     @State private var issue: OpenIssue?
     @State private var leadPreview: MediaLibraryArtwork.Preview?
+    @State private var cacheRowHeight: CGFloat = 55 // CachedMusicSection's minimum until measured.
 
     private enum OpenIssue { case changed, unavailable }
 
@@ -150,7 +151,10 @@ struct MediaLibraryView: View {
                 }
                 // The sheet presenter must outlive removal of the last copy,
                 // a history clear, and changes to the history search.
-                if cacheAvailable { CachedMusicSection() }
+                if cacheAvailable {
+                    CachedMusicSection()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cacheRowHeight = $0 }
+                }
                 if !loading {
                     if !sections.continuing.isEmpty {
                         heading("Continue Watching", layout: layout)
@@ -172,9 +176,14 @@ struct MediaLibraryView: View {
                         }
                     }
                     if cacheAvailable && empty {
-                        // Never cover the cache route with a full-page overlay.
+                        // Mirror the cache row's height below the message to match Videos' center.
+                        // A minimum lets the row grow and scroll in shorter panes.
+                        let center = layout.wide && query.isEmpty && !type.isAccessibilitySize
                         emptyContent.fixedSize(horizontal: false, vertical: true)
-                            .padding(.vertical, 24).listRowSeparator(.hidden)
+                            .padding(.vertical, 24)
+                            .frame(minHeight: center ? max(0, layout.size.height - 2 * cacheRowHeight) : nil)
+                            .listRowInsets(center ? EdgeInsets() : nil)
+                            .listRowSeparator(.hidden)
                     } else if library == .music && playerActive && !cacheAvailable && sections.history.isEmpty && query.isEmpty {
                         browseRow
                     }
