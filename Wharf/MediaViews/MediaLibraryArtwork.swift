@@ -53,6 +53,8 @@ struct MediaLibraryFilmTile: View {
     let image: UIImage?
     let progress: MediaLibraryProgress?
     let width: CGFloat
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -62,8 +64,20 @@ struct MediaLibraryFilmTile: View {
                 .overlay {
                     if let image, image.size.width * image.scale >= width, image.size.height * image.scale >= width * 9 / 16 {
                         Image(uiImage: image).resizable().scaledToFill()
-                    } else {
+                    } else if progress == nil {
                         Image(systemName: "film.fill").font(.system(size: 22)).foregroundStyle(WharfColor.mutedForeground)
+                    }
+                }
+                .overlay {
+                    if progress != nil {
+                        // The thumbnail and title are one native resume button.
+                        // This cue is decorative; Start Over remains a sibling.
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(.black.opacity(reduceTransparency || contrast == .increased ? 1 : 0.65), in: Circle())
+                            .allowsHitTesting(false)
                     }
                 }
                 .clipShape(shape)
