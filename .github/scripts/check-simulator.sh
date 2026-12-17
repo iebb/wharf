@@ -9,7 +9,8 @@ suites=(
   TrackRowSourceTests TelegramMusicCoverTests MediaHistoryTests MediaLibraryHistoryTests
   MediaLibraryTests PlayerQueueTests PlayerSectionTests CachedMusicConfirmationTests
   CachedMusicPresentationTests CachedRecordingIdentityTests OfflinePlaybackRefreshTests
-  OfflinePlaybackStoreTests PlayedMusicCaptureTests
+  OfflinePlaybackStoreTests PlayedMusicCaptureTests MediaPlayerIntegrationTests
+  OfflinePlaybackRoutingTests A11yPlayerTests A11yViewersTests TelegramFileSelectionTests
 )
 selected=()
 for suite in "${suites[@]}"; do selected+=("-only-testing:WharfTests/$suite"); done
