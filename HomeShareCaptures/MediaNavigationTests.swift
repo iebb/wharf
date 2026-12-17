@@ -44,6 +44,10 @@ final class MediaNavigationTests: XCTestCase {
         playAll.tap()
 
         let pause = visible(app.buttons["Pause Lantern Row"].firstMatch, "Playing Lantern Row")
+        if pad {
+            XCTAssertTrue(visible(music, "Music beside Now Playing").isSelected)
+            visible(app.buttons["Done"].firstMatch, "Minimize from the iPad detail pane")
+        }
         let cover = app.buttons["Cover"].firstMatch
         XCTAssertTrue(visible(cover, "Cover segment").isSelected)
         // Pause can also appear while buffering. Require the actual media clock
@@ -89,6 +93,13 @@ final class MediaNavigationTests: XCTestCase {
         XCTAssertEqual(mini.value as? String, "Mudflats, Saltmarsh, Paused")
         visible(app.buttons["Play Mudflats"].firstMatch, "Mini player stays paused after Next")
         capture("mini")
+        if pad {
+            visible(app.navigationBars["Harbour Music"].firstMatch, "Done returns to the same music folder")
+            XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == 'Open Now Playing'")).count, 1)
+            let search = visible(app.textFields["Search This Folder"].firstMatch, "Folder search below the player")
+            XCTAssertLessThanOrEqual(mini.frame.maxY, search.frame.minY)
+            XCTAssertTrue(visible(music, "Music after Done").isSelected)
+        }
         mini.tap()
         visible(paused, "Reopening Now Playing must preserve the paused song")
 
@@ -104,6 +115,20 @@ final class MediaNavigationTests: XCTestCase {
         XCTAssertTrue(detail.hasPrefix("Last Played, The Moorings"), "Expected title and artist of the played recording")
         capture("last-played")
 
+        // Only start a second play after confirming that the paused skip
+        // did not change history. Switch sections while audio is active.
+        if pad {
+            lastPlayed.tap()
+            visible(pause, "Playing from Last Played")
+            visible(videos, "Switch from Now Playing to Videos").tap()
+            XCTAssertTrue(videos.wait(for: \.isSelected, toEqual: true, timeout: 8))
+            visible(mini, "Now Playing on Videos")
+            XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == 'Open Now Playing'")).count, 1)
+            visible(pause, "Pause remains available from Videos").tap()
+            visible(app.buttons["Play Lantern Row"].firstMatch, "Paused from Videos")
+            XCTAssertEqual(mini.value as? String, "Lantern Row, The Moorings, Paused")
+            capture("sidebar-pause")
+        }
     }
 
     // Exercise the lyrics path even if a history assertion failed. This suite
@@ -209,21 +234,32 @@ final class MediaNavigationTests: XCTestCase {
             guard Date() < deadline else { return XCTFail("WHARF_UI_FIXTURES did not finish generating media") }
             visible(root.buttons.firstMatch, "Back to Browse Folders").tap()
         }
-        // The seventh folder can fall below the bottom inset in the iPad sheet.
+        // A partly exposed last row can report hittable even when tapping
+        // its center would open the parent via the fixed bottom button.
         let target = app.buttons[folder].firstMatch
-        if folder == "Player Lyrics Check", !target.exists || !target.isHittable {
-            visible(app.buttons["Harbour Music"].firstMatch, "Local directory list").swipeUp()
+        let open = app.buttons["Open in Music"].firstMatch
+        if folder == "Player Lyrics Check" {
+            let footer = visible(open, "Open in Music on the root directory")
+            if !target.exists || !target.isHittable || target.frame.maxY >= footer.frame.minY - 4 {
+                visible(app.buttons["Harbour Music"].firstMatch, "Local directory list").swipeUp()
+            }
+            visible(target, "Timed lyrics directory")
+            capture("lyrics-picker")
+            XCTAssertLessThan(target.frame.midY, footer.frame.minY, "Lyrics folder is behind Open in Music")
         }
         visible(target, "\(folder) folder").tap()
-        XCTAssertTrue(app.navigationBars[folder].waitForExistence(timeout: 10), "Selected \(folder)")
-        visible(app.buttons["Open in Music"].firstMatch, "Open in Music").tap()
+        guard app.navigationBars[folder].waitForExistence(timeout: 10) else {
+            capture(folder == "Player Lyrics Check" ? "lyrics-selection" : "music-selection")
+            return XCTFail("Selected \(folder)")
+        }
+        visible(open, "Open in Music").tap()
     }
 
     @MainActor @discardableResult
     private func visible(_ element: XCUIElement, _ description: String,
                          file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
         let ready = element.waitForExistence(timeout: 12) && element.wait(for: \.isHittable, toEqual: true, timeout: 4)
-        if !ready { capture("unexpected-navigation") }
+        if !ready { capture(name.contains("testTimedLyrics") ? "unexpected-lyrics" : "unexpected-navigation") }
         XCTAssertTrue(ready, "Expected visible \(description)", file: file, line: line)
         return element
     }
