@@ -76,7 +76,7 @@ struct MediaLibraryFilmTile: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 32, height: 32)
-                            .background(.black.opacity(reduceTransparency || contrast == .increased ? 1 : 0.65), in: Circle())
+                            .background(.black.opacity(reduceTransparency || contrast == .increased ? 1 : 0.64), in: Circle())
                             .allowsHitTesting(false)
                     }
                 }
