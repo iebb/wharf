@@ -355,10 +355,14 @@ extension MediaNavigationTests {
             let position = app.descendants(matching: .any)["Playback Position"].firstMatch
             XCTAssertTrue(position.waitForExistence(timeout: 8))
             let start = try XCTUnwrap(position.value as? String)
-            let advanced = XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "value != nil AND value != %@", start), object: position
-            )
-            XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 8), .completed, "Lantern Row did not advance")
+            let limit = Date().addingTimeInterval(8)
+            var current = start
+            while current == start && Date() < limit {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+                current = try XCTUnwrap(position.value as? String)
+            }
+            XCTAssertNotEqual(current, start, "Lantern Row did not advance")
+            XCTAssertTrue(playing.exists)
         }
 
         let minis = app.buttons.matching(NSPredicate(format: "label == 'Open Now Playing'"))
@@ -389,5 +393,52 @@ extension MediaNavigationTests {
         visible(app.buttons["Play Lantern Row"].firstMatch, "Resume from Videos")
         XCTAssertEqual(videosMini.value as? String, "\(track), Paused")
         capture("tablet-paused")
+    }
+}
+
+extension MediaNavigationTests {
+    /// Inspect only the locally generated song. Do not select a share target
+    /// or export screenshots of the system activity sheet.
+    @MainActor
+    func testTabletToolbarActions() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad only")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchEnvironment["WHARF_UI_FIXTURES"] = "1"
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                               "-appearance", "light", "-lyrics.onlineConsent.v1", "disabled"]
+        app.launch()
+        visible(app.buttons["media-music"].firstMatch, "Music on iPad").tap()
+        openMusicFolder("Harbour Music", in: app, device: "On My iPad")
+        visible(app.buttons["Play All"].firstMatch, "Play All in Harbour Music").tap()
+        visible(app.buttons["Pause Lantern Row"].firstMatch, "Pause before toolbar check").tap()
+        visible(app.buttons["Play Lantern Row"].firstMatch, "Paused on Lantern Row")
+        let bar = app.navigationBars["Now Playing"].firstMatch
+        let done = visible(bar.buttons["Done"].firstMatch, "Done in the native toolbar")
+        let share = visible(bar.buttons["Share"].firstMatch, "Share in the native toolbar")
+        let more = visible(bar.descendants(matching: .any)["Player Options"].firstMatch, "Player Options in the native toolbar")
+        let left = done.frame, first = share.frame, second = more.frame
+        print("WHARF_TABLET_BAR done=\(left) share=\(first) options=\(second)")
+        capture("tablet-header")
+        XCTAssertLessThanOrEqual(abs(first.midY - left.midY), 2)
+        XCTAssertLessThanOrEqual(abs(second.midY - left.midY), 2)
+        XCTAssertGreaterThanOrEqual(second.midX - first.midX, 44)
+        XCTAssertGreaterThanOrEqual(min(first.width, first.height, second.width, second.height), 44)
+        let info = app.buttons["Get Info"].firstMatch
+        let shared = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", ["01 Lantern Row", "01 Lantern Row.m4a"])).firstMatch
+        more.tap()
+        XCTAssertTrue(info.waitForExistence(timeout: 8))
+        XCTAssertFalse(shared.exists)
+        // Dismiss in blank space above the sidebar's Locations section.
+        let dismiss = app.descendants(matching: .any)["Dismiss context menu"].firstMatch
+        if dismiss.exists { dismiss.tap() }
+        else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.42)).tap() }
+        XCTAssertTrue(info.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(share.isHittable)
+        share.tap()
+        XCTAssertTrue(shared.waitForExistence(timeout: 30), "Local activity sheet names the exact recording")
+        XCTAssertFalse(info.exists)
+        app.terminate()
     }
 }

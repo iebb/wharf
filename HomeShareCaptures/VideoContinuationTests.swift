@@ -189,9 +189,21 @@ final class VideoContinuationTests: XCTestCase {
 
 final class TabletVideoTests: XCTestCase {
     override func setUp() { continueAfterFailure = false }
+    private var appearance = "light"
+
+    @MainActor
+    func testDarkTideTurningAndStatusArea() async throws {
+        appearance = "dark"
+        try await verifyVideo()
+    }
 
     @MainActor
     func testTideTurningPlaysAndReturnsToHarbourVideos() async throws {
+        try await verifyVideo()
+    }
+
+    @MainActor
+    private func verifyVideo() async throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad only")
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -199,7 +211,7 @@ final class TabletVideoTests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["WHARF_UI_FIXTURES"] = "1"
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US",
-                               "-appearance", "light", "-lyrics.onlineConsent.v1", "disabled"]
+                               "-appearance", appearance, "-lyrics.onlineConsent.v1", "disabled"]
         app.launch()
 
         visible(app.buttons["sidebar-home"].firstMatch)
@@ -334,7 +346,8 @@ final class TabletVideoTests: XCTestCase {
     @MainActor
     private func capture(_ state: String, _ shot: XCUIScreenshot) {
         let attachment = XCTAttachment(screenshot: shot)
-        attachment.name = "WharfMedia-\(state)"
+        let prefix = appearance == "dark" ? "dark-" : ""
+        attachment.name = "WharfMedia-\(prefix)\(state)"
         attachment.lifetime = .keepAlways
         add(attachment)
     }
