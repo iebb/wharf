@@ -52,13 +52,19 @@ def report_checkpoint(output):
     allowed = set(b'''environment storage credentials listing streaming commit pending absent missingdigest
                      ownership counters identity opening verifying ineligible ownerfailed reservefailed
                      reservemissed sizechanged fenced attachfailed attached cancelled pollinvalid pollfailed
-                     played collected inspectfailed digestfailed commitfailed ownerchanged storefailed stored'''.split())
+                     played collected inspectfailed digestfailed commitfailed ownerchanged storefailed stored
+                     proofnoeof proofbody proofclose proofabort proofopen proofvalidator proofpressure proofsealed
+                     proofdisk proofdigest'''.split())
     steps = [s for s in re.findall(rb'WHARF_REPLAY_STEP ([a-z]{1,36})\b', output) if s in allowed]
     print('Replay checkpoints:', ' '.join(s.decode() for s in steps[:64]), flush=True)
     print('Last observed test step:', steps[-1].decode() if steps else 'no test marker', flush=True)
     counters = re.findall(rb'WHARF_REPLAY_COUNTS (\d{1,12}) (\d{1,12}) (\d{1,12})\b', output)
     for req, ranged, received in counters[:2]:
         print(f'Observed stream requests={int(req)} ranged={int(ranged)} bytes={int(received)}', flush=True)
+    proofs = re.findall(rb'WHARF_REPLAY_PROOF (\d{1,4}) (\d{1,4}) (\d{1,10})\b', output)
+    for seen, clean, staged in proofs[:2]:
+        if int(clean) <= int(seen) <= 4096 and int(staged) <= 8_000_000_000:
+            print(f'Observed capture reads={int(seen)} clean={int(clean)} uniqueStaged={int(staged)}', flush=True)
     for end, gap in re.findall(rb'WHARF_REPLAY_CLOCK (\d{1,8}) (\d{1,8})\b', output)[:2]:
         print(f'Observed AV endMs={int(end)} maxAdvanceGapMs={int(gap)}', flush=True)
 
