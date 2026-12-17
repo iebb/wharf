@@ -54,20 +54,6 @@ final class MediaNavigationTests: XCTestCase {
         // to advance, without depending on the system's duration formatting.
         let position = app.descendants(matching: .any)["Playback Position"].firstMatch
         XCTAssertTrue(position.waitForExistence(timeout: 10), "Player position")
-        let start = try XCTUnwrap(position.value as? String)
-        let advanced = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value != nil AND value != %@", start), object: position
-        )
-        XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 8), .completed, "Lantern Row did not advance")
-        capture("cover")
-
-        // Read the native segment's live frame on Cover. Neither the menu
-        // item nor the position it occupies on Lyrics is a valid target.
-        let upNext = visible(app.buttons["Up Next"].firstMatch, "Up Next segment")
-        let playing = app.descendants(matching: .any).matching(NSPredicate(
-            format: "label == %@ AND value == 'Playing'", "Lantern Row, The Moorings, From \(device)"
-        )).firstMatch
-        visible(playing, "Playing Lantern Row before the tab tap")
         func secondsPlayed() throws -> Int {
             let text = try XCTUnwrap(position.value as? String)
             let pieces = text.components(separatedBy: " of ")
@@ -76,15 +62,43 @@ final class MediaNavigationTests: XCTestCase {
             let first = try XCTUnwrap(units.first)
             return pieces[0].contains("minute") ? 60 * first + (units.dropFirst().first ?? 0) : first
         }
-        let before = try secondsPlayed()
-        let point = upNext.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        guard cover.isSelected, upNext.frame.contains(point.screenPoint),
-              abs(cover.frame.midY - point.screenPoint.y) < 2, cover.frame.maxX < point.screenPoint.x,
-              upNext.frame.minY > pause.frame.midY else {
+        // Compare real clock readings. An XCTest predicate can remain queued
+        // on a busy runner even after a value has changed. Keep the 8s bound.
+        func subsequentReading(after previous: Int) throws -> Int {
+            let deadline = Date().addingTimeInterval(8)
+            var current = try secondsPlayed()
+            while current == previous && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+                current = try secondsPlayed()
+            }
+            if current <= previous { capture("clock-stopped") }
+            XCTAssertGreaterThan(current, previous, "The player clock must advance on the same recording")
+            return current
+        }
+        let start = try secondsPlayed()
+        capture("cover")
+        // Read all bounds in the same app coordinate space. screenPoint may
+        // instead be in the physical display's portrait space on a rotated pad.
+        let upNext = visible(app.buttons["Up Next"].firstMatch, "Up Next segment")
+        let playing = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label == %@ AND value == 'Playing'", "Lantern Row, The Moorings, From \(device)"
+        )).firstMatch
+        visible(playing, "Playing Lantern Row before the tab tap")
+        let before = try subsequentReading(after: start)
+        let coverFrame = cover.frame
+        let pauseFrame = pause.frame
+        let bounds = app.frame
+        let tab = upNext.frame
+        let center = CGPoint(x: tab.midX, y: tab.midY)
+        print("WHARF_QUEUE_TARGET cover=\(coverFrame) pause=\(pauseFrame) tab=\(tab) app=\(bounds)")
+        guard cover.isSelected, !tab.isEmpty, bounds.contains(center),
+              abs(coverFrame.midY - center.y) < 2, coverFrame.maxX < center.x,
+              tab.minY > pauseFrame.midY, upNext.isHittable else {
             capture("wrong-queue-target")
             return XCTFail("Up Next must be the visible segment below the playing controls")
         }
-        point.tap()
+        // Exactly one native touch, anchored at the current segment's center.
+        upNext.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         guard upNext.wait(for: \.isSelected, toEqual: true, timeout: 6) else {
             capture("unselected-queue")
             return XCTFail("One tap on Up Next while playing must select the queue")
@@ -98,13 +112,7 @@ final class MediaNavigationTests: XCTestCase {
         visible(playing, "The same recording is playing in Up Next")
         let onQueue = try secondsPlayed()
         XCTAssertGreaterThanOrEqual(onQueue, before, "The tab must not restart the recording")
-        let queueStart = try XCTUnwrap(position.value as? String)
-        let keepsPlaying = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value != nil AND value != %@", queueStart), object: position
-        )
-        XCTAssertEqual(XCTWaiter.wait(for: [keepsPlaying], timeout: 8), .completed)
-        let after = try secondsPlayed()
-        XCTAssertGreaterThan(after, onQueue, "Playback must advance with Up Next open")
+        let after = try subsequentReading(after: onQueue)
         XCTAssertTrue(playing.exists)
         print("WHARF_QUEUE_ONE_TAP \(before) \(onQueue) \(after)")
         capture("up-next")
