@@ -220,17 +220,19 @@ struct TelegramMusicCoverTests {
         #expect(image != nil)
         var unbound = track
         unbound.audio?.binding = nil
-        let missing = await model.telegramMusicCover(location: location, directory: directory, item: unbound, session: session) { _, _, _, _, _ in
+        let missing = await model.telegramMusicCover(location: location, directory: directory, item: unbound, session: session,
+                                                      fetch: { _, _, _, _, _ in
             Issue.record("Do not read unbound artwork")
             return data
-        }
+        })
         #expect(missing == nil)
         var revised = track
         revised.audio?.revisionKey = "B"
-        let stale = await model.telegramMusicCover(location: location, directory: directory, item: revised, session: session) { _, _, _, _, _ in
+        let stale = await model.telegramMusicCover(location: location, directory: directory, item: revised, session: session,
+                                                    fetch: { _, _, _, _, _ in
             Issue.record("A different revision cannot reuse a live token")
             return data
-        }
+        })
         #expect(stale == nil)
         let wrongPath = "Other/" + track.path
         #expect(model.cachedTelegramMusicCover(location: location, path: wrongPath, artworkKey: track.audio?.artworkKey) == nil)

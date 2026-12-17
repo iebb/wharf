@@ -260,7 +260,8 @@ struct TransferRetryTests {
         let source = model.localRoot.appendingPathComponent(name)
         try Data("original".utf8).write(to: source)
         var prior = job(action: "move")
-        prior.sourceVersion = try #require(DownloadDestination.version(at: source))
+        let sourceVersion: LocalTransferVersion = try #require(DownloadDestination.version(at: source))
+        prior.sourceVersion = sourceVersion
         prior.replace = true
         var deleteFailure = job(action: "move")
         deleteFailure.code = "source-delete"
