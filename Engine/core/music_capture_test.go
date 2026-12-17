@@ -382,6 +382,8 @@ func TestStreamMusicCommitFencesLateGET(t *testing.T) {
 				// Hold the sealed-but-not-done state deterministically.
 				c.mu.Lock()
 				c.sealed = true
+				c.snapshot = []byte(musicSample)
+				c.tag = `"v1"`
 				c.mu.Unlock()
 			} else {
 				checkMusicGET(t, s, "", musicSample)
@@ -470,6 +472,23 @@ func TestStreamMusicQueueDropDoesNotWaitForWorker(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("playback waited on a full queue")
+	}
+}
+
+func TestStreamMusicStageRejectsConflictingDuplicateDuringMutation(t *testing.T) {
+	fd, _ := musicFD(t)
+	defer unix.Close(fd)
+	size := int64(len(musicSample))
+	stage := musicStage{fd: fd, scratch: make([]byte, musicBlockSize), snapshot: make([]byte, size)}
+	if !stage.store(musicBlock{0, []byte(musicSample)}, size) {
+		t.Fatal("write failed")
+	}
+	conflict := []byte{musicSample[1] ^ 1}
+	if n, err := unix.Pwrite(fd, conflict, 1); err != nil || n != 1 {
+		t.Fatal("mutation failed")
+	}
+	if stage.store(musicBlock{1, conflict}, size) {
+		t.Fatal("accepted a duplicate matching the modified stage but not the first response")
 	}
 }
 

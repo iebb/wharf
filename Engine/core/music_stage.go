@@ -42,7 +42,10 @@ func (s *musicStage) store(block musicBlock, size int64) bool {
 			limit := min(end, s.extents[i].hi)
 			buf := s.scratch[:limit-pos]
 			n, err := unix.Pread(s.fd, buf, pos)
-			if err != nil || n != len(buf) || !bytes.Equal(buf, p[:n]) {
+			// A temporary on-disk change must not legitimize a conflicting
+			// duplicate, even if the first version returns before readback.
+			if err != nil || n != len(buf) || !bytes.Equal(buf, p[:n]) ||
+				(s.snapshot != nil && !bytes.Equal(s.snapshot[pos:limit], p[:n])) {
 				return false
 			}
 			pos, p = limit, p[n:]
