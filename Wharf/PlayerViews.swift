@@ -90,6 +90,7 @@ struct ViewerChrome<Content: View, Actions: View>: View {
     /// The editor's unsaved indicator beside the title.
     var unsaved = false
     var minimizesPlayback = false
+    var usesDoneForMinimize = false
     let done: () -> Void
     @ViewBuilder var actions: Actions
     @ViewBuilder var content: Content
@@ -133,15 +134,16 @@ struct ViewerChrome<Content: View, Actions: View>: View {
                     .toolbarColorScheme(barBackground == nil ? nil : .dark, for: .navigationBar)
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
-                            if minimizesPlayback {
+                            if minimizesPlayback && !usesDoneForMinimize {
                                 Button(action: done) { Image(systemName: "chevron.down") }
                                     .accessibilityLabel("Minimize Player")
                                     .accessibilityHint("Returns to the previous screen without changing playback.")
                             } else {
                                 Button("Done", action: done)
+                                    .accessibilityHint(minimizesPlayback ? Text("Returns to the previous screen without changing playback.") : Text(verbatim: ""))
                             }
                         }
-                        if minimizesPlayback {
+                        if minimizesPlayback && !usesDoneForMinimize {
                             ToolbarItem(placement: .principal) {
                                 Color.clear.frame(width: 1, height: 1)
                                     .accessibilityElement(children: .ignore)
@@ -397,7 +399,11 @@ struct NowPlayingView: View {
     }
 
     var body: some View {
-        ViewerChrome(title: String(localized: "Now Playing"), inColumn: inColumn, minimizesPlayback: !playback.isPlayingEmail) {
+        // Just like Videos, replace the browser stack with a single native
+        // stack and toolbar. The iPad keeps a titled bar and a Done button;
+        // the phone sheet keeps its chevron and visually hidden title.
+        ViewerChrome(title: String(localized: "Now Playing"), inColumn: false,
+                     minimizesPlayback: !playback.isPlayingEmail, usesDoneForMinimize: inColumn) {
             viewer.surface = nil
         } actions: {
             if let file = playback.current {
