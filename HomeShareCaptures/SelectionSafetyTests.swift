@@ -11,32 +11,70 @@ final class SelectionSafetyTests: XCTestCase {
         launch("WHARF_UI_FIXTURES", value: "1")
         tap(app.descendants(matching: .any)["on-my-device"].firstMatch)
         tap(app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Verification files'")).firstMatch)
+        let folder = app.navigationBars["Verification files"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10))
         choose("List")
         tap(button("Folder Options"))
         tap(button("Select Files"))
-        let file = button("Sample.txt")
-        tap(file)
-        XCTAssertTrue(file.isSelected)
+        checkCount(0)
+        let copy = button("Copy To…")
+        let more = button("More")
+        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        XCTAssertFalse(copy.isEnabled)
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        // The media fixtures put Sample.txt near the end of the List. A partly
+        // exposed row can be hittable while its tap point is under the dock.
+        let file = app.buttons.matching(NSPredicate(format: "label == 'Sample.txt'")).element
+        let other = button("Other.txt")
+        let scrolled = !file.exists || !file.isHittable || file.frame.maxY >= copy.frame.minY - 4
+        if scrolled { app.swipeUp() }
+        XCTAssertTrue(file.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertLessThan(file.frame.maxY, copy.frame.minY, "Sample.txt must clear the selection dock")
+        XCTAssertTrue(file.isEnabled)
+        XCTAssertFalse(file.isSelected)
+        XCTAssertTrue(other.waitForExistence(timeout: 5))
+        XCTAssertLessThan(other.frame.midY, file.frame.midY)
+        captureLocal("ready")
+        file.tap()
+        let selected = file.wait(for: \.isSelected, toEqual: true, timeout: 5)
+        captureLocal("picked")
+        XCTAssertTrue(copy.wait(for: \.isEnabled, toEqual: true, timeout: 5), "One tap enables file actions")
+        XCTAssertTrue(selected, "The tapped file button must expose the selected trait")
+        if scrolled { app.swipeDown(velocity: .slow) } // Reveal the count again.
+        checkCount(1)
+
         search("Other")
-        XCTAssertTrue(button("Other.txt").waitForExistence(timeout: 5))
-        XCTAssertFalse(button("Other.txt").isSelected)
+        XCTAssertTrue(file.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(other.waitForExistence(timeout: 5))
+        XCTAssertFalse(other.isSelected)
         checkCount(1) // Local search is only a filter on the same listing.
         tap(button("Clear Search"))
         tap(button("View Options"))
         tap(button("Sort By"))
         tap(button("Descending"))
         XCTAssertTrue(file.waitForExistence(timeout: 5))
+        XCTAssertLessThan(file.frame.midY, other.frame.midY, "Descending reverses the two file rows")
         XCTAssertTrue(file.isSelected)
-        tap(button("More"))
+        checkCount(1)
+        tap(more)
         tap(button("Move To…"))
         XCTAssertTrue(app.navigationBars["Move “Sample.txt” To"].waitForExistence(timeout: 5))
-        // The presenting screen also has an offscreen back button with this title.
-        tap(app.buttons.matching(NSPredicate(format: "label == 'On My iPhone' AND identifier != 'BackButton'")).firstMatch)
-        tap(button("Move Here"))
-        XCTAssertTrue(button("Move Here").waitForNonExistence(timeout: 10))
+        // Neither Home's place nor the presenting folder's Back button is a destination.
+        let local = app.buttons.matching(NSPredicate(
+            format: "label == 'On My iPhone' AND identifier != 'BackButton' AND identifier != 'on-my-device'"
+        )).firstMatch
+        XCTAssertTrue(local.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        local.tap()
+        let moveHere = button("Move Here")
+        XCTAssertTrue(moveHere.wait(for: \.isEnabled, toEqual: true, timeout: 10), "Local destination loaded")
+        tap(moveHere)
+        XCTAssertTrue(moveHere.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(folder.waitForExistence(timeout: 5))
         XCTAssertTrue(file.waitForNonExistence(timeout: 15))
-        XCTAssertTrue(button("Other.txt").waitForExistence(timeout: 5))
+        XCTAssertTrue(other.waitForExistence(timeout: 5))
         checkCount(0)
+        XCTAssertFalse(copy.isEnabled)
 
         tap(button("Folder Options"))
         tap(button("New Folder"))
@@ -44,12 +82,37 @@ final class SelectionSafetyTests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
         alert.textFields.firstMatch.typeText("Sample.txt")
         tap(alert.buttons["Create"])
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
         XCTAssertTrue(file.waitForExistence(timeout: 10))
+        captureLocal("replacement")
+        XCTAssertTrue((file.value as? String)?.hasPrefix("Folder") == true, "Sample.txt is now a folder")
         XCTAssertFalse(file.isSelected, "The replacement directory is a different item")
         checkCount(0)
-        tap(button("More"))
+        tap(more)
         XCTAssertTrue(button("Delete").waitForExistence(timeout: 5))
         XCTAssertFalse(button("Delete").isEnabled)
+    }
+
+    @MainActor
+    private func captureLocal(_ state: String) {
+        #if DEBUG && targetEnvironment(simulator)
+        // Only the synthetic local listing. Never capture Home, the picker,
+        // an alert, an editor, or a folder containing unfamiliar rows.
+        guard app.launchEnvironment["WHARF_SAMPLE_HOME"] == "1",
+              app.launchEnvironment["WHARF_UI_FIXTURES"] == "1",
+              app.state == .runningForeground, app.navigationBars["Verification files"].exists,
+              button("Sample.txt").isHittable, button("Other.txt").exists, button("More").isHittable,
+              !button("Open Now Playing").exists, !app.alerts.firstMatch.exists,
+              !app.sheets.firstMatch.exists, !app.keyboards.firstMatch.exists else { return }
+        let allowed = ["Select All", "Deselect All", "Sample.txt", "Other.txt", "Evening Tide.m4a",
+                       "Harbour Walk.mp4", "Morning Tide.m4a", "Night Swim.mkv", "Pier.png", "Slow Tide.m4a"]
+        let unexpected = app.cells.buttons.matching(NSPredicate(format: "NOT (label IN %@)", allowed))
+        guard !unexpected.allElementsBoundByIndex.contains(where: \.isHittable) else { return }
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "WharfLocal-\(state)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        #endif
     }
 
     @MainActor
