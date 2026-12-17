@@ -27,10 +27,10 @@ final class VideoContinuationTests: XCTestCase {
         visible(tile)
         capture("video-folder", XCUIScreen.main.screenshot())
         tile.tap()
-        visible(done)
         let first = try await frame()
-        XCTAssertLessThan(first.seconds, 4, "First play must open at the beginning")
         capture("zero", first.shot)
+        XCTAssertLessThan(first.seconds, 4, "First play must open at the beginning")
+        visible(done)
 
         // No seeking or transport gestures. Cross both the ten-second resume
         // threshold and the first periodic checkpoint. Stop midway between
@@ -62,24 +62,28 @@ final class VideoContinuationTests: XCTestCase {
         XCTAssertEqual(bookmark, played.seconds, accuracy: 4, "Restored progress should match the last visible frame")
         capture("continue", XCUIScreen.main.screenshot())
 
+        // Start reading frames immediately. Asking the accessibility server
+        // about Done first took six seconds on a loaded simulator, while the
+        // movie was already running. Never wait for a target on this sample.
         resume.tap()
-        visible(done)
-        // Check the FIRST frame, not a wait for a target that a restart could reach.
         let resumed = try await frame()
+        capture("resume-first", resumed.shot)
+        print("WHARF_VIDEO_BOOKMARK \(bookmark) \(resumed.seconds)")
         XCTAssertEqual(resumed.seconds, bookmark, accuracy: 4, "Resume must seek to the saved position")
         let advancing = try await frame(atLeast: resumed.seconds + 2)
         XCTAssertGreaterThan(advancing.seconds, resumed.seconds)
         capture("resume", advancing.shot)
-        done.tap()
+        visible(done).tap()
 
         visible(restart).tap()
-        visible(done)
         let restarted = try await frame()
+        capture("restart-first", restarted.shot)
+        print("WHARF_VIDEO_RESTART \(restarted.seconds)")
         XCTAssertLessThan(restarted.seconds, 4, "Start Over must discard the bookmark")
         let replay = try await frame(atLeast: restarted.seconds + 2)
         XCTAssertLessThan(replay.seconds, 9, "Playback should advance near the beginning")
         capture("start-over", replay.shot)
-        done.tap()
+        visible(done).tap()
         visible(app.staticTexts["Recently Played"].firstMatch)
         XCTAssertEqual(visible(resume).label, "\(title), video")
         XCTAssertFalse(restart.exists)
