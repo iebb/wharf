@@ -8,7 +8,9 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
+import resource
 import secrets
 import select
 import signal
@@ -26,7 +28,9 @@ import wave
 # The initial simulator install alone took over 7 minutes on a cold Xcode 27
 # runner. Keep these infrastructure allowances independent of the player
 # deadlines enforced inside WebDAVReplayTests, and leave time for cleanup.
-DEADLINE = time.monotonic() + 15 * 60
+TAGGED = sys.argv[1:] == ['--tagged']
+# Only the opt-in follow-up installs twice (fresh cache-off and cache-on devices).
+DEADLINE = time.monotonic() + (25 if TAGGED else 15) * 60
 HOST = '127.0.0.1'
 OPENSSL = next((p for p in ('/opt/homebrew/opt/openssl@3/bin/openssl',
                             '/usr/local/opt/openssl@3/bin/openssl') if Path(p).is_file()), 'openssl')
@@ -45,12 +49,18 @@ def require(ok, reason):
 def report_checkpoint(output):
     # More than one observer may report a state before the test assertion.
     # Keep the order so an earlier rejection is not hidden by the final check.
-    steps = re.findall(rb'WHARF_REPLAY_STEP ([a-z]{1,36})\b', output)
+    allowed = set(b'''environment storage credentials listing streaming commit pending absent missingdigest
+                     ownership counters identity opening verifying ineligible ownerfailed reservefailed
+                     reservemissed sizechanged fenced attachfailed attached cancelled pollinvalid pollfailed
+                     played collected inspectfailed digestfailed commitfailed ownerchanged storefailed stored'''.split())
+    steps = [s for s in re.findall(rb'WHARF_REPLAY_STEP ([a-z]{1,36})\b', output) if s in allowed]
     print('Replay checkpoints:', ' '.join(s.decode() for s in steps[:64]), flush=True)
     print('Last observed test step:', steps[-1].decode() if steps else 'no test marker', flush=True)
     counters = re.findall(rb'WHARF_REPLAY_COUNTS (\d{1,12}) (\d{1,12}) (\d{1,12})\b', output)
     for req, ranged, received in counters[:2]:
         print(f'Observed stream requests={int(req)} ranged={int(ranged)} bytes={int(received)}', flush=True)
+    for end, gap in re.findall(rb'WHARF_REPLAY_CLOCK (\d{1,8}) (\d{1,8})\b', output)[:2]:
+        print(f'Observed AV endMs={int(end)} maxAdvanceGapMs={int(gap)}', flush=True)
 
 
 def command(*args, **kwargs):
@@ -78,6 +88,51 @@ def tone(root, folder, hz, seconds):
     target = root / (folder + '.m4a')
     command('/usr/bin/afconvert', '-f', 'm4af', '-d', 'aac', '-b', '96000', root / 'tone.wav', target)
     return target.read_bytes()
+
+
+def tagged_flac(root, folder, title, artist, melody):
+    # 24 s of stereo plucked notes, bass and soft brushes. Reuse the *encoded*
+    # bytes across both cold installs, not just the same synthesis parameters.
+    rate = 48000
+    brush = random.Random(folder)
+    phrase = array.array('h')
+    for note in melody:
+        hz = 440 * 2 ** ((note - 69) / 12)
+        for i in range(rate // 2):
+            t = i / rate
+            phase = math.tau * hz * t
+            level = min(1, t * 100) * (1 - 2 * t) ** 2
+            pluck = 8000 * math.sin(phase) + 2500 * math.sin(3 * phase)
+            bass = 6000 * math.sin(phase / 2)
+            phrase.append(int(level * (pluck + brush.uniform(-500, 500))))
+            phrase.append(int(level * (bass + .4 * pluck + brush.uniform(-500, 500))))
+    source = root / (folder + '.wav')
+    target = root / (folder + '.flac')
+    with wave.open(str(source), 'wb') as audio:
+        audio.setparams((2, 2, rate, 0, 'NONE', ''))
+        audio.writeframes(phrase.tobytes() * 3)
+    command('/usr/bin/afconvert', '-f', 'flac', '-d', 'flac', source, target)
+    data = target.read_bytes()
+    # Keep STREAMINFO and the unmodified audio frames. Drop any encoder
+    # padding/comments; even without *any* headers the song must exceed 1 MiB.
+    require(len(data) >= 42 and data[:4] == b'fLaC' and data[4] & 127 == 0 and data[5:8] == b'\0\0\x22',
+            'Invalid FLAC stream')
+    offset = 4
+    while True:
+        require(offset + 4 <= len(data), 'Truncated FLAC metadata')
+        last = data[offset] & 128
+        offset += 4 + int.from_bytes(data[offset + 1:offset + 4], 'big')
+        if last:
+            break
+    frames = data[offset:]
+    require(len(frames) > 1 << 20 and frames.startswith((b'\xff\xf8', b'\xff\xf9')), 'Invalid or short FLAC audio')
+
+    def field(text):
+        value = text.encode('utf-8')
+        return len(value).to_bytes(4, 'little') + value
+
+    comments = field('Replay') + (2).to_bytes(4, 'little') + field('TITLE=' + title) + field('ARTIST=' + artist)
+    return b'fLaC\x00' + data[5:42] + b'\x84' + len(comments).to_bytes(3, 'big') + comments + frames
 
 
 def tls(root, device):
@@ -134,7 +189,7 @@ class DAV(http.server.BaseHTTPRequestHandler):
         audio = self.server.files.get(path)
         if audio:
             fields = (f'<d:resourcetype/><d:getcontentlength>{len(audio)}</d:getcontentlength>'
-                      f'<d:getcontenttype>audio/mp4</d:getcontenttype><d:getetag>{self.server.tags[path]}</d:getetag>')
+                      f'<d:getcontenttype>{self.server.mime}</d:getcontenttype><d:getetag>{self.server.tags[path]}</d:getetag>')
         else:
             fields = '<d:resourcetype><d:collection/></d:resourcetype>'
         return (f'<d:response><d:href>{path}</d:href><d:propstat><d:prop>{fields}'
@@ -179,14 +234,14 @@ class DAV(http.server.BaseHTTPRequestHandler):
                     if directory == '/':
                         props += self.prop('/East/') + self.prop('/West/')
                     else:
-                        props += self.prop(directory + 'Track.m4a')
+                        props += self.prop(directory + origin.filename)
             else:
                 return self.respond(404)  # e.g. adjacent .lrc
             data = f'<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{props}</d:multistatus>'.encode()
             return self.respond(207, data, Content_Type='application/xml; charset=utf-8')
         if not audio:
             return self.respond(404)
-        headers = dict(ETag=origin.tags[path], Content_Type='audio/mp4', Accept_Ranges='bytes')
+        headers = dict(ETag=origin.tags[path], Content_Type=origin.mime, Accept_Ranges='bytes')
         start, end = 0, len(audio) - 1
         status = 200
         if 'Range' in self.headers:
@@ -211,7 +266,7 @@ def phase(root, env, name):
     result = root / (name + '.xcresult')
     print('Replay phase:', name, flush=True)
     variables = {**env, 'PHASE': name}
-    if name == 'capture':
+    if name in ('capture', 'baseline'):
         variables['AUTH_FILE'] = str(root / 'auth')
     launch = {k: v for k, v in os.environ.items() if not k.startswith(('TEST_RUNNER_', 'SIMCTL_CHILD_'))}
     launch.update({'TEST_RUNNER_WHARF_REPLAY_' + k: v for k, v in variables.items()})
@@ -225,9 +280,16 @@ def phase(root, env, name):
     home = Path(command(*SIM, 'get_app_container', device, 'ad.neko.wharf', 'data'))
     report = json.loads((home / 'Library' / 'Caches' / f"Replay-{env['RUN']}-{name}.json").read_text())
     require(report['phase'] == name and set(report['songs']) == {'East', 'West'}, 'Incomplete native report')
-    require(len({s['id'] for s in report['songs'].values()}) == 2, 'Duplicate recording')
+    if name != 'baseline':
+        require(len({s['id'] for s in report['songs'].values()}) == 2, 'Duplicate recording')
     for folder, song in report['songs'].items():
-        require(song['progress'] >= .75, 'Unobserved player clock')
+        require(type(song['progress']) in (int, float) and .75 <= song['progress'] < math.inf, 'Unobserved player clock')
+        if name != 'offline':
+            require(all(type(song[k]) is int for k in ('requests', 'ranged', 'bytes')), 'Missing stream counters')
+            if TAGGED:
+                live = song['live']
+                require(type(live['end']) in (int, float) and abs(live['end'] - 24) < .05 and
+                        type(live['gapMS']) is int and live['gapMS'] >= 0, 'Incomplete playback observation')
         print(f"{folder}: {name} AV progress {song['progress']:.2f}s")
     return report
 
@@ -264,13 +326,17 @@ def offline(root, env, address):
         return report
 
 
-def run(root, device, nonce):
-    files = {'/East/Track.m4a': tone(root, 'East', 330, 12), '/West/Track.m4a': tone(root, 'West', 550, 17)}
+def run(root, device, nonce, files, baseline):
+    if not TAGGED:
+        files = {'/East/Track.m4a': tone(root, 'East', 330, 12), '/West/Track.m4a': tone(root, 'West', 550, 17)}
     context = tls(root, device)
     password = secrets.token_hex(16)
     (root / 'auth').write_text(password)
     env = dict(DEVICE=device, RUN=nonce)
+    if TAGGED:
+        env['TAGGED'] = '1'
     with Origin((HOST, 0), DAV) as server:
+        server.filename, server.mime = ('Track.flac', 'audio/flac') if TAGGED else ('Track.m4a', 'audio/mp4')
         server.context = context
         address = server.server_address
         env['PORT'] = str(address[1])
@@ -285,7 +351,7 @@ def run(root, device, nonce):
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            captured = phase(root, env, 'capture')
+            captured = phase(root, env, 'baseline' if baseline else 'capture')
         finally:
             server.shutdown()
             worker.join()
@@ -293,11 +359,31 @@ def run(root, device, nonce):
             (root / 'auth').unlink()
             print(f'DAV requests={len(server.calls)} PROPFIND={server.calls.count("PROPFIND")} GET={server.calls.count("GET")} failures={len(server.errors)}', flush=True)
             for path, spans in server.spans.items():
+                if TAGGED:
+                    edge = covered = 0
+                    for a, b, _, _ in sorted(spans):
+                        covered += max(0, b - max(a, edge))
+                        edge = max(edge, b)
+                    print(f"{path.split('/')[1]}: origin GETs={len(spans)} uncoveredBytes={len(files[path]) - covered}", flush=True)
                 print(f"{path.split('/')[1]}: served={sum(b - a for a, b, _, _ in spans)} bytes; "
                       f"first ranges (start, exclusive end, status)={[span[:3] for span in spans[:10]]}", flush=True)
     require(not server.errors and server.calls.count('PROPFIND') >= 2, 'Incomplete authenticated DAV observations')
+    measurements = {}
     for path, spans in server.spans.items():
         folder = path.split('/')[1]
+        song = captured['songs'][folder]
+        if TAGGED:
+            # These FLACs have no pictures. Ordinary MusicArtwork.flacPrefixArt
+            # reads exactly one 256 KiB prefix outside the stream in BOTH legs.
+            # Include it in the cost, never in proof of the player's coverage.
+            measurements[folder] = dict(end=song['live']['end'], advance=song['progress'],
+                                        maxAdvanceGapMs=song['live']['gapMS'], GETs=len(spans),
+                                        payload=sum(b - a for a, b, _, _ in spans), streamRequests=song['requests'])
+            print(f"{folder}: live {measurements[folder]}", flush=True)
+            prefix = (0, 256 << 10, 206, server.tags[path])
+            require(prefix in spans, 'Missing ordinary FLAC artwork range')
+            spans = spans.copy()
+            spans.remove(prefix)
         edge = count = ranges = 0
         tags = {span[3] for span in spans}
         require(tags == {server.tags[path]}, 'Missing or changing ETag')
@@ -306,23 +392,24 @@ def run(root, device, nonce):
             edge = max(edge, end)
             count += end - start
             ranges += status == 206
-        song = captured['songs'][folder]
-        print(f"{folder}: origin GETs={len(spans)} 206={ranges} payload={count} unique={edge} strongETags={len(tags)}; "
+        kind = 'origin excluding artwork prefix' if TAGGED else 'origin'
+        print(f"{folder}: {kind} GETs={len(spans)} 206={ranges} payload={count} unique={edge} strongETags={len(tags)}; "
               f"stream requests={song['requests']} ranged={song['ranged']} bytes={song['bytes']}", flush=True)
         require(edge == len(files[path]) and ranges and count == song['bytes'] and len(spans) <= song['requests'],
                 'Missing coverage, ranges or unexplained provider bytes')
 
+    if baseline:
+        return measurements
     replayed = offline(root, env, address)
     require(captured['pid'] != replayed['pid'], 'Same host process')
     for folder in captured['songs']:
         require(captured['songs'][folder]['id'] == replayed['songs'][folder]['id'], 'Changed recording ID')
     print('Offline: distinct process, origin stopped, 0 provider TCP connections, 0 provider payload bytes')
+    return measurements
 
 
-def main():
+def fresh(temp, files=None, baseline=False):
     model, runtime = DESTINATIONS[os.getenv('DESTINATION', 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2')]
-    temp = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
-    require(Path.cwd() not in (temp, *temp.parents), 'Runner temp must be outside checkout')
     nonce = str(uuid.uuid4())
     with tempfile.TemporaryDirectory(prefix='wharf-replay-', dir=temp) as root:
         device = command(*SIM, 'create', 'Replay-' + nonce, 'com.apple.CoreSimulator.SimDeviceType.' + model,
@@ -332,7 +419,7 @@ def main():
             print('Preparing disposable simulator', flush=True)
             command(*SIM, 'bootstatus', device, '-b')
             print('Simulator booted; creating local media and disposable TLS identity', flush=True)
-            run(Path(root), device, nonce)
+            return run(Path(root), device, nonce, files, baseline)
         finally:
             for action in ['shutdown', 'delete']:
                 try:
@@ -341,6 +428,39 @@ def main():
                 except subprocess.TimeoutExpired:
                     if action == 'delete':
                         raise
+
+
+def main():
+    require(not sys.argv[1:] or TAGGED, 'Unexpected replay arguments')
+    temp = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
+    require(Path.cwd() not in (temp, *temp.parents), 'Runner temp must be outside checkout')
+    if not TAGGED:
+        return fresh(temp)
+
+    # This step runs directly with python3 -I -B, not through replay.sh.
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with tempfile.TemporaryDirectory(prefix='wharf-songs-', dir=temp) as root:
+        files = {
+            '/East/Track.flac': tagged_flac(Path(root), 'East', 'First Light', 'Reed Trio',
+                                           [62, 66, 69, 71, 69, 66, 64, 62, 67, 71, 74, 69, 66, 64, 61, 62]),
+            '/West/Track.flac': tagged_flac(Path(root), 'West', 'Last Ferry', 'Cove Duo',
+                                           [69, 67, 64, 60, 65, 64, 62, 59, 60, 64, 67, 65, 64, 62, 59, 57]),
+        }
+    print('Tagged FLAC: cold install, cache off', flush=True)
+    off = fresh(temp, files, baseline=True)
+    print('Tagged FLAC: cold install, cache on', flush=True)
+    on = fresh(temp, files)
+    print('Offline: tagged titles, artists, durations and recording identities verified')
+    # Seek-free playback to natural EOF on both installs. Compare only exact
+    # AV windows; gaps are sampled observation intervals, not audio loss.
+    if all(off[f][key] == on[f][key] for f in off for key in ('end', 'advance')):
+        for folder in off:
+            delta = {key: on[folder][key] - off[folder][key]
+                     for key in ('GETs', 'payload', 'streamRequests', 'maxAdvanceGapMs')}
+            print(f'{folder}: observed cache-on minus cache-off {delta}')
+    else:
+        print('Unequal sampled AV windows: measurements only')
 
 
 if __name__ == '__main__':
