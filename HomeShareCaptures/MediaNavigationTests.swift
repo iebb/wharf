@@ -61,8 +61,30 @@ final class MediaNavigationTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 8), .completed, "Lantern Row did not advance")
         capture("cover")
 
+        // Read the native segment's live frame on Cover. Neither the menu
+        // item nor the position it occupies on Lyrics is a valid target.
         let upNext = visible(app.buttons["Up Next"].firstMatch, "Up Next segment")
-        upNext.tap()
+        let playing = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label == %@ AND value == 'Playing'", "Lantern Row, The Moorings, From \(device)"
+        )).firstMatch
+        visible(playing, "Playing Lantern Row before the tab tap")
+        func secondsPlayed() throws -> Int {
+            let text = try XCTUnwrap(position.value as? String)
+            let pieces = text.components(separatedBy: " of ")
+            XCTAssertEqual(pieces.count, 2)
+            let units = pieces[0].split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            let first = try XCTUnwrap(units.first)
+            return pieces[0].contains("minute") ? 60 * first + (units.dropFirst().first ?? 0) : first
+        }
+        let before = try secondsPlayed()
+        let point = upNext.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        guard cover.isSelected, upNext.frame.contains(point.screenPoint),
+              abs(cover.frame.midY - point.screenPoint.y) < 2, cover.frame.maxX < point.screenPoint.x,
+              upNext.frame.minY > pause.frame.midY else {
+            capture("wrong-queue-target")
+            return XCTFail("Up Next must be the visible segment below the playing controls")
+        }
+        point.tap()
         guard upNext.wait(for: \.isSelected, toEqual: true, timeout: 6) else {
             capture("unselected-queue")
             return XCTFail("One tap on Up Next while playing must select the queue")
@@ -73,6 +95,18 @@ final class MediaNavigationTests: XCTestCase {
         ).firstMatch
         visible(firstQueued, "Mudflats first in Up Next")
         XCTAssertTrue(upNext.isSelected)
+        visible(playing, "The same recording is playing in Up Next")
+        let onQueue = try secondsPlayed()
+        XCTAssertGreaterThanOrEqual(onQueue, before, "The tab must not restart the recording")
+        let queueStart = try XCTUnwrap(position.value as? String)
+        let keepsPlaying = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value != nil AND value != %@", queueStart), object: position
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [keepsPlaying], timeout: 8), .completed)
+        let after = try secondsPlayed()
+        XCTAssertGreaterThan(after, onQueue, "Playback must advance with Up Next open")
+        XCTAssertTrue(playing.exists)
+        print("WHARF_QUEUE_ONE_TAP \(before) \(onQueue) \(after)")
         capture("up-next")
 
         visible(pause, "Pause Lantern Row in Up Next").tap()
