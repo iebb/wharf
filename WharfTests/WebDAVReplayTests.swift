@@ -39,6 +39,8 @@ struct WebDAVReplayTests {
         print("WHARF_REPLAY_STEP environment")
         let env = ProcessInfo.processInfo.environment
         let tagged = env["WHARF_REPLAY_TAGGED"] == "1"
+        let shortControl = env["WHARF_REPLAY_SHORT_CONTROL"] == "1"
+        guard !(tagged && shortControl) else { throw Failure.environment }
         let filename = tagged ? "Track.flac" : "Track.m4a"
         guard let phase = env["WHARF_REPLAY_PHASE"], ["capture", "offline"].contains(phase) || (tagged && phase == "baseline"),
               let device = env["SIMULATOR_UDID"], device.uppercased() == env["WHARF_REPLAY_DEVICE"]?.uppercased(),
@@ -128,7 +130,10 @@ struct WebDAVReplayTests {
                 // Pick by persisted tags (same filename AND duration) or, for
                 // the small untagged case, by duration. Never use list order.
                 print("WHARF_REPLAY_STEP identity")
-                let seconds: Double = tagged ? 24 : (folder == "East" ? 12 : 17)
+                let seconds: Double
+                if tagged { seconds = 24 }
+                else if shortControl { seconds = folder == "East" ? 2 : 3 }
+                else { seconds = folder == "East" ? 12 : 17 }
                 let title = folder == "East" ? "First Light" : "Last Ferry"
                 let artist = folder == "East" ? "Reed Trio" : "Cove Duo"
                 let rows = CachedMusicTrack.rows(from: model.cachedMusicEntries)

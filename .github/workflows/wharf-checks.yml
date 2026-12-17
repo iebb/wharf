@@ -76,6 +76,10 @@ jobs:
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'playback'"
         timeout-minutes: 17
         run: bash .github/scripts/replay.sh
+      - name: Isolate short AAC on a fresh simulator if the original replay failed
+        if: "!cancelled() && matrix.lane == 'playback' && steps.small_replay.outcome == 'failure'"
+        timeout-minutes: 17
+        run: python3 -I -B .github/scripts/replay.py --short-control
       - name: Compare tagged FLAC playback with saving off and on, then verify offline replay
         if: "!cancelled() && matrix.lane == 'playback' && steps.small_replay.outcome == 'success'"
         timeout-minutes: 27
