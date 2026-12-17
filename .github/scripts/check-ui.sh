@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run one native UI lane on a fresh, disposable GitHub-hosted Simulator.
 set -euo pipefail
-lane=${1:?specify grid, phone, or tablet}
+lane=${1:?specify grid, phone, tablet, or video}
 case "$DESTINATION" in
   'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2') phone='iPhone 18 Pro'; runtime='com.apple.CoreSimulator.SimRuntime.iOS-27-2' ;;
   'platform=iOS Simulator,name=iPhone 17 Pro,OS=26.5') phone='iPhone 17 Pro'; runtime='com.apple.CoreSimulator.SimRuntime.iOS-26-5' ;;
@@ -12,6 +12,10 @@ case "$lane" in
     model="$phone"
     cases=(FolderErrorActionsTests FolderGridNavigationTests FolderTileMenuTests TelegramChatTileMenuTests SelectionSafetyTests)
     minimum=9 ;;
+  video)
+    model="$phone"
+    cases=(VideoContinuationTests)
+    minimum=1 ;;
   phone|tablet)
     model="$phone"
     if [[ "$lane" == tablet ]]; then model='iPad Pro 13-inch (M5)'; fi
@@ -19,10 +23,16 @@ case "$lane" in
     minimum=1 ;;
   *) exit 2 ;;
 esac
-device_type=$(xcrun simctl list devices available -j | python3 -c '
+# Use a supported device type, not a pre-created instance (images vary).
+device_type=$(xcrun simctl list devicetypes -j | python3 -c '
 import json, sys
-print(next(d["deviceTypeIdentifier"] for d in json.load(sys.stdin)["devices"][sys.argv[1]] if d["name"] == sys.argv[2]))
-' "$runtime" "$model")
+types = {d["name"]: d["identifier"] for d in json.load(sys.stdin)["devicetypes"]}
+model = sys.argv[1]
+if model.startswith("iPad") and model not in types:
+    model = next(name for name in types if name.startswith("iPad Pro 13-inch"))
+print(types[model])
+' "$model")
+echo "Creating $device_type on $runtime"
 uuid=$(xcrun simctl create "Wharf-$lane" "$device_type" "$runtime")
 cleanup() {
   xcrun simctl shutdown "$uuid" >/dev/null 2>&1 || true
@@ -35,7 +45,11 @@ suite_args=()
 for suite in "${cases[@]}"; do suite_args+=("-only-testing:HomeShareCaptures/$suite"); done
 result="$RUNNER_TEMP/Wharf-$lane.xcresult"
 status=0
-xcodebuild test -quiet -jobs 3 -project Wharf.xcodeproj -scheme HomeShareCaptures \
+# The walkthrough job built this scheme once. Grid runs with the file tests,
+# so that job must also build the UI runner before launching it.
+action=test-without-building
+if [[ "$lane" == grid ]]; then action=test; fi
+xcodebuild "$action" -jobs 3 -project Wharf.xcodeproj -scheme HomeShareCaptures \
   -destination "platform=iOS Simulator,id=$uuid" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
   -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
   -resultBundlePath "$result" "${suite_args[@]}" || status=$?
