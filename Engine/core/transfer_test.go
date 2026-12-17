@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rclone/rclone/fs/accounting"
 )
 
 func localRequest(t *testing.T, action string, replace bool) request {
@@ -40,6 +42,44 @@ func waitLocal(t *testing.T, id string) map[string]any {
 	return nil
 }
 
+func TestTransferProgressDuringAccountSetup(t *testing.T) {
+	ctx := context.Background()
+	stats := accounting.NewStats(ctx)
+	tr := &transfer{id: t.Name(), state: "copying", stats: stats, total: 100, hasTotal: true}
+	transfersMu.Lock()
+	transfers[tr.id] = tr
+	transfersMu.Unlock()
+	defer func() {
+		transfersMu.Lock()
+		delete(transfers, tr.id)
+		transfersMu.Unlock()
+	}()
+	check := func(raw string, want float64) {
+		t.Helper()
+		got := decode(t, raw).Data
+		if got["state"] != "copying" || got["bytes"] != want || got["total"] != 100.0 {
+			t.Fatalf("want %v bytes: %+v", want, got)
+		}
+	}
+
+	// Copy registers a transfer before it attaches an account. Race the
+	// first status read against that attachment, then control each increment.
+	active := stats.NewTransferRemoteSize("x", tr.total, nil, nil)
+	defer active.Done(ctx, nil)
+	ready := make(chan *accounting.Account)
+	go func() { ready <- active.Account(ctx, nil) }()
+	opening := transferStatus(tr.id)
+	account := <-ready
+	check(opening, 0)
+	check(transferStatus(tr.id), 0)
+	account.AccountReadN(20)
+	check(transferStatus(tr.id), 20)
+	account.AccountReadN(30)
+	check(transferStatus(tr.id), 50)
+	account.AccountReadN(60) // a retry must not take progress over the total
+	check(transferStatus(tr.id), 100)
+}
+
 func TestLocalQueuedReplacements(t *testing.T) {
 	a := localRequest(t, "move", true)
 	b := a
@@ -60,6 +100,9 @@ func TestLocalQueuedReplacements(t *testing.T) {
 	}
 	if one["state"] != "completed" || two["state"] != "failed" || two["code"] != "destination-changed" || two["sourcePresent"] != true {
 		t.Fatalf("expected only one committed move: %+v / %+v", one, two)
+	}
+	if one["bytes"] != 5.0 || two["bytes"] != 0.0 {
+		t.Fatalf("expected separate final byte counts: %+v / %+v", one, two)
 	}
 	winner, loser := "first", "other"
 	if one["id"] == second {
@@ -247,6 +290,11 @@ func TestLocalStagedCopy(t *testing.T) {
 			code := map[string]string{"editSource": "source-changed", "editTarget": "destination-changed", "created": "destination-changed", "corrupt": "verification-failed", "cancel": "canceled"}[scenario]
 			if !called || tr.state != state || tr.code != code {
 				t.Errorf("staged=%v, got %s/%s %q, want %s/%s", called, tr.state, tr.code, tr.errText, state, code)
+			}
+			// Nobody polled. Failure or cancellation before publication must
+			// still preserve the bytes copied to the private stage.
+			if tr.bytes != 5 || tr.stats != nil {
+				t.Errorf("expected frozen stage count: bytes=%d, live stats=%v", tr.bytes, tr.stats != nil)
 			}
 			expectText(t, dst, wantDst)
 			expectText(t, src, wantSrc)

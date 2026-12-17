@@ -666,6 +666,8 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	defer func() {
 		if recover() != nil {
 			tr.mu.Lock()
+			tr.sampleBytesLocked()
+			tr.stats = nil
 			if tr.state == "waiting" || tr.state == "copying" || tr.state == "moving" {
 				tr.state = "failed"
 				tr.code = "other"
@@ -694,12 +696,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	ci.LowLevelRetries = 2
 	ci.Timeout = 0
 	ci.CheckSum = false
-	group := "wharf-" + tr.id
-	ctx = accounting.WithStatsGroup(ctx, group)
-	stats := accounting.Stats(ctx)
-	tr.mu.Lock()
-	tr.stats = stats
-	tr.mu.Unlock()
+	ctx = accounting.WithStatsGroup(ctx, "wharf-"+tr.id)
 
 	srcFs, secrets, err := openFs(ctx, srcSpec)
 	if err != nil {
@@ -762,7 +759,9 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		return
 	}
 	total := srcObj.Size()
+	stats := accounting.Stats(ctx)
 	tr.mu.Lock()
+	tr.stats = stats
 	if total >= 0 {
 		tr.total = total
 		tr.hasTotal = true
@@ -772,27 +771,6 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	if existed && replace && files.dst.name == "" {
 		dstObj, _ = dstFs.NewObject(ctx, dstPath)
 	}
-	stop := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				n := stats.GetBytes()
-				if pending := stats.GetBytesWithPending(); pending > n {
-					n = pending
-				}
-				tr.mu.Lock()
-				if n > tr.bytes {
-					tr.bytes = n
-				}
-				tr.mu.Unlock()
-			}
-		}
-	}()
 	if files.dst.name != "" {
 		err = files.stage(ctx, dstFs, dstPath, srcObj, tr.action == "move")
 	} else {
@@ -801,15 +779,11 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	if err == nil && checkAfterCopy != nil {
 		checkAfterCopy()
 	}
-	close(stop)
-	n := stats.GetBytes()
-	if pending := stats.GetBytesWithPending(); pending > n {
-		n = pending
-	}
+	// Freeze even a partial copy before publishing an outcome, whether or
+	// not anyone requested status while it was running.
 	tr.mu.Lock()
-	if n > tr.bytes {
-		tr.bytes = n
-	}
+	tr.sampleBytesLocked()
+	tr.stats = nil
 	tr.mu.Unlock()
 	recordOutcome(tr, srcFs, dstFs, srcPath, dstPath, before)
 	if err != nil {
@@ -927,6 +901,20 @@ func finishErr(tr *transfer, secrets []string, err error) {
 	tr.mu.Unlock()
 }
 
+// Called with tr.mu held. GetBytes reads the locked, per-job counter. The
+// pending estimate also counts unread bytes and races with rclone attaching
+// and detaching the account during Copy.
+func (tr *transfer) sampleBytesLocked() {
+	if tr.stats == nil || tr.state != "copying" {
+		return
+	}
+	n := tr.stats.GetBytes()
+	if tr.hasTotal {
+		n = min(n, tr.total) // retries can count the same bytes twice
+	}
+	tr.bytes = max(tr.bytes, n)
+}
+
 func transferStatus(id string) string {
 	transfersMu.Lock()
 	tr := transfers[id]
@@ -936,15 +924,7 @@ func transferStatus(id string) string {
 	}
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	if tr.stats != nil && (tr.state == "copying" || tr.state == "moving" || tr.state == "waiting") {
-		n := tr.stats.GetBytes()
-		if pending := tr.stats.GetBytesWithPending(); pending > n {
-			n = pending
-		}
-		if n > tr.bytes {
-			tr.bytes = n
-		}
-	}
+	tr.sampleBytesLocked()
 	return okData(map[string]any{
 		"id":                   tr.id,
 		"state":                tr.state,
