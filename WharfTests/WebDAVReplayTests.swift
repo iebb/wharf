@@ -81,11 +81,21 @@ struct WebDAVReplayTests {
                       model.musicCapture != nil, ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(50))
                 }
-                guard let entry = model.cachedMusicEntries.first(where: { $0.revision == digest }),
-                      let owner = model.musicOwner(id), entry.scope == PlayedMusicPolicy.scope(owner: owner, file: file),
+                let stats = await stream.stats()
+                if let requests = stats?.requests, let ranged = stats?.ranged, let bytes = stats?.bytes {
+                    print("WHARF_REPLAY_COUNTS \(requests) \(ranged) \(bytes)")
+                }
+                guard let entry = model.cachedMusicEntries.first(where: { $0.revision == digest }) else {
+                    if model.musicCapture != nil { print("WHARF_REPLAY_STEP pending") }
+                    else if model.cachedMusicEntries.isEmpty { print("WHARF_REPLAY_STEP absent") }
+                    else { print("WHARF_REPLAY_STEP missingdigest") }
+                    throw Failure.commit
+                }
+                print("WHARF_REPLAY_STEP ownership")
+                guard let owner = model.musicOwner(id), entry.scope == PlayedMusicPolicy.scope(owner: owner, file: file),
                       entry.name == file.name, entry.byteCount == file.size else { throw Failure.commit }
                 print("WHARF_REPLAY_STEP counters")
-                guard let stats = await stream.stats(), let requests = stats.requests, let ranged = stats.ranged,
+                guard let stats, let requests = stats.requests, let ranged = stats.ranged,
                       let bytes = stats.bytes, bytes >= entry.byteCount, requests >= ranged, ranged > 0 else { throw Failure.stream }
                 report.songs[folder] = Observation(id: entry.id, progress: advance, requests: requests, ranged: ranged, bytes: bytes)
             } else {
