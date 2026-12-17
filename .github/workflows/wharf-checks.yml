@@ -6,17 +6,17 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: wharf-checks-ios26-${{ github.ref }}
-  cancel-in-progress: true
+  group: wharf-checks-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
 
 jobs:
   accounts:
     name: Synthetic account changes
     if: github.repository == 'iebb/wharf' && github.event.repository.private == false
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -28,11 +28,11 @@ jobs:
   simulator:
     name: File safety and media
     if: github.repository == 'iebb/wharf' && github.event.repository.private == false
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
-      DESTINATION: platform=iOS Simulator,name=iPhone 17 Pro,OS=26.5
+      DESTINATION: platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -49,9 +49,6 @@ jobs:
       - name: Test the engine with local fixtures
         working-directory: Engine/src/rclone
         run: go test -mod=readonly -count=1 -timeout 5m ./wharfbridge/engine
-      - name: Check transfer and playback races with independent local samples
-        working-directory: Engine/src/rclone
-        run: go test -mod=readonly -race -count=3 -timeout 5m -run '^Test(Local|Transfer|StreamMusic)' ./wharfbridge/engine
       - name: Build Wharf and its tests for Simulator
         id: build
         if: "!cancelled() && steps.engine.outcome == 'success'"
@@ -62,6 +59,10 @@ jobs:
       - name: Test file safety, player, covers, history and storage
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: bash .github/scripts/check-simulator.sh
+      - name: Play two recordings, stop the local WebDAV server and replay in a new process
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        timeout-minutes: 5
+        run: bash .github/scripts/replay.sh
       - name: Exercise Music and Videos on iPhone
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: bash .github/scripts/check-ui.sh phone
@@ -79,3 +80,7 @@ jobs:
       - name: Exercise Grid, Photos and selection controls
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: bash .github/scripts/check-ui.sh grid
+      - name: Check transfer and playback races with independent local samples
+        if: "!cancelled() && steps.engine.outcome == 'success'"
+        working-directory: Engine/src/rclone
+        run: go test -mod=readonly -race -count=3 -timeout 5m -run '^Test(Local|Transfer|StreamMusic)' ./wharfbridge/engine
