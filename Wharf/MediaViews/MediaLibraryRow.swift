@@ -99,8 +99,11 @@ struct MediaLibraryRow: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
+        // Keep the native button (and its activation) rather than replacing it
+        // with an untyped element when simplifying the artwork and text label.
         .accessibilityLabel(accessibleTitle)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("history-\(library.rawValue)-play-\(entry.id.uuidString)")
         .accessibilityValue(Text(verbatim: spokenDetail))
         .accessibilityHint(playHint)
         .accessibilityFocused(focus, equals: entry.id)
@@ -209,6 +212,7 @@ struct MediaLibraryRow: View {
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(Text("Start Over, \(title)"))
+            .accessibilityIdentifier("history-videos-start-over-\(entry.id.uuidString)")
             .accessibilityValue(Text(verbatim: source ?? ""))
             .accessibilityHint("Plays this video from the beginning.")
             options
