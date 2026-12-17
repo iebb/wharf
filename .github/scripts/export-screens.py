@@ -23,3 +23,6 @@ for test in json.loads((source / 'manifest.json').read_text()):
                 raise ValueError('Expected a screenshot')
         name, ext = match.groups()
         shutil.copyfile(image, output / f'{name}.{ext}')
+        print(f'Exported {output.name}/{name}.{ext}')
+if not any(output.iterdir()):
+    raise SystemExit('No named synthetic screens matched the requested scenario')

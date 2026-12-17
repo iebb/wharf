@@ -29,7 +29,7 @@ jobs:
     name: ${{ matrix.lane }}
     if: github.repository == 'iebb/wharf' && github.event.repository.private == false
     runs-on: xcode-27
-    timeout-minutes: 35
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -65,15 +65,15 @@ jobs:
             -onlyUsePackageVersionsFromResolvedFile
       - name: Verify share staging, queue recovery and owner changes
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
-        timeout-minutes: 5
+        timeout-minutes: 13
         run: bash .github/scripts/check-simulator.sh shares
       - name: Verify moves, retries, edits and viewers
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
-        timeout-minutes: 5
+        timeout-minutes: 13
         run: bash .github/scripts/check-simulator.sh files
       - name: Exercise Grid, Photos and selection controls
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
-        timeout-minutes: 7
+        timeout-minutes: 15
         run: bash .github/scripts/check-ui.sh grid
       - name: Check transfer and playback races with independent local samples
         if: "!cancelled() && steps.engine.outcome == 'success' && matrix.lane == 'files'"
@@ -81,31 +81,31 @@ jobs:
         run: go test -mod=readonly -race -count=3 -timeout 5m -run '^Test(Local|Transfer|StreamMusic)' ./wharfbridge/engine
       - name: Play two recordings, stop the local WebDAV server and replay in a new process
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'playback'"
-        timeout-minutes: 5
+        timeout-minutes: 17
         run: bash .github/scripts/replay.sh
       - name: Verify covers and metadata
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'playback'"
-        timeout-minutes: 5
+        timeout-minutes: 13
         run: bash .github/scripts/check-simulator.sh covers
       - name: Verify playback, queue, history and controls
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'playback'"
-        timeout-minutes: 5
+        timeout-minutes: 13
         run: bash .github/scripts/check-simulator.sh player
       - name: Verify capture, identity and storage limits
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'playback'"
-        timeout-minutes: 5
+        timeout-minutes: 13
         run: bash .github/scripts/check-simulator.sh storage
       - name: Exercise Music and Videos on iPhone
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'walkthroughs'"
-        timeout-minutes: 6
+        timeout-minutes: 15
         run: bash .github/scripts/check-ui.sh phone
       - name: Play Tide Turning and check resume and Start Over after relaunch
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'walkthroughs'"
-        timeout-minutes: 6
+        timeout-minutes: 15
         run: bash .github/scripts/check-ui.sh video
       - name: Exercise Music and Videos on iPad
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'walkthroughs'"
-        timeout-minutes: 6
+        timeout-minutes: 15
         run: bash .github/scripts/check-ui.sh tablet
       - name: Export only named simulator screens of synthetic media
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

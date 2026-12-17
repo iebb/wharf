@@ -17,7 +17,9 @@ final class MediaNavigationTests: XCTestCase {
                                "-appearance", "light", "-lyrics.onlineConsent.v1", "disabled"]
         app.launch()
 
-        visible(app.buttons["media-videos"].firstMatch, "Videos on Home or in the sidebar").tap()
+        let videos = visible(app.buttons["media-videos"].firstMatch, "Videos on Home or in the sidebar")
+        capture("home")
+        videos.tap()
         captureEmptyLibrary("Videos", in: app)
 
         // The regular-width sidebar can switch libraries directly. On the
@@ -197,8 +199,9 @@ final class MediaNavigationTests: XCTestCase {
     @MainActor @discardableResult
     private func visible(_ element: XCUIElement, _ description: String,
                          file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
-        XCTAssertTrue(element.waitForExistence(timeout: 12) && element.wait(for: \.isHittable, toEqual: true, timeout: 4),
-                      "Expected visible \(description)", file: file, line: line)
+        let ready = element.waitForExistence(timeout: 12) && element.wait(for: \.isHittable, toEqual: true, timeout: 4)
+        if !ready { capture("unexpected-navigation") }
+        XCTAssertTrue(ready, "Expected visible \(description)", file: file, line: line)
         return element
     }
 
