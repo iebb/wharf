@@ -34,10 +34,10 @@ struct VideoViewerScreen: View {
 
     var body: some View {
         let itemID = playback.itemID
-        // In the iPad column a bar fill would span under the floating sidebar
-        // too; there it's clear (still with white ink) and the surround
-        // behind the bar darkens only the pane.
-        ViewerChrome(title: playback.currentName ?? "", inColumn: false, barBackground: presented ? WharfColor.playerSurround : .clear) {
+        // A split view shares one status bar with the sidebar. Leave its
+        // navigation and status areas in the window appearance on iPad;
+        // only a full-screen presentation owns the whole dark surround.
+        ViewerChrome(title: playback.currentName ?? "", inColumn: false, barBackground: presented ? WharfColor.playerSurround : nil) {
             viewer.closeVideo(for: itemID)
         } actions: {
             if let file = playback.current {
@@ -49,9 +49,7 @@ struct VideoViewerScreen: View {
             }
         } content: {
             ZStack {
-                // In the iPad column the sidebar floats over the detail's leading
-                // inset; a surround reaching under it would grey the sidebar.
-                WharfColor.playerSurround.ignoresSafeArea(edges: presented ? .all : .vertical)
+                WharfColor.playerSurround.ignoresSafeArea(edges: presented ? .all : .bottom)
                 switch playback.phase {
                 case .ready:
                     if let presentation = playback.videoPresentation {
@@ -66,9 +64,9 @@ struct VideoViewerScreen: View {
                     EmptyView()
                 }
             }
+            .environment(\.colorScheme, .dark)
         }
         .sheet(isPresented: playback.queueSheet($showQueue)) { NavigationStack { UpNextView() } }
-        .environment(\.colorScheme, .dark)
         .modifier(DarkPresentation(enabled: presented))
         .viewerActions(.video)
     }
