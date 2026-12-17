@@ -18,9 +18,13 @@ case "$lane" in
     minimum=1 ;;
   phone|tablet)
     model="$phone"
-    if [[ "$lane" == tablet ]]; then model='iPad Pro 13-inch (M5)'; fi
     cases=(MediaNavigationTests)
-    minimum=2 ;;
+    minimum=2
+    if [[ "$lane" == tablet ]]; then
+      model='iPad Pro 13-inch (M5)'
+      cases+=(TabletVideoTests)
+      minimum=3
+    fi ;;
   *) exit 2 ;;
 esac
 # Use a supported device type, not a pre-created instance (images vary).

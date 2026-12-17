@@ -8,7 +8,7 @@ import sys
 source, output = map(Path, sys.argv[1:])
 output.mkdir(exist_ok=True, parents=True)
 for test in json.loads((source / 'manifest.json').read_text()):
-    if not any(name in test['testIdentifier'] for name in ('MediaNavigationTests', 'VideoContinuationTests')):
+    if not any(name in test['testIdentifier'] for name in ('MediaNavigationTests', 'VideoContinuationTests', 'TabletVideoTests')):
         continue
     for item in test['attachments']:
         match = re.fullmatch(r'WharfMedia-([A-Za-z0-9-]+)(?:_[0-9]+_[A-Fa-f0-9-]+)?\.(png|jpe?g)',
