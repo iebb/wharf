@@ -82,6 +82,16 @@ final class MediaNavigationTests: XCTestCase {
         XCTAssertTrue(cover.isSelected)
         capture("next-paused")
 
+        // iPad's detail column uses Done; a sheet uses Minimize Player.
+        let minimize = app.buttons["Minimize Player"].firstMatch
+        visible(pad && !minimize.exists ? app.buttons["Done"].firstMatch : minimize, "Minimize player").tap()
+        let mini = visible(app.buttons["Open Now Playing"].firstMatch, "Mini player")
+        XCTAssertEqual(mini.value as? String, "Mudflats, Saltmarsh, Paused")
+        visible(app.buttons["Play Mudflats"].firstMatch, "Mini player stays paused after Next")
+        capture("mini")
+        mini.tap()
+        visible(paused, "Reopening Now Playing must preserve the paused song")
+
         app.terminate()
         app.launch()
         visible(app.buttons["media-music"].firstMatch, "Music after relaunch").tap()
@@ -94,13 +104,23 @@ final class MediaNavigationTests: XCTestCase {
         XCTAssertTrue(detail.hasPrefix("Last Played, The Moorings"), "Expected title and artist of the played recording")
         capture("last-played")
 
-        // This second Lantern Row must not contribute to the history check above.
-        openMusicFolder("Player Lyrics Check", in: app, device: device)
-        try checkPausedLyrics(in: app, device: device)
     }
 
+    // Exercise the lyrics path even if a history assertion failed. This suite
+    // runs serially in default name order, after the fresh-install scenario.
     @MainActor
-    private func checkPausedLyrics(in app: XCUIApplication, device: String) throws {
+    func testTimedLyricsAndPausedQueue() throws {
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        defer { if pad { XCUIDevice.shared.orientation = .portrait } }
+        let app = XCUIApplication()
+        app.launchEnvironment["WHARF_UI_FIXTURES"] = "1"
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                               "-appearance", "light", "-lyrics.onlineConsent.v1", "disabled"]
+        app.launch()
+        let device = pad ? "On My iPad" : "On My iPhone"
+        visible(app.buttons["media-music"].firstMatch, "Music for timed lyrics").tap()
+        openMusicFolder("Player Lyrics Check", in: app, device: device)
         let track = "Lantern Row, Wharf Test Tones"
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", track)).firstMatch
         visible(row, "Timed Lantern Row in Player Lyrics Check")

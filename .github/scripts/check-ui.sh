@@ -20,7 +20,7 @@ case "$lane" in
     model="$phone"
     if [[ "$lane" == tablet ]]; then model='iPad Pro 13-inch (M5)'; fi
     cases=(MediaNavigationTests)
-    minimum=1 ;;
+    minimum=2 ;;
   *) exit 2 ;;
 esac
 # Use a supported device type, not a pre-created instance (images vary).
@@ -62,7 +62,7 @@ if [[ $status != 0 ]]; then exit "$status"; fi
 xcrun xcresulttool get test-results summary --path "$result" | python3 -c '
 import json, os, sys
 summary = json.load(sys.stdin)
-if summary["passedTests"] < int(sys.argv[2]) or summary["failedTests"]:
+if summary["passedTests"] < int(sys.argv[2]) or summary["failedTests"] or summary["skippedTests"]:
     raise SystemExit("Required UI tests did not all run successfully")
 with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
     print(sys.argv[1], summary["passedTests"], "UI checks passed", file=out)
