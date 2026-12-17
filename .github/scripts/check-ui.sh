@@ -2,19 +2,23 @@
 # Run one native UI lane on a fresh, disposable GitHub-hosted Simulator.
 set -euo pipefail
 lane=${1:?specify grid, phone, or tablet}
+case "$DESTINATION" in
+  'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2') phone='iPhone 18 Pro'; runtime='com.apple.CoreSimulator.SimRuntime.iOS-27-2' ;;
+  'platform=iOS Simulator,name=iPhone 17 Pro,OS=26.5') phone='iPhone 17 Pro'; runtime='com.apple.CoreSimulator.SimRuntime.iOS-26-5' ;;
+  *) echo 'Unsupported simulator destination' >&2; exit 2 ;;
+esac
 case "$lane" in
   grid)
-    model='iPhone 17 Pro'
+    model="$phone"
     cases=(FolderErrorActionsTests FolderGridNavigationTests FolderTileMenuTests TelegramChatTileMenuTests SelectionSafetyTests)
     minimum=9 ;;
   phone|tablet)
-    model='iPhone 17 Pro'
+    model="$phone"
     if [[ "$lane" == tablet ]]; then model='iPad Pro 13-inch (M5)'; fi
     cases=(MediaNavigationTests)
     minimum=1 ;;
   *) exit 2 ;;
 esac
-runtime='com.apple.CoreSimulator.SimRuntime.iOS-26-5'
 device_type=$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
 print(next(d["deviceTypeIdentifier"] for d in json.load(sys.stdin)["devices"][sys.argv[1]] if d["name"] == sys.argv[2]))
