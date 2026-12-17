@@ -11,6 +11,31 @@ private enum MusicCaptureBridge {
         let state: State
         let bytes: Int64
         let digest: String?
+
+        #if DEBUG && targetEnvironment(simulator)
+        struct Rejection: Decodable, Sendable {
+            let reason: String
+            let reads: Int
+            let clean: Int
+        }
+        let rejection: Rejection?
+
+        func reportRejection(connection: UUID) {
+            enum Code: String {
+                case proofnoeof, proofbody, proofclose, proofabort, proofopen, proofvalidator
+                case proofpressure, proofsealed, proofdisk, proofdigest
+            }
+            guard let rejection, let code = Code(rawValue: rejection.reason),
+                  (0...4096).contains(rejection.reads), (0...rejection.reads).contains(rejection.clean) else { return }
+            let env = ProcessInfo.processInfo.environment
+            guard env["WHARF_REPLAY_PHASE"] == "capture",
+                  let run = env["WHARF_REPLAY_RUN"], UUID(uuidString: run) == connection,
+                  let device = env["SIMULATOR_UDID"], device.uppercased() == env["WHARF_REPLAY_DEVICE"]?.uppercased() else { return }
+            // Only fixed codes and bounded counts: admitted GETs, clean closes, unique staged bytes.
+            print("WHARF_REPLAY_STEP \(code.rawValue)")
+            print("WHARF_REPLAY_PROOF \(rejection.reads) \(rejection.clean) \(bytes)")
+        }
+        #endif
     }
 
     static func attach(session: String, fd: Int32, size: Int64) -> Bool {
@@ -246,7 +271,12 @@ final class PlayedMusicCapture {
             guard (0...expected).contains(progress.bytes) else { ReplayStep.pollInvalid.report(); return nil }
             store.reportWritten(progress.bytes, for: ticket.id)
             switch progress.state {
-            case .failed: ReplayStep.pollFailed.report(); return nil
+            case .failed:
+                ReplayStep.pollFailed.report()
+                #if DEBUG && targetEnvironment(simulator)
+                progress.reportRejection(connection: connection)
+                #endif
+                return nil
             case .pending: continue
             case .complete:
                 guard progress.bytes == expected, let digest = progress.digest else { ReplayStep.pollInvalid.report(); return nil }

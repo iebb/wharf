@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -23,6 +24,39 @@ const (
 // removes the stream. Concurrent End callers must join the same fd owner.
 var musicSlot *musicCapture
 
+// Only the disposable simulator capture phase requests refusal diagnostics.
+// The observer never participates in a capture decision or retains a request.
+type musicReplay struct {
+	first atomic.Pointer[musicRefusal]
+}
+
+type musicRefusal string
+
+const (
+	proofNoEOF     musicRefusal = "proofnoeof"
+	proofBody      musicRefusal = "proofbody"
+	proofClose     musicRefusal = "proofclose"
+	proofAbort     musicRefusal = "proofabort"
+	proofOpen      musicRefusal = "proofopen"
+	proofValidator musicRefusal = "proofvalidator"
+	proofPressure  musicRefusal = "proofpressure"
+	proofSealed    musicRefusal = "proofsealed"
+	proofDisk      musicRefusal = "proofdisk"
+	proofDigest    musicRefusal = "proofdigest"
+)
+
+func (r *musicReplay) note(reason musicRefusal) {
+	if r != nil && r.first.Load() == nil {
+		first := reason
+		r.first.CompareAndSwap(nil, &first)
+	}
+}
+
+func (c *musicCapture) reject(reason musicRefusal) {
+	c.replay.note(reason)
+	c.cancel()
+}
+
 type musicCapture struct {
 	session *streamSession
 	id      string
@@ -33,6 +67,7 @@ type musicCapture struct {
 	done    chan struct{}
 	bytes   atomic.Int64
 	digest  string // published only via done, after closing the stage
+	replay  *musicReplay
 
 	// Never hold this mutex over disk, network, blocking sends, or a join.
 	mu       sync.Mutex
@@ -67,6 +102,12 @@ func MusicCaptureBegin(id string, fd int, size int64) bool {
 		_ = unix.Close(fd)
 		return false
 	}
+	var replay *musicReplay
+	if os.Getenv("WHARF_REPLAY_PHASE") == "capture" {
+		if device := os.Getenv("SIMULATOR_UDID"); device != "" && strings.EqualFold(device, os.Getenv("WHARF_REPLAY_DEVICE")) {
+			replay = &musicReplay{}
+		}
+	}
 	streamMu.Lock()
 	s := streams[id]
 	if s == nil || s.music == nil || s.musicUsed || s.size != size || s.requests.Load() != 0 || musicSlot != nil {
@@ -76,7 +117,7 @@ func MusicCaptureBegin(id string, fd int, size int64) bool {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &musicCapture{
-		session: s, id: id, size: size, ctx: ctx, cancel: cancel,
+		session: s, id: id, size: size, ctx: ctx, cancel: cancel, replay: replay,
 		queue: make(chan musicBlock, musicQueueSize), done: make(chan struct{}),
 	}
 	s.musicUsed = true
@@ -128,7 +169,7 @@ func MusicCaptureEnd(id string) {
 		streamMu.Unlock()
 		return
 	}
-	c.cancel()
+	c.reject(proofAbort)
 	streamMu.Unlock()
 	<-c.done
 	c.mu.Lock()
@@ -141,10 +182,17 @@ func MusicCaptureEnd(id string) {
 	streamMu.Unlock()
 }
 
+type musicRejection struct {
+	Reason musicRefusal `json:"reason"`
+	Reads  int          `json:"reads"`
+	Clean  int          `json:"clean"`
+}
+
 type musicStatus struct {
-	State  string `json:"state"`
-	Bytes  int64  `json:"bytes"`
-	Digest string `json:"digest"`
+	State     string          `json:"state"`
+	Bytes     int64           `json:"bytes"`
+	Digest    string          `json:"digest"`
+	Rejection *musicRejection `json:"rejection,omitempty"`
 }
 
 func MusicCapturePoll(id string) string {
@@ -159,6 +207,11 @@ func MusicCapturePoll(id string) string {
 					status = musicStatus{State: "complete", Bytes: c.size, Digest: c.digest}
 				} else {
 					status.State = "pending"
+				}
+			} else if c.replay != nil {
+				if reason := c.replay.first.Load(); reason != nil {
+					// active retires only on acceptance of a clean close marker.
+					status.Rejection = &musicRejection{*reason, c.requests, c.requests - c.active}
 				}
 			}
 			c.mu.Unlock()
@@ -182,9 +235,16 @@ func (s *streamSession) startMusicReadLocked() *musicCapture {
 	// AVPlayer can re-request the tail after buffering the whole song. A
 	// sealed stage cannot be reopened: require independent overlap evidence
 	// or abandon just the fill. Register before opening even for duplicates.
-	if c.ctx.Err() != nil || c.requests >= 4096 || c.active >= 8 ||
-		(c.sealed && int64(len(c.snapshot)) != c.size) {
+	if c.ctx.Err() != nil {
 		c.cancel()
+		return nil
+	}
+	if c.requests >= 4096 || c.active >= 8 {
+		c.reject(proofPressure)
+		return nil
+	}
+	if c.sealed && int64(len(c.snapshot)) != c.size {
+		c.reject(proofSealed)
 		return nil
 	}
 	c.requests++
@@ -196,7 +256,11 @@ func (s *streamSession) startMusicReadLocked() *musicCapture {
 func (c *musicCapture) accept(tag string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if tag == "" || (c.tag != "" && tag != c.tag) || c.ctx.Err() != nil {
+	if tag == "" || (c.tag != "" && tag != c.tag) {
+		c.reject(proofValidator)
+		return false
+	}
+	if c.ctx.Err() != nil {
 		c.cancel()
 		return false
 	}
@@ -223,7 +287,7 @@ func (c *musicCapture) offer(block musicBlock) bool {
 		end := block.offset + int64(len(block.data))
 		if block.offset < 0 || end < block.offset || end > int64(len(c.snapshot)) ||
 			!bytes.Equal(c.snapshot[block.offset:end], block.data) {
-			c.cancel()
+			c.reject(proofDigest)
 			return false
 		}
 		return true
@@ -235,7 +299,7 @@ func (c *musicCapture) offer(block musicBlock) bool {
 		}
 		return true
 	default:
-		c.cancel()
+		c.reject(proofPressure)
 		return false
 	}
 }
@@ -253,7 +317,7 @@ func (c *musicCapture) capture(offset int64, p []byte) {
 
 func (c *musicCapture) run(fd int) {
 	defer close(c.done)
-	stage := musicStage{fd: fd, scratch: make([]byte, musicBlockSize)}
+	stage := musicStage{fd: fd, scratch: make([]byte, musicBlockSize), replay: c.replay}
 	if c.size <= musicSnapshotLimit {
 		stage.snapshot = make([]byte, c.size)
 	}
