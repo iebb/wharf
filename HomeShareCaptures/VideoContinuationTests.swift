@@ -33,8 +33,9 @@ final class VideoContinuationTests: XCTestCase {
         capture("zero", first.shot)
 
         // No seeking or transport gestures. Cross both the ten-second resume
-        // threshold and the first periodic checkpoint, then checkpoint on Done.
-        let played = try await frame(atLeast: 17)
+        // threshold and the first periodic checkpoint. Stop midway between
+        // automatic saves: a stale 15s bookmark must fail the ±4s check.
+        let played = try await frame(atLeast: 22)
         XCTAssertGreaterThan(played.seconds - first.seconds, 10)
         capture("before-quit", played.shot)
         done.tap()
