@@ -31,8 +31,15 @@ enum PlayerSection: String, Hashable, CaseIterable {
 
 struct PlayerSectionPicker: View {
     let sections: [PlayerSection]
-    @Binding var selection: PlayerSection
+    // Observe selection here, not through a new binding that captures the
+    // entire NowPlayingView each time the playback clock ticks. Keep the
+    // native control and its touch tracking independent of the scrubber.
+    @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var type
+
+    private var selection: PlayerSection {
+        sections.contains(viewer.playerSection) ? viewer.playerSection : .cover
+    }
 
     var body: some View {
         if sections.count > 1 {
@@ -40,7 +47,7 @@ struct PlayerSectionPicker: View {
                 VStack(spacing: 4) {
                     ForEach(sections, id: \.self) { section in
                         Button {
-                            selection = section
+                            viewer.playerSection = section
                         } label: {
                             HStack(spacing: 12) {
                                 Text(section.label).font(.body.weight(.medium))
@@ -62,7 +69,9 @@ struct PlayerSectionPicker: View {
                     }
                 }
             } else {
-                Picker("Now Playing", selection: $selection) {
+                Picker("Now Playing", selection: Binding(
+                    get: { selection }, set: { viewer.playerSection = $0 }
+                )) {
                     ForEach(sections, id: \.self) { section in
                         Text(section.label).tag(section).accessibilityHint(section.hint)
                     }
