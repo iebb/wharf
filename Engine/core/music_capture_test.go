@@ -123,7 +123,7 @@ func checkMusicStatus(t *testing.T, c *musicCapture, state string) {
 	checkMusicPayloadStatus(t, c, state, musicSample)
 }
 
-func checkMusicPayloadStatus(t *testing.T, c *musicCapture, state, sample string) {
+func checkMusicPayloadStatus(t *testing.T, c *musicCapture, state, sample string) musicStatus {
 	t.Helper()
 	if state != "pending" {
 		select {
@@ -143,6 +143,7 @@ func checkMusicPayloadStatus(t *testing.T, c *musicCapture, state, sample string
 	} else if status.Digest != "" {
 		t.Fatal("published unverified digest")
 	}
+	return status
 }
 
 func TestStreamMusicCapturePassivePlayback(t *testing.T) {
@@ -273,6 +274,74 @@ func TestStreamMusicCaptureRejectsUnprovenResponseWithoutAffectingPlayback(t *te
 			c, _, _ := attachMusic(t, s)
 			checkMusicGET(t, s, "bytes=0-9", musicSample)
 			checkMusicStatus(t, c, "failed")
+		})
+	}
+}
+
+type musicFailedClose struct{ io.ReadCloser }
+
+func (r musicFailedClose) Close() error {
+	_ = r.ReadCloser.Close()
+	return io.ErrClosedPipe
+}
+
+func TestStreamMusicReplayRefusals(t *testing.T) {
+	t.Setenv("WHARF_REPLAY_PHASE", "capture")
+	t.Setenv("SIMULATOR_UDID", "synthetic")
+	t.Setenv("WHARF_REPLAY_DEVICE", "synthetic")
+	for _, tc := range []struct {
+		name string
+		want musicRefusal
+	}{
+		{"missing EOF", proofNoEOF}, {"short body", proofBody}, {"close", proofClose},
+		{"abort", proofAbort}, {"validator", proofValidator}, {"complete", ""}, {"outside replay", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "outside replay" {
+				t.Setenv("WHARF_REPLAY_PHASE", "")
+			}
+			want := musicSample
+			if tc.want == proofBody {
+				want = musicSample[:5]
+			}
+			s, opens := musicFixture(t, func(r *http.Response) {
+				if r.StatusCode != http.StatusOK {
+					return // first probe closes cleanly
+				}
+				switch tc.name {
+				case "missing EOF":
+					r.Body = io.NopCloser(strings.NewReader(musicSample + "extra"))
+				case "short body":
+					r.Body = io.NopCloser(strings.NewReader(want))
+				case "close":
+					r.Body = musicFailedClose{r.Body}
+				case "validator", "outside replay":
+					r.Header.Del("ETag") // subsequent open failure must not replace the first reason
+				}
+			})
+			c, _, _ := attachMusic(t, s)
+			checkMusicGET(t, s, "bytes=0-1", "01")
+			if tc.want == proofAbort {
+				r := httptest.NewRequest("GET", "http://127.0.0.1/"+s.token+"/song", nil)
+				serveStream(musicFailedWrite{httptest.NewRecorder()}, r)
+			} else {
+				checkMusicGET(t, s, "", want)
+			}
+			state := "failed"
+			if tc.name == "complete" {
+				state = "complete"
+			}
+			status := checkMusicPayloadStatus(t, c, state, musicSample)
+			if *opens != 2 || s.bytes.Load() != int64(2+len(want)) {
+				t.Fatal("diagnostics changed playback reads")
+			}
+			if tc.want == "" {
+				if status.Rejection != nil {
+					t.Fatal("unexpected refusal diagnostics")
+				}
+			} else if status.Rejection == nil || *status.Rejection != (musicRejection{tc.want, 2, 1}) {
+				t.Fatal("incorrect first refusal or clean proof count")
+			}
 		})
 	}
 }

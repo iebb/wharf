@@ -284,7 +284,7 @@ func streamClose(id string) string {
 	streamMu.Lock()
 	s := streams[id]
 	if musicSlot != nil && musicSlot.id == id {
-		musicSlot.cancel()
+		musicSlot.reject(proofAbort)
 	}
 	delete(streams, id)
 	var srv *http.Server
@@ -400,7 +400,7 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 	span, ranged, err := parseRange(r.Header.Get("Range"), s.size)
 	if err != nil {
 		if tap != nil {
-			tap.cancel()
+			tap.reject(proofValidator)
 		}
 		h.Set("Content-Range", fmt.Sprintf("bytes */%d", s.size))
 		http.Error(w, "", http.StatusRequestedRangeNotSatisfiable)
@@ -444,8 +444,12 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 				proof = resp
 			}
 		}, options...)
-		if err != nil || proof == nil || len(r.Header.Values("Range")) > 1 {
-			tap.cancel()
+		if err != nil || proof == nil {
+			// accept already recorded a rejected validator, if observed.
+			tap.reject(proofOpen)
+			tap = nil
+		} else if len(r.Header.Values("Range")) > 1 {
+			tap.reject(proofValidator)
 			tap = nil
 		}
 	}
@@ -457,14 +461,22 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	served := false
+	unserved := proofAbort
 	defer func() {
 		closeErr := rc.Close()
 		if tap != nil {
 			// Never count an aborted seek, short/error write, late trailer,
 			// or a response whose body didn't close successfully.
-			if !served || closeErr != nil || ctx.Err() != nil || s.ctx.Err() != nil || len(proof.Trailer) != 0 {
-				tap.cancel()
-			} else {
+			switch {
+			case !served:
+				tap.reject(unserved)
+			case closeErr != nil:
+				tap.reject(proofClose)
+			case ctx.Err() != nil || s.ctx.Err() != nil:
+				tap.reject(proofAbort)
+			case len(proof.Trailer) != 0:
+				tap.reject(proofValidator)
+			default:
 				tap.offer(musicBlock{})
 			}
 		}
@@ -479,6 +491,15 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 	// LimitReader may synthesize EOF. Require the underlying transport's
 	// own EOF alongside the last byte; never issue a probe or wait for it.
 	served = copyErr == nil && counter.err == nil && counter.eof && written == length
+	if !served && tap != nil && tap.replay != nil {
+		switch {
+		case counter.err != nil || (copyErr == nil && written != length):
+			unserved = proofBody
+		case copyErr == nil && !counter.eof:
+			// Exactly the promised bytes, but EOF came only from LimitReader.
+			unserved = proofNoEOF
+		}
+	}
 	// A player that stops reading is normal during seeks; only remote read
 	// failures are kept for the app to explain.
 	if counter.err != nil && ctx.Err() == nil {
