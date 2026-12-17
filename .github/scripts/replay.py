@@ -43,8 +43,14 @@ def require(ok, reason):
 
 
 def report_checkpoint(output):
-    steps = re.findall(rb'WHARF_REPLAY_STEP ([a-z]+)\b', output)
+    # More than one observer may report a state before the test assertion.
+    # Keep the order so an earlier rejection is not hidden by the final check.
+    steps = re.findall(rb'WHARF_REPLAY_STEP ([a-z]{1,36})\b', output)
+    print('Replay checkpoints:', ' '.join(s.decode() for s in steps[:64]), flush=True)
     print('Last observed test step:', steps[-1].decode() if steps else 'no test marker', flush=True)
+    counters = re.findall(rb'WHARF_REPLAY_COUNTS (\d{1,12}) (\d{1,12}) (\d{1,12})\b', output)
+    for req, ranged, received in counters[:2]:
+        print(f'Observed stream requests={int(req)} ranged={int(ranged)} bytes={int(received)}', flush=True)
 
 
 def command(*args, **kwargs):
