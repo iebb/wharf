@@ -1,0 +1,61 @@
+name: Wharf checks
+on:
+  push:
+    branches: ['ci/wharf-public-6463']
+
+permissions:
+  contents: read
+concurrency:
+  group: wharf-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  accounts:
+    name: Synthetic account changes
+    if: github.repository == 'iebb/wharf' && github.event.repository.private == false
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test the Telegram package without a login
+        run: swift test --package-path Packages/WharfTelegram --disable-automatic-resolution -j 3
+
+  simulator:
+    name: File safety and media
+    if: github.repository == 'iebb/wharf' && github.event.repository.private == false
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+      DESTINATION: platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: Engine/go.sum
+      - name: Build and verify the pinned file engine
+        id: engine
+        run: |
+          xcodebuild -version
+          bash Engine/build-library.sh
+      - name: Test the engine with local fixtures
+        working-directory: Engine/src/rclone
+        run: go test -mod=readonly -count=1 -timeout 5m ./wharfbridge/engine
+      - name: Build Wharf and its tests for Simulator
+        id: build
+        if: "!cancelled() && steps.engine.outcome == 'success'"
+        run: |
+          xcodebuild build-for-testing -quiet -jobs 3 -project Wharf.xcodeproj -scheme Wharf \
+            -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
+            -onlyUsePackageVersionsFromResolvedFile
+      - name: Test file safety, player, covers, history and storage
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: bash .github/scripts/check-simulator.sh
