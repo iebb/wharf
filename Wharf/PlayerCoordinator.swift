@@ -94,7 +94,10 @@ enum LyricsSidecar {
 /// audio download or replaces the AVPlayer / AirPlay item.
 @MainActor
 final class LyricsCoordinator: ObservableObject {
-    @Published private(set) var state: LyricsLoadState = .idle
+    @Published private(set) var state: LyricsLoadState = .idle {
+        didSet { stateChanged?() }
+    }
+    var stateChanged: (() -> Void)?
     private var task: Task<Void, Never>?
     private var generation = UUID()
     private var context: Context?
@@ -217,8 +220,11 @@ struct SongMetadata: Sendable {
         result.title = await text(.commonIdentifierTitle)
         result.artist = await text(.commonIdentifierArtist)
         result.album = await text(.commonIdentifierAlbumName)
-        if let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first {
-            result.artwork = try? await item.load(.dataValue)
+        // This is also on the playback startup path. Don't load more items,
+        // inspect other formats or decode here; enrichment runs after play().
+        if !Task.isCancelled, let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first,
+           let data = try? await item.load(.dataValue), !Task.isCancelled, !data.isEmpty, data.count <= MusicArtwork.inputLimit {
+            result.artwork = data
         }
         return result
     }

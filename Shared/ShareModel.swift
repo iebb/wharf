@@ -3,7 +3,7 @@ import Foundation
 // Save to Wharf (design rev. 2 §7, copy check): what the sheet saves, where,
 // and how far it got. No UI here so the rules can be unit tested.
 
-/// One shared file, copied into the extension's own temporary folder.
+/// One provider. A nil file is an explicit intake failure, never a save or send candidate.
 struct ShareItem: Identifiable, Equatable {
     enum Kind: Equatable { case image, video, audio, pdf, other }
     var id = UUID()
@@ -29,6 +29,9 @@ struct ShareDestination: Codable, Hashable, Identifiable {
         var kind: TelegramDestination.Kind
         /// Nil when the posting right isn't known; then Send stays enabled.
         var canSend: Bool?
+        /// The Telegram user who chose this chat. Older handoffs and recents
+        /// have no owner; never infer one from a reused connection UUID.
+        var accountID: Int64?
     }
 
     var location: LocationRef
@@ -49,6 +52,7 @@ struct ShareDestination: Codable, Hashable, Identifiable {
     /// The name the sheet shows: the folder, the chat, or the location.
     var folderName: String { chatTitle ?? folders.last ?? placeName }
     var isKnownReadOnly: Bool { chat?.canSend == false }
+    var canSendFiles: Bool { isTelegram && !isKnownReadOnly && chat?.kind != .forum && !path.isEmpty }
 
     static func top(_ location: LocationRef, placeName: String, kind: PlaceKind) -> ShareDestination {
         ShareDestination(location: location, path: "", placeName: placeName, kind: kind)
@@ -87,11 +91,15 @@ enum ShareItemStatus: Equatable {
     case queued
     case saving(done: Int64, total: Int64?)
     case saved
+    case skipped
+    case unreadable
     /// The mapped reason, e.g. "Connection Timed Out".
     case failed(String)
     /// A Telegram send Wharf couldn't confirm. Never retried, so nothing is
     /// posted twice.
     case unconfirmed
+    /// The copy started but its final state could not be read. Do not repeat it.
+    case saveUnconfirmed
     /// Staged for Wharf to finish (Telegram sends).
     case handedOff
 }
@@ -103,12 +111,17 @@ struct ShareSession: Equatable {
     let itemIDs: [UUID]
     private(set) var status: [UUID: ShareItemStatus]
     private(set) var phase: Phase = .ready
+    struct Receipt: Equatable {
+        let name: String
+        let destination: ShareDestination
+    }
+    private(set) var receipts: [UUID: Receipt] = [:]
     /// The items this Save or Try Again works through, in order.
     private(set) var run: [UUID] = []
 
-    init(itemIDs: [UUID]) {
+    init(itemIDs: [UUID], unreadable: Set<UUID> = []) {
         self.itemIDs = itemIDs
-        status = Dictionary(uniqueKeysWithValues: itemIDs.map { ($0, .queued) })
+        status = Dictionary(uniqueKeysWithValues: itemIDs.map { ($0, unreadable.contains($0) ? .unreadable : .queued) })
     }
 
     func status(_ id: UUID) -> ShareItemStatus { status[id] ?? .queued }
@@ -124,10 +137,13 @@ struct ShareSession: Equatable {
         }
     }
 
+    var unreadableCount: Int { status.values.filter { $0 == .unreadable }.count }
+    var skippedCount: Int { itemIDs.filter { status($0) == .skipped }.count }
     var savedCount: Int { itemIDs.filter { status($0) == .saved }.count }
     var retryable: [UUID] { itemIDs.filter { if case .failed = status($0) { return true }; return false } }
     var unconfirmed: [UUID] { itemIDs.filter { status($0) == .unconfirmed } }
-    var notSavedCount: Int { retryable.count + unconfirmed.count }
+    var uncertainSaveCount: Int { status.values.filter { $0 == .saveUnconfirmed }.count }
+    var notSavedCount: Int { retryable.count + unconfirmed.count + uncertainSaveCount }
     /// Hidden when only unconfirmed sends are left.
     var showsTryAgain: Bool { phase == .partlyFailed && !retryable.isEmpty }
 
@@ -156,16 +172,25 @@ struct ShareSession: Equatable {
         status[id] = .saving(done: done, total: total)
     }
 
-    mutating func finished(_ id: UUID) { status[id] = .saved }
+    mutating func skipped(_ id: UUID) { status[id] = .skipped }
+    mutating func finished(_ id: UUID, receipt: Receipt? = nil) {
+        status[id] = .saved
+        receipts[id] = receipt
+    }
     mutating func failed(_ id: UUID, reason: String) { status[id] = .failed(reason) }
     mutating func couldNotConfirm(_ id: UUID) { status[id] = .unconfirmed }
+    mutating func couldNotConfirmSave(_ id: UUID) { status[id] = .saveUnconfirmed }
 
-    /// Stop: finished items stay saved, the partial one is queued again (its
-    /// partial file is removed by the saver), and the sheet is ready again.
+    /// Reconcile Stop after the engine reports its terminal state. Completed
+    /// and skipped rows are never queued again, even on the last item.
     mutating func stop() {
         for id in itemIDs { if case .saving = status(id) { status[id] = .queued } }
-        run = []
-        phase = .ready
+        if status.values.contains(.queued) {
+            run = []
+            phase = .ready
+        } else {
+            complete()
+        }
     }
 
     /// After the last item of a run.
@@ -176,6 +201,7 @@ struct ShareSession: Equatable {
 
     /// The items were staged for Wharf to send.
     mutating func handOff(_ ids: [UUID]) {
+        guard !ids.isEmpty, ids == pending else { return }
         for id in ids { status[id] = .handedOff }
         run = []
         phase = .continuing
@@ -189,6 +215,13 @@ enum ShareText {
     }
 
     static func moreItems(_ count: Int) -> String { String(localized: "\(count) More Items") }
+
+    /// For display only: a zero-width break opportunity after each dot, so a
+    /// wrapped host name ("photos.example.net") breaks at its dots, not inside
+    /// a word ("photos.exam-/ple.net"). Spoken text keeps the plain string.
+    static func breakingAtDots(_ text: String) -> String {
+        text.replacingOccurrences(of: ".", with: ".\u{200B}")
+    }
 
     static func saving(_ index: Int, of count: Int) -> String { String(localized: "Saving \(index) of \(count)…") }
 
@@ -206,6 +239,30 @@ enum ShareText {
         return count == 1
             ? String(localized: "1 item in \(destination.placeName)")
             : String(localized: "\(count) items in \(destination.placeName)")
+    }
+
+    static func intakeNotice(unreadable: Int, total: Int) -> String {
+        let included = total - unreadable
+        return included == 1
+            ? String(localized: "Wharf couldn’t read \(unreadable) of \(total) items. Only the other item is included.")
+            : String(localized: "Wharf couldn’t read \(unreadable) of \(total) items. Only the other \(included) are included.")
+    }
+
+    static func resultCounts(_ session: ShareSession) -> String {
+        if session.skippedCount == session.itemIDs.count {
+            return session.skippedCount == 1 ? String(localized: "Item skipped.") : String(localized: "All items skipped.")
+        }
+        var parts: [String] = []
+        if session.savedCount > 0 { parts.append(String(localized: "\(session.savedCount) saved")) }
+        if session.skippedCount > 0 { parts.append(String(localized: "\(session.skippedCount) skipped")) }
+        if !session.retryable.isEmpty { parts.append(String(localized: "\(session.retryable.count) failed")) }
+        if session.unreadableCount > 0 { parts.append(String(localized: "\(session.unreadableCount) couldn’t be read")) }
+        return parts.joined(separator: ", ") + "."
+    }
+
+    static func savedRow(_ receipt: ShareSession.Receipt, original: String) -> String {
+        receipt.name == original ? savedTitle(receipt.destination)
+            : String(localized: "Saved as “\(receipt.name)” in “\(receipt.destination.folderName)”")
     }
 
     /// The note under the items once some couldn't be saved or sent.
@@ -231,6 +288,7 @@ enum ShareText {
     /// The note under Save To, when relevant.
     static func destinationNote(_ destination: ShareDestination) -> String? {
         guard let chat = destination.chat else { return nil }
+        if chat.kind == .forum { return String(localized: "Choose a topic to send files.") }
         if chat.canSend == false { return String(localized: "You can't send files to this chat.") }
         if chat.kind == .saved { return String(localized: "You'll confirm before sending.") }
         return String(localized: "People who can read this chat can access these files. You'll confirm before sending.")
@@ -244,6 +302,17 @@ enum ShareText {
             return parts.joined(separator: " · ")
         }
         return ([destination.placeName] + destination.folders).joined(separator: " › ")
+    }
+
+    static func destinationDetail(_ destination: ShareDestination) -> String? {
+        destination.isTopLevel ? nil : breadcrumb(destination)
+    }
+
+    static func destinationLabel(_ destination: ShareDestination) -> String {
+        if let detail = destinationDetail(destination) {
+            return String(localized: "Save To, \(destination.folderName), \(detail)")
+        }
+        return String(localized: "Save To, \(destination.folderName)")
     }
 
     static func chatKindLabel(_ kind: TelegramDestination.Kind) -> String {
@@ -299,8 +368,13 @@ struct ShareHandoff: Codable, Identifiable, Equatable {
     struct Entry: Codable, Equatable {
         /// File name inside the hand-off folder.
         var file: String
-        /// Set before the app starts the send, so a relaunch never sends twice.
+        /// Consumed before dispatch or a terminal stop. Never replay either.
         var started = false
+        /// Evidence of a definite pre-send stop. Legacy started entries without
+        /// this evidence may already have sent, even if the account changed.
+        var stopCode: String?
+        /// Clear Finished dismissed this definite stop, not its staged source.
+        var stopCleared: Bool?
     }
 
     var id: UUID

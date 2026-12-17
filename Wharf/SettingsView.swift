@@ -24,20 +24,24 @@ struct SettingsView: View {
                     if twoColumns {
                         HStack(alignment: .top, spacing: 12) {
                             appearanceCard.frame(maxWidth: .infinity)
-                            storageCard(beside: false, footerInside: true).frame(maxWidth: .infinity)
+                            if PlayedMusicPolicy.available {
+                                musicCard.frame(maxWidth: .infinity)
+                            } else {
+                                storageCard(beside: false, footerInside: true).frame(maxWidth: .infinity)
+                            }
+                        }
+                        if PlayedMusicPolicy.available {
+                            storageCard(beside: true, footerInside: false)
+                        } else {
+                            musicCard
                         }
                     } else {
                         appearanceCard
                         musicCard
                         storageCard(beside: !valueUnderLabel, footerInside: false)
-                        aboutCard
-                        creditCard
                     }
-                    if twoColumns {
-                        musicCard
-                        aboutCard
-                        creditCard
-                    }
+                    aboutCard
+                    creditCard
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -135,7 +139,7 @@ struct SettingsView: View {
             .wharfCard()
             Text("Wharf uses lyrics from your files first. Online lookup is optional.")
                 .font(.footnote)
-                .foregroundStyle(SettingsColor.footer)
+                .foregroundStyle(WharfColor.mutedForeground)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
@@ -146,8 +150,11 @@ struct SettingsView: View {
     private func storageCard(beside: Bool, footerInside: Bool) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                MediaStorageSection(sizeBeside: beside, footerInside: footerInside || OfflinePlaybackPilot.enabled)
-                if OfflinePlaybackPilot.enabled {
+                MediaStorageSection(sizeBeside: beside, footerInside: footerInside || OfflinePlaybackPilot.enabled || PlayedMusicPolicy.available)
+                if PlayedMusicPolicy.available {
+                    settingsSeparator()
+                    CachedMusicStorage()
+                } else if OfflinePlaybackPilot.enabled {
                     settingsSeparator()
                     PlaybackCacheControls(store: model.offlinePlayback)
                     if footerInside {
@@ -164,10 +171,10 @@ struct SettingsView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 4)
                     .padding(.bottom, 2)
-            } else if !footerInside {
+            } else if !footerInside && !PlayedMusicPolicy.available {
                 Text("Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files.")
                     .font(.footnote)
-                    .foregroundStyle(SettingsColor.footer)
+                    .foregroundStyle(WharfColor.mutedForeground)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -179,7 +186,7 @@ struct SettingsView: View {
     private var playbackCacheFooter: some View {
         Text("Wharf may remove items you haven’t played recently to make room. iOS can also clear cached media. Files saved with Download… aren’t affected.")
             .font(.footnote)
-            .foregroundStyle(SettingsColor.footer)
+            .foregroundStyle(WharfColor.mutedForeground)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -218,6 +225,20 @@ struct SettingsView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("open-source-licences")
+            settingsSeparator()
+            Link(destination: URL(string: "https://wharf.ieb.app/privacy/")!) {
+                HStack {
+                    Text("Privacy Policy").font(.body).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Image(systemName: "arrow.up.right")
+                        .font(.footnote.weight(.semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("privacy-policy")
         }
         .padding(.bottom, 4)
         .wharfCard()
@@ -238,7 +259,7 @@ struct SettingsView: View {
 
 private struct PlaybackCacheLimitRoute: Hashable { }
 
-private enum PlaybackCacheLimit {
+enum PlaybackCacheLimit {
     static let choices: [Int64] = [0, 1_000_000_000, 4_000_000_000, 8_000_000_000]
 
     static func label(_ bytes: Int64) -> Text {
@@ -342,7 +363,7 @@ private struct PlaybackCacheControls: View {
             settingsSeparator()
             Button(role: .destructive) { confirmingClear = true } label: {
                 Text("Clear Playback Cache")
-                    .foregroundStyle(store.canClear ? WharfColor.dynamic(light: 0xB42320, dark: 0xFF857F) : Color.secondary)
+                    .foregroundStyle(store.canClear ? WharfColor.error : WharfColor.mutedForeground)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -356,7 +377,7 @@ private struct PlaybackCacheControls: View {
             if store.loadFailed {
                 Text("Couldn't Load Files")
                     .font(.footnote)
-                    .foregroundStyle(SettingsColor.footer)
+                    .foregroundStyle(WharfColor.mutedForeground)
                     .padding(.horizontal, 16)
                 Button("Try Again") { store.reconcile() }
                     .frame(minHeight: 44)
@@ -364,7 +385,7 @@ private struct PlaybackCacheControls: View {
             } else if store.pendingRemoval {
                 Text("Playback cache cleanup is pending.")
                     .font(.footnote)
-                    .foregroundStyle(SettingsColor.footer)
+                    .foregroundStyle(WharfColor.mutedForeground)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
             }
@@ -409,10 +430,6 @@ struct SettingsSwitchStyle: ToggleStyle {
             .toggleStyle(.switch)
             .tint(WharfColor.accent)
     }
-}
-
-private extension SettingsColor {
-    static var offTrack: Color { WharfColor.dynamic(light: 0xE9E9EB, dark: 0x39393D) }
 }
 
 struct LicencesView: View {

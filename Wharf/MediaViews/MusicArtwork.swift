@@ -23,46 +23,100 @@ enum MusicArtwork {
         }
     }
 
-    static func thumbnail(_ data: Data?, pixels: Int) -> Data? {
-        guard let data, !data.isEmpty, data.count <= inputLimit,
+    static func withinDimensionLimits(width: Int, height: Int) -> Bool {
+        (0...8192).contains(width) && (0...8192).contains(height) && width * height <= 32_000_000
+    }
+
+    static func hasUsableDimensions(_ data: Data) -> Bool { imageSource(data) != nil }
+
+    private static func imageSource(_ data: Data?) -> CGImageSource? {
+        guard !Task.isCancelled, let data, !data.isEmpty, data.count <= inputLimit,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetStatus(source) == .statusComplete,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
               let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-              (1...8192).contains(width), (1...8192).contains(height), width * height <= 32_000_000,
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceThumbnailMaxPixelSize: pixels,
-                  kCGImageSourceShouldCacheImmediately: true,
-              ] as CFDictionary) else { return nil }
+              width > 0, height > 0, withinDimensionLimits(width: width, height: height) else { return nil }
+        return source
+    }
+
+    private static func downsample(_ data: Data?, pixels: Int) -> CGImage? {
+        guard let source = imageSource(data), pixels > 0, !Task.isCancelled else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixels,
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary)
+    }
+
+    static func thumbnail(_ data: Data?, pixels: Int) -> Data? {
+        guard let image = downsample(data, pixels: pixels), !Task.isCancelled else { return nil }
         return ThumbnailRendering.jpeg(image, orientation: nil)
     }
 
-    /// Prefer usable art from the open asset, then the matching Music thumbnail.
-    /// A missing/bad cache image isn't a reliable negative; don't write a
-    /// Music record from this artwork-only lookup.
+    /// The open asset is authoritative. For app-owned files we can also
+    /// resolve picture roles or replace a tiny preview from this very file.
+    /// The opaque listing key cannot establish the local revision at play
+    /// time, even on a cache hit. Never publish or write a stale cell image.
     @concurrent
     static func forPlayback(embedded: Data?, from url: URL, cacheKey: String?, allowHeaderFallback: Bool = true,
                             webDAVFLAC: WebDAVFLAC? = nil, remoteOnline: @MainActor @Sendable () -> Bool = { true },
                             cache: MediaDetailsCache = .shared) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
-        if let cover = image(embedded) { return cover }
+        let native = image(embedded)
         guard !Task.isCancelled else { return nil }
-        if let cacheKey, let cover = image(cache.record(for: cacheKey)?.thumbnail) { return cover }
-        guard allowHeaderFallback, !Task.isCancelled else { return nil }
-        let art: Data?
-        if url.isFileURL {
-            let source = BoundedSource(LocalFileSource(url: url))
-            art = (try? await MediaHeaderReader.audio(source, fileExtension: url.pathExtension))?.artwork
-        } else if let webDAVFLAC {
-            art = await flacPrefixArt(webDAVFLAC, remoteOnline: remoteOnline)
-        } else {
-            return nil
+        if allowHeaderFallback, let local = PlaybackFileSource.ownedURL(url) {
+            let ext = local.pathExtension.lowercased()
+            // Unlike MP4 covr, ID3 and FLAC can label the first image as a
+            // back or icon and put the front later in the same header.
+            guard !Task.isCancelled else { return nil }
+            if let native, edge(native) > MediaLoader.artworkPixels, ext != "flac", ext != "mp3" { return native }
+            guard let file = PlaybackFileSource(ownedURL: local) else { return native }
+            let tags = try? await MediaHeaderReader.audio(BoundedSource(file), fileExtension: ext)
+            let cover = bestCover(native: native, bytes: embedded, pictures: tags?.pictures ?? [])
+            guard await file.finish(), !Task.isCancelled else { return nil }
+            return cover.image
         }
+        // Never reopen a provider URL or an offline/attachment lease. Non-file
+        // playback keeps the existing native → exact cache → prefix gates.
+        guard !Task.isCancelled else { return nil }
+        if let native { return native }
+        if let cacheKey, let cover = image(cache.record(for: cacheKey)?.thumbnail) { return cover }
+        guard allowHeaderFallback, !url.isFileURL, !Task.isCancelled, let webDAVFLAC else { return nil }
+        let art = await flacPrefixArt(webDAVFLAC, remoteOnline: remoteOnline)
         guard !Task.isCancelled else { return nil }
         return image(art)
+    }
+
+    private static func edge(_ image: UIImage) -> Int {
+        max(image.cgImage?.width ?? 0, image.cgImage?.height ?? 0)
+    }
+
+    /// Same selection as Now Playing, but downsample only the selected
+    /// picture to the catalog size. Never give an embedded back or file icon
+    /// precedence over a valid tagged front just because it was listed first.
+    static func catalogThumbnail(embedded: Data?, tags: AudioTags, pixels: Int) -> Data? {
+        let choice = bestCover(native: image(embedded), bytes: embedded, pictures: tags.pictures)
+        return thumbnail(choice.bytes ?? tags.artwork, pixels: pixels)
+    }
+
+    private static func bestCover(native: UIImage?, bytes: Data?, pictures: [AudioTags.Picture]) -> (image: UIImage?, bytes: Data?) {
+        var best = native
+        var chosen = native == nil ? nil : bytes
+        // AV common metadata doesn't report a role. If it matches a parsed
+        // picture, use that role; otherwise treat it as unspecified art.
+        var priority = pictures.first { $0.data == bytes }?.priority ?? 1
+        for picture in pictures {
+            guard !Task.isCancelled else { return (nil, nil) }
+            if let best, picture.priority > priority || (picture.priority == priority && edge(best) > MediaLoader.artworkPixels) { break }
+            guard picture.data != bytes, let candidate = image(picture.data) else { continue }
+            if let best, picture.priority == priority, edge(candidate) <= edge(best) { continue }
+            best = candidate
+            chosen = picture.data
+            priority = picture.priority
+        }
+        return (best, chosen)
     }
 
     private static func flacPrefixArt(_ file: WebDAVFLAC, remoteOnline: @MainActor @Sendable () -> Bool) async -> Data? {
@@ -84,6 +138,9 @@ enum MusicArtwork {
     }
 
     private static func image(_ data: Data?) -> UIImage? {
-        thumbnail(data, pixels: playerPixels).flatMap { UIImage(data: $0)?.preparingForDisplay() }
+        // ImageIO decoded and oriented the thumbnail immediately; don't
+        // re-encode a player's full-size cover through the catalog's JPEG.
+        guard let image = downsample(data, pixels: playerPixels), !Task.isCancelled else { return nil }
+        return UIImage(cgImage: image)
     }
 }

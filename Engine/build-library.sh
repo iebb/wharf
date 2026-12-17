@@ -57,6 +57,56 @@ if [[ ! -d "$SRC/.git" ]] || [[ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null || t
 fi
 test "$(git -C "$SRC" rev-parse HEAD)" = "$RCLONE_SHA"
 
+# Only the explicitly attached music stream uses this companion. Keep the
+# upstream Open (including its pacer, range validation and auth) untouched.
+# Regenerate even on cache hits, and require review if the pinned method drifts.
+python3 - "$SRC" "$RCLONE_SHA" <<'PY'
+import hashlib, pathlib, subprocess, sys
+src, pin = pathlib.Path(sys.argv[1]), sys.argv[2]
+name = 'backend/webdav/webdav.go'
+pinned = subprocess.check_output(['git', 'show', pin + ':' + name], cwd=src)
+if (src/name).read_bytes() != pinned:
+    raise SystemExit('Unexpected local WebDAV source changes')
+source = pinned.decode()
+signature = 'func (o *Object) Open(ctx context.Context, options ...fs.OpenOption)'
+if source.count(signature) != 1:
+    raise SystemExit('Expected one WebDAV Object.Open')
+start = source.index(signature)
+method = source[start:source.index('\n}', start)+2]
+if hashlib.sha256(method.encode()).hexdigest() != 'a36ab8ed0e55ca4f483c9559989ffc47fd636b197042f33e67e271c45ea83231':
+    raise SystemExit('Review WebDAV Object.Open before updating the pin')
+# A retry still runs normally but disqualifies the fill. Inspect only the
+# validated final response; never retain headers or change what Open returns.
+for before, after in [
+    (signature, 'func (o *Object) WharfMusicOpen(ctx context.Context, observe func(*http.Response), options ...fs.OpenOption)'),
+    ('var resp *http.Response', 'var resp *http.Response\n\tattempts := 0'),
+    ('resp, err = o.fs.srv.Call(ctx, &opts)', 'attempts++\n\t\tresp, err = o.fs.srv.Call(ctx, &opts)'),
+    ('return resp.Body, err', 'if attempts == 1 { observe(resp) }\n\treturn resp.Body, err'),
+]:
+    if method.count(before) != 1:
+        raise SystemExit('Unexpected WebDAV companion anchor')
+    method = method.replace(before, after)
+out = src/'backend/webdav/wharf_music_open.go'
+if subprocess.check_output(['git', 'ls-tree', pin, '--', out.relative_to(src).as_posix()], cwd=src):
+    raise SystemExit('WebDAV companion collides with upstream source')
+out.unlink(missing_ok=True)
+out.write_text('''// Code generated from pinned rclone WebDAV Object.Open by Wharf. DO NOT EDIT.
+package webdav
+
+import (
+    "context"
+    "errors"
+    "io"
+    "net/http"
+
+    "github.com/rclone/rclone/fs"
+    "github.com/rclone/rclone/fs/fserrors"
+    "github.com/rclone/rclone/lib/rest"
+)
+
+''' + method + '\n')
+PY
+
 # Reset build dependency control from the immutable pin on every invocation.
 # Cached checkouts must not revive a previous module graph or local replacement.
 git -C "$SRC" show "$RCLONE_SHA:go.mod" > "$SRC/go.mod"

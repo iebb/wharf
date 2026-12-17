@@ -8,20 +8,30 @@ struct ShareSheetView: View {
     @ObservedObject var model: ShareSheetModel
     @State private var path: [SharePickerRoute] = []
     @State private var expanded = false
+    @State private var scrollPosition = ScrollPosition(edge: .top)
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 14) {
-                    if let saved = model.savedDestination, model.session.phase == .saved || model.session.phase == .continuing {
-                        ShareSummaryCard(destination: saved, count: model.session.phase == .continuing ? model.items.count : model.session.savedCount,
-                                         continuing: model.session.phase == .continuing)
+                    if model.noneReadable {
+                        ContentUnavailableView {
+                            Label(model.readErrorTitle, systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(verbatim: model.readErrorDetail)
+                        }
+                    } else if let saved = model.savedDestination, model.session.phase == .saved || model.session.phase == .continuing {
+                        ShareSummaryCard(destination: saved, count: model.session.savedCount,
+                                         continuing: model.session.phase == .continuing, mixedSummary: model.mixedSummary)
+                    } else if model.session.phase == .ready, let notice = model.intakeNotice {
+                        ShareNote(text: notice, error: true)
                     }
-                    itemsCard
                     if let note = model.failureNote {
                         ShareNote(text: note, error: true)
                     }
-                    if model.session.phase == .ready || model.session.phase == .partlyFailed {
+                    if !model.noneReadable || model.items.contains(where: { !$0.name.isEmpty }) { itemsCard }
+                    if !model.noneReadable, model.session.phase == .ready || model.session.showsTryAgain {
                         saveToCard
                         if let note = model.destinationNote {
                             ShareNote(text: note, error: false)
@@ -32,6 +42,12 @@ struct ShareSheetView: View {
                 .padding(.top, 14)
                 .padding(.bottom, 16)
             }
+            .scrollPosition($scrollPosition)
+            .onChange(of: model.session.phase) { _, _ in
+                guard let announcement = model.outcomeAnnouncement else { return }
+                scrollPosition.scrollTo(edge: .top)
+                AccessibilityNotification.Announcement(announcement).post()
+            }
             .background(WharfColor.page.ignoresSafeArea())
             .navigationTitle("Save to Wharf")
             .navigationBarTitleDisplayMode(.inline)
@@ -39,6 +55,7 @@ struct ShareSheetView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     if let title = model.cancelTitle {
                         Button(title) { model.cancelTapped() }
+                            .disabled(model.stopping)
                             .accessibilityIdentifier("share-cancel")
                     }
                 }
@@ -52,47 +69,69 @@ struct ShareSheetView: View {
             }
             .alert(TelegramSendText.title(names: model.sendNames, chat: model.destination.folderName),
                    isPresented: $model.confirmSend) {
-                Button("Cancel", role: .cancel) { }
+                Button("Cancel", role: .cancel) { model.cancelTelegramSend() }
                 Button(TelegramSendText.button(count: model.sendNames.count)) { model.confirmTelegramSend() }
                     .keyboardShortcut(.defaultAction)
             } message: {
                 Text(TelegramSendText.message(savedMessages: model.destination.chat?.kind == .saved, chat: model.destination.folderName))
             }
             .sheet(item: $model.conflict) { conflict in
-                FileConflictSheet(name: conflict.name, proposedName: conflict.proposedName, canReplace: conflict.canReplace) { model.answer($0) }
+                FileConflictSheet(name: conflict.name, proposedName: conflict.proposedName, canReplace: conflict.canReplace,
+                                  forShare: true, collisionDetail: conflict.collision.detail) { model.answer($0) }
             }
         }
-        .interactiveDismissDisabled(model.session.phase == .saving)
+        .tint(WharfColor.accent)
+        .onChange(of: model.loading, initial: true) { _, loading in
+            guard !loading else { return }
+            if model.noneReadable {
+                AccessibilityNotification.Announcement(model.readErrorTitle + ". " + model.readErrorDetail).post()
+            } else if let notice = model.intakeNotice {
+                AccessibilityNotification.Announcement(notice).post()
+            }
+        }
+        .interactiveDismissDisabled(model.busy)
     }
 
     // MARK: Items
 
+    private var collapsed: Bool {
+        model.items.count > 6 && !expanded && model.session.unreadableCount == 0
+    }
+
     private var visibleItems: [ShareItem] {
-        model.items.count > 6 && !expanded ? Array(model.items.prefix(5)) : model.items
+        collapsed ? Array(model.items.prefix(5)) : model.items
     }
 
     private var itemsCard: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(ShareText.itemsHeader(model.items.count))
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 8)
-                if let total = model.totalSize {
-                    Text(ShareFormat.bytes(total)).font(.system(size: 15)).foregroundStyle(.secondary)
+            // The count and the total share a line while both fit whole;
+            // otherwise (at accessibility sizes) the total goes under the
+            // count, so "3 Items" never breaks between its number and word.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) {
+                    itemsCount
+                    Spacer(minLength: 8)
+                    itemsTotal
                 }
+                VStack(alignment: .leading, spacing: 2) {
+                    itemsCount
+                    itemsTotal
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 8)
             }
             .padding(.horizontal, 16)
             .frame(minHeight: 48)
-            if model.loading {
+            if model.loading && model.items.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 62)
             }
             ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { CardSeparator(leading: 70) }
-                ShareItemRow(item: item, status: model.session.status(item.id))
+                // At accessibility sizes a row's text starts at the card's
+                // margin, under its thumbnail; the separator follows it.
+                if index > 0 { CardSeparator(leading: dynamicTypeSize.isAccessibilitySize ? 16 : 70) }
+                ShareItemRow(item: item, status: model.session.status(item.id), receipt: model.session.receipts[item.id])
             }
-            if model.items.count > 6 && !expanded {
+            if collapsed {
                 CardSeparator(leading: 70)
                 Button { expanded = true } label: {
                     HStack(spacing: 14) {
@@ -111,9 +150,28 @@ struct ShareSheetView: View {
                 }
                 .buttonStyle(.plain)
             }
+            if model.loading && !model.items.isEmpty {
+                // Items still copying list under the ones already copied.
+                CardSeparator(leading: 70)
+                ProgressView().frame(maxWidth: .infinity, minHeight: 62)
+            }
         }
         .padding(.bottom, 4)
         .wharfCard()
+    }
+
+    private var itemsCount: some View {
+        Text(ShareText.itemsHeader(model.items.count))
+            .font(.headline)
+            .foregroundStyle(WharfColor.mutedForeground)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder
+    private var itemsTotal: some View {
+        if let total = model.totalSize {
+            Text(ShareFormat.bytes(total)).font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
+        }
     }
 
     // MARK: Save To
@@ -125,12 +183,12 @@ struct ShareSheetView: View {
                 .frame(minHeight: 48)
             Button { path.append(.places) } label: {
                 PlaceRowLabel(kind: model.destination.kind, title: model.destination.folderName,
-                              detail: ShareText.breadcrumb(model.destination), detailTruncation: .head,
+                              detail: ShareText.destinationDetail(model.destination), detailTruncation: .head,
                               icon: model.backend.icon(for: model.destination))
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: String(localized: "Save To, \(model.destination.folderName), \(ShareText.breadcrumb(model.destination))")))
+            .accessibilityLabel(Text(verbatim: ShareText.destinationLabel(model.destination)))
             .accessibilityHint("Choose another place")
             .accessibilityAddTraits(.isButton)
             .accessibilityIdentifier("share-destination")
@@ -145,17 +203,11 @@ struct ShareSheetView: View {
     private var primaryButton: some View {
         Button { model.primaryTapped() } label: {
             Text(model.primaryTitle)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(model.primaryEnabled ? Color.white : Color.secondary)
-                .frame(maxWidth: .infinity, minHeight: 50)
-                .background(model.primaryEnabled ? WharfColor.primaryAction : WharfColor.disabledFill,
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.wharfPrimary)
         .disabled(!model.primaryEnabled)
         .accessibilityIdentifier("share-primary")
-        .accessibilityHint(model.destination.isKnownReadOnly && model.session.phase == .ready
+        .accessibilityHint(!model.primaryEnabled && model.destination.isTelegram && !model.destination.canSendFiles
                            ? Text(verbatim: ShareText.destinationNote(model.destination) ?? "") : Text(verbatim: ""))
         .padding(.horizontal, 16)
         .padding(.top, 8)
@@ -173,14 +225,14 @@ enum ShareFormat {
     static func bytes(_ value: Int64) -> String { ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
 }
 
-/// The 13 pt note under a card, 32 pt from the screen edges.
+/// The footnote under a card, 32 pt from the screen edges.
 struct ShareNote: View {
     let text: String
     let error: Bool
     var body: some View {
         Text(verbatim: text)
-            .font(.system(size: 13))
-            .foregroundStyle(error ? WharfColor.error : Color.secondary)
+            .font(.footnote)
+            .foregroundStyle(error ? WharfColor.error : WharfColor.mutedForeground)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 16)
@@ -194,6 +246,7 @@ struct ShareSummaryCard: View {
     let destination: ShareDestination
     let count: Int
     let continuing: Bool
+    let mixedSummary: String?
 
     var body: some View {
         VStack(spacing: 6) {
@@ -201,20 +254,25 @@ struct ShareSummaryCard: View {
                 .fill(continuing ? WharfColor.accent.opacity(0.13) : WharfColor.success.opacity(0.15))
                 .frame(width: 52, height: 52)
                 .overlay {
-                    Image(systemName: continuing ? "arrow.up.forward.app" : "checkmark")
+                    Image(systemName: continuing ? "arrow.up.forward.app" : (count == 0 ? "minus" : "checkmark"))
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundStyle(continuing ? WharfColor.accent : WharfColor.success)
                 }
                 .accessibilityHidden(true)
                 .padding(.bottom, 6)
-            Text(verbatim: continuing ? String(localized: "Continuing in Wharf") : ShareText.savedTitle(destination))
-                .font(.system(size: 17, weight: .semibold))
+            Text(verbatim: continuing ? String(localized: "Continuing in Wharf") : mixedSummary ?? ShareText.savedTitle(destination))
+                .font(.headline)
                 .multilineTextAlignment(.center)
                 .accessibilityAddTraits(.isHeader)
-            Text(verbatim: continuing ? String(localized: "Open Wharf to see progress in Transfers.") : ShareText.savedDetail(count: count, destination: destination))
-                .font(.system(size: 15))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            if continuing || mixedSummary == nil {
+                Text(verbatim: continuing ? String(localized: "Open Wharf to see progress in Transfers.") : ShareText.savedDetail(count: count, destination: destination))
+                    .font(.subheadline)
+                    .foregroundStyle(WharfColor.mutedForeground)
+                    .multilineTextAlignment(.center)
+            }
+            if continuing, let mixedSummary {
+                Text(verbatim: mixedSummary).font(.subheadline).multilineTextAlignment(.center)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 20)
@@ -225,34 +283,52 @@ struct ShareSummaryCard: View {
     }
 }
 
+extension ShareText {
+    /// A file name for display at accessibility sizes, where a name too long
+    /// for one line may break before its extension ("IMG_2418" / ".JPG")
+    /// instead of inside a word: a zero-width space goes before the last
+    /// dot. Names without an extension, or starting with their only dot,
+    /// are unchanged. Display only; the row's spoken label keeps the name.
+    static func breakableName(_ name: String) -> String {
+        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return name }
+        return String(name[..<dot]) + "\u{200B}" + String(name[dot...])
+    }
+}
+
 /// One shared file: thumbnail, name, size and status (62 pt).
 struct ShareItemRow: View {
     let item: ShareItem
     let status: ShareItemStatus
+    let receipt: ShareSession.Receipt?
     @State private var thumbnail: UIImage?
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(spacing: 14) {
-            thumbnailView
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: item.name)
-                    .font(.system(size: 17))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(verbatim: detail)
-                    .font(.system(size: 13))
-                    .foregroundStyle(detailIsError ? WharfColor.error : Color.secondary)
-                    .lineLimit(1)
-                if case .saving(let done, let total) = status {
-                    ProgressView(value: fraction(done, total))
-                        .progressViewStyle(ShareBarStyle())
-                        .padding(.top, 4)
-                        .accessibilityHidden(true)
+        let large = dynamicTypeSize.isAccessibilitySize
+        Group {
+            if large {
+                // At accessibility sizes the thumbnail and status sit above
+                // the text, so the name gets the card's full width and
+                // breaks inside a word only when one word can't fit.
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        thumbnailView
+                        Spacer(minLength: 8)
+                        statusIcon.frame(width: 24, height: 24)
+                    }
+                    text(large: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 10)
+            } else {
+                HStack(spacing: 14) {
+                    thumbnailView
+                    text(large: false)
+                    Spacer(minLength: 0)
+                    statusIcon.frame(width: 24, height: 24)
                 }
             }
-            Spacer(minLength: 0)
-            statusIcon.frame(width: 24, height: 24)
         }
         .padding(.leading, 16)
         .padding(.trailing, 16)
@@ -262,21 +338,42 @@ struct ShareItemRow: View {
         .task(id: item.id) { await loadThumbnail() }
     }
 
+    private func text(large: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if !item.name.isEmpty {
+                Text(verbatim: large ? ShareText.breakableName(item.name) : item.name)
+                    .font(.body)
+                    .lineLimit(large ? nil : 1)
+                    .truncationMode(.middle)
+            }
+            // A failure reason is never cut off.
+            Text(verbatim: detail)
+                .font(.footnote)
+                .foregroundStyle(detailIsError ? WharfColor.error : WharfColor.mutedForeground)
+                .lineLimit(large || detailIsError || receipt != nil ? nil : 1)
+            if case .saving(let done, let total) = status {
+                ProgressView(value: fraction(done, total))
+                    .progressViewStyle(ShareBarStyle())
+                    .padding(.top, 4)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
     private var sizeText: String? { item.size.map(ShareFormat.bytes) }
 
     private var detail: String {
         switch status {
         case .saving(let done, let total):
             return String(localized: "\(ShareFormat.bytes(done)) of \(ShareFormat.bytes(total ?? item.size ?? done))")
-        case .failed(let reason): return reason
-        case .unconfirmed: return String(localized: "Couldn't Confirm Send")
+        case .failed, .unconfirmed, .saveUnconfirmed, .saved, .skipped, .unreadable, .handedOff: return statusText
         default: return sizeText ?? ""
         }
     }
 
     private var detailIsError: Bool {
         switch status {
-        case .failed, .unconfirmed: true
+        case .failed, .unconfirmed, .saveUnconfirmed, .unreadable: true
         default: false
         }
     }
@@ -286,9 +383,12 @@ struct ShareItemRow: View {
         case .queued: ""
         case .saving(let done, let total):
             String(localized: "Saving, \(Int((fraction(done, total) * 100).rounded())) percent")
-        case .saved: String(localized: "Saved")
+        case .saved: receipt.map { ShareText.savedRow($0, original: item.name) } ?? String(localized: "Saved")
+        case .skipped: String(localized: "Skipped")
+        case .unreadable: String(localized: "Couldn’t Read")
         case .failed(let reason): reason
         case .unconfirmed: String(localized: "Couldn't Confirm Send")
+        case .saveUnconfirmed: String(localized: "Save Not Confirmed")
         case .handedOff: String(localized: "Continuing in Wharf")
         }
     }
@@ -303,7 +403,9 @@ struct ShareItemRow: View {
         switch status {
         case .saved:
             Image(systemName: "checkmark.circle.fill").font(.system(size: 20)).foregroundStyle(WharfColor.success)
-        case .failed, .unconfirmed:
+        case .skipped:
+            Image(systemName: "minus.circle").font(.system(size: 20)).foregroundStyle(.secondary)
+        case .failed, .unconfirmed, .saveUnconfirmed, .unreadable:
             Image(systemName: "exclamationmark.circle.fill").font(.system(size: 20)).foregroundStyle(WharfColor.error)
         case .saving(let done, let total):
             ShareRing(fraction: fraction(done, total))
@@ -396,28 +498,32 @@ struct PlaceRowLabel: View {
     var showsChevron = true
     /// Can't be chosen here: muted text, half-opacity square, no chevron.
     var unavailable = false
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    /// Where the separator between these rows starts: under the name, which
+    /// at accessibility sizes starts at the row's margin (icon above it).
+    static func separatorLeading(large: Bool) -> CGFloat { large ? 16 : 62 }
 
     var body: some View {
+        // As Home's list rows: no line limit at accessibility sizes.
+        let large = dynamicTypeSize.isAccessibilitySize
         HStack(alignment: .center, spacing: 14) {
-            PlaceIconView(icon: icon, kind: kind, size: squareSize)
-                .opacity(unavailable ? 0.5 : 1)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: title)
-                    .font(.system(size: 17))
-                    .foregroundStyle(unavailable ? WharfColor.mutedForeground : Color.primary)
-                    .lineLimit(1)
-                if let detail, !detail.isEmpty {
-                    Text(verbatim: detail)
-                        .font(.system(size: 13))
-                        .foregroundStyle(unavailable ? WharfColor.mutedForeground : (detailIsError ? WharfColor.error : Color.secondary))
-                        .lineLimit(1)
-                        .truncationMode(detailTruncation)
+            if large {
+                // At accessibility sizes the square sits on a line above the
+                // name, as on the app's destination rows, so the name and
+                // detail get the row's width and wrap between words.
+                VStack(alignment: .leading, spacing: 4) {
+                    square
+                    texts(large: true)
                 }
+            } else {
+                square
+                texts(large: false)
             }
             Spacer(minLength: 8)
             if showsChevron && !unavailable {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
             }
@@ -426,6 +532,32 @@ struct PlaceRowLabel: View {
         .padding(.vertical, 8)
         .frame(minHeight: 58)
         .contentShape(Rectangle())
+    }
+
+    private var square: some View {
+        PlaceIconView(icon: icon, kind: kind, size: squareSize)
+            .opacity(unavailable ? 0.5 : 1)
+    }
+
+    private func texts(large: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title)
+                .font(.body)
+                .foregroundStyle(unavailable ? WharfColor.mutedForeground : Color.primary)
+                .lineLimit(large ? nil : 1)
+                .fixedSize(horizontal: false, vertical: large)
+            if let detail, !detail.isEmpty {
+                // Wrapped, a host name breaks at its dots ("photos.example.net"),
+                // not inside a word ("exam-/ple"); VoiceOver reads the plain text.
+                Text(verbatim: large ? ShareText.breakingAtDots(detail) : detail)
+                    .font(.footnote)
+                    .foregroundStyle(unavailable ? WharfColor.mutedForeground : (detailIsError ? WharfColor.error : WharfColor.mutedForeground))
+                    .lineLimit(large ? nil : 1)
+                    .truncationMode(detailTruncation)
+                    .fixedSize(horizontal: false, vertical: large)
+                    .accessibilityLabel(Text(verbatim: detail))
+            }
+        }
     }
 }
 
@@ -451,6 +583,7 @@ struct SharePlacesView: View {
     @Binding var path: [SharePickerRoute]
     @State private var places = SharePlaceList()
     @State private var recents: [ShareDestination] = []
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         ScrollView {
@@ -458,9 +591,9 @@ struct SharePlacesView: View {
                 if !recents.isEmpty {
                     SharePlaceCard(title: "Recent") {
                         ForEach(Array(recents.enumerated()), id: \.element.id) { index, recent in
-                            if index > 0 { CardSeparator(leading: 62) }
+                            if index > 0 { CardSeparator(leading: PlaceRowLabel.separatorLeading(large: dynamicTypeSize.isAccessibilitySize)) }
                             Button { model.choose(recent); path = [] } label: {
-                                PlaceRowLabel(kind: recent.kind, title: recent.folderName, detail: ShareText.breadcrumb(recent), detailTruncation: .head, icon: model.backend.icon(for: recent))
+                                PlaceRowLabel(kind: recent.kind, title: recent.folderName, detail: ShareText.destinationDetail(recent), detailTruncation: .head, icon: model.backend.icon(for: recent))
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("recent-\(recent.folderName)")
@@ -488,7 +621,7 @@ struct SharePlacesView: View {
     @ViewBuilder
     private func rows(_ list: [SharePlace]) -> some View {
         ForEach(Array(list.enumerated()), id: \.element.id) { index, place in
-            if index > 0 { CardSeparator(leading: 62) }
+            if index > 0 { CardSeparator(leading: PlaceRowLabel.separatorLeading(large: dynamicTypeSize.isAccessibilitySize)) }
             let label = PlaceRowLabel(kind: place.destination.kind, title: place.destination.placeName,
                                       detail: place.unavailable ?? place.detail, icon: model.backend.icon(for: place.destination),
                                       unavailable: place.unavailable != nil)
@@ -513,10 +646,11 @@ struct ShareFolderBrowser: View {
     @State private var entries: [ShareFolderEntry] = []
     @State private var loading = true
     @State private var failure: String?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var canChoose: Bool {
         // Telegram: only a chat or topic receives files; a place's top level only lists them.
-        if case .connection = start.location, start.kind == .telegram { return start.chat != nil }
+        if case .connection = start.location, start.kind == .telegram { return start.chat != nil && start.chat?.kind != .forum }
         return true
     }
 
@@ -530,12 +664,12 @@ struct ShareFolderBrowser: View {
                 if loading {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 80)
                 } else if let failure {
-                    Text(verbatim: failure).font(.system(size: 15)).foregroundStyle(.secondary)
+                    Text(verbatim: failure).font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
                         .frame(maxWidth: .infinity).padding(.vertical, 24)
                 } else if !entries.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                            if index > 0 { CardSeparator(leading: 62) }
+                            if index > 0 { CardSeparator(leading: PlaceRowLabel.separatorLeading(large: dynamicTypeSize.isAccessibilitySize)) }
                             Button { path.append(.browse(entry.destination)) } label: {
                                 row(entry)
                             }
@@ -546,7 +680,7 @@ struct ShareFolderBrowser: View {
                     .padding(.vertical, 4)
                     .wharfCard()
                 } else if start.chat == nil {
-                    Text("No Folders").font(.system(size: 15)).foregroundStyle(.secondary)
+                    Text("No Folders").font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
                         .frame(maxWidth: .infinity).padding(.vertical, 24)
                 }
             }
@@ -565,12 +699,8 @@ struct ShareFolderBrowser: View {
                     path = []
                 } label: {
                     Text(start.isTelegram ? "Send Here" : "Save Here")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(readOnly ? Color.secondary : Color.white)
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                        .background(readOnly ? WharfColor.disabledFill : WharfColor.primaryAction, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.wharfPrimary)
                 .disabled(readOnly)
                 .accessibilityIdentifier("share-choose-here")
                 .padding(.horizontal, 16)
@@ -615,31 +745,51 @@ struct TelegramChatCard: View {
     }
 }
 
-/// The app's copy-conflict prompt: Replace, Keep Both, Skip, Cancel.
+/// The app's copy-conflict prompt: Keep Both, Replace, Skip, Cancel Transfer.
+/// Each option is one row with its consequence under it (copy §3); the same
+/// text is the option's VoiceOver hint.
 struct FileConflictSheet: View {
     enum Answer { case replace, keepBoth, skip, cancel }
     let name: String
     let proposedName: String
     let canReplace: Bool
     var keepBothOrCancel = false
+    var forShare = false
+    var collisionDetail: String? = nil
     let answer: (Answer) -> Void
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Text("“\(name)” Already Exists").font(.headline)
-                    Text("Choose what to do with the item already in this folder. Each conflict is decided separately.")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("“\(name)” Already Exists").font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        if let collisionDetail {
+                            Text(verbatim: collisionDetail).foregroundStyle(WharfColor.mutedForeground)
+                        } else {
+                            Text("Choose what to do with the item already in this folder. Each conflict is decided separately.")
+                                .foregroundStyle(WharfColor.mutedForeground)
+                        }
+                    }
+                    .padding(.vertical, 4)
                 }
                 Section {
-                    if canReplace && !keepBothOrCancel {
-                        Button("Replace", role: .destructive) { answer(.replace) }
-                        Text("Replace permanently overwrites the existing file.").font(.footnote)
+                    ForEach(ConflictOption.offered(canReplace: canReplace, keepBothOrCancel: keepBothOrCancel, proposedName: proposedName, forShare: forShare), id: \.answer) { option in
+                        Button(role: option.role) { answer(option.answer) } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: option.title).font(.body)
+                                    .foregroundStyle(option.destructive ? WharfColor.error : WharfColor.accent)
+                                Text(verbatim: option.explanation).font(.footnote)
+                                    .foregroundStyle(WharfColor.mutedForeground)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(Text(verbatim: option.title))
+                        .accessibilityHint(Text(verbatim: option.explanation))
                     }
-                    Button("Keep Both") { answer(.keepBoth) }
-                    Text("Save as “\(proposedName)”.").font(.footnote)
-                    if !keepBothOrCancel { Button("Skip") { answer(.skip) } }
-                    Button(keepBothOrCancel ? "Cancel" : "Cancel Transfer", role: .cancel) { answer(.cancel) }
                 }
             }
             .navigationTitle("File Conflict")
@@ -647,5 +797,37 @@ struct FileConflictSheet: View {
         }
         .interactiveDismissDisabled()
         .presentationDetents([.large])
+    }
+}
+
+/// Offer Keep Both first so a partly visible list never starts with Replace.
+/// When allowed, Replace follows it, then Skip and Cancel Transfer.
+struct ConflictOption: Equatable {
+    let answer: FileConflictSheet.Answer
+    let title: String
+    let explanation: String
+    let role: ButtonRole?
+    var destructive: Bool { answer == .replace || answer == .cancel }
+
+    static func offered(canReplace: Bool, keepBothOrCancel: Bool, proposedName: String, forShare: Bool = false) -> [ConflictOption] {
+        var options: [ConflictOption] = []
+        options.append(ConflictOption(answer: .keepBoth, title: String(localized: "Keep Both"),
+                                      explanation: String(localized: "Saves this one as “\(proposedName)”."), role: nil))
+        if canReplace && !keepBothOrCancel {
+            options.append(ConflictOption(answer: .replace, title: String(localized: "Replace"),
+                                          explanation: String(localized: "Replaces the existing file. This can’t be undone."), role: .destructive))
+        }
+        if !keepBothOrCancel {
+            options.append(ConflictOption(answer: .skip, title: String(localized: "Skip"),
+                                          explanation: forShare ? String(localized: "Leaves this file out of the transfer.")
+                                              : String(localized: "Keeps the existing file and leaves this item out."), role: nil))
+        }
+        options.append(keepBothOrCancel
+            ? ConflictOption(answer: .cancel, title: String(localized: "Cancel"),
+                             explanation: String(localized: "Nothing is added to this folder."), role: .cancel)
+            : ConflictOption(answer: .cancel, title: String(localized: "Cancel Transfer"),
+                             explanation: forShare ? String(localized: "Cancels this attempt before it starts.")
+                                 : String(localized: "Cancels the whole transfer. Nothing is added to this folder."), role: .cancel))
+        return options
     }
 }

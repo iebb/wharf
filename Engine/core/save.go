@@ -5,7 +5,8 @@ package engine
 //
 //   - Local files are written natively: a private temporary file in the same
 //     folder takes the original's mode and owner, then an atomic rename (or,
-//     for a new file, a hard link that fails if the name has been taken).
+//     for a new file, a hard link or exclusive rename that refuses a taken
+//     name).
 //   - Backends that rename over an existing name (WebDAV, FTP, SFTP with
 //     posix-rename) rename the temporary copy over it.
 //   - Where that is refused (SMB), or where rclone would delete the
@@ -25,7 +26,7 @@ package engine
 // path the displaced original itself is checked. None of these backends
 // offers compare-and-swap through rclone, so a change made in the moment
 // between the last check and the rename (or PUT) can still be replaced. The
-// local hard link is the one conditional commit.
+// local creation of a new file is conditional.
 //
 // Limits: on WebDAV, FTP, SMB and S3 the replacement gets the server's
 // default permissions for a new file; rclone neither reads nor sets them
@@ -145,7 +146,13 @@ func tempSibling(name, tag string) (string, error) {
 		return "", err
 	}
 	dir, base := path.Split(name)
-	return dir + "." + base + "." + tag + "-" + hex.EncodeToString(suffix), nil
+	tail := "." + tag + "-" + hex.EncodeToString(suffix)
+	// The target can already fill a 255-byte filename component. Omit it
+	// from the temporary name rather than splitting a UTF-8 character.
+	if 1+len(base)+len(tail) > 255 {
+		return dir + tail, nil
+	}
+	return dir + "." + base + tail, nil
 }
 
 func cleanupContext() (context.Context, context.CancelFunc) {
@@ -680,9 +687,15 @@ func saveLocal(target string, s *textSave) (map[string]any, error) {
 		return nil, err
 	}
 	closed := false
+	var stage localFile
 	abandon := func(cause error) error {
 		if !closed {
 			file.Close()
+		}
+		if stage.name != "" {
+			if now, _ := inspectLocal(tempPath); !now.sameInode(stage) {
+				return cause // the name is gone or no longer belongs to this save
+			}
 		}
 		if removeErr := os.Remove(tempPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return &tempRetained{temp: filepath.Base(tempPath), err: cause}
@@ -704,12 +717,25 @@ func saveLocal(target string, s *textSave) (map[string]any, error) {
 	if err = file.Close(); err != nil {
 		return nil, abandon(err)
 	}
+	stage, err = inspectLocal(tempPath)
+	if err != nil || stage.size != int64(len(s.data)) {
+		return nil, abandon(errors.New("The written size could not be confirmed."))
+	}
 	if saveHook != nil {
 		saveHook(target)
+	}
+	// Confirm the private copy, not just the size of the file after
+	// replacing the original. Never publish a damaged draft.
+	written, err := stage.digest(context.Background(), errVerifyTransfer)
+	if err != nil || written != digest(s.data) {
+		return nil, abandon(errors.New("Wharf couldn't verify the text before saving."))
 	}
 	current, err := localCurrent(target, s)
 	if err != nil {
 		return nil, abandon(err)
+	}
+	if err := stage.check(errVerifyTransfer); err != nil {
+		return nil, abandon(errors.New("Wharf couldn't verify the text before saving."))
 	}
 	method := "rename"
 	leftover := ""
@@ -725,12 +751,12 @@ func saveLocal(target string, s *textSave) (map[string]any, error) {
 				leftover = filepath.Base(tempPath)
 			}
 		} else {
-			// No hard links on this volume.
+			// No hard links on this volume. Still require a conditional commit.
 			method = "rename"
-			if _, statErr := os.Lstat(target); statErr == nil {
+			err = renameLocalNew(tempPath, target)
+			if errors.Is(err, os.ErrExist) {
 				return nil, abandon(&saveRefused{code: "exists", message: "An item with that name already exists here."})
 			}
-			err = os.Rename(tempPath, target)
 		}
 	} else {
 		err = os.Rename(tempPath, target)

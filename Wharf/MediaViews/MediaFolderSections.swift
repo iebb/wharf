@@ -14,9 +14,8 @@ struct MediaSortState: Equatable {
 }
 
 enum MediaColor {
-    static func accent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(red: 100 / 255, green: 169 / 255, blue: 1) : WharfColor.primaryAction
-    }
+    /// The app accent; `scheme` is kept for existing callers.
+    static func accent(_ scheme: ColorScheme) -> Color { WharfColor.accent }
     static let placeholder = Color(.systemGray6)
 }
 
@@ -69,6 +68,12 @@ enum MediaOrdering {
             }
         }
         return sections
+    }
+
+    /// A month's photos in lines of `columns`. A line's identity is its month
+    /// and its photos (FolderGrid.Line).
+    static func lines(_ section: PhotoSection, columns: Int) -> [FolderGrid.Line<EngineItem>] {
+        FolderGrid.chunks(section.items, columns: columns, section: "photos:" + section.id)
     }
 
     struct AlbumGroup: Identifiable {
@@ -155,11 +160,12 @@ final class VisiblePhotos {
 /// Rows of the Photos, Videos or Music view inside the folder's List.
 struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     @EnvironmentObject private var viewer: ViewerCenter
-    @EnvironmentObject private var playback: PlaybackController
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
+    /// In a lazy stack rather than a List (a folder's Photos and Videos): the
+    /// List row insets below don't apply, so they are padding instead.
+    @Environment(\.tiledLayout) private var tiled
 
     let kind: MediaKind
     /// Filtered by search; folders first, in the list's sort order.
@@ -250,14 +256,15 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
             : MediaOrdering.photos(media, sort: sort, known: store.known)
     }
 
-    private func chunks(_ items: [EngineItem], size: Int) -> [[EngineItem]] {
-        stride(from: 0, to: items.count, by: size).map { Array(items[$0..<min($0 + size, items.count)]) }
+    /// Photos moving between months (as capture dates arrive) never reuse a line.
+    private func photoLines(_ section: MediaOrdering.PhotoSection, columns: Int) -> [FolderGrid.Line<EngineItem>] {
+        MediaOrdering.lines(section, columns: columns)
     }
 
     private func photoRowID(for item: EngineItem, in media: [EngineItem]) -> String {
         for section in photoSections(media) {
-            for row in chunks(section.items, size: columns) where row.contains(where: { $0.path == item.path }) {
-                return "photos:" + (row.first?.path ?? "")
+            for line in photoLines(section, columns: columns) where line.items.contains(where: { $0.path == item.path }) {
+                return line.id
             }
         }
         return ""
@@ -270,15 +277,17 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
         let columns = columns
         let side = max(1, ((width - PhotoDensity.gap * CGFloat(columns - 1)) / CGFloat(columns)).rounded(.down))
         ForEach(sections) { section in
+            if tiled, section.title != nil { SectionTopSpacing() }
             Section {
-                ForEach(chunks(section.items, size: columns), id: \.first?.path) { row in
+                ForEach(photoLines(section, columns: columns)) { line in
                     HStack(spacing: PhotoDensity.gap) {
-                        ForEach(row) { item in photoCell(item, side: side, ordered: ordered) }
+                        ForEach(line.items) { item in photoCell(item, side: side, ordered: ordered) }
                     }
                     // A trailing Spacer would add one more gap and push the row off-centre.
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: side)
-                    .id("photos:" + (row.first?.path ?? ""))
+                    .padding(.bottom, tiled ? PhotoDensity.gap : 0)
+                    .id(line.id)
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: PhotoDensity.gap, trailing: 0))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color(.systemBackground))
@@ -289,6 +298,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                     Text(verbatim: title).font(.headline).foregroundStyle(Color.primary).textCase(nil)
                         .frame(minHeight: 44, alignment: .leading)
                         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+                        .modifier(PinnedHeaderBackground(active: tiled))
                         .accessibilityAddTraits(.isHeader)
                 }
             }
@@ -356,9 +366,9 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
         let columns = videoColumns
         let gap: CGFloat = width < 360 ? 12 : 16
         let cell = max(1, (width - 40 - gap * CGFloat(columns - 1)) / CGFloat(columns))
-        ForEach(chunks(media, size: columns), id: \.first?.path) { row in
+        ForEach(FolderGrid.chunks(media, columns: columns, section: "videos")) { line in
             HStack(alignment: .top, spacing: gap) {
-                ForEach(row) { item in
+                ForEach(line.items) { item in
                     Button {
                         if selecting { toggle(item) } else { open(item, media) }
                     } label: {
@@ -371,6 +381,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(tiled ? EdgeInsets(top: 0, leading: 20, bottom: 24, trailing: 20) : EdgeInsets())
             .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 24, trailing: 20))
             .listRowSeparator(.hidden)
         }
@@ -394,31 +405,42 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 Section {
                     ForEach(group.tracks) { item in trackRow(item, queue: order, albumArtist: group.artist, grouped: true, columns: false) }
                 } header: {
-                    AlbumHeader(group: group, artworkSlot: group.tracks.lazy.map { store.slot(for: $0) }.first { $0.thumbnail != nil })
+                    // Unknown Album is a catch-all, not a shared recording.
+                    let artwork = group.album == nil ? nil : group.tracks.lazy.compactMap { store.slot(for: $0).thumbnail }.first
+                    AlbumHeader(group: group, artwork: artwork)
                 }
             }
         } else {
-            if columns { MusicColumnsHeader(sort: $sort) }
+            if columns { MusicColumnsHeader(sort: $sort, selecting: selecting) }
             ForEach(tracks) { item in trackRow(item, queue: tracks, albumArtist: nil, grouped: false, columns: columns) }
         }
     }
 
     private func trackRow(_ item: EngineItem, queue: [EngineItem], albumArtist: String?, grouped: Bool, columns: Bool) -> some View {
-        let current = playback.current
-        let nowPlaying = current.map { $0.location == location && $0.directory == directory && $0.openPath == (item.path.split(separator: "/").last.map(String.init) ?? item.name) } ?? false
+        let source = TrackRowSource(file: FileRef(item, location: location, directory: directory), telegram: keepsIncomingOrder)
+        let selected = selecting && isSelected(item)
         return Button {
             if selecting { toggle(item) } else { open(item, queue) }
         } label: {
-            TrackRow(item: item, slot: store.slot(for: item), grouped: grouped, columns: columns, albumArtist: albumArtist,
-                     hasLinkedLyrics: lyricsLinks.hasSidecar(for: item), nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying,
-                     selecting: selecting, selected: isSelected(item))
+            PlaybackTrackRow(item: item, source: source, store: store,
+                             slot: keepsIncomingOrder ? nil : store.slot(for: item), grouped: grouped,
+                             columns: columns, albumArtist: albumArtist, hasLinkedLyrics: lyricsLinks.hasSidecar(for: item),
+                             selecting: selecting, selected: selected)
         }
         .buttonStyle(.plain)
         .contextMenu { actions(item) }
-        .accessibilityAddTraits(isSelected(item) ? [.isSelected] : [])
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if !selecting {
+                Button("Play", systemImage: "play.fill") { open(item, queue) }
+                    .tint(WharfColor.primaryAction)
+            }
+        }
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-        .alignmentGuide(.listRowSeparatorLeading) { _ in grouped ? 40 : 60 }
-        .task(id: item.path) { await store.load(item, kind: .music) }
+        .task(id: source.slotKey) {
+            guard source.slotKey != nil, !Task.isCancelled else { return }
+            await store.load(item, kind: .music)
+        }
     }
 
     // MARK: Other Items and empty match
@@ -427,51 +449,148 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     private var otherItems: some View {
         let others = others
         if !others.isEmpty {
+            if tiled { SectionTopSpacing() }
             Section {
                 ForEach(others) { item in otherRow(item) }
             } header: {
                 HStack(alignment: .firstTextBaseline) {
                     Text("Other Items").font(.title3.weight(.semibold)).foregroundStyle(Color.primary)
                     Spacer()
-                    Text(others.count == 1 ? LocalizedStringKey("1 item") : "\(others.count) items").font(.subheadline).foregroundStyle(Color.secondary)
+                    Text(others.count == 1 ? LocalizedStringKey("1 item") : "\(others.count) items").font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
                 }
                 .textCase(nil)
                 .padding(.top, media.isEmpty ? 0 : 32)
-                .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+                // Pinned, the header is opaque edge to edge so the rows
+                // scrolling under it don't show through its title.
+                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.systemBackground))
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
             }
         }
     }
 
+    /// A row, not an overlay: the folder's other items are listed under it.
     private var noMatches: some View {
-        ContentUnavailableView {
-            Label(kind == .photos ? LocalizedStringKey("No Photos") : (kind == .videos ? "No Videos" : "No Music"), systemImage: kind.symbol)
-        } description: {
-            Text("Other items in this folder are below.")
-        } actions: {
+        WharfEmptyState(kind == .photos ? LocalizedStringKey("No Photos") : (kind == .videos ? "No Videos" : "No Music"),
+                        systemImage: kind.symbol,
+                        description: Text("Other items in this folder are below.")) {
             Menu { options() } label: { Text("View Options") }
-                .buttonStyle(.bordered)
-                .tint(MediaColor.accent(colorScheme))
-                .frame(minHeight: 44)
+                .wharfSecondaryButton()
         }
         .listRowSeparator(.hidden)
     }
 }
 
+/// The space a plain List leaves above each section header, which scrolls
+/// away rather than pinning with the header.
+struct SectionTopSpacing: View {
+    var body: some View { Color.clear.frame(height: 22).accessibilityHidden(true) }
+}
+
+/// A pinned month header in a lazy stack: List's 20 pt inset and an opaque
+/// band, so photos scrolling under it don't show through.
+struct PinnedHeaderBackground: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        if active {
+            content
+                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.systemBackground))
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - Cells
 
-private struct SelectionBadge: View {
-    @Environment(\.colorScheme) private var colorScheme
+/// One immutable listing revision. Queue entries have their own UUIDs; neither
+/// those nor display names identify the recording to show in this row.
+struct TrackRowSource {
+    let file: FileRef
+    /// Telegram uses an independent session-bound, visible-only cover task.
+    let slotKey: String?
+
+    init(file: FileRef, telegram: Bool) {
+        self.file = file
+        slotKey = telegram ? nil : file.musicCacheKey
+    }
+
+    func matches(_ current: FileRef?) -> Bool {
+        guard let current, current.matchesMusicItem(file) else { return false }
+        // Hash only the playing candidate. Even equivalent Unicode spellings
+        // can be different recordings on a byte-sensitive file server.
+        guard let slotKey else { return true }
+        return current.musicCacheKey == slotKey
+    }
+}
+
+/// A track row that marks the track now playing. It observes playback itself,
+/// so the sections around it don't filter, sort and lay out the folder again
+/// on every playback tick.
+private struct PlaybackTrackRow: View {
+    @EnvironmentObject private var playback: PlaybackController
+    let item: EngineItem
+    let source: TrackRowSource
+    let store: MediaFolderStore
+    let slot: MediaSlot?
+    let grouped: Bool
+    let columns: Bool
+    let albumArtist: String?
+    let hasLinkedLyrics: Bool
+    let selecting: Bool
+    let selected: Bool
+
+    @State private var artworkVisible = false
+    @State private var loadedArtwork: (id: TelegramMusicArtworkTaskID, image: UIImage)? = nil
 
     var body: some View {
-        Image(systemName: "checkmark.circle.fill")
-            .font(.system(size: 26))
-            .symbolRenderingMode(.palette)
-            .foregroundStyle(.white, MediaColor.accent(colorScheme))
-            .background(Circle().stroke(.white, lineWidth: 1.5))
-            .accessibilityHidden(true)
+        let file = source.file
+        let current = playback.phase == .ready && source.matches(playback.current)
+        let active = current ? playback.musicPresentation(for: file) : nil
+        // A Telegram listing with a revision must match the opened document.
+        // Untagged rows can still show transport state, never unverified tags.
+        let nowPlaying = current && (file.audio?.revisionKey == nil || active != nil)
+        let activeTags = active.map { EngineAudioMetadata(title: $0.title, artist: $0.artist, duration: $0.duration, artworkKey: nil) }
+        let telegram = source.slotKey == nil
+        let visibleID = telegram && artworkVisible ? store.telegramMusicArtworkTaskID(for: item) : nil
+        let thumbnail = telegram ? (loadedArtwork?.id == visibleID ? loadedArtwork?.image : nil) : slot?.thumbnail
+        TrackRow(filename: item.name, details: slot?.details, active: activeTags,
+                 telegram: telegram ? TelegramTrackPresentation(item: item, active: activeTags) : nil,
+                 artwork: active?.artwork ?? thumbnail, grouped: grouped, columns: columns, albumArtist: albumArtist,
+                 hasLinkedLyrics: hasLinkedLyrics, nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying, buffering: nowPlaying && playback.isBuffering,
+                 selecting: selecting, selected: selected)
+            // Observe the whole row, even before it has a cover ID. A List can
+            // prepare offscreen rows; those must never request a Telegram cover.
+            .onScrollVisibilityChange(threshold: 0.01) { visible in
+                guard telegram else { return }
+                artworkVisible = visible
+                if !visible { loadedArtwork = nil }
+            }
+            .onDisappear {
+                artworkVisible = false
+                loadedArtwork = nil
+            }
+            .task(id: visibleID) {
+                guard telegram, !Task.isCancelled else { return }
+                if loadedArtwork?.id != visibleID { loadedArtwork = nil }
+                guard let id = visibleID, artworkVisible else { return }
+                let image = await store.loadTelegramMusicArtwork(item, id: id)
+                guard let image, !Task.isCancelled, artworkVisible,
+                      store.telegramMusicArtworkTaskID(for: item) == id else { return }
+                loadedArtwork = (id, image)
+                playback.useAvailableMusicCover(for: file)
+            }
     }
+}
+
+/// The selected mark over a photo or video (bottom-trailing on both).
+private struct SelectionBadge: View {
+    var body: some View { WharfSelectionBadge(selected: true) }
 }
 
 struct PhotoCell: View {
@@ -495,7 +614,7 @@ struct PhotoCell: View {
                 VStack(spacing: 4) {
                     Image(systemName: "photo").font(.system(size: level >= 3 ? 16 : 22)).foregroundStyle(.secondary)
                     if level <= 1 {
-                        Text(verbatim: item.name).font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(verbatim: item.name).font(.caption2).foregroundStyle(WharfColor.mutedForeground)
                             .lineLimit(2).truncationMode(.middle).multilineTextAlignment(.center)
                             .padding(.horizontal, 6)
                     }
@@ -518,6 +637,7 @@ struct PhotoCell: View {
 
 struct VideoCell: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     let item: EngineItem
     let slot: MediaSlot
@@ -550,17 +670,19 @@ struct VideoCell: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(alignment: .bottomTrailing) {
                 if let text = MediaText.duration(duration) {
-                    Text(verbatim: text).font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundStyle(.white)
+                    Text(verbatim: text).font(.caption.weight(.semibold).monospacedDigit()).foregroundStyle(.white)
                         .padding(.vertical, 3).padding(.horizontal, 6)
                         .background(.black.opacity(0.6), in: .capsule)
                         .padding(6)
                 }
             }
-            .overlay(alignment: .bottomLeading) { if selected { SelectionBadge().padding(5) } }
+            .overlay(alignment: .bottomTrailing) { if selected { SelectionBadge().padding(5) } }
             Text(verbatim: item.name).font(.subheadline).foregroundStyle(.primary)
                 .lineLimit(2).truncationMode(.middle)
             if !detail.isEmpty {
-                Text(verbatim: detail).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                // Two lines at accessibility sizes, or the date is cut off.
+                Text(verbatim: detail).font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
             }
         }
         .frame(width: width, alignment: .leading)
@@ -599,7 +721,7 @@ struct MusicHeader: View {
         .buttonStyle(.plain)
         VStack(alignment: .leading, spacing: 16) {
             if countKnown {
-                Text(count == 1 ? LocalizedStringKey("1 track") : "\(count) tracks").font(.subheadline).foregroundStyle(.secondary)
+                Text(count == 1 ? LocalizedStringKey("1 track") : "\(count) tracks").font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
             }
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(spacing: 12) { buttons }
@@ -610,24 +732,27 @@ struct MusicHeader: View {
     }
 }
 
-private struct ArtworkTile: View {
-    let slot: MediaSlot?
-    let size: CGFloat
-    let radius: CGFloat
+/// Display and search only. Telegram's listing wins; same-revision playback
+/// can fill in missing fields without changing the file or the folder order.
+struct TelegramTrackPresentation {
+    let title: String
+    let artist: String?
+    let duration: Double?
 
-    var body: some View {
-        ZStack {
-            MediaColor.placeholder
-            if let image = slot?.thumbnail {
-                Image(uiImage: image).resizable().scaledToFill()
-            } else {
-                Image(systemName: "music.note").font(.system(size: size * 0.42)).foregroundStyle(.secondary)
-            }
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color(.separator), lineWidth: 0.5))
-        .accessibilityHidden(true)
+    init(item: EngineItem, active: EngineAudioMetadata? = nil) {
+        title = MusicTitle.display(metadata: AudioTags.cleaned(item.audio?.title) ?? AudioTags.cleaned(active?.title), filename: item.name)
+        artist = AudioTags.cleaned(item.audio?.artist) ?? AudioTags.cleaned(active?.artist)
+        duration = Self.validDuration(item.audio?.duration) ?? Self.validDuration(active?.duration)
+    }
+
+    static func validDuration(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    var subtitle: String? {
+        let fields = [artist, MediaText.duration(duration)].compactMap { $0 }
+        return fields.isEmpty ? nil : fields.joined(separator: " · ")
     }
 }
 
@@ -636,45 +761,85 @@ struct TrackRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let item: EngineItem
-    let slot: MediaSlot
+    let filename: String
+    let details: MediaDetails?
+    let active: EngineAudioMetadata?
+    let telegram: TelegramTrackPresentation?
+    let artwork: UIImage?
     let grouped: Bool
     let columns: Bool
     let albumArtist: String?
     let hasLinkedLyrics: Bool
     let nowPlaying: Bool
     let playing: Bool
+    let buffering: Bool
     let selecting: Bool
     let selected: Bool
-    @ScaledMetric(relativeTo: .body) private var artworkSide: CGFloat = 48
+    @ScaledMetric(relativeTo: .subheadline) private var timeWidth: CGFloat = 64
 
-    private var details: MediaDetails? { slot.details }
-    private var title: String { MusicTitle.display(metadata: details?.title, filename: item.name) }
+    private var title: String {
+        telegram?.title ?? MusicTitle.display(metadata: AudioTags.cleaned(details?.title) ?? active?.title, filename: filename)
+    }
+    private var artist: String? { telegram?.artist ?? AudioTags.cleaned(details?.artist) ?? AudioTags.cleaned(active?.artist) }
+    private var album: String? { AudioTags.cleaned(details?.album) }
+    private var duration: Double? {
+        if let telegram { return telegram.duration }
+        return TelegramTrackPresentation.validDuration(details?.duration) ?? active?.duration
+    }
+    private var inlineTime: Bool { telegram != nil && !columns && !dynamicTypeSize.isAccessibilitySize && !nowPlaying }
     private var subtitle: String? {
-        let artist = details?.artist
+        if inlineTime { return telegram?.subtitle }
         if grouped { return artist == albumArtist ? nil : artist }
-        let parts = [artist, details?.album].compactMap { $0 }
+        let parts = [artist, album].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder private var metadataLine: some View {
+        if inlineTime, let artist, let time = MediaText.duration(duration) {
+            // Truncate only the artist, not the time at the end of a long name.
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(verbatim: artist).lineLimit(1)
+                Text(verbatim: "·").fixedSize()
+                Text(verbatim: time).monospacedDigit().fixedSize()
+            }
+        } else if let subtitle {
+            Text(verbatim: subtitle).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+        }
+    }
+
+    private var spokenLabel: Text {
+        let parts: [String?] = [title, artist, album, MediaText.spokenDuration(duration),
+                                hasLinkedLyrics ? String(localized: "Linked lyrics") : nil]
+        return Text(verbatim: parts.compactMap { $0 }.joined(separator: ", "))
+    }
+
+    private var spokenState: Text {
+        guard nowPlaying else { return Text(verbatim: "") }
+        if buffering { return Text("Buffering…") }
+        return playing ? Text("Playing") : Text("Paused")
     }
 
     @ViewBuilder private var trailing: some View {
         if nowPlaying {
             Group {
-                if playing && !reduceMotion {
+                if buffering { ProgressView().controlSize(.small) }
+                else if playing && !reduceMotion {
                     Image(systemName: "waveform").symbolEffect(.variableColor.iterative)
                 } else {
                     Image(systemName: playing ? "waveform" : "speaker.wave.2.fill")
                 }
             }
             .foregroundStyle(MediaColor.accent(colorScheme))
-        } else if let text = MediaText.duration(details?.duration) {
-            Text(verbatim: text).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+        } else if !inlineTime, let text = MediaText.duration(duration) {
+            Text(verbatim: text).font(.subheadline.monospacedDigit()).foregroundStyle(WharfColor.mutedForeground)
+                .lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
         }
     }
 
     private var titleText: some View {
-        Text(verbatim: title).font(.body)
+        Text(verbatim: title).font(.body.weight(.semibold))
             .foregroundStyle(nowPlaying ? MediaColor.accent(colorScheme) : Color.primary)
+            .truncationMode(.middle)
     }
 
     private var lyricsBadge: some View {
@@ -699,7 +864,8 @@ struct TrackRow: View {
                     lyricsBadge
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    titleText.fixedSize(horizontal: false, vertical: true)
+                    titleText.lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 2)
+                        .fixedSize(horizontal: false, vertical: true)
                     lyricsBadge
                 }
             }
@@ -712,59 +878,57 @@ struct TrackRow: View {
         let large = dynamicTypeSize.isAccessibilitySize
         HStack(alignment: large ? .top : .center, spacing: 12) {
             if selecting {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selected ? MediaColor.accent(colorScheme) : Color.secondary)
-                    .font(.title3).accessibilityHidden(true)
+                WharfSelectionMark(selected: selected)
             }
             if grouped {
                 Text(verbatim: details?.track.map(String.init) ?? "").font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
+                    .foregroundStyle(WharfColor.mutedForeground).frame(width: 28, alignment: .trailing)
             } else {
-                ArtworkTile(slot: slot, size: columns ? 40 : (large ? 56 : artworkSide), radius: 6)
+                MusicSleeve(image: artwork, side: columns ? 40 : (large ? 56 : 52), radius: columns ? 6 : 9)
+                    .accessibilityHidden(true)
             }
             if columns {
                 titleWithBadge.frame(maxWidth: .infinity, alignment: .leading)
+                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                 // Leading, as the column headings: the default centres the text in its column.
-                Text(verbatim: details?.artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: artist ?? "").font(.subheadline).foregroundStyle(WharfColor.mutedForeground).lineLimit(1)
                     .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.22 }
-                Text(verbatim: details?.album ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: album ?? "").font(.subheadline).foregroundStyle(WharfColor.mutedForeground).lineLimit(1)
                     .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.26 }
-                trailing.frame(width: 64, alignment: .trailing)
-            } else if large {
-                VStack(alignment: .leading, spacing: 4) {
-                    titleWithBadge
-                    if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary) }
-                    trailing
-                }
-                Spacer(minLength: 0)
+                ZStack { trailing }.frame(width: timeWidth, alignment: .trailing)
             } else {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: large ? 4 : 2) {
                     titleWithBadge
-                    if let subtitle { Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
+                    metadataLine.font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                    if large { trailing }
                 }
-                Spacer(minLength: 8)
-                trailing
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                if !large { trailing }
             }
         }
-        .frame(minHeight: 64)
+        .multilineTextAlignment(.leading)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: [title, hasLinkedLyrics ? String(localized: "Linked lyrics") : nil, details?.artist, details?.album, MediaText.spokenDuration(details?.duration)].compactMap { $0 }.joined(separator: ", ")))
-        .accessibilityValue(nowPlaying ? Text("Now Playing") : Text(verbatim: ""))
+        .accessibilityLabel(spokenLabel)
+        .accessibilityValue(spokenState)
     }
 }
 
 private struct AlbumHeader: View {
     let group: MediaOrdering.AlbumGroup
-    let artworkSlot: MediaSlot?
+    let artwork: UIImage?
 
     var body: some View {
         HStack(spacing: 12) {
-            ArtworkTile(slot: artworkSlot, size: 64, radius: 8)
+            MusicSleeve(image: artwork, side: 64, radius: 8)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: group.album ?? String(localized: "Unknown Album")).font(.headline).foregroundStyle(Color.primary)
                 let artist = [group.artist, group.year.map(String.init)].compactMap { $0 }.joined(separator: " · ")
-                if !artist.isEmpty { Text(verbatim: artist).font(.subheadline).foregroundStyle(Color.secondary) }
+                if !artist.isEmpty { Text(verbatim: artist).font(.subheadline).foregroundStyle(WharfColor.mutedForeground) }
             }
             Spacer(minLength: 0)
         }
@@ -775,30 +939,63 @@ private struct AlbumHeader: View {
     }
 }
 
+/// How a Music column heading shows and speaks the sort it stands for.
+enum MusicColumnHeading {
+    /// The chevron after the active heading; none on the others.
+    static func chevron(active: Bool, direction: SortDirection) -> String? {
+        guard active else { return nil }
+        return direction == .ascending ? "chevron.up" : "chevron.down"
+    }
+
+    /// The spoken value of the active heading; none on the others.
+    static func value(active: Bool, direction: SortDirection) -> LocalizedStringResource? {
+        guard active else { return nil }
+        return direction == .ascending ? "Ascending" : "Descending"
+    }
+}
+
 /// iPad column headings for the Music list; tapping one sorts by it.
 private struct MusicColumnsHeader: View {
     @Binding var sort: MediaSortState
+    let selecting: Bool
+    @ScaledMetric(relativeTo: .subheadline) private var timeWidth: CGFloat = 64
 
     private func heading(_ key: MediaSortKey) -> some View {
-        Button {
+        let active = sort.musicKey == key
+        let value = MusicColumnHeading.value(active: active, direction: sort.musicDirection)
+        return Button {
             if sort.musicKey == key { sort.musicDirection = sort.musicDirection == .ascending ? .descending : .ascending }
             else { sort.musicKey = key; sort.musicDirection = .ascending }
         } label: {
-            Text(key.label).font(.footnote.weight(.semibold)).foregroundStyle(sort.musicKey == key ? Color.primary : Color.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(key.label).font(.footnote.weight(.semibold))
+                if let chevron = MusicColumnHeading.chevron(active: active, direction: sort.musicDirection) {
+                    Image(systemName: chevron).font(.caption2.weight(.semibold))
+                }
+            }
+            .foregroundStyle(active ? Color.primary : WharfColor.mutedForeground)
+            .lineLimit(1)
+            // The whole column width and 44 pt tall, not only the word.
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(sort.musicKey == key ? [.isSelected] : [])
+        .accessibilityLabel(Text(key.label))
+        .accessibilityValue(value.map { Text($0) } ?? Text(verbatim: ""))
+        .accessibilityHint(Text("Changes the sort order."))
+        .accessibilityAddTraits(active ? [.isSelected] : [])
     }
 
     var body: some View {
         HStack(spacing: 12) {
+            if selecting { WharfSelectionMark(selected: false).hidden() }
             Color.clear.frame(width: 40, height: 1)
             heading(.title).frame(maxWidth: .infinity, alignment: .leading)
             heading(.artist).containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.22 }
             heading(.album).containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length * 0.26 }
-            Color.clear.frame(width: 64, height: 1)
+            Color.clear.frame(width: timeWidth, height: 1)
         }
-        .frame(minHeight: 32)
+        .frame(minHeight: 44)
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
     }
 }

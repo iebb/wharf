@@ -36,13 +36,16 @@ struct ImageViewerScreen: View {
     }
 
     @ViewBuilder private func pager(_ gallery: ImageGallery) -> some View {
+        // Accent while usable; disabled keeps the system's dimmed look.
         Button { viewer.gallery?.index -= 1 } label: { Image(systemName: "chevron.left").frame(minWidth: 44, minHeight: 44) }
+            .tint(WharfColor.accent)
             .disabled(gallery.index == 0)
             .accessibilityLabel("Previous Image")
         Spacer()
         Text("\(gallery.index + 1) of \(gallery.files.count)").font(.footnote).monospacedDigit()
         Spacer()
         Button { viewer.gallery?.index += 1 } label: { Image(systemName: "chevron.right").frame(minWidth: 44, minHeight: 44) }
+            .tint(WharfColor.accent)
             .disabled(gallery.index + 1 >= gallery.files.count)
             .accessibilityLabel("Next Image")
     }
@@ -57,12 +60,12 @@ private struct ImagePage: View {
     var body: some View {
         Group {
             if let image {
-                ZoomableImage(image: image).accessibilityLabel(file.name)
+                ZoomableImageView(image: image, name: file.name)
             } else if let failed {
-                ContentUnavailableView {
-                    Label("Couldn't Read “\(file.name)”", systemImage: "exclamationmark.circle")
-                } description: { Text(failed) } actions: {
+                WharfEmptyState(Text("Couldn't Read “\(file.name)”"), systemImage: "exclamationmark.triangle",
+                                description: Text(failed)) {
                     Button("Try Again") { self.failed = nil; Task { await load() } }
+                        .buttonStyle(.wharfPrimaryInline)
                 }
             } else {
                 ProgressView("Loading…")
@@ -73,15 +76,24 @@ private struct ImagePage: View {
 
     private func load() async {
         do {
-            let spec = try model.spec(for: file.location, directory: file.directory)
+            #if DEBUG
+            let sample = model.telegramSampleData(file)
+            #else
+            let sample: Data? = nil
+            #endif
             let data: Data
-            if spec.kind == "local" {
-                let url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
-                data = try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
+            if let sample {
+                data = sample
             } else {
-                let stream = try await StreamSession.open(spec: spec, path: file.openPath)
-                defer { Task { await stream.close() } }
-                data = try await URLSession.shared.data(from: stream.url).0
+                let spec = try model.spec(for: file.location, directory: file.directory)
+                if spec.kind == "local" {
+                    let url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
+                    data = try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
+                } else {
+                    let stream = try await StreamSession.open(spec: spec, path: file.openPath)
+                    defer { Task { await stream.close() } }
+                    data = try await URLSession.shared.data(from: stream.url).0
+                }
             }
             guard let decoded = await Task.detached(operation: { ImageDecoding.downsample(data, maxPixel: 4096) }).value else {
                 failed = String(localized: "This image couldn't be decoded.")
@@ -105,6 +117,20 @@ enum ImageDecoding {
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: cg)
+    }
+}
+
+/// The zoomable image as VoiceOver sees it: one image element named after
+/// the file.
+struct ZoomableImageView: View {
+    let image: UIImage
+    let name: String
+
+    var body: some View {
+        ZoomableImage(image: image)
+            .accessibilityElement()
+            .accessibilityLabel(Text(verbatim: name))
+            .accessibilityAddTraits(.isImage)
     }
 }
 
@@ -157,13 +183,17 @@ final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate {
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
 
+    /// Double-tap zoom animates unless Reduce Motion is on; then it jumps.
+    nonisolated static func animatesZoom(reduceMotion: Bool) -> Bool { !reduceMotion }
+
     @objc private func toggleZoom(_ gesture: UITapGestureRecognizer) {
+        let animated = Self.animatesZoom(reduceMotion: UIAccessibility.isReduceMotionEnabled)
         if zoomScale > 1 {
-            setZoomScale(1, animated: true)
+            setZoomScale(1, animated: animated)
         } else {
             let point = gesture.location(in: imageView)
             let size = CGSize(width: bounds.width / 2.5, height: bounds.height / 2.5)
-            zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), animated: true)
+            zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), animated: animated)
         }
     }
 }

@@ -22,7 +22,7 @@ actor TelegramProviderRegistry {
         if !configured.contains(key) {
             try await service.configure(TelegramCredentialProvider.credentials())
             // Sign-out may have started while configure was suspended.
-            guard !closing.contains(key) else { throw TelegramError.notSignedIn }
+            guard !closing.contains(key), services[key] === service else { throw TelegramError.notSignedIn }
             configured.insert(key)
         }
         return service
@@ -69,7 +69,7 @@ actor TelegramProviderRegistry {
 }
 
 /// Each hierarchy component is deterministic, sorted JSON in base64url.
-/// These are routing identities (peer/message IDs), never session credentials.
+/// These are routing identities (peer/message/attachment IDs), never session credentials.
 struct TelegramRoute: Codable, Hashable, Sendable {
     var folder: TelegramFolder?
     var media: TelegramMediaID?
@@ -101,6 +101,55 @@ struct TelegramRoute: Codable, Hashable, Sendable {
         return route
     }
     private static var invalidPath: EngineFailure { EngineFailure(code: "notfound", message: "Open this item from the Telegram listing again.", data: nil) }
+}
+
+/// Resolve a connection only for the owner who confirmed the send. A UUID
+/// can outlive the login; a successful chat lookup is not an ownership check.
+protocol TelegramSendService: Sendable {
+    func authorizationState() async -> TelegramAuthorizationState
+    func chat(_ peer: TelegramPeer, expectedAccountID: Int64) async throws -> TelegramChat
+    func upload(_ fileURL: URL, fileName: String, mimeType: String, to folder: TelegramFolder,
+                expectedAccountID: Int64, progress: @Sendable (TelegramUploadProgress) -> Void) async throws -> TelegramMediaItem
+}
+
+extension TelegramService: TelegramSendService {}
+
+struct TelegramSendTarget: Sendable {
+    private let owner: Int64
+    private let service: any TelegramSendService
+    private let folder: TelegramFolder
+
+    init(request: EngineRequest, folder: TelegramFolder,
+         resolve: @Sendable () async throws -> any TelegramSendService) async throws {
+        guard let expected = request.expectedTelegramAccountID, expected > 0 else {
+            throw TelegramUploadFailure.accountNotVerified
+        }
+        owner = expected
+        self.folder = folder
+        do { service = try await resolve() }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw TelegramUploadFailure.accountNotVerified }
+        try await verifyOwner()
+        let chat = try await service.chat(folder.peer, expectedAccountID: owner)
+        try await verifyOwner()
+        guard chat.canSendMedia else { throw TelegramError.sendMediaForbidden }
+    }
+
+    private func verifyOwner() async throws {
+        guard case .signedIn(let actual) = await service.authorizationState(), actual.userID == owner else {
+            throw TelegramUploadFailure.accountNotVerified
+        }
+        try Task.checkCancellation()
+    }
+
+    func send(_ file: URL, name: String, mimeType: String,
+              progress: @Sendable (TelegramUploadProgress) -> Void) async throws -> TelegramMediaItem {
+        // Staging can take minutes. The service also verifies inside its actor
+        // on entry, before each new part attempt, and at message dispatch.
+        try await verifyOwner()
+        return try await service.upload(file, fileName: name, mimeType: mimeType, to: folder,
+                                        expectedAccountID: owner, progress: progress)
+    }
 }
 
 actor TelegramEngineAdapter {
@@ -151,13 +200,20 @@ actor TelegramEngineAdapter {
             guard let spec = request.spec else { throw notFound }
             let connection = UUID(uuidString: spec.user)?.uuidString ?? spec.user
             let streamGeneration = streamGenerations[connection]
+            let browse = request.telegramBrowseSession
+            if let browse {
+                guard browse.ownerID != nil, browse.connection.uuidString == connection else { throw CancellationError() }
+            }
+            if let expected = request.expectedAudio {
+                guard let path = request.path, expected.matches(session: browse, directory: spec.root, handle: path) else { throw CancellationError() }
+            }
             let route = try await resolve(spec, path: request.path ?? "")
             if request.op == "stat", route?.media == nil {
                 return success(EngineData(exists: true, isDir: true, hasSize: false))
             }
             guard let id = route?.media else { throw notFound }
             let service = try await telegramService(spec)
-            let item = try await service.item(id)
+            let item = try await service.item(id, expectedAccountID: browse?.ownerID)
             switch request.op {
             case "stat": return success(EngineData(exists: true, size: item.size > 0 ? item.size : nil, isDir: false, hasSize: item.size > 0, modTime: timestamp(item.date), writable: false))
             case "readText":
@@ -173,26 +229,34 @@ actor TelegramEngineAdapter {
                 while Int64(payload.count) < item.size {
                     try Task.checkCancellation()
                     let count = Int(min(Int64(TelegramRangeServer.chunkSize), item.size - Int64(payload.count)))
-                    let part = try await service.read(id, offset: Int64(payload.count), length: count, purpose: .export)
+                    let part = try await service.read(item.id, offset: Int64(payload.count), length: count, purpose: .export)
                     guard !part.isEmpty, part.count <= count else { throw TelegramRangeServer.incompleteRead }
                     payload.append(part)
                 }
                 return success(EngineData(size: item.size, data: payload.base64EncodedString(), modTime: timestamp(item.date),
                                           sha256: SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined(), writable: false))
             case "telegramThumbnail":
-                let data = try await service.thumbnail(id)
+                let data = try await service.thumbnail(item.id)
                 return success(EngineData(data: data?.base64EncodedString()))
             default:
                 guard item.size > 0 else {
                     throw EngineFailure(code: "unsupported", message: "Telegram didn't report this file's size, so it can't be streamed.", data: nil)
                 }
                 guard streamGenerations[connection] == streamGeneration else { throw CancellationError() }
-                let server = try TelegramRangeServer(service: service, item: item)
+                let audio = try Self.audioMetadata(for: item, root: spec.root, session: browse)
+                // A legacy route can still play, but cannot claim another
+                // attachment's display data or revive an old queue rendition.
+                if let expected = request.expectedAudio {
+                    guard item.id == id, expected == audio, expected.binding?.isCurrent() == true else { throw CancellationError() }
+                }
+                let server = try TelegramRangeServer(service: service, item: item, expectedAccountID: browse?.ownerID,
+                                                     openedAudio: item.id == id ? audio : nil)
                 // Register before suspending, so account cleanup can cancel startup too.
                 streams[server.id] = (connection, server)
                 do {
                     let data = try await server.open()
-                    guard streams[server.id] != nil, streamGenerations[connection] == streamGeneration else {
+                    guard streams[server.id] != nil, streamGenerations[connection] == streamGeneration,
+                          audio?.binding?.isCurrent() != false else {
                         throw CancellationError()
                     }
                     return success(data)
@@ -209,6 +273,10 @@ actor TelegramEngineAdapter {
 
     private func list(_ request: EngineRequest) async throws -> EngineResponse {
         guard let spec = request.spec else { throw notFound }
+        let browse = request.telegramBrowseSession
+        if let browse {
+            guard browse.ownerID != nil, UUID(uuidString: spec.user) == browse.connection else { throw CancellationError() }
+        }
         let service = try await telegramService(spec)
         let route = try await resolve(spec, path: request.path ?? "")
         guard route?.media == nil else { throw notFound }
@@ -225,8 +293,8 @@ actor TelegramEngineAdapter {
             guard let folder = route?.folder, route?.topics != true else {
                 throw EngineFailure(code: "unsupported", message: "Open a chat or topic to search its files.", data: nil)
             }
-            let page = try await service.search(query, in: folder, filter: filter, after: cursor, limit: limit)
-            items = try page.items.map { try engineItem($0, root: root) }
+            let page = try await service.search(query, in: folder, filter: filter, after: cursor, limit: limit, expectedAccountID: browse?.ownerID)
+            items = try page.items.map { try Self.engineItem($0, root: root, session: browse) }
             next = page.next
         } else if let route, let folder = route.folder {
             if route.topics {
@@ -237,8 +305,8 @@ actor TelegramEngineAdapter {
                 items += try page.items.map { try folderItem($0.title, route: .folder($0.folder), root: root) }
                 next = page.next
             } else {
-                let page = try await service.media(in: folder, filter: filter, after: cursor, limit: limit)
-                items = try page.items.map { try engineItem($0, root: root) }
+                let page = try await service.media(in: folder, filter: filter, after: cursor, limit: limit, expectedAccountID: browse?.ownerID)
+                items = try page.items.map { try Self.engineItem($0, root: root, session: browse) }
                 next = page.next
             }
         } else {
@@ -252,10 +320,42 @@ actor TelegramEngineAdapter {
         return success(EngineData(items: items, nextCursor: try next.map { try JSONEncoder().encode($0).base64EncodedString() }))
     }
 
-    private func engineItem(_ item: TelegramMediaItem, root: String) throws -> EngineItem {
+    nonisolated static func engineItem(_ item: TelegramMediaItem, root: String, session: TelegramBrowseSession? = nil) throws -> EngineItem {
         EngineItem(name: item.fileName, path: try TelegramRoute.media(item.id).appending(to: root), isDir: false,
-                   size: max(0, item.size), hasSize: item.size > 0, modTime: timestamp(item.date))
+                   size: max(0, item.size), hasSize: item.size > 0, modTime: ISO8601DateFormatter().string(from: item.date),
+                   audio: try audioMetadata(for: item, root: root, session: session))
     }
+
+    nonisolated static func audioMetadata(for item: TelegramMediaItem, root: String, session: TelegramBrowseSession?) throws -> EngineAudioMetadata? {
+        guard item.kind == .audio, let audio = item.audio, let session else { return nil }
+        guard let token = audio.rendition, token.accountID == session.ownerID, token.isCurrent,
+              let revision = audio.revisionKey, !revision.isEmpty, item.id.attachment.hasPrefix("document:"),
+              let parent = try TelegramRoute.decode(root), !parent.topics, parent.media == nil, parent.folder == item.id.folder else {
+            throw CancellationError()
+        }
+        let handle = try TelegramRoute.media(item.id).component()
+        let binding = TelegramMusicBinding(session: session, directory: root, handle: handle, revision: revision,
+                                           token: token.id, isCurrent: { token.isCurrent })
+        return EngineAudioMetadata(title: AudioTags.cleaned(audio.title), artist: AudioTags.cleaned(audio.artist),
+                                   duration: item.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
+                                   artworkKey: audio.artworkKey == nil ? nil : binding.artworkKey,
+                                   revisionKey: revision, binding: binding)
+    }
+
+    /// Only a listed, pinned message in this chat. Never resolve a name or
+    /// refresh the message to obtain an expired cover reference.
+    func musicArtwork(spec: EngineSpec, path: String, token: UUID, account: Int64, allowsRemote: Bool) async throws -> Data? {
+        guard spec.kind == "telegram", account > 0,
+              let parent = try TelegramRoute.decode(spec.root), !parent.topics, parent.media == nil,
+              let route = try TelegramRoute.decode(path), !route.topics, let id = route.media,
+              id.folder == parent.folder, id.attachment.hasPrefix("document:"),
+              try TelegramRoute.media(id).appending(to: spec.root) == path else { return nil }
+        try Task.checkCancellation()
+        let service = try await telegramService(spec)
+        try Task.checkCancellation()
+        return try await service.musicArtwork(id, matching: token, account: account, allowsRemote: allowsRemote)
+    }
+
     private func folderItem(_ name: String, route: TelegramRoute, root: String) throws -> EngineItem {
         EngineItem(name: name, path: try route.appending(to: root), isDir: true, size: 0, hasSize: false)
     }
@@ -290,7 +390,7 @@ actor TelegramEngineAdapter {
             repeat {
                 try Task.checkCancellation()
                 let page = try await service.search(path, in: folder, filter: .all, after: cursor, limit: 100)
-                let items = try page.items.filter { $0.fileName == path }.map { try engineItem($0, root: root) }
+                let items = try page.items.filter { $0.fileName == path }.map { try Self.engineItem($0, root: root) }
                 cache(items, spec: spec, root: root)
                 matches.formUnion(items.map(\.path))
                 if matches.count > 1 { break }
@@ -358,6 +458,10 @@ actor TelegramEngineAdapter {
     private func telegramService(_ spec: EngineSpec) async throws -> TelegramService {
         guard spec.kind == "telegram", let id = UUID(uuidString: spec.user) else { throw notFound }
         guard await !TelegramProviderRegistry.shared.isClosing(id.uuidString) else { throw TelegramError.notSignedIn }
+        #if DEBUG
+        // The sample account has no session; its invented files never reach Telegram.
+        if TelegramSamples.isSample(id) { throw TelegramError.notSignedIn }
+        #endif
         return try await TelegramProviderRegistry.shared.service(for: id)
     }
 
@@ -418,16 +522,14 @@ actor TelegramEngineAdapter {
             }
             guard size >= 0 else { throw TelegramError.mediaUnavailable }
             // Validate target routing and write rights before fetching the file.
-            var uploadService: TelegramService?
-            var uploadFolder: TelegramFolder?
+            var sendTarget: TelegramSendTarget?
             if dst.kind == "telegram" {
                 guard let route = try await resolve(dst, path: ""), route.media == nil, !route.topics, let folder = route.folder else {
                     throw EngineFailure(code: "unsupported", message: "Choose a Telegram chat or topic to receive the file.", data: nil)
                 }
-                let service = try await telegramService(dst)
-                let chat = try await service.chat(folder.peer)
-                guard chat.canSendMedia else { throw TelegramError.sendMediaForbidden }
-                uploadService = service; uploadFolder = folder
+                sendTarget = try await TelegramSendTarget(request: request, folder: folder) {
+                    try await self.telegramService(dst)
+                }
             }
             try checkJob(id)
             let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("WharfTelegramTransfers", isDirectory: true)
@@ -476,7 +578,7 @@ actor TelegramEngineAdapter {
             try checkJob(id)
             let attributes = try FileManager.default.attributesOfItem(atPath: staged.path)
             guard (attributes[.size] as? NSNumber)?.int64Value == size else { throw TelegramError.mediaUnavailable }
-            if let uploadService, let uploadFolder {
+            if let sendTarget {
                 // Telegram sends new messages. Never emulate replacement or
                 // retry a send whose outcome is unknown.
                 let name = destinationPath.hasPrefix("tg1-") || destinationPath.contains("/tg1-") ? originalName : destinationPath
@@ -484,7 +586,7 @@ actor TelegramEngineAdapter {
                     throw EngineFailure(code: "other", message: "Choose a valid filename for this Telegram message.", data: nil)
                 }
                 jobs[id]?.data.bytes = 0
-                let sent = try await uploadService.upload(staged, fileName: name, mimeType: mimeType, to: uploadFolder) { progress in
+                let sent = try await sendTarget.send(staged, name: name, mimeType: mimeType) { progress in
                     Task { await self.uploadProgress(progress, id: id) }
                 }
                 // A returned item means Telegram confirmed this message,
@@ -548,15 +650,20 @@ actor TelegramEngineAdapter {
                 }
             }
             let status: EngineData?
-            do { status = try await EngineClient.callGo(EngineRequest(op: "transferStatus", id: goID)).data }
-            catch {
+            do {
+                status = try await EngineClient.callGo(EngineRequest(op: "transferStatus", id: goID)).data
+                guard let state = status?.state,
+                      ["waiting", "copying", "moving", "completed", "failed", "canceled"].contains(state) else {
+                    throw Self.stagingPollFailure(isStaging: isStaging)
+                }
+            } catch {
                 _ = try? await EngineClient.callGo(EngineRequest(op: "transferCancel", id: goID))
                 // If Go's status itself cannot be inspected, leave the staging
                 // directory until process restart rather than delete a file
                 // an unconfirmed Go worker could still be writing or reading.
                 jobs[id]?.retainStaging = true
                 jobs[id]?.data.retained = true
-                throw EngineFailure(code: "interrupted", message: "Couldn't confirm the staged copy's result. A temporary file was retained; check the destination before retrying.", data: nil)
+                throw Self.stagingPollFailure(isStaging: isStaging)
             }
             if !isStaging {
                 jobs[id]?.data.destinationExists = status?.destinationExists
@@ -572,6 +679,7 @@ actor TelegramEngineAdapter {
                 return
             case "failed", "canceled":
                 jobs[id]?.goID = nil
+                if status?.state == "canceled" { throw CancellationError() }
                 throw EngineFailure(code: status?.code ?? "other", message: status?.error ?? "Couldn't complete the staged copy.", data: status)
             default: break
             }
@@ -605,6 +713,12 @@ actor TelegramEngineAdapter {
     private var notFound: EngineFailure { EngineFailure(code: "notfound", message: "This Telegram item is no longer available.", data: nil) }
     private func success(_ data: EngineData = EngineData()) -> EngineResponse { EngineResponse(ok: true, data: data) }
 
+    nonisolated static func stagingPollFailure(isStaging: Bool) -> EngineFailure {
+        // A lost local staging result is not a lost Telegram response.
+        if isStaging { return EngineFailure(code: "send-preparation-failed", message: "", data: nil) }
+        return EngineFailure(code: "interrupted", message: "Couldn't confirm the staged copy's result. A temporary file was retained; check the destination before retrying.", data: nil)
+    }
+
     nonisolated static func failure(_ error: Error) -> EngineFailure {
         if let failure = error as? EngineFailure { return failure }
         if error is CancellationError { return EngineFailure(code: "canceled", message: "", data: nil) }
@@ -613,6 +727,7 @@ actor TelegramEngineAdapter {
         if let upload = error as? TelegramUploadFailure {
             switch upload {
             case let .notDispatched(cause), let .rejected(cause): return failure(cause)
+            case .accountNotVerified: return EngineFailure(code: "send-account-unverified", message: "", data: nil)
             case .cancelledBeforeDispatch: return EngineFailure(code: "canceled", message: "", data: nil)
             case .unconfirmed: return EngineFailure(code: "send-unconfirmed", message: TelegramError.sendUnconfirmed.localizedDescription, data: nil)
             }

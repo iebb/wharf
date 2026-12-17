@@ -170,7 +170,7 @@ extension TelegramRowKind {
 // MARK: - Views
 
 /// A chat as a List row (44 pt folder, name, file details line; 56 pt pitch)
-/// or a Grid tile (72 pt folder, up to two lines of name, one of details),
+/// or a Grid tile (72 pt folder, up to two lines of name and two of details),
 /// build 5 §3–4. The second line appears only with a real fact.
 struct TelegramChatLabel: View {
     @EnvironmentObject private var model: AppModel
@@ -178,6 +178,9 @@ struct TelegramChatLabel: View {
     let row: TelegramRow
     var location: LocationRef?
     var tile = false
+    /// Half the body cap height: how far above the name's baseline the
+    /// middle of its first line sits.
+    @ScaledMetric(relativeTo: .body) private var firstLineMiddle: CGFloat = 6
 
     private var detail: TelegramRowDetail? {
         guard row.kind != .archived else { return nil }
@@ -215,8 +218,9 @@ struct TelegramChatLabel: View {
                     .padding(.top, 2)
                 if let secondLine {
                     Text(verbatim: secondLine)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center).lineLimit(1).truncationMode(.tail)
+                        .font(.caption).foregroundStyle(WharfColor.mutedForeground)
+                        .multilineTextAlignment(.center).lineLimit(2).truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 2)
                 }
             }
@@ -228,15 +232,19 @@ struct TelegramChatLabel: View {
     }
 
     private var rowContent: some View {
-        HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 12) {
+        let lineMiddle = firstLineMiddle
+        // At accessibility sizes the folder lines up with the middle of the
+        // name's first line, not the top of the wrapped block.
+        return HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center, spacing: 12) {
             TelegramChatFolder(row: row, location: location)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + lineMiddle }
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: row.item.name)
                     .font(.body.weight(.semibold)).foregroundStyle(.primary)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1).truncationMode(.tail)
                 if let secondLine {
                     Text(verbatim: secondLine)
-                        .font(.subheadline).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1).truncationMode(.tail)
                 }
             }

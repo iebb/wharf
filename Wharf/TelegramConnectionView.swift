@@ -121,6 +121,33 @@ enum TelegramSignInText {
 
     enum Step { case phone, code, password }
 
+    /// A wait in words for VoiceOver ("42 seconds", "1 minute, 42 seconds"),
+    /// where the screen shows clock digits ("0:42").
+    static func spokenDuration(_ seconds: TimeInterval, locale: Locale = .autoupdatingCurrent) -> String {
+        let value = max(0, seconds.rounded(.up))
+        return Duration.seconds(value).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide).locale(locale))
+    }
+
+    /// What VoiceOver says for a "Try Again in 0:42" button: "Try again in 42 seconds".
+    static func spokenRetry(_ seconds: TimeInterval, locale: Locale = .autoupdatingCurrent) -> String {
+        String(localized: "Try again in \(spokenDuration(seconds, locale: locale))")
+    }
+
+    /// The inline error shown for `error`, with its wait in words, when
+    /// Telegram is limiting requests; nil for any other error.
+    static func spoken(_ error: Error, shown: String, now: Date = Date()) -> Spoken? {
+        guard let until = TelegramProblem.from(error, now: now).waitUntil else { return nil }
+        return Spoken(shown: shown, spoken: String(localized: "Telegram is limiting requests. Try again in \(spokenDuration(until.timeIntervalSince(now)))."))
+    }
+
+    /// Words for one inline error; ignored once a different error is shown.
+    struct Spoken: Equatable {
+        let shown: String
+        let spoken: String
+
+        func text(for shownText: String) -> String? { shownText == shown ? spoken : nil }
+    }
+
     /// Shown in place of Resend Code when Telegram offers no other delivery.
     static func noResendNote(delivery: TelegramCodeDelivery) -> [String] {
         var lines = [String(localized: "Telegram can't send this code another way.")]
@@ -131,39 +158,41 @@ enum TelegramSignInText {
 
 private struct TelegramPrimaryButton: View {
     let title: String
+    /// Read instead of `title` while it shows a countdown.
+    var spokenTitle: String? = nil
     var disabled: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 17, weight: .semibold))
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity, minHeight: 50)
         }
-        .buttonStyle(.borderedProminent)
-        .buttonBorderShape(.roundedRectangle(radius: 12))
-        .tint(WharfColor.primaryAction)
+        .buttonStyle(.wharfPrimary)
         .disabled(disabled)
+        .accessibilityLabel(Text(spokenTitle ?? title))
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
         .background(.bar)
     }
 }
 
+/// Announced when it appears or changes (spec §4.6); `spoken` replaces
+/// clock digits with words for VoiceOver.
 private struct TelegramInlineError: View {
-    @Environment(\.colorScheme) private var colorScheme
     let text: String
+    var spoken: String? = nil
 
     var body: some View {
         Label(text, systemImage: "exclamationmark.circle")
             .font(.footnote)
-            .foregroundStyle(colorScheme == .dark ? Color(red: 1, green: 0x85 / 255, blue: 0x7F / 255) : Color(red: 0xB4 / 255, green: 0x23 / 255, blue: 0x20 / 255))
-            .accessibilityAddTraits(.updatesFrequently)
+            .foregroundStyle(WharfColor.error)
+            .accessibilityLabel(Text(spoken ?? text))
+            .task(id: text) { AccessibilityNotification.Announcement(spoken ?? text).post() }
     }
 }
 
-/// Counts down a service wait; announces only at start and at zero.
+/// Counts down a service wait. The inline error announces the wait; this
+/// announces when it is over.
 private struct WaitCountdown<Content: View>: View {
     let until: Date?
     @ViewBuilder let content: (_ remaining: TimeInterval?) -> Content
@@ -174,7 +203,6 @@ private struct WaitCountdown<Content: View>: View {
                 let remaining = until.timeIntervalSince(context.date)
                 content(remaining > 0 ? remaining : nil)
             }
-            .onAppear { UIAccessibility.post(notification: .announcement, argument: String(localized: "Telegram is limiting requests. Try again in \(TelegramText.countdown(until.timeIntervalSinceNow)).")) }
             .task(id: until) {
                 let delay = until.timeIntervalSinceNow
                 guard delay > 0 else { return }
@@ -196,6 +224,7 @@ struct TelegramPhoneStep: View {
     @State private var phone = ""
     @State private var busy = false
     @State private var errorText: String?
+    @State private var spokenError: TelegramSignInText.Spoken?
     @State private var waitUntil: Date?
     @State private var showSetup = false
 
@@ -213,20 +242,31 @@ struct TelegramPhoneStep: View {
             Section {
             } footer: {
                 Text("Wharf is an independent app that uses the Telegram API. It is not affiliated with Telegram.")
+                    .foregroundStyle(WharfColor.mutedForeground)
             }
             Section {
                 Text("Use your Telegram account to browse photos and files in your chats.")
                 NavigationLink {
                     CountryPicker(selection: $country)
                 } label: {
-                    LabeledContent("Country or Region", value: country.title)
+                    LabeledContent {
+                        // The flag is decoration; VoiceOver reads the name and code.
+                        HStack(spacing: 4) {
+                            Text(verbatim: country.flag).accessibilityHidden(true)
+                            Text(verbatim: "\(country.name) +\(country.dialCode)")
+                                .foregroundStyle(WharfColor.mutedForeground)
+                        }
+                    } label: {
+                        Text("Country or Region")
+                    }
                 }
                 TextField("Phone Number", text: $phone)
+                    .accessibilityLabel("Phone Number")
                     .keyboardType(.phonePad)
                     .textContentType(.telephoneNumber)
                     .accessibilityIdentifier("telegram.phone")
                     .onChange(of: phone) { _, value in pasted(value) }
-                if let errorText = errorText ?? flow.restartNotice { TelegramInlineError(text: errorText) }
+                if let errorText = errorText ?? flow.restartNotice { TelegramInlineError(text: errorText, spoken: spokenError?.text(for: errorText)) }
                 #if DEBUG
                 if flow.notConfigured { Button("Development Setup") { showSetup = true } }
                 #endif
@@ -239,6 +279,7 @@ struct TelegramPhoneStep: View {
         .safeAreaInset(edge: .bottom) {
             WaitCountdown(until: waitUntil) { remaining in
                 TelegramPrimaryButton(title: busy ? String(localized: "Connecting…") : (remaining.map { String(localized: "Try Again in \(TelegramText.countdown($0))") } ?? String(localized: "Continue")),
+                                      spokenTitle: busy ? nil : remaining.map { TelegramSignInText.spokenRetry($0) },
                                       disabled: busy || remaining != nil || !plausible || flow.service == nil) {
                     Task { await send() }
                 }
@@ -288,7 +329,9 @@ struct TelegramPhoneStep: View {
             if let account = flow.apply(step) { finish(account) }
         } catch {
             waitUntil = TelegramProblem.from(error).waitUntil
-            errorText = TelegramSignInText.message(error, step: .phone)
+            let text = TelegramSignInText.message(error, step: .phone)
+            errorText = text
+            spokenError = TelegramSignInText.spoken(error, shown: text)
         }
     }
 
@@ -310,9 +353,11 @@ struct TelegramCodeStep: View {
     let finish: (TelegramAccount) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .title) private var codeKerning: CGFloat = 8
     @State private var code = ""
     @State private var busy = false
     @State private var errorText: String?
+    @State private var spokenError: TelegramSignInText.Spoken?
     @State private var waitUntil: Date?
     @FocusState private var focused: Bool
 
@@ -320,28 +365,28 @@ struct TelegramCodeStep: View {
         Form {
             Section {
                 Text(flow.codeHint.isEmpty ? String(localized: "Enter your Telegram sign-in code.") : flow.codeHint)
-                    .font(.subheadline).foregroundStyle(.secondary)
+                    .font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
                 TextField("Code", text: $code)
                     .keyboardType(.numberPad)
                     .textContentType(.oneTimeCode)
-                    .font(.system(size: 28, design: .monospaced))
-                    .kerning(8)
+                    .font(.system(.title, design: .monospaced).monospacedDigit())
+                    .kerning(codeKerning)
                     .multilineTextAlignment(.center)
                     .frame(minHeight: 56)
-                    .background(colorScheme == .dark ? Color(red: 0x1C / 255, green: 0x1C / 255, blue: 0x1E / 255) : Color(red: 0xF2 / 255, green: 0xF2 / 255, blue: 0xF7 / 255), in: RoundedRectangle(cornerRadius: 12))
+                    .background(colorScheme == .dark ? Color(red: 0x1C / 255, green: 0x1C / 255, blue: 0x1E / 255) : Color(red: 0xF2 / 255, green: 0xF2 / 255, blue: 0xF7 / 255), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .focused($focused)
                     .accessibilityLabel("Code")
                     .onChange(of: code) { _, value in
                         if let length = flow.codeLength, value.filter(\.isNumber).count == length, !busy { Task { await submit() } }
                     }
-                if let errorText { TelegramInlineError(text: errorText) }
+                if let errorText { TelegramInlineError(text: errorText, spoken: spokenError?.text(for: errorText)) }
                 if flow.resend != nil {
                     resendButton
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(TelegramSignInText.noResendNote(delivery: flow.codeDelivery), id: \.self) { Text($0) }
                     }
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("telegram.no-resend")
                 }
@@ -354,6 +399,7 @@ struct TelegramCodeStep: View {
         .safeAreaInset(edge: .bottom) {
             WaitCountdown(until: waitUntil) { remaining in
                 TelegramPrimaryButton(title: busy ? String(localized: "Checking Code…") : (remaining.map { String(localized: "Try Again in \(TelegramText.countdown($0))") } ?? String(localized: "Continue")),
+                                      spokenTitle: busy ? nil : remaining.map { TelegramSignInText.spokenRetry($0) },
                                       disabled: busy || remaining != nil || code.trimmingCharacters(in: .whitespaces).isEmpty) {
                     Task { await submit() }
                 }
@@ -387,7 +433,9 @@ struct TelegramCodeStep: View {
         } catch {
             // Keep the typed code so it can be corrected.
             waitUntil = TelegramProblem.from(error).waitUntil
-            errorText = TelegramSignInText.message(error, step: .code)
+            let text = TelegramSignInText.message(error, step: .code)
+            errorText = text
+            spokenError = TelegramSignInText.spoken(error, shown: text)
             focused = true
         }
     }
@@ -410,7 +458,9 @@ struct TelegramCodeStep: View {
             flow.resend = nil
         } catch {
             waitUntil = TelegramProblem.from(error).waitUntil
-            errorText = TelegramSignInText.message(error, step: .code)
+            let text = TelegramSignInText.message(error, step: .code)
+            errorText = text
+            spokenError = TelegramSignInText.spoken(error, shown: text)
         }
     }
 }
@@ -422,12 +472,13 @@ struct TelegramPasswordStep: View {
     @State private var reveal = false
     @State private var busy = false
     @State private var errorText: String?
+    @State private var spokenError: TelegramSignInText.Spoken?
     @State private var waitUntil: Date?
 
     var body: some View {
         Form {
             Section {
-                Text("Enter your Telegram two-step verification password.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Enter your Telegram two-step verification password.").font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
                 Group {
                     if reveal {
                         TextField("Two-Step Verification Password", text: $password)
@@ -435,6 +486,7 @@ struct TelegramPasswordStep: View {
                         SecureField("Two-Step Verification Password", text: $password)
                     }
                 }
+                .accessibilityLabel("Two-Step Verification Password")
                 .textContentType(.password)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -442,7 +494,7 @@ struct TelegramPasswordStep: View {
                 if !flow.passwordHint.isEmpty {
                     LabeledContent("Password Hint") { Text(verbatim: flow.passwordHint) }
                 }
-                if let errorText { TelegramInlineError(text: errorText) }
+                if let errorText { TelegramInlineError(text: errorText, spoken: spokenError?.text(for: errorText)) }
             }
         }
         .disabled(busy)
@@ -451,6 +503,7 @@ struct TelegramPasswordStep: View {
         .safeAreaInset(edge: .bottom) {
             WaitCountdown(until: waitUntil) { remaining in
                 TelegramPrimaryButton(title: busy ? String(localized: "Signing In…") : (remaining.map { String(localized: "Try Again in \(TelegramText.countdown($0))") } ?? String(localized: "Sign In")),
+                                      spokenTitle: busy ? nil : remaining.map { TelegramSignInText.spokenRetry($0) },
                                       disabled: busy || remaining != nil || password.isEmpty) {
                     Task { await submit() }
                 }
@@ -469,7 +522,9 @@ struct TelegramPasswordStep: View {
             if let account = flow.apply(step) { finish(account) }
         } catch {
             waitUntil = TelegramProblem.from(error).waitUntil
-            errorText = TelegramSignInText.message(error, step: .password)
+            let text = TelegramSignInText.message(error, step: .password)
+            errorText = text
+            spokenError = TelegramSignInText.spoken(error, shown: text)
         }
     }
 }
@@ -505,6 +560,7 @@ struct TelegramSettingsView: View {
                 Text("Account")
             } footer: {
                 Text("Wharf is an independent app that uses the Telegram API. It is not affiliated with Telegram.")
+                    .foregroundStyle(WharfColor.mutedForeground)
             }
             Section {
                 Button("Sign Out", role: .destructive) { confirmSignOut = true }
@@ -612,9 +668,12 @@ private struct CountryPicker: View {
                 dismiss()
             } label: {
                 HStack {
-                    Text(verbatim: "\(country.flag) \(country.name)").foregroundStyle(.primary)
+                    HStack(spacing: 4) {
+                        Text(verbatim: country.flag).accessibilityHidden(true)
+                        Text(verbatim: country.name).foregroundStyle(Color.primary)
+                    }
                     Spacer()
-                    Text(verbatim: "+\(country.dialCode)").foregroundStyle(.secondary)
+                    Text(verbatim: "+\(country.dialCode)").foregroundStyle(WharfColor.mutedForeground)
                     if country == selection { Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityHidden(true) }
                 }
             }

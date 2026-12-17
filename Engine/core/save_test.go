@@ -228,6 +228,39 @@ func TestSaveLocalCopyNeverReplacesANameTakenDuringUpload(t *testing.T) {
 	expectClean(t, dir)
 }
 
+func TestSaveLocalLongName(t *testing.T) {
+	dir := t.TempDir()
+	sp := spec{Kind: "local", Root: dir}
+	name := strings.Repeat("n", 250) + ".txt"
+	if got := callWrite(t, sp, name, "first", nil, true); !got.OK {
+		t.Fatalf("create: %+v", got)
+	}
+	if got := callWrite(t, sp, name, "next", versionOf([]byte("first")), false); !got.OK {
+		t.Fatalf("replace: %+v", got)
+	}
+	expectText(t, filepath.Join(dir, name), "next")
+	expectClean(t, dir)
+}
+
+func TestSaveLocalRejectsCorruptStage(t *testing.T) {
+	dir := t.TempDir()
+	sp := spec{Kind: "local", Root: dir}
+	file := filepath.Join(dir, "note")
+	writeFile(t, file, "first", 0o600)
+	withHook(t, func(string) {
+		names := leftovers(t, dir)
+		if len(names) != 1 {
+			t.Fatalf("expected a private stage, got %v", names)
+		}
+		editLocal(t, filepath.Join(dir, names[0]), "other", false)
+	})
+	if got := callWrite(t, sp, "note", "later", versionOf([]byte("first")), false); got.OK {
+		t.Fatalf("published corrupt stage: %+v", got)
+	}
+	expectText(t, file, "first")
+	expectClean(t, dir)
+}
+
 func TestSaveLocalHonoursReadOnlyFile(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "locked.txt")

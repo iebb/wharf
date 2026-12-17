@@ -98,7 +98,7 @@ struct SampleConnectionSetup: View {
             .task(id: attempt) { [attempt, name] in
                 guard let attempt else { return }
                 await Task.yield()
-                await connect(attempt, name: name)
+                connect(attempt, name: name)
             }
             .onDisappear { attempt = nil }
         } else {
@@ -155,7 +155,7 @@ struct SampleFilePreview: View {
                     ContentUnavailableView {
                         Label(isOneDrive ? OneDriveSample.openTitle(item.name) : DropboxSample.errorTitle, systemImage: "exclamationmark.triangle")
                     } description: {
-                        Text(DropboxSample.errorDetail)
+                        Text(DropboxSample.errorDetail).foregroundStyle(WharfColor.mutedForeground)
                     } actions: {
                         Button("Try Again") { read() }
                     }

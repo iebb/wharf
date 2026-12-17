@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 import WharfTelegram
@@ -7,7 +8,6 @@ import WharfTelegram
 struct TelegramFolderView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
-    @EnvironmentObject private var playback: PlaybackController
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -25,6 +25,8 @@ struct TelegramFolderView: View {
     }
 
     @State private var rows: [TelegramRow] = []
+    /// Only the accepted unfiltered tracks, not every search result.
+    @State private var listedMusic: [TelegramRow] = []
     @State private var next: TelegramCursor?
     @State private var loading = true
     @State private var paging = false
@@ -45,7 +47,7 @@ struct TelegramFolderView: View {
     @State private var selecting = false
     @State private var selection: Set<String> = []
     @State private var transferPlan: TransferPlan?
-    @State private var downloadListing: (BrowseRoute, TelegramListingRequest)?
+    @State private var fileListing: (BrowseRoute, TelegramListingRequest)?
     @State private var downloadCheck: Task<Void, Never>?
     @State private var downloadProblem: DownloadProblem?
     @State private var downloadProtected: Set<String> = []
@@ -53,6 +55,7 @@ struct TelegramFolderView: View {
     @State private var showTransfers = false
     @State private var reconnect: Connection?
     @State private var showingImporter = false
+    @State private var importTarget: BrowseRoute?
     @State private var pickedURLs: [URL] = []
     @State private var confirmSend = false
     @State private var sendProblem: TelegramProblem?
@@ -60,6 +63,10 @@ struct TelegramFolderView: View {
     @State private var readOnly = false
     @State private var media: FolderMediaState
     @State private var listWidth: CGFloat = 0
+    /// A chat Grid line's width, for how many tiles each line holds.
+    @State private var gridWidth: CGFloat = 0
+    /// The list row selection mark (title3 circle), for a separator's start.
+    @ScaledMetric(relativeTo: .title3) private var selectionMarkWidth: CGFloat = 22
     @State private var visible = VisibleChats()
     @State private var viewportHeight: CGFloat = 0
 
@@ -68,6 +75,13 @@ struct TelegramFolderView: View {
     private var isChat: Bool { scope.isChat }
     private var isSaved: Bool { model.telegramCachedChat(location, path: path)?.kind == .savedMessages }
     private var grid: Bool { isChat && media.current(fallback: layout) == .grid && !dynamicTypeSize.isAccessibilitySize }
+    /// A chat's Grid, Photos and Videos: tiles side by side in lines (List
+    /// and Music are rows).
+    private var tiledLayout: Bool {
+        guard isChat else { return false }
+        if let kind = media.mediaKind, !displayed.isEmpty { return kind != .music }
+        return grid
+    }
     /// Chat directories: the saved List or Grid, List at accessibility sizes.
     private var directoryGrid: Bool {
         !isChat && media.isDirectory && DirectoryView.effective(saved: media.choice, accessibilitySize: dynamicTypeSize.isAccessibilitySize) == .grid
@@ -97,8 +111,14 @@ struct TelegramFolderView: View {
     }
     private var displayed: [TelegramRow] {
         if isChat {
-            let sorted = FileSort.apply(rows.map(\.item), key: sortKey, direction: sortDirection)
-            let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let candidates: [TelegramRow]
+            if media.mediaKind == .music, !selecting, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                candidates = TelegramMusicSearch.merge(server: fileListing?.1.serverQuery == query ? rows : [],
+                                                       listed: listedMusic, query: query)
+            } else { candidates = rows }
+            let current = candidates.filter { $0.item.audio?.binding?.isCurrent() != false }
+            let sorted = FileSort.apply(current.map(\.item), key: sortKey, direction: sortDirection)
+            let byID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             return sorted.compactMap { byID[$0.path] }
         }
         let filtered = TelegramFolderTabs.search(rows, query: query)
@@ -111,15 +131,17 @@ struct TelegramFolderView: View {
         default: return filtered
         }
     }
-    private var selectedRows: [TelegramRow] { displayed.filter { selection.contains($0.id) } }
-    private var canCopySelection: Bool { !selectedRows.isEmpty && selectedRows.allSatisfy { !$0.protected && !$0.item.isDir } }
-    private var hasCurrentDownloadListing: Bool {
-        isChat && !loading && problem == nil && downloadListing?.0 == browseRoute && downloadListing?.1 == listingRequest()
+    private var selectedRows: [TelegramRow] {
+        guard hasCurrentFileListing, !selection.isEmpty, selection.isDisjoint(with: downloadProtected) else { return [] }
+        return TelegramFileSelection.targets(selection, in: displayed)
+    }
+    private var hasCurrentFileListing: Bool {
+        isChat && !loading && problem == nil && fileListing?.0 == browseRoute && fileListing?.1 == listingRequest()
     }
     private var canDownloadSelection: Bool {
-        guard hasCurrentDownloadListing, downloadCheck == nil, !selection.isEmpty else { return false }
+        guard hasCurrentFileListing, downloadCheck == nil, !selection.isEmpty else { return false }
         let targets = selectedRows
-        return Set(targets.map(\.id)) == selection && targets.allSatisfy { downloadMedia(in: $0) != nil }
+        return !targets.isEmpty && targets.allSatisfy { downloadMedia(in: $0) != nil }
     }
     private var items: [EngineItem] { displayed.map(\.item) }
     private var searchPrompt: String {
@@ -159,6 +181,14 @@ struct TelegramFolderView: View {
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: directoryGrid)
+            // Problem and empty states sit centred over the list, not in a row.
+            // With a problem the list shows no rows at all.
+            .wharfEmptyState(when: problem != nil, listIsEmpty: true) {
+                if let problem {
+                    TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
+                }
+            }
+            .wharfEmptyState(when: showsEmptyState, listIsEmpty: displayed.isEmpty) { emptyOverlay }
         }
         .background(Color(.systemBackground))
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
@@ -209,6 +239,14 @@ struct TelegramFolderView: View {
                 clear(); problem = .init(kind: .signIn)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramImagesCleared)) { _ in
+            if isChat { media.store.clearTelegramMusicArtwork() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: TelegramAudioRendition.invalidated).receive(on: DispatchQueue.main)) { _ in
+            guard isChat else { return }
+            rows.removeAll { $0.item.audio?.binding?.isCurrent() == false }
+            listedMusic.removeAll { $0.item.audio?.binding?.isCurrent() == false }
+        }
         .toolbar {
             // View Options, then Select (folders only), then More.
             if problem == nil {
@@ -234,30 +272,31 @@ struct TelegramFolderView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             BrowserDock(query: $query, prompt: searchPrompt, showTransfers: $showTransfers) {
-                if selecting {
+                if selecting && isChat && problem == nil {
+                    let selectable = TelegramFileSelection.ids(in: rows)
+                    let allSelected = !selectable.isEmpty && selection == selectable
                     FileSelectionActions {
-                        if isChat && problem == nil {
-                            Button {
-                                guard canDownloadSelection else { return }
-                                beginDownload(selectedRows, selectionIDs: selection)
-                            } label: {
-                                Label("Download…", systemImage: "arrow.down.to.line").frame(minHeight: 44)
-                            }
-                            .disabled(!canDownloadSelection)
+                        Button {
+                            guard canDownloadSelection else { return }
+                            beginDownload(selectedRows, selectionIDs: selection)
+                        } label: {
+                            Label("Download…", systemImage: "arrow.down.to.line").frame(minHeight: 44)
                         }
+                        .disabled(!canDownloadSelection)
                         Button {
                             transferPlan = makePlan(selectedRows)
                         } label: {
                             Text("Copy To…").frame(minHeight: 44)
                         }
-                        .disabled(!canCopySelection)
+                        .disabled(selectedRows.isEmpty)
                     } other: {
-                        Text("\(selection.count) Selected").font(.footnote).foregroundStyle(.secondary)
+                        Text("\(selection.count) Selected").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                         Button {
-                            selection = selection.count == displayed.count ? [] : Set(displayed.filter { !$0.item.isDir }.map(\.id))
+                            selection = allSelected ? [] : selectable
                         } label: {
-                            Text(selection.count == displayed.count ? "Deselect All" : "Select All").frame(minHeight: 44)
+                            Text(allSelected ? "Deselect All" : "Select All").frame(minHeight: 44)
                         }
+                        .disabled(!hasCurrentFileListing || selectable.isEmpty)
                     }
                 }
                 if downloadCheck != nil {
@@ -272,17 +311,25 @@ struct TelegramFolderView: View {
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $reconnect, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result, !urls.isEmpty { pickedURLs = urls; confirmSend = true }
+            guard case .success(let urls) = result, !urls.isEmpty else { importTarget = nil; return }
+            guard importTarget == browseRoute else {
+                importTarget = nil
+                sendProblem = .init(kind: .accountNotVerified)
+                return
+            }
+            pickedURLs = urls
+            confirmSend = true
         }
         .confirmationDialog(sendTitle, isPresented: $confirmSend, titleVisibility: .visible) {
             Button(pickedURLs.count == 1 ? "Send File" : "Send \(pickedURLs.count) Files") { Task { await sendPickedFiles() } }
-            Button("Cancel", role: .cancel) { pickedURLs = [] }
+            Button("Cancel", role: .cancel) { pickedURLs = []; importTarget = nil }
         } message: {
             Text(isSaved ? "This sends the selected files to Saved Messages in your Telegram account." : "This sends the selected files as documents in “\(model.telegramDestinationSummary(location: location, path: path))”. People who can read this chat can access them.")
             if !isSaved { Text("From your Telegram account.") }
         }
         .alert(sendProblem?.title ?? "Couldn't Send", isPresented: Binding(get: { sendProblem != nil }, set: { if !$0 { sendProblem = nil } })) {
-            Button("Cancel", role: .cancel) { sendProblem = nil }
+            // Acknowledges the reported outcome; dismissing cannot cancel an admitted send.
+            Button("OK", role: .cancel) { sendProblem = nil }
         } message: { Text(sendProblem?.message() ?? "") }
         .alert(downloadProblem?.title ?? "", isPresented: Binding(get: { downloadProblem != nil }, set: { if !$0 { downloadProblem = nil } })) {
             Button("OK", role: .cancel) { downloadProblem = nil }
@@ -291,27 +338,43 @@ struct TelegramFolderView: View {
         .disabled(sending)
     }
 
+    /// A List row has one context menu, its first view's, and lifts as a
+    /// whole: with a line of tiles in one row, long-pressing any tile showed
+    /// the first tile's menu, so Copy To, Share and Get Info acted on the
+    /// wrong file. A chat's tiled layouts therefore scroll in a lazy stack,
+    /// where each tile owns its menu and lifts alone; List, Music and chat
+    /// directories keep the List.
+    @ViewBuilder
+    private func rowContainer<Rows: View>(@ViewBuilder _ rows: () -> Rows) -> some View {
+        if tiledLayout {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) { rows() }
+            }
+        } else {
+            List { rows() }
+        }
+    }
+
     private var list: some View {
-        List {
-            if let problem {
-                TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
-                    .listRowSeparator(.hidden)
-            } else {
+        rowContainer {
+            if problem == nil {
                 status
                 if isChat, let kind = media.mediaKind, !displayed.isEmpty {
                     mediaSections(kind)
                 } else if isChat {
                     mediaContent
                 } else {
-                    if case .topics = scope {
-                        Section("Topics") { chatRows }
+                    if case .topics = scope, !displayed.isEmpty {
+                        Section { chatRows } header: { WharfSectionHeader("Topics") }
                     } else {
                         chatRows
                     }
                 }
-                pageFooter
+                pageFooter.tiledLayoutRow(separator: false)
             }
         }
+        .environment(\.tiledLayout, tiledLayout)
+        .environment(\.tiledRowMargin, rowMargin)
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .coordinateSpace(name: "telegram-directory")
@@ -330,9 +393,7 @@ struct TelegramFolderView: View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 directoryStart
-                if let problem {
-                    TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
-                } else {
+                if problem == nil {
                     status
                     ForEach(displayed) { row in
                         NavigationLink(value: FolderRoute(location: location, path: row.item.path)) {
@@ -358,7 +419,7 @@ struct TelegramFolderView: View {
                         }
                         .contextMenu { chatActions(row) }
                         .id(row.id)
-                        .onGeometryChange(for: Bool.self) { geometry in
+                        .onGeometryChange(for: Bool.self) { [viewportHeight] geometry in
                             let bounds = geometry.frame(in: .named("telegram-directory"))
                             return bounds.maxY > 0 && bounds.minY < viewportHeight
                         } action: { visible.report(row.id, grid: false, visible: $0) }
@@ -382,12 +443,10 @@ struct TelegramFolderView: View {
         ScrollView {
             VStack(spacing: 0) {
                 if scope == .root { directoryStart }
-                if let problem {
-                    TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
-                } else {
+                if problem == nil {
                     status
                     if case .topics = scope, !displayed.isEmpty {
-                        Text("Topics").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                        WharfSectionHeader("Topics")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 20).padding(.top, 12)
                     }
@@ -399,7 +458,7 @@ struct TelegramFolderView: View {
                             .buttonStyle(.plain)
                             .contextMenu { chatActions(row) }
                             .id(row.id)
-                            .onGeometryChange(for: Bool.self) { geometry in
+                            .onGeometryChange(for: Bool.self) { [viewportHeight] geometry in
                                 let bounds = geometry.frame(in: .named("telegram-directory"))
                                 return bounds.maxY > 0 && bounds.minY < viewportHeight
                             } action: { visible.report(row.id, grid: true, visible: $0) }
@@ -423,34 +482,54 @@ struct TelegramFolderView: View {
         .coordinateSpace(name: "telegram-directory")
     }
 
-    /// Read-only note, loading and empty states, shared by every layout.
+    /// Read-only note and loading, shared by every layout. The empty
+    /// states are the overlay (`emptyOverlay`).
     @ViewBuilder
     private var status: some View {
-        if readOnly && isChat {
-            Label("Read Only · You don't have permission to send files to this chat.", systemImage: "lock")
-                .font(.footnote).foregroundStyle(.secondary)
-                .listRowSeparator(.hidden)
+        if readOnly && isChat && !showsEmptyState {
+            readOnlyNote.listRowSeparator(.hidden)
+                .tiledLayoutRow(separator: false)
         }
         if loading && displayed.isEmpty {
             ProgressView(isChat ? "Loading Files…" : "Loading Chats…")
                 .frame(maxWidth: .infinity, minHeight: 100)
                 .listRowSeparator(.hidden)
-        } else if let empty = rootEmpty {
-            rootEmptyState(empty).listRowSeparator(.hidden)
-        } else if !loading && displayed.isEmpty && next == nil {
-            // Saved Messages that didn't resolve gets no invented state;
-            // a failed listing already shows its own problem.
-            emptyState.listRowSeparator(.hidden)
+                .tiledLayoutRow(separator: false)
+        }
+    }
+
+    private var readOnlyNote: some View {
+        Label("Read Only · You don't have permission to send files to this chat.", systemImage: "lock")
+            .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+    }
+
+    /// A finished listing with nothing to show. Saved Messages that didn't
+    /// resolve gets no invented state; a failed listing shows its own problem.
+    private var showsEmptyState: Bool {
+        guard problem == nil, !(loading && displayed.isEmpty) else { return false }
+        return rootEmpty != nil || (!loading && displayed.isEmpty && next == nil)
+    }
+
+    @ViewBuilder
+    private var emptyOverlay: some View {
+        VStack(spacing: 0) {
+            // The read-only note stays at the top, above the centred state.
+            if readOnly && isChat {
+                readOnlyNote
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.vertical, 8)
+            }
+            if let empty = rootEmpty { rootEmptyState(empty) } else { emptyState }
         }
     }
 
     @ViewBuilder
     private var pageFooter: some View {
         if let pageProblem {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Couldn't Load More").font(.subheadline)
-                Text(pageProblem.message()).font(.footnote).foregroundStyle(.secondary)
+            // Loaded rows stay listed above: one inline row, not the overlay.
+            WharfInlineErrorRow(title: Text("Couldn't Load More"), message: Text(pageProblem.message())) {
                 TelegramRetryButton(problem: pageProblem) { Task { await loadMore() } }
+                    .buttonStyle(.wharfRowAction)
             }
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         } else if next != nil {
@@ -470,7 +549,7 @@ struct TelegramFolderView: View {
             .listRowBackground(Color(.systemBackground))
             .contextMenu { chatActions(row) }
             .id(row.id)
-            .onGeometryChange(for: Bool.self) { geometry in
+            .onGeometryChange(for: Bool.self) { [viewportHeight] geometry in
                 let bounds = geometry.frame(in: .named("telegram-directory"))
                 return bounds.maxY > 0 && bounds.minY < viewportHeight
             } action: { visible.report(row.id, grid: false, visible: $0) }
@@ -505,29 +584,40 @@ struct TelegramFolderView: View {
         if sortKey == .date {
             let months = TelegramMonthSection.group(displayed)
             ForEach(months) { section in
+                // A List leaves this space above each header; it scrolls away.
+                if tiledLayout { SectionTopSpacing() }
                 Section {
-                    mediaRows(section.rows)
+                    mediaRows(section.rows, section: section.id)
                 } header: {
-                    Text(section.title).font(.subheadline.weight(.semibold)).textCase(nil)
+                    Text(section.title).font(.headline).foregroundStyle(Color.primary).textCase(nil)
+                        .modifier(PinnedHeaderBackground(active: tiledLayout))
+                        .accessibilityAddTraits(.isHeader)
                 }
             }
         } else {
-            mediaRows(displayed)
+            mediaRows(displayed, section: "all")
         }
     }
 
     @ViewBuilder
-    private func mediaRows(_ media: [TelegramRow]) -> some View {
+    private func mediaRows(_ media: [TelegramRow], section: String) -> some View {
         if grid {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
-                ForEach(media) { row in
-                    mediaControl(row, grid: true)
-                        .task { await prefetchIfNeeded(row) }
+            // One lazy stack item per grid line, so only the lines on screen
+            // are built; together they look like one grid.
+            let lines = FolderGrid.chunks(media, columns: FolderGrid.columns(width: gridWidth > 0 ? gridWidth : listWidth - 40), section: section)
+            ForEach(lines) { line in
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: FolderGrid.minimum), spacing: FolderGrid.spacing)], spacing: FolderGrid.spacing) {
+                    ForEach(line.items) { row in
+                        mediaControl(row, grid: true)
+                            .task { await prefetchIfNeeded(row) }
+                    }
                 }
+                .padding(.top, line.isFirst ? 12 : 0)
+                .padding(.bottom, line.isLast ? 12 : FolderGrid.spacing)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
+                .padding(.horizontal, 20)
+                .id(line.id)
             }
-            .padding(.vertical, 12)
-            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-            .listRowSeparator(.hidden)
         } else {
             ForEach(media) { row in
                 mediaControl(row, grid: false)
@@ -542,19 +632,46 @@ struct TelegramFolderView: View {
         } label: {
             TelegramMediaLabel(row: row, location: location, directory: path, grid: grid,
                                selecting: selecting, selected: selection.contains(row.id))
+                .modifier(TiledLayoutListRow(active: !grid && tiledLayout, chevron: false))
         }
         .buttonStyle(.plain)
+        // A tile lifts on a rounded platter, the shape of its highlight.
+        .modifier(TilePreviewShape(active: grid))
         .contextMenu { rowActions(row) }
+        .tiledLayoutRowSeparator(!grid && tiledLayout, leading: mediaRowTextLeading)
         .id(row.id)
-        .listRowBackground(highlightedName == row.item.name ? Color.accentColor.opacity(0.09) : Color.clear)
+        .listRowBackground(highlightedName == row.item.name ? WharfColor.accent.opacity(0.09) : Color.clear)
+        .background { mediaBackground(row, grid: grid) }
         .accessibilityAddTraits(selection.contains(row.id) ? [.isSelected] : [])
-        .accessibilityHint(selecting ? Text("Double-tap to toggle selection") : Text("Open"))
+    }
+
+    /// The highlighted file's wash outside a List: a tile's rounded, a row's
+    /// full width (a List row draws it as its row background).
+    @ViewBuilder
+    private func mediaBackground(_ row: TelegramRow, grid: Bool) -> some View {
+        if tiledLayout, highlightedName == row.item.name {
+            if grid {
+                WharfColor.accent.opacity(0.09).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                WharfColor.accent.opacity(0.09)
+            }
+        }
+    }
+
+    /// The side margin a List row has at this width.
+    private var rowMargin: CGFloat { TiledLayoutListRow.margin(width: listWidth) }
+
+    /// Where a row's name starts (selection mark, 32 pt tile), for its
+    /// separator outside a List.
+    private var mediaRowTextLeading: CGFloat {
+        if dynamicTypeSize.isAccessibilitySize { return rowMargin }
+        return rowMargin + (selecting ? selectionMarkWidth + 12 : 0) + 32 + 12
     }
 
     private var options: some View {
         Menu {
             if isChat {
-                if !readOnly { Button("Send File from Files…", systemImage: "square.and.arrow.up") { showingImporter = true } }
+                if !readOnly { Button("Send File from Files…", systemImage: "square.and.arrow.up") { beginImport() } }
                 if media.mediaKind != .music, items.contains(where: { ViewerRouter.isPlayable($0.name) }) {
                     Button("Play Folder", systemImage: "play.fill") { viewer.playFolder(items, location: location, directory: path) }
                 }
@@ -564,7 +681,7 @@ struct TelegramFolderView: View {
                     Text("Name").tag(true)
                 }
             }
-        } label: { Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44) }
+        } label: { Image(systemName: "ellipsis.circle") }
         .accessibilityLabel("Folder Options")
     }
 
@@ -602,29 +719,27 @@ struct TelegramFolderView: View {
     }
 
     private func rootEmptyState(_ empty: TelegramEmptyRoot) -> some View {
-        ContentUnavailableView {
-            Label(empty.title, systemImage: empty.symbol)
-        } description: {
-            Text(empty.message)
-        }
+        WharfEmptyState(empty.title, systemImage: empty.symbol, description: Text(empty.message))
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
-            Label(emptyTitle, systemImage: !query.isEmpty ? "magnifyingglass" : (isChat ? "photo.on.rectangle" : "bubble.left.and.bubble.right"))
-        } description: {
-            if !query.isEmpty {
-                Text(scope.isTopic ? "No files in this topic match “\(query)”." : (isChat ? "No files in this chat match “\(query)”." : ""))
-            } else if isSaved {
-                Text("Copy a file here to send it to Saved Messages.")
-            } else if isChat {
-                Text("Photos, videos, audio and documents appear here. Text messages and stickers aren't shown.")
-            } else if path.isEmpty {
-                Text("Your chats will appear here when Telegram returns them.")
-            }
-        } actions: {
-            if isChat && !readOnly && query.isEmpty { Button("Send File from Files…") { showingImporter = true }.buttonStyle(.bordered) }
+        WharfEmptyState(emptyTitle, systemImage: !query.isEmpty ? "magnifyingglass" : (isChat ? "photo.on.rectangle" : "bubble.left.and.bubble.right"),
+                        description: emptyDescription) {
+            if isChat && !readOnly && query.isEmpty { Button("Send File from Files…") { beginImport() }.wharfSecondaryButton() }
         }
+    }
+
+    private var emptyDescription: Text? {
+        if !query.isEmpty {
+            return Text(scope.isTopic ? "No files in this topic match “\(query)”." : (isChat ? "No files in this chat match “\(query)”." : ""))
+        } else if isSaved {
+            return Text("Copy a file here to send it to Saved Messages.")
+        } else if isChat {
+            return Text("Photos, videos, audio and documents appear here. Text messages and stickers aren't shown.")
+        } else if path.isEmpty {
+            return Text("Your chats will appear here when Telegram returns them.")
+        }
+        return nil
     }
 
     private var emptyTitle: String {
@@ -638,24 +753,25 @@ struct TelegramFolderView: View {
 
     private var sendTitle: String {
         let chat = model.telegramDestinationSummary(location: location, path: path)
-        if pickedURLs.count == 1 { return String(localized: "Send “\(pickedURLs.first?.lastPathComponent ?? "")” to “\(chat)“?") }
-        return String(localized: "Send \(pickedURLs.count) Files to “\(chat)“?")
+        if pickedURLs.count == 1 { return String(localized: "Send “\(pickedURLs.first?.lastPathComponent ?? "")” to “\(chat)”?") }
+        return String(localized: "Send \(pickedURLs.count) Files to “\(chat)”?")
     }
 
     @ViewBuilder
     private func rowActions(_ row: TelegramRow) -> some View {
         Button("Open") { viewer.open(row.item, location: location, directory: path, siblings: items) }
-        if hasCurrentDownloadListing, downloadMedia(in: row) != nil {
+        if hasCurrentFileListing, rows.contains(row), downloadMedia(in: row) != nil {
             Button("Download…", systemImage: "arrow.down.to.line") { beginDownload([row]) }
                 .disabled(downloadCheck != nil)
         }
-        Button("Copy To…") { transferPlan = makePlan([row]) }.disabled(row.protected)
+        Button("Copy To…") { transferPlan = makePlan([row]) }.disabled(row.protected || downloadProtected.contains(row.id))
         Button("Share") { viewer.share(FileRef(row.item, location: location, directory: path)) }.disabled(row.protected)
         Button("Get Info") { info = row }
         if row.protected { Text("Telegram doesn't allow this file to be copied from this chat.") }
     }
 
     private func toggle(_ row: TelegramRow) {
+        guard row.kind == .file, !row.item.isDir, rows.contains(row) else { return }
         if selection.contains(row.id) { selection.remove(row.id) } else { selection.insert(row.id) }
     }
 
@@ -671,7 +787,7 @@ struct TelegramFolderView: View {
     }
 
     private func beginDownload(_ targets: [TelegramRow], selectionIDs: Set<String>? = nil) {
-        guard downloadCheck == nil, transferPlan == nil, let first = targets.first, hasCurrentDownloadListing,
+        guard downloadCheck == nil, transferPlan == nil, let first = targets.first, hasCurrentFileListing,
               let session = browseRoute.session, let folder = scope.folder,
               Set(targets.map(\.id)).count == targets.count else { return }
         let currentRows = Set(rows)
@@ -725,7 +841,7 @@ struct TelegramFolderView: View {
     }
 
     private func makePlan(_ targets: [TelegramRow]) -> TransferPlan? {
-        guard !targets.isEmpty, targets.allSatisfy({ !$0.protected }) else { return nil }
+        guard !targets.isEmpty, targets.allSatisfy({ !$0.protected && !downloadProtected.contains($0.id) }) else { return nil }
         var reserved: Set<String> = []
         var names: [String] = []
         var sourcePaths: [String: String] = [:]
@@ -796,7 +912,9 @@ struct TelegramFolderView: View {
 
     private func clear() {
         downloadCheck?.cancel()
-        downloadListing = nil; downloadProtected = []; downloadProblem = nil
+        fileListing = nil; downloadProtected = []; downloadProblem = nil
+        listedMusic = []
+        if isChat { media.store.clearTelegramMusicArtwork() }
         rows = []; next = nil; problem = nil; pageProblem = nil; selection = []; loading = false; paging = false
         tabRows = [:]; folders = []; tab = .all; readOnly = false
         requestID = UUID()
@@ -821,8 +939,14 @@ struct TelegramFolderView: View {
             }
             try Task.checkCancellation()
             guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
+            // A chat search replaces the listing. Only an accepted replacement
+            // may retire IDs; appending a page, sorting or a failed request must not.
+            if isChat, !selection.isEmpty {
+                selection.formIntersection(TelegramFileSelection.ids(in: page.rows))
+            }
             if rows != page.rows { rows = page.rows }
-            downloadListing = (browseRoute, request)
+            if request.serverQuery == "" { listedMusic = page.rows.filter(TelegramMusicSearch.isTrack) }
+            fileListing = (browseRoute, request)
             next = page.next
             if scope == .root, tabRows[request.tab] != page.rows { tabRows[request.tab] = page.rows }
             if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
@@ -840,7 +964,8 @@ struct TelegramFolderView: View {
     }
 
     private func loadMore() async {
-        guard let cursor = next, !paging, !loading, let session = model.telegramBrowseSession(location) else { return }
+        guard let cursor = next, !paging, !loading, !isChat || hasCurrentFileListing,
+              let session = model.telegramBrowseSession(location) else { return }
         let request = listingRequest()
         paging = true; pageProblem = nil
         defer { if requestID == request.id { paging = false } }
@@ -849,7 +974,9 @@ struct TelegramFolderView: View {
             try Task.checkCancellation()
             guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             var existing = Set(rows.map(\.id))
-            rows.append(contentsOf: page.rows.filter { existing.insert($0.id).inserted })
+            let additions = page.rows.filter { existing.insert($0.id).inserted }
+            rows.append(contentsOf: additions)
+            if request.serverQuery == "" { listedMusic.append(contentsOf: additions.filter(TelegramMusicSearch.isTrack)) }
             next = page.next
             if scope == .root { tabRows[request.tab] = rows }
             if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
@@ -868,14 +995,38 @@ struct TelegramFolderView: View {
         await loadMore()
     }
 
+    private func beginImport() {
+        importTarget = browseRoute
+        showingImporter = true
+    }
+
     private func sendPickedFiles() async {
-        guard !pickedURLs.isEmpty else { return }
+        guard !pickedURLs.isEmpty, !sending else { return }
         sending = true
-        defer { sending = false; pickedURLs = [] }
+        defer { sending = false; pickedURLs = []; importTarget = nil }
+        guard let target = importTarget, target == browseRoute, let session = target.session else {
+            sendProblem = .init(kind: .accountNotVerified)
+            return
+        }
         do {
-            try await model.sendToTelegram(pickedURLs, location: location, path: path)
+            try await model.sendToTelegram(pickedURLs, location: location, path: path, confirmed: session)
             showTransfers = true
         } catch { sendProblem = TelegramProblem.from(error) }
+    }
+}
+
+enum TelegramFileSelection {
+    static func ids(in rows: [TelegramRow]) -> Set<String> {
+        Set(rows.lazy.filter { $0.kind == .file && !$0.item.isDir }.map(\.id))
+    }
+
+    /// Resolving just the visible subset would silently copy fewer files than
+    /// the count promised. Reject missing, ambiguous or restricted targets.
+    static func targets(_ selection: Set<String>, in rows: [TelegramRow]) -> [TelegramRow] {
+        let matches = rows.filter { selection.contains($0.id) }
+        guard matches.count == selection.count, ids(in: matches) == selection,
+              matches.allSatisfy({ !$0.protected }) else { return [] }
+        return matches
     }
 }
 
@@ -884,6 +1035,24 @@ private struct RootDirectoryClip: ViewModifier {
 
     func body(content: Content) -> some View {
         if enabled { content.clipped() } else { content }
+    }
+}
+
+/// Add matches already listed in Music without another Telegram query or
+/// changing matching/ordering in Files or any other view.
+enum TelegramMusicSearch {
+    static func isTrack(_ row: TelegramRow) -> Bool { MediaKind.of(row.item) == .music }
+
+    static func merge(server: [TelegramRow], listed: [TelegramRow], query: String) -> [TelegramRow] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return server }
+        var seen = Set(server.map(\.id))
+        return server + listed.filter { row in
+            guard isTrack(row) else { return false }
+            let presentation = TelegramTrackPresentation(item: row.item)
+            let fields: [String?] = [row.item.name, presentation.title, presentation.artist]
+            return fields.contains { $0?.localizedStandardContains(text) == true } && seen.insert(row.id).inserted
+        }
     }
 }
 
@@ -966,7 +1135,6 @@ private struct TelegramMediaLabel: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.colorScheme) private var colorScheme
     let row: TelegramRow
     let location: LocationRef
     let directory: String
@@ -974,6 +1142,9 @@ private struct TelegramMediaLabel: View {
     var selecting: Bool
     var selected: Bool
     @State private var thumbnail: UIImage?
+    /// Half the body cap height: how far above the name's baseline the
+    /// middle of its first line sits.
+    @ScaledMetric(relativeTo: .body) private var firstLineMiddle: CGFloat = 6
 
     private var mediaKind: TelegramMediaKind { TelegramMediaKind.infer(row.item.name) }
     private var date: Date? { TelegramText.date(row.item) }
@@ -984,24 +1155,31 @@ private struct TelegramMediaLabel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     tile
                         .aspectRatio(1, contentMode: .fit)
-                        .overlay(alignment: .topTrailing) { if selecting { selectionMark.padding(2) } }
+                        .overlay(alignment: .bottomTrailing) { if selecting { tileSelectionMark.padding(6) } }
                         .overlay {
-                            if selected { RoundedRectangle(cornerRadius: 10).strokeBorder(colorScheme == .dark ? Color(red: 100 / 255, green: 169 / 255, blue: 1) : WharfColor.primaryAction, lineWidth: 3) }
+                            if selected { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(WharfColor.accent, lineWidth: 3) }
                         }
                     Text(verbatim: row.item.name).font(.footnote).lineLimit(2).truncationMode(.middle).foregroundStyle(.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if let date { Text(TelegramText.shortDate(date)).font(.system(size: 11)).foregroundStyle(.secondary) }
+                    if let date { Text(TelegramText.shortDate(date)).font(.caption2).foregroundStyle(WharfColor.mutedForeground) }
                     Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             } else {
-                HStack(spacing: 12) {
-                    if selecting { selectionMark }
+                // At accessibility sizes the mark and tile line up with the
+                // name's first line instead of the middle of the wrapped block.
+                let lineMiddle = firstLineMiddle
+                HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center, spacing: 12) {
+                    if selecting {
+                        WharfSelectionMark(selected: selected)
+                            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + lineMiddle }
+                    }
                     tile.frame(width: 32, height: 32)
+                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + lineMiddle }
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: row.item.name).font(.body).foregroundStyle(.primary)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
-                        Text(FileText.metadata(for: row.item)).font(.footnote).foregroundStyle(.secondary)
+                        Text(FileText.metadata(for: row.item)).font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                     }
                     Spacer(minLength: 0)
                 }
@@ -1026,36 +1204,46 @@ private struct TelegramMediaLabel: View {
 
     private var tile: some View {
         GeometryReader { geometry in
+            let radius: CGFloat = grid ? 10 : 6
             ZStack {
-                Color(.secondarySystemBackground)
                 if let thumbnail {
+                    Color(.secondarySystemBackground)
                     Image(uiImage: thumbnail).resizable().scaledToFill()
                         .frame(width: geometry.size.width, height: geometry.size.height).clipped()
                         .clipShape(mediaKind == .videoMessage ? AnyShape(Circle()) : AnyShape(Rectangle()))
                         .transition(.opacity)
                 } else {
-                    VStack(spacing: 4) {
-                        Image(systemName: mediaKind.symbol).font(.system(size: grid ? 34 : 24))
-                        if grid && mediaKind == .document {
-                            Text((row.item.name as NSString).pathExtension.uppercased()).font(.system(size: 11, weight: .semibold))
+                    WharfArtworkPlaceholder(systemImage: mediaKind.symbol, side: min(geometry.size.width, geometry.size.height), radius: radius)
+                        .overlay(alignment: .bottom) {
+                            if grid && mediaKind == .document {
+                                Text((row.item.name as NSString).pathExtension.uppercased())
+                                    .font(.caption2.weight(.semibold)).foregroundStyle(WharfColor.mutedForeground)
+                                    .lineLimit(1).padding(.bottom, 10)
+                            }
                         }
-                    }.foregroundStyle(.secondary)
                 }
                 if mediaKind == .animation {
-                    VStack { Spacer(); HStack { Spacer(); Text("GIF").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
-                        .padding(.vertical, 4).padding(.horizontal, 6).background(.black.opacity(0.6), in: .capsule) }.padding(6) }
+                    // Bottom-leading while selecting: the selection badge takes bottom-trailing.
+                    Text("GIF").font(.caption2.weight(.semibold)).foregroundStyle(.white)
+                        .padding(.vertical, 4).padding(.horizontal, 6).background(.black.opacity(0.6), in: .capsule)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: selecting ? .bottomLeading : .bottomTrailing)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: grid ? 10 : 6, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         }
         .accessibilityHidden(true)
     }
 
-    private var selectionMark: some View {
-        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-            .font(.system(size: 24)).foregroundStyle(selected ? Color.accentColor : Color.white)
-            .shadow(color: .black.opacity(0.35), radius: 1)
-            .frame(width: 44, height: 44).accessibilityHidden(true)
+    /// Over a thumbnail the white-ringed badge; on a placeholder tile the
+    /// plain mark, which stays visible on the light fill.
+    @ViewBuilder
+    private var tileSelectionMark: some View {
+        if thumbnail != nil {
+            WharfSelectionBadge(selected: selected)
+        } else {
+            WharfSelectionMark(selected: selected)
+        }
     }
 }
 
@@ -1091,20 +1279,19 @@ struct TelegramProblemPane: View {
     let signIn: () -> Void
 
     var body: some View {
-        ContentUnavailableView {
-            Label(problem.title, systemImage: problem.symbol)
-        } description: {
-            Text(problem.message())
-        } actions: {
+        WharfEmptyState(problem.title, systemImage: problem.symbol, description: Text(problem.message())) {
             if problem.kind == .signIn {
-                Button("Sign In", action: signIn).buttonStyle(.borderedProminent).tint(WharfColor.primaryAction)
+                Button("Sign In", action: signIn).buttonStyle(.wharfPrimaryInline)
             } else if problem.kind != .unavailable && problem.kind != .notConfigured {
-                TelegramRetryButton(problem: problem, retry: retry)
+                TelegramRetryButton(problem: problem, retry: retry).buttonStyle(.wharfPrimaryInline)
             }
         }
     }
 }
 
+/// Try Again; during a flood wait it stays disabled and counts down
+/// ("Try Again in 0:42", spoken "Try again in 42 seconds"). The caller
+/// picks the button style.
 struct TelegramRetryButton: View {
     let problem: TelegramProblem
     let retry: () -> Void
@@ -1112,15 +1299,35 @@ struct TelegramRetryButton: View {
     var body: some View {
         if let until = problem.waitUntil {
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                Button("Try Again", action: retry).disabled(context.date < until)
+                let remaining = until.timeIntervalSince(context.date)
+                Button(action: retry) { Text(verbatim: Self.title(remaining: remaining)) }
+                    .disabled(remaining > 0)
+                    .accessibilityLabel(Text(verbatim: Self.spokenTitle(remaining: remaining)))
             }
         } else {
             Button("Try Again", action: retry)
         }
     }
+
+    /// "Try Again in 0:42" while waiting, "Try Again" once it's over.
+    static func title(remaining: TimeInterval) -> String {
+        guard remaining > 0 else { return String(localized: "Try Again") }
+        return String(localized: "Try Again in \(TelegramText.countdown(remaining))")
+    }
+
+    /// The VoiceOver label: the wait in words ("Try again in 42 seconds",
+    /// "Try again in 1 minute, 5 seconds"), not clock digits.
+    static func spokenTitle(remaining: TimeInterval, locale: Locale = .autoupdatingCurrent) -> String {
+        guard remaining > 0 else { return String(localized: "Try Again") }
+        let seconds = remaining.rounded(.up)
+        let words = Duration.seconds(seconds)
+            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide).locale(locale))
+        return String(localized: "Try again in \(words)")
+    }
 }
 
 extension Notification.Name {
     static let wharfTelegramSignedOut = Notification.Name("WharfTelegramSignedOut")
+    static let wharfTelegramSessionChanged = Notification.Name("WharfTelegramSessionChanged")
     static let wharfTelegramImagesCleared = Notification.Name("WharfTelegramImagesCleared")
 }

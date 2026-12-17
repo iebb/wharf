@@ -47,6 +47,8 @@ actor TelegramRangeServer {
     private let token: String
     private let service: TelegramService
     private let item: TelegramMediaItem
+    private let expectedAccountID: Int64?
+    private let openedAudio: EngineAudioMetadata?
     private let queue = DispatchQueue(label: "ad.neko.wharf.telegram.range")
     private var listener: NWListener?
     private var startup: CheckedContinuation<UInt16, Error>?
@@ -57,7 +59,7 @@ actor TelegramRangeServer {
     private var ranged: Int64 = 0
     private var lastFailure: EngineFailure?
 
-    init(service: TelegramService, item: TelegramMediaItem) throws {
+    init(service: TelegramService, item: TelegramMediaItem, expectedAccountID: Int64? = nil, openedAudio: EngineAudioMetadata? = nil) throws {
         var random = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else {
             throw EngineFailure(code: "other", message: "Couldn't start playback.", data: nil)
@@ -66,6 +68,8 @@ actor TelegramRangeServer {
         id = "telegram-stream-" + UUID().uuidString
         self.service = service
         self.item = item
+        self.expectedAccountID = expectedAccountID
+        self.openedAudio = openedAudio
     }
 
     func open() async throws -> EngineData {
@@ -93,7 +97,7 @@ actor TelegramRangeServer {
         components.path = "/\(token)/\(URL(fileURLWithPath: item.fileName).lastPathComponent)"
         guard let url = components.url else { throw URLError(.badURL) }
         return EngineData(id: id, size: item.size, hasSize: true, url: url.absoluteString,
-                          seekable: item.size > 0, contentType: safeContentType)
+                          seekable: item.size > 0, contentType: safeContentType, openedAudio: openedAudio)
     }
 
     private func listenerChanged(_ state: NWListener.State) {
@@ -269,6 +273,8 @@ actor TelegramRangeServer {
                 if let ready = first { chunk = ready; first = nil }
                 else { chunk = try await read(offset: offset, length: count) }
                 guard !chunk.isEmpty, chunk.count <= count else { throw Self.incompleteRead }
+                // Header delivery above can suspend after obtaining the first chunk.
+                guard !closed, item.audio?.rendition?.isCurrent != false else { throw CancellationError() }
                 try await send(chunk, to: connection)
                 offset += Int64(chunk.count); remaining -= Int64(chunk.count)
             }
@@ -287,7 +293,9 @@ actor TelegramRangeServer {
     private func read(offset: Int64, length: Int) async throws -> Data {
         try Task.checkCancellation()
         guard !closed, Self.validRead(offset: offset, length: length, size: item.size) else { throw TelegramHTTPRange.InvalidRange() }
-        let data = try await service.read(item.id, offset: offset, length: length, purpose: .preview)
+        let data = try await service.read(item.id, offset: offset, length: length, purpose: .preview,
+                                          expectedAccountID: expectedAccountID, expectedAudioRevision: item.audio?.revisionKey, rendition: item.audio?.rendition)
+        guard !closed, item.audio?.rendition?.isCurrent != false else { throw CancellationError() }
         bytes += Int64(data.count)
         try Task.checkCancellation()
         guard data.count <= length else { throw Self.incompleteRead }

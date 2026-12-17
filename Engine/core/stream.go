@@ -32,6 +32,8 @@ import (
 type streamSession struct {
 	token       string
 	obj         fs.Object
+	music       *musicSource
+	musicUsed   bool // streamMu
 	size        int64
 	contentType string
 	secrets     []string
@@ -231,6 +233,7 @@ func streamOpen(req request) string {
 	s := &streamSession{
 		token:       token,
 		obj:         result.obj,
+		music:       musicSourceFor(*req.Spec, remote, result.obj),
 		size:        result.obj.Size(),
 		contentType: contentTypeFor(name),
 		secrets:     result.secrets,
@@ -280,6 +283,9 @@ func streamStats(id string) string {
 func streamClose(id string) string {
 	streamMu.Lock()
 	s := streams[id]
+	if musicSlot != nil && musicSlot.id == id {
+		musicSlot.cancel()
+	}
 	delete(streams, id)
 	var srv *http.Server
 	if len(streams) == 0 && streamServer != nil {
@@ -295,13 +301,20 @@ func streamClose(id string) string {
 	if srv != nil {
 		_ = srv.Close()
 	}
+	MusicCaptureEnd(id)
 	return okData(map[string]any{})
 }
 
 // lookupStream compares the token in constant time against every open session.
 func lookupStream(token string) *streamSession {
+	s, _ := lookupStreamRequest(token, "")
+	return s
+}
+
+// Lookup and register in one critical section with capture Begin/Commit/End.
+func lookupStreamRequest(token, method string) (*streamSession, *musicCapture) {
 	if token == "" {
-		return nil
+		return nil, nil
 	}
 	streamMu.Lock()
 	defer streamMu.Unlock()
@@ -311,21 +324,37 @@ func lookupStream(token string) *streamSession {
 			found = s
 		}
 	}
-	return found
+	var tap *musicCapture
+	if found != nil && (method == http.MethodGet || method == http.MethodHead) {
+		found.requests.Add(1)
+		if method == http.MethodGet {
+			tap = found.startMusicReadLocked()
+		}
+	}
+	return found, tap
 }
 
 // countingReader counts bytes fetched from the remote and keeps the remote's
 // own read error apart from a failed write to the player.
 type countingReader struct {
-	r   io.Reader
-	n   *atomic.Int64
-	err error
+	r      io.Reader
+	n      *atomic.Int64
+	err    error
+	eof    bool
+	tap    *musicCapture
+	offset int64
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n.Add(int64(n))
-	if err != nil && err != io.EOF {
+	if c.tap != nil && n > 0 {
+		c.tap.capture(c.offset, p[:n])
+		c.offset += int64(n)
+	}
+	if err == io.EOF {
+		c.eof = true
+	} else if err != nil {
 		c.err = err
 	}
 	return n, err
@@ -354,7 +383,7 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-	s := lookupStream(token)
+	s, tap := lookupStreamRequest(token, r.Method)
 	if s == nil {
 		http.Error(w, "", http.StatusNotFound)
 		return
@@ -364,13 +393,15 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "", http.StatusMethodNotAllowed)
 		return
 	}
-	s.requests.Add(1)
 	h.Set("Content-Type", s.contentType)
 	if s.size > 0 {
 		h.Set("Accept-Ranges", "bytes")
 	}
 	span, ranged, err := parseRange(r.Header.Get("Range"), s.size)
 	if err != nil {
+		if tap != nil {
+			tap.cancel()
+		}
 		h.Set("Content-Range", fmt.Sprintf("bytes */%d", s.size))
 		http.Error(w, "", http.StatusRequestedRangeNotSatisfiable)
 		return
@@ -400,7 +431,24 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
-	rc, err := s.obj.Open(ctx, options...)
+	var rc io.ReadCloser
+	var proof *http.Response
+	if tap == nil {
+		rc, err = s.obj.Open(ctx, options...)
+	} else {
+		if !ranged {
+			span = byteRange{0, length - 1}
+		}
+		rc, err = s.music.open(ctx, func(resp *http.Response) {
+			if tap.accept(s.music.validator(resp, span, ranged, s.size)) {
+				proof = resp
+			}
+		}, options...)
+		if err != nil || proof == nil || len(r.Header.Values("Range")) > 1 {
+			tap.cancel()
+			tap = nil
+		}
+	}
 	if err != nil {
 		s.record(err)
 		h.Del("Content-Range")
@@ -408,14 +456,29 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "", http.StatusBadGateway)
 		return
 	}
-	defer rc.Close()
+	served := false
+	defer func() {
+		closeErr := rc.Close()
+		if tap != nil {
+			// Never count an aborted seek, short/error write, late trailer,
+			// or a response whose body didn't close successfully.
+			if !served || closeErr != nil || ctx.Err() != nil || s.ctx.Err() != nil || len(proof.Trailer) != 0 {
+				tap.cancel()
+			} else {
+				tap.offer(musicBlock{})
+			}
+		}
+	}()
 	w.WriteHeader(status)
-	counter := &countingReader{r: rc, n: &s.bytes}
+	counter := &countingReader{r: rc, n: &s.bytes, tap: tap, offset: span.start}
 	var body io.Reader = counter
 	if length > 0 {
 		body = io.LimitReader(body, length)
 	}
-	_, _ = io.Copy(w, body)
+	written, copyErr := io.Copy(w, body)
+	// LimitReader may synthesize EOF. Require the underlying transport's
+	// own EOF alongside the last byte; never issue a probe or wait for it.
+	served = copyErr == nil && counter.err == nil && counter.eof && written == length
 	// A player that stops reading is normal during seeks; only remote read
 	// failures are kept for the app to explain.
 	if counter.err != nil && ctx.Err() == nil {

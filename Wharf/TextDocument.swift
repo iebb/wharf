@@ -139,7 +139,10 @@ struct EditorDocumentID: Hashable, Sendable {
     var location: LocationRef
     /// Path from the location's root, e.g. "Sources/main.swift".
     var path: String
+    /// Exact read-only attachment identity. The visible title is still the filename.
+    var handle: String? = nil
 
+    var file: FileRef { FileRef(location: location, directory: directory, name: name, size: nil, handle: handle) }
     var name: String { (path as NSString).lastPathComponent }
     var directory: String {
         let directory = (path as NSString).deletingLastPathComponent
@@ -176,14 +179,23 @@ protocol TextFileIO: AnyObject {
 final class EngineTextFileIO: TextFileIO {
     private let model: AppModel
 
-    init(model: AppModel) { self.model = model }
+    private let readRequest: @MainActor (EngineRequest) async throws -> EngineResponse
+
+    init(model: AppModel, readRequest: @escaping @MainActor (EngineRequest) async throws -> EngineResponse = { try await EngineClient.call($0) }) {
+        self.model = model
+        self.readRequest = readRequest
+    }
 
     func read(_ id: EditorDocumentID, maxBytes: Int64) async throws -> RemoteText {
         if model.offline, case .connection = id.location {
             throw EngineFailure(code: "offline", message: "", data: nil)
         }
         let spec = try model.spec(for: id.location, directory: id.directory)
-        let response = try await EngineClient.call(EngineRequest(op: "readText", spec: spec, path: id.name, maxBytes: maxBytes))
+        if spec.kind == "telegram", id.file.telegramSource == nil {
+            throw EngineFailure(code: "notfound", message: "", data: nil)
+        }
+        let path = spec.kind == "telegram" ? id.file.openPath : id.name
+        let response = try await readRequest(EngineRequest(op: "readText", spec: spec, path: path, maxBytes: maxBytes))
         guard let result = response.data, let encoded = result.data, let bytes = Data(base64Encoded: encoded), let hash = result.sha256 else {
             throw EngineFailure(code: "other", message: "The file couldn't be read.", data: nil)
         }
@@ -192,6 +204,7 @@ final class EngineTextFileIO: TextFileIO {
 
     func write(_ id: EditorDocumentID, data: Data, expected: FileVersion?, replace: Bool, createOnly: Bool) async throws -> SavedText {
         let spec = try model.spec(for: id.location, directory: id.directory)
+        guard spec.kind != "telegram" else { throw EngineFailure(code: "denied", message: "", data: nil) }
         let response = try await EngineClient.call(EngineRequest(
             op: "writeText", spec: spec, path: id.name, replace: replace,
             data: data.base64EncodedString(), expected: expected, createOnly: createOnly
@@ -232,6 +245,8 @@ struct LoadedText: Equatable {
 }
 
 enum SaveOutcome: Equatable {
+    /// Another request owns the write and will report its result.
+    case inProgress
     case saved
     /// The file changed (or disappeared) since it was opened.
     case changed
@@ -365,6 +380,7 @@ final class EditorSession {
         case .overwrite(let replace): outcome = await save(text: text, replace: replace)
         case .copy(let name): outcome = await saveCopy(text: text, name: name)
         }
+        guard outcome != .inProgress else { return outcome }
         if case .failed = outcome { failedRequest = request } else { failedRequest = nil }
         return outcome
     }
@@ -379,10 +395,11 @@ final class EditorSession {
     /// Whether a close that waited on this save may go ahead: not if there
     /// were edits while it was saving.
     func mayClose(after outcome: SaveOutcome) -> Bool {
-        outcome == .saved && !isDirty
+        outcome == .saved && !saving && !isDirty
     }
 
     private func write(text: String, to target: EditorDocumentID, expected: FileVersion?, replace: Bool, createOnly: Bool) async -> SaveOutcome {
+        guard !saving else { return .inProgress }
         let data = TextDecoding.encode(text, as: encoding)
         guard Int64(data.count) <= EditorLimits.editableBytes else {
             return .failed(EngineFailureSummary(code: "too-large", message: ""))
@@ -390,6 +407,7 @@ final class EditorSession {
         let token = generation
         let source = id
         let editsAtStart = edits
+        let draftsAtStart = drafts
         saving = true
         leftover = nil
         defer { saving = false }
@@ -405,13 +423,15 @@ final class EditorSession {
                 // The copy was just written, so its location accepts writes.
                 permissionReadOnly = false
             }
-            // A clean editor that is rebuilt shows what was saved. The
-            // revision stays, so the live editor isn't reapplied; edits made
-            // while saving leave it dirty, and keepDraft carries them.
-            if let loaded {
-                self.loaded = LoadedText(revision: loaded.revision, id: id, text: text, language: language, highlighted: loaded.highlighted)
-            }
             isDirty = edits != editsAtStart
+            // A rebuild may have handed off newer edits while the write was in
+            // flight. Keep that draft and revision, even when moving to a copy.
+            if var loaded {
+                if !isDirty || drafts == draftsAtStart { loaded.text = text }
+                loaded.id = id
+                loaded.language = language
+                self.loaded = loaded
+            }
             return .saved
         } catch {
             let failure = error as? EngineFailure

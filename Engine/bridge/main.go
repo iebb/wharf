@@ -30,6 +30,32 @@ func WharfCacheStart(request *C.char, job C.uint64_t, permit C.WharfCachePermit)
 	}))
 }
 
+//export WharfMusicCaptureBegin
+func WharfMusicCaptureBegin(id *C.char, descriptor C.int32_t, size C.int64_t) C.int32_t {
+	if engine.MusicCaptureBegin(C.GoString(id), int(descriptor), int64(size)) {
+		return 1
+	}
+	return 0
+}
+
+//export WharfMusicCapturePoll
+func WharfMusicCapturePoll(id *C.char) *C.char {
+	return C.CString(engine.MusicCapturePoll(C.GoString(id)))
+}
+
+//export WharfMusicCaptureCommit
+func WharfMusicCaptureCommit(id *C.char) C.int32_t {
+	if engine.MusicCaptureCommit(C.GoString(id)) {
+		return 1
+	}
+	return 0
+}
+
+//export WharfMusicCaptureEnd
+func WharfMusicCaptureEnd(id *C.char) {
+	engine.MusicCaptureEnd(C.GoString(id))
+}
+
 //export WharfFree
 func WharfFree(value *C.char) {
 	C.free(unsafe.Pointer(value))

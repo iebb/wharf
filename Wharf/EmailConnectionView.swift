@@ -122,6 +122,8 @@ struct EmailConnectionView: View {
             hasSavedPassword = existing.flatMap { EmailCredentials.password(for: $0.id) } != nil
         }
         .onDisappear(perform: cancelAttempt)
+        .onChange(of: verified) { _, ok in if ok { ConnectionTestAnnouncement.post(String(localized: "Connection Successful")) } }
+        .onChange(of: issue?.announcement) { _, text in if let text { ConnectionTestAnnouncement.post(text) } }
     }
 
     private var dirty: Bool { form != Fields(existing) }
@@ -290,11 +292,14 @@ private extension EmailConnectionView {
     }
 
     struct Issue {
-        var title: LocalizedStringKey
-        var detail: LocalizedStringKey
+        var title: LocalizedStringResource
+        var detail: LocalizedStringResource
         var canRetry = false
 
-        static func validation(_ detail: LocalizedStringKey) -> Self {
+        /// The title and detail, as VoiceOver announces a failed test.
+        var announcement: String { String(localized: title) + "\n" + String(localized: detail) }
+
+        static func validation(_ detail: LocalizedStringResource) -> Self {
             Self(title: "Check Connection Details", detail: detail)
         }
 

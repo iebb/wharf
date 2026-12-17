@@ -10,6 +10,7 @@ struct EditorFile: Identifiable, Hashable {
 enum EditorRoute {
     static func file(for item: EngineItem, location: LocationRef, directory: String) -> EditorFile? {
         guard !item.isDir, ViewerRouter.route(for: item.name) == .editor else { return nil }
-        return EditorFile(id: EditorDocumentID(location: location, path: directory.isEmpty ? item.name : directory + "/" + item.name))
+        let file = FileRef(item, location: location, directory: directory)
+        return EditorFile(id: EditorDocumentID(location: location, path: file.path, handle: file.handle))
     }
 }

@@ -91,6 +91,7 @@ struct ViewerChrome<Content: View, Actions: View>: View {
     var barBackground: Color?
     /// The editor's unsaved indicator beside the title.
     var unsaved = false
+    var minimizesPlayback = false
     let done: () -> Void
     @ViewBuilder var actions: Actions
     @ViewBuilder var content: Content
@@ -100,6 +101,7 @@ struct ViewerChrome<Content: View, Actions: View>: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Button("Done", action: done).frame(minHeight: 44)
+                        .accessibilityHint(minimizesPlayback ? Text("Returns to the previous screen without changing playback.") : Text(verbatim: ""))
                     Spacer(minLength: 0)
                     HStack(spacing: 4) { actions }.frame(minHeight: 44)
                 }
@@ -132,7 +134,23 @@ struct ViewerChrome<Content: View, Actions: View>: View {
                     .toolbarBackground(barBackground == nil ? .automatic : .visible, for: .navigationBar)
                     .toolbarColorScheme(barBackground == nil ? nil : .dark, for: .navigationBar)
                     .toolbar {
-                        ToolbarItem(placement: .topBarLeading) { Button("Done", action: done) }
+                        ToolbarItem(placement: .topBarLeading) {
+                            if minimizesPlayback {
+                                Button(action: done) { Image(systemName: "chevron.down") }
+                                    .accessibilityLabel("Minimize Player")
+                                    .accessibilityHint("Returns to the previous screen without changing playback.")
+                            } else {
+                                Button("Done", action: done)
+                            }
+                        }
+                        if minimizesPlayback {
+                            ToolbarItem(placement: .principal) {
+                                Color.clear.frame(width: 1, height: 1)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(Text(title))
+                                    .accessibilityAddTraits(.isHeader)
+                            }
+                        }
                         ToolbarItemGroup(placement: .topBarTrailing) { actions }
                     }
             }
@@ -194,44 +212,64 @@ private struct ViewerFileTransferActions: View {
 struct PlaybackFailureView: View {
     @EnvironmentObject private var playback: PlaybackController
     @EnvironmentObject private var viewer: ViewerCenter
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let failure: PlaybackFailure
 
     var body: some View {
         let name = playback.currentName ?? ""
+        // The shared state's look (spec §3.4), kept as a plain
+        // ContentUnavailableView because it also sits inside Now Playing's
+        // controls and scroll view.
         ContentUnavailableView {
             switch failure {
-            case .unsupported: Label("Can't Play “\(name)”", systemImage: "exclamationmark.circle")
-            case .cacheMissing: Label("No Longer Cached", systemImage: "exclamationmark.circle")
-            case .read: Label("Couldn't Read “\(name)”", systemImage: "exclamationmark.circle")
+            case .unsupported: Label("Can't Play “\(name)”", systemImage: "exclamationmark.triangle")
+            case .cacheMissing: Label("No Longer Cached", systemImage: "exclamationmark.triangle")
+            case .read: Label("Couldn't Read “\(name)”", systemImage: "exclamationmark.triangle")
             }
         } description: {
-            switch failure {
-            case .unsupported:
-                Text("This file's format isn't supported.")
-            case .cacheMissing:
-                Text("This item isn’t available offline. To play it offline again, reconnect and cache it from its original location.")
-            case .read(let code):
-                VStack(spacing: 6) {
-                    Text(playback.isOfflinePlayback ? PlaybackText.cachedReadMessage() : PlaybackText.readMessage(code: code))
-                    if playback.elapsed > 0 { Text("Stopped at \(PlaybackText.time(playback.elapsed))") }
+            Group {
+                switch failure {
+                case .unsupported:
+                    Text("This file's format isn't supported.")
+                case .cacheMissing:
+                    Text("This item isn’t available offline. To play it offline again, reconnect and cache it from its original location.")
+                case .read(let code):
+                    VStack(spacing: 6) {
+                        Text(playback.isOfflinePlayback ? PlaybackText.cachedReadMessage() : PlaybackText.readMessage(code: code))
+                        if playback.elapsed > 0 { Text("Stopped at \(PlaybackText.time(playback.elapsed))") }
+                    }
                 }
             }
+            .foregroundStyle(WharfColor.mutedForeground)
         } actions: {
-            if failure == .unsupported, let file = playback.current {
-                if viewer.canDownload(from: file.location) {
-                    Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }.frame(minHeight: 44)
+            // Try Again prominent; Download…, Copy To… and Skip bordered; Cancel/OK a text action.
+            // At accessibility sizes the bordered buttons wrap and grow, so
+            // Cancel/OK comes first, right under the message, where it's on
+            // screen without scrolling.
+            VStack(spacing: 12) {
+                if dynamicTypeSize.isAccessibilitySize { closeButton }
+                if failure == .unsupported, let file = playback.current {
+                    if viewer.canDownload(from: file.location) {
+                        Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }
+                            .wharfSecondaryButton()
+                    }
+                    Button("Copy To…") { viewer.copy(file) }.wharfSecondaryButton()
                 }
-                Button("Copy To…") { viewer.copy(file) }.frame(minHeight: 44)
+                if case .read = failure {
+                    Button("Try Again") { playback.retry() }.buttonStyle(.wharfPrimaryInline)
+                }
+                if playback.hasNext { Button("Skip to Next File") { playback.next() }.wharfSecondaryButton() }
+                if !dynamicTypeSize.isAccessibilitySize { closeButton }
             }
-            if case .read = failure {
-                Button("Try Again") { playback.retry() }.buttonStyle(.borderedProminent).frame(minHeight: 44)
-            }
-            if playback.hasNext { Button("Skip to Next File") { playback.next() }.frame(minHeight: 44) }
-            if failure == .cacheMissing {
-                Button("OK", action: close).frame(minHeight: 44)
-            } else {
-                Button("Cancel", role: .cancel, action: close).frame(minHeight: 44)
-            }
+        }
+    }
+
+    @ViewBuilder
+    private var closeButton: some View {
+        if failure == .cacheMissing {
+            Button(action: close) { Text("OK").frame(minWidth: 44) }.buttonStyle(.wharfRowAction)
+        } else {
+            Button("Cancel", role: .cancel, action: close).buttonStyle(.wharfRowAction)
         }
     }
 
@@ -242,6 +280,43 @@ struct PlaybackFailureView: View {
 }
 
 // MARK: - Audio
+
+/// What VoiceOver says for the Now Playing scrubber and speed control. The
+/// visible text stays as clock digits (0:31) and "1×"; spoken values use
+/// words so VoiceOver doesn't read colons or the × sign.
+enum PlaybackSpeech {
+    /// A whole number of seconds in full system units: "1 minute, 12 seconds".
+    static func duration(_ seconds: Double, locale: Locale = .autoupdatingCurrent) -> String {
+        let value = seconds.isFinite ? max(0, seconds) : 0
+        let whole = Duration.seconds(Int64(value.rounded(.toNearestOrEven)))
+        return whole.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide).locale(locale))
+    }
+
+    /// The scrubber's value: "31 seconds of 1 minute, 12 seconds", or just the
+    /// position while the length is unknown.
+    static func position(elapsed: Double, duration total: Double?, locale: Locale = .autoupdatingCurrent) -> String {
+        guard let total, total.isFinite, total > 0 else { return duration(elapsed, locale: locale) }
+        let elapsedText = duration(min(elapsed, total), locale: locale)
+        let totalText = duration(total, locale: locale)
+        return String(localized: "\(elapsedText) of \(totalText)", locale: locale)
+    }
+
+    /// The rate number as shown: "1", "1.5", "0.75".
+    private static func rateNumber(_ rate: Float, locale: Locale) -> String {
+        Double(rate).formatted(.number.precision(.fractionLength(0...2)).locale(locale))
+    }
+
+    /// Visible rate: "1×", "1.5×".
+    static func rateLabel(_ rate: Float, locale: Locale = .autoupdatingCurrent) -> String {
+        rateNumber(rate, locale: locale) + "×"
+    }
+
+    /// Spoken rate: "1 times", "1.5 times".
+    static func rateValue(_ rate: Float, locale: Locale = .autoupdatingCurrent) -> String {
+        let number = rateNumber(rate, locale: locale)
+        return String(localized: "\(number) times", locale: locale)
+    }
+}
 
 enum NowPlayingPalette {
     static func surface(_ colorScheme: ColorScheme) -> Color {
@@ -257,6 +332,46 @@ enum NowPlayingPalette {
     }
 }
 
+/// Commit directly from the native control on touch-up, rather than relying on
+/// the order SwiftUI delivers the binding and editing callbacks during layout.
+private struct PlaybackPositionSlider: UIViewRepresentable {
+    let item: UUID
+    let elapsed: Double
+    let total: Double
+    let preview: (UUID, Double?) -> Void
+    let commit: (UUID, Double) -> Void
+
+    func makeUIView(context: Context) -> UISlider {
+        let control = UISlider()
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        control.addTarget(context.coordinator, action: #selector(Coordinator.change), for: .valueChanged)
+        control.addTarget(context.coordinator, action: #selector(Coordinator.finish), for: [.touchUpInside, .touchUpOutside])
+        control.addTarget(context.coordinator, action: #selector(Coordinator.cancel), for: .touchCancel)
+        return control
+    }
+
+    func updateUIView(_ slider: UISlider, context: Context) {
+        context.coordinator.owner = self
+        slider.isEnabled = context.environment.isEnabled
+        guard !slider.isTracking else { return }
+        slider.maximumValue = Float(max(0.01, total))
+        slider.value = Float(elapsed)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(owner: self) }
+
+    @MainActor final class Coordinator: NSObject {
+        var owner: PlaybackPositionSlider
+        init(owner: PlaybackPositionSlider) { self.owner = owner }
+        @objc func change(_ slider: UISlider) {
+            if slider.isTracking { owner.preview(owner.item, Double(slider.value)) }
+            else { finish(slider) }
+        }
+        @objc func finish(_ slider: UISlider) { owner.commit(owner.item, Double(slider.value)) }
+        @objc func cancel(_ slider: UISlider) { owner.preview(owner.item, nil) }
+    }
+}
+
 struct NowPlayingView: View {
     @EnvironmentObject private var playback: PlaybackController
     @EnvironmentObject private var viewer: ViewerCenter
@@ -267,20 +382,24 @@ struct NowPlayingView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     var inColumn = false
     @State private var scrubbing: Double?
-    @State private var showQueue = false
+    @State private var lyricActivityConsent: UUID?
     @State private var documentScrollPhase = ScrollPhase.idle
-    private var showLyrics: Bool { viewer.nowPlayingShowsLyrics }
-    private var canToggleLyrics: Bool {
-        playback.phase == .ready && !playback.hasVideo && (!playback.isOfflinePlayback || playback.offlineLyrics != nil)
+    @State private var paneSize = CGSize.zero
+    @State private var reading = LyricReadingPosition()
+
+    private var sections: [PlayerSection] {
+        let lyrics = !playback.hasVideo && !playback.isPlayingEmail &&
+            (playback.isOfflinePlayback ? playback.offlineLyrics != nil :
+                (playback.phase == .ready || (playback.phase == .loading && viewer.playerSection == .lyrics)))
+        return PlayerSection.available(lyrics: lyrics, queue: !playback.isOfflinePlayback && !playback.isPlayingEmail)
     }
 
-    private var isReading: Bool {
-        if playback.isOfflinePlayback { return showLyrics && canToggleLyrics }
-        return showLyrics && !playback.hasVideo && (playback.phase == .ready || playback.phase == .loading)
+    private var section: PlayerSection {
+        sections.contains(viewer.playerSection) ? viewer.playerSection : .cover
     }
 
     var body: some View {
-        ViewerChrome(title: String(localized: "Now Playing"), inColumn: inColumn) {
+        ViewerChrome(title: String(localized: "Now Playing"), inColumn: inColumn, minimizesPlayback: !playback.isPlayingEmail) {
             viewer.surface = nil
         } actions: {
             if let file = playback.current {
@@ -288,7 +407,10 @@ struct NowPlayingView: View {
                     .accessibilityLabel("Share")
             }
             Menu {
-                if !playback.isOfflinePlayback { Button("Up Next", systemImage: "list.bullet") { showQueue = true } }
+                if sections.contains(.queue) {
+                    Button("Up Next", systemImage: "list.bullet") { viewer.playerSection = .queue }
+                }
+                LyricActivityAction(lyrics: playback.lyrics, liveLyrics: playback.liveLyrics, consent: $lyricActivityConsent)
                 if let file = playback.current {
                     ViewerFileTransferActions(file: file)
                     Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
@@ -297,94 +419,133 @@ struct NowPlayingView: View {
                     playback.close()
                     viewer.surface = nil
                 }
+                .accessibilityHint(playback.closePlayerHint)
             } label: { Image(systemName: "ellipsis.circle") }
-            .accessibilityLabel("More")
+            .accessibilityLabel("Player Options")
         } content: {
-            ViewThatFits(in: .vertical) {
-                pinnedPlayer
-                scrollingPlayer
-            }
-            .frame(maxWidth: 560)
-            .padding(.horizontal, 20)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { NowPlayingPalette.surface(colorScheme).ignoresSafeArea() }
+            playerBody
+                .frame(maxWidth: 560)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .environment(reading)
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { paneSize = $0 }
+                .modifier(LyricActivityPresentation(liveLyrics: playback.liveLyrics, consent: $lyricActivityConsent))
+                .background { NowPlayingPalette.surface(colorScheme).ignoresSafeArea() }
         }
-        .sheet(isPresented: playback.queueSheet($showQueue)) { NavigationStack { UpNextView() } }
         .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
         .presentationBackground(NowPlayingPalette.surface(colorScheme))
         .viewerActions(.nowPlaying)
     }
 
-    private var sourceLine: String? {
-        let location = playback.isOfflinePlayback
-            ? String(localized: "Offline Playback")
-            : playback.current.map { model.title(for: $0.location) }
-        if let artist = playback.artist, let location { return "\(artist) · \(location)" }
-        return playback.artist ?? location
-    }
-
-    private var pinnedPlayer: some View {
-        VStack(spacing: 16) {
-            GeometryReader { geometry in
-                if isReading {
-                    lyricsPanel()
-                } else {
-                    let side = min(coverLimit, geometry.size.width, geometry.size.height)
-                    if side > 0 {
-                        artworkView(side: side, radius: 16, iconSize: min(72, side * 0.38))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    @ViewBuilder private var playerBody: some View {
+        if case .failed(let error) = playback.phase {
+            PlaybackFailureView(failure: error)
+        } else if section == .cover {
+            ViewThatFits(in: .vertical) {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    coverLayout(minimum: 236, excerpt: true)
+                }
+                coverLayout(minimum: 128, excerpt: false)
+                ScrollView {
+                    VStack(spacing: 20) {
+                        largeCover.frame(height: dynamicTypeSize.isAccessibilitySize ? 144 : 180)
+                        playerControls
                     }
+                    .padding(.vertical, 16)
                 }
             }
-            // Measure the same minimum media slot in every mode; if it and the
-            // full controls don't fit, ViewThatFits switches to one scroll view.
-            .frame(minHeight: 160, idealHeight: 160, maxHeight: .infinity)
-            playerControls
-                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            ViewThatFits(in: .vertical) {
+                VStack(spacing: 8) {
+                    playerControls
+                    // Both panels reserve exactly the same minimum viewport.
+                    // A List's own ideal height must not influence this choice.
+                    GeometryReader { geometry in
+                        Group {
+                            if section == .lyrics { lyricsPanel() }
+                            else { PlayerQueue { EmptyView() } }
+                        }
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                    }
+                    .frame(minHeight: 196, idealHeight: 196, maxHeight: .infinity)
+                }
+                .padding(.top, 12)
+                if section == .queue {
+                    PlayerQueue { playerControls.padding(.top, 12) }
+                } else {
+                    lyricsDocument
+                }
+            }
         }
-        .padding(.vertical, 20)
     }
 
-    private var scrollingPlayer: some View {
+    /// Measure all text and controls at their natural height before assigning
+    /// the remaining space to the picture. Never sacrifice type for a cue.
+    private func coverLayout(minimum: CGFloat, excerpt: Bool) -> some View {
+        VStack(spacing: 16) {
+            largeCover.frame(minHeight: minimum, idealHeight: minimum, maxHeight: .infinity)
+            playerControls
+            if excerpt { CoverExcerpt(lyrics: playback.lyrics) }
+        }
+        .padding(.vertical, 14)
+    }
+
+    private var largeCover: some View {
+        GeometryReader { geometry in
+            let limit: CGFloat = sizeClass == .regular || inColumn ? 480 : 320
+            let side = max(0, min(limit, geometry.size.width - 32, geometry.size.height))
+            MusicSleeve(image: playback.artwork, side: side, radius: 18, raised: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var lyricsDocument: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(spacing: 16) {
-                    // In the single-scroll fallback, don't put a whole song
-                    // between the top of the screen and the playback controls.
+                VStack(spacing: 8) {
                     playerControls.id(PlayerScrollAnchor.controls)
-                    if isReading {
-                        lyricsPanel(sharesPlayerScroll: true)
-                    } else {
-                        GeometryReader { geometry in
-                            let side = min(coverLimit, geometry.size.width, geometry.size.height)
-                            artworkView(side: side, radius: 16, iconSize: min(72, side * 0.38))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                        .frame(height: dynamicTypeSize.isAccessibilitySize ? 120 : 144)
-                    }
+                    lyricsPanel(sharesPlayerScroll: true)
                 }
-                .padding(.vertical, 20)
+                .padding(.vertical, 12)
+            }
+            .onAppear {
+                guard !voiceOver else { return }
+                if let anchor = reading.anchor(for: playback.itemID) {
+                    proxy.scrollTo(anchor, anchor: .top)
+                } else {
+                    proxy.scrollTo(PlayerScrollAnchor.reader, anchor: .top)
+                }
             }
             .onScrollPhaseChange { _, phase in documentScrollPhase = phase }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if isReading && !playback.isOfflinePlayback {
-                    LyricsPanel.DocumentTools(lyrics: playback.lyrics, proxy: proxy, scrollPhase: documentScrollPhase)
-                        .id(playback.itemID)
+                Group {
+                    if playback.isOfflinePlayback {
+                        if let lyrics = playback.offlineLyrics {
+                            LoadedLyricsPanel.DocumentTools(value: lyrics, proxy: proxy,
+                                                           scrollPhase: documentScrollPhase, paneHeight: paneSize.height)
+                        }
+                    } else {
+                        LyricsPanel.DocumentTools(lyrics: playback.lyrics, proxy: proxy,
+                                                  scrollPhase: documentScrollPhase, paneHeight: paneSize.height)
+                    }
                 }
+                .id(playback.itemID)
             }
             .onChange(of: playback.itemID) { _, _ in
-                if isReading && !voiceOver { proxy.scrollTo(PlayerScrollAnchor.controls, anchor: .top) }
+                if !voiceOver { proxy.scrollTo(PlayerScrollAnchor.controls, anchor: .top) }
             }
         }
     }
 
-    private enum PlayerScrollAnchor: Hashable { case controls }
+    private enum PlayerScrollAnchor: Hashable { case controls, reader }
 
     private func lyricsPanel(sharesPlayerScroll: Bool = false) -> some View {
         Group {
             if playback.isOfflinePlayback {
                 if let lyrics = playback.offlineLyrics {
-                    OfflineLyricsPanel(lyrics: lyrics, sharesPlayerScroll: sharesPlayerScroll)
+                    // The cached route uses only words already embedded in the leased asset.
+                    LoadedLyricsPanel(value: lyrics, sharesPlayerScroll: sharesPlayerScroll)
                 }
             } else {
                 LyricsPanel(lyrics: playback.lyrics, sharesPlayerScroll: sharesPlayerScroll)
@@ -396,81 +557,125 @@ struct NowPlayingView: View {
     }
 
     private var playerControls: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 8) {
             identity
             switch playback.phase {
-            case .failed(let failure): PlaybackFailureView(failure: failure)
             case .loading: ProgressView("Loading…")
+            case .ready where playback.isBuffering: ProgressView("Buffering…")
             default: EmptyView()
             }
             scrubber
             transport
-            secondaryControls
+            PlayerSectionPicker(sections: sections, selection: Binding(
+                get: { section }, set: { viewer.playerSection = $0 }
+            ))
+            .id(PlayerScrollAnchor.reader)
         }
         .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var identity: some View {
-        HStack(spacing: 12) {
-            // Reserve the same width in both modes so long titles wrap the same
-            // way and changing modes does not move the position or transport.
-            if isReading {
-                artworkView(side: 48, radius: 8, iconSize: 22)
-            } else {
-                Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
+    private var source: String? {
+        playback.isOfflinePlayback ? String(localized: "Offline Playback") : playback.current.map { model.title(for: $0.location) }
+    }
+
+    private var summary: some View {
+        let detail = [playback.artist, source].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let from = source.map { String(localized: "From \($0)") }
+        let spoken = [playback.title, playback.artist, from].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: playback.title).font(.title2.bold()).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+            if !detail.isEmpty {
+                Text(verbatim: detail).font(.subheadline).foregroundStyle(NowPlayingPalette.detail(colorScheme))
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(playback.title).font(.headline.weight(.semibold))
-                if let source = sourceLine {
-                    Text(source).font(.footnote).foregroundStyle(NowPlayingPalette.detail(colorScheme))
+        }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: spoken))
+        .accessibilityValue(Text(verbatim: playback.playerStateLabel ?? ""))
+    }
+
+    @ViewBuilder private var compactSleeve: some View {
+        if section != .cover {
+            MusicSleeve(image: playback.artwork, side: 84, radius: 16)
+
+        }
+    }
+
+    @ViewBuilder private var identity: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 12) {
+                if section != .cover || playback.multipleRoutes {
+                    HStack(spacing: 14) {
+                        compactSleeve
+                        Spacer(minLength: 0)
+                        if playback.multipleRoutes { RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay") }
+                    }
+                }
+                summary
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) {
+                    compactSleeve
+                    summary.frame(minWidth: 112, idealWidth: 112)
+                    auxiliaryControls
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 14) { compactSleeve; summary }
+                    auxiliaryControls
                 }
             }
-            .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var coverLimit: CGFloat { sizeClass == .regular ? 320 : 235 }
-
-    private func artworkView(side: CGFloat, radius: CGFloat, iconSize: CGFloat) -> some View {
-        Group {
-            if let artwork = playback.artwork {
-                Image(uiImage: artwork).resizable().scaledToFill()
-            } else {
-                Image(systemName: "waveform")
-                    .font(.system(size: iconSize))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(.secondarySystemBackground))
+    private var auxiliaryControls: some View {
+        HStack(spacing: 4) {
+            speedControl
+            if playback.multipleRoutes {
+                RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay")
             }
         }
-        .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: radius))
-        .accessibilityHidden(true)
+        .fixedSize()
     }
 
     private var scrubber: some View {
         let total = playback.duration ?? 0
-        let value = scrubbing ?? playback.elapsed
+        let id = playback.itemID
+        let value = max(0, min(scrubbing ?? playback.elapsed, total > 0 ? total : .greatestFiniteMagnitude))
+        let adjustable = playback.phase == .ready && playback.seekable && total > 0
         return VStack(spacing: 4) {
-            Slider(
-                value: Binding(get: { min(value, max(total, 0.01)) }, set: { scrubbing = $0 }),
-                in: 0...max(total, 0.01)
-            ) { editing in
-                if !editing, let target = scrubbing {
-                    playback.seek(to: target)
+            if total > 0, total.isFinite {
+                PlaybackPositionSlider(item: id, elapsed: playback.elapsed, total: total) { item, target in
+                    if item == playback.itemID { scrubbing = target }
+                } commit: { item, target in
+                    guard item == playback.itemID else { return }
                     scrubbing = nil
+                    playback.seek(to: target)
                 }
+                .id(id)
+                .onChange(of: id) { scrubbing = nil }
+                .onDisappear { scrubbing = nil }
+                .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
+                .disabled(!adjustable)
+                .accessibilityLabel("Playback Position")
+                .accessibilityValue(PlaybackSpeech.position(elapsed: value, duration: total))
+                .modifier(PlaybackAdjustment(enabled: adjustable))
+            } else {
+                Capsule().fill(Color.secondary.opacity(0.22)).frame(height: 3)
+                    .frame(height: 44)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Playback Position")
+                    .accessibilityValue(Text(verbatim: PlaybackText.time(value)))
             }
-            .frame(minHeight: 44)
-            .disabled(!playback.seekable || total <= 0)
-            .accessibilityLabel("Playback Position")
-            .accessibilityValue("\(PlaybackText.time(value)) of \(PlaybackText.time(total))")
             HStack {
                 Text(PlaybackText.time(value))
                 Spacer()
-                if total > 0 { Text("-\(PlaybackText.time(total - value))") }
+                if total > 0 { Text("−\(PlaybackText.time(total - value))") }
             }
             .font(.footnote.monospacedDigit())
             .foregroundStyle(NowPlayingPalette.detail(colorScheme))
@@ -482,15 +687,12 @@ struct NowPlayingView: View {
         }
     }
 
-    @ViewBuilder
-    private var transport: some View {
+    @ViewBuilder private var transport: some View {
         if dynamicTypeSize.isAccessibilitySize {
             twoRowTransport
-                // Titles, source and times keep the user's full text size.
-                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         } else {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
+                HStack(spacing: 8) {
                     backControl
                     previousControl
                     playControl
@@ -503,13 +705,9 @@ struct NowPlayingView: View {
     }
 
     private var twoRowTransport: some View {
-        VStack(spacing: 16) {
-            HStack(spacing: 24) {
-                previousControl
-                playControl
-                nextControl
-            }
-            HStack(spacing: 24) {
+        VStack(spacing: 4) {
+            HStack(spacing: 18) { previousControl; playControl; nextControl }
+            HStack(spacing: 18) {
                 backControl
                 if dynamicTypeSize.isAccessibilitySize { speedControl }
                 forwardControl
@@ -518,36 +716,40 @@ struct NowPlayingView: View {
     }
 
     private var previousControl: some View {
-        control("backward.fill", label: "Previous", size: 44) { playback.previous() }
+        let target = PreviousTrackAction.resolve(canSeek: playback.phase == .ready && playback.seekable,
+                                                 elapsed: playback.elapsed, index: playback.index)
+        return control("backward.fill", label: target == .restart ? Text("Restart Track") : Text("Previous"), size: 56) {
+            playback.previous()
+        }.disabled(target == .disabled)
     }
 
     private var playControl: some View {
-        let name = playback.title
-        return control(playback.isPlaying ? "pause.fill" : "play.fill", label: playback.isPlaying ? "Pause \(name)" : "Play \(name)", size: 64) {
+        control(playback.isPlaying ? "pause.circle.fill" : "play.circle.fill", label: playback.playActionLabel, size: 64) {
             playback.togglePlayPause()
         }
         .disabled(playback.phase != .ready)
     }
 
     private var nextControl: some View {
-        control("forward.fill", label: "Next", size: 44) { playback.next() }
+        control("forward.fill", label: Text("Next"), size: 56) { playback.next() }
             .disabled(!playback.hasNext)
     }
 
     private var backControl: some View {
-        control("gobackward.15", label: "Back 15 Seconds", size: 44) { playback.skip(by: -15) }
-            .disabled(!playback.seekable)
+        control("gobackward.15", label: Text("Back 15 Seconds"), size: 44) { playback.skip(by: -15) }
+            .disabled(!playback.seekable || playback.phase != .ready)
     }
 
     private var forwardControl: some View {
-        control("goforward.15", label: "Forward 15 Seconds", size: 44) { playback.skip(by: 15) }
-            .disabled(!playback.seekable)
+        control("goforward.15", label: Text("Forward 15 Seconds"), size: 44) { playback.skip(by: 15) }
+            .disabled(!playback.seekable || playback.phase != .ready)
     }
 
-    private func control(_ symbol: String, label: LocalizedStringKey, size: CGFloat, action: @escaping () -> Void) -> some View {
+    private func control(_ symbol: String, label: Text, size: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(size > 44 ? .largeTitle : .title2)
+                .font(.system(size: size == 64 ? 56 : (size == 56 ? 24 : 21), weight: .medium))
+                .foregroundStyle(size == 44 ? WharfColor.mutedForeground : Color.primary)
                 .frame(width: size, height: size)
                 .contentShape(Rectangle())
         }
@@ -559,103 +761,40 @@ struct NowPlayingView: View {
         Menu {
             Picker("Playback Speed", selection: Binding(get: { playback.rate }, set: { playback.setRate($0) })) {
                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { speed in
-                    Text(speed.formatted(.number.precision(.fractionLength(0...2))) + "×").tag(speed)
+                    Text(PlaybackSpeech.rateLabel(speed)).tag(speed)
                 }
             }
         } label: {
-            Label("Playback Speed", systemImage: "gauge.with.dots.needle.67percent")
-                .labelStyle(.iconOnly)
-                .frame(width: 44, height: 44)
+            Text(PlaybackSpeech.rateLabel(playback.rate))
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .padding(.horizontal, 6)
+                .frame(minWidth: 44, minHeight: 44)
+                .foregroundStyle(Color.primary)
+                .background(Color(.tertiarySystemFill), in: Capsule())
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("Playback Speed")
-    }
-
-    private var lyricsToggle: some View {
-        let accent = MediaColor.accent(colorScheme)
-        return Button {
-            viewer.nowPlayingShowsLyrics.toggle()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 24)
-                    .accessibilityHidden(true)
-                Text("Lyrics")
-                    .font(.subheadline.weight(.semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .foregroundStyle(showLyrics ? accent : Color.primary)
-            .background(showLyrics ? accent.opacity(0.14) : Color(.secondarySystemBackground), in: Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(showLyrics ? [.isSelected] : [])
-    }
-
-    @ViewBuilder
-    private var secondaryControls: some View {
-        if canToggleLyrics || !dynamicTypeSize.isAccessibilitySize || playback.multipleRoutes {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 16) {
-                    if canToggleLyrics { lyricsToggle }
-                    if !dynamicTypeSize.isAccessibilitySize || playback.multipleRoutes { auxiliaryControls }
-                }
-                VStack(spacing: 8) {
-                    if canToggleLyrics { lyricsToggle }
-                    if !dynamicTypeSize.isAccessibilitySize || playback.multipleRoutes { auxiliaryControls }
-                }
-            }
-        }
-    }
-
-    private var auxiliaryControls: some View {
-        HStack(spacing: 16) {
-            if !dynamicTypeSize.isAccessibilitySize { speedControl }
-            // Only when there is somewhere else to play; no dead AirPlay control.
-            if playback.multipleRoutes {
-                RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay")
-            }
-        }
+        .accessibilityValue(PlaybackSpeech.rateValue(playback.rate))
     }
 }
 
-/// The network-capable lyrics coordinator is never started for a cached item.
-/// Render only lyrics already embedded in the lease-backed asset.
-private struct OfflineLyricsPanel: View {
+private struct PlaybackAdjustment: ViewModifier {
     @EnvironmentObject private var playback: PlaybackController
-    let lyrics: TrackLyrics
-    let sharesPlayerScroll: Bool
+    let enabled: Bool
 
-    var body: some View {
-        if sharesPlayerScroll {
-            lines
-        } else {
-            ScrollView { lines }
-        }
-    }
-
-    private var lines: some View {
-        let activeID = lyrics.activeLine(at: playback.elapsed)?.id
-        return LazyVStack(alignment: .leading, spacing: 8) {
-            Text(lyrics.source).font(.footnote).foregroundStyle(.secondary)
-            ForEach(lyrics.lines) { line in
-                if !line.text.isEmpty {
-                    if let time = line.time, playback.seekable {
-                        Button { playback.seek(to: time, exact: true) } label: {
-                            Text(line.text).fontWeight(activeID == line.id ? .semibold : .regular)
-                                .frame(minHeight: 44, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(activeID == line.id ? [.isSelected] : [])
-                    } else {
-                        Text(line.text)
+    func body(content: Content) -> some View {
+        if enabled {
+            content.accessibilityHint("Adjusts by 15 seconds.")
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: playback.skip(by: 15)
+                    case .decrement: playback.skip(by: -15)
+                    @unknown default: break
                     }
                 }
-            }
+        } else {
+            content
         }
-        .multilineTextAlignment(.leading)
     }
 }
 
@@ -673,6 +812,116 @@ struct RoutePicker: UIViewRepresentable {
 
 struct MiniPlayerBar: View {
     @EnvironmentObject private var playback: PlaybackController
+
+    var body: some View {
+        if playback.isRoutedVideo { VideoMiniBar() }
+        else { MusicMiniBar() }
+    }
+}
+
+private struct MusicMiniBar: View {
+    @EnvironmentObject private var playback: PlaybackController
+    @EnvironmentObject private var viewer: ViewerCenter
+    @Environment(\.dynamicTypeSize) private var type
+
+    private func expand(_ section: PlayerSection) {
+        viewer.present(.nowPlaying)
+        viewer.playerSection = section
+    }
+
+    private var spokenTrack: String {
+        [playback.title, playback.artist, playback.playerStateLabel]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    var body: some View {
+        Group {
+            if type.isAccessibilitySize {
+                VStack(spacing: 2) {
+                    titleArea
+                    HStack(spacing: 18) { buttons }
+                }
+                .padding(10)
+            } else {
+                HStack(spacing: 0) { titleArea; buttons }
+                    .padding(.leading, 10).padding(.trailing, 4)
+            }
+        }
+        .frame(minHeight: 64)
+        .overlay(alignment: .bottom) {
+            if let duration = playback.duration, duration > 0, duration.isFinite {
+                let fraction = min(1, max(0, playback.elapsed / duration))
+                Capsule().fill(.secondary.opacity(0.2)).frame(height: 3)
+                    .overlay(alignment: .leading) {
+                        GeometryReader { size in
+                            Capsule().fill(WharfColor.accent).frame(width: size.size.width * fraction, height: 3)
+                        }
+                    }
+                    .padding(.horizontal, 22).padding(.bottom, 2)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .dockSurface(RoundedRectangle(cornerRadius: 24, style: .continuous))
+    }
+
+    private var titleArea: some View {
+        Button { expand(.cover) } label: {
+            HStack(spacing: 10) {
+                MusicSleeve(image: playback.artwork, side: 44, radius: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: playback.title).font(.subheadline.weight(.semibold))
+                        .lineLimit(type.isAccessibilitySize ? 2 : 1).truncationMode(.tail)
+                    if playback.phase == .loading || playback.isBuffering {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            Text(playback.phase == .loading ? "Loading…" : "Buffering…").font(.caption).lineLimit(1)
+                        }
+                        .foregroundStyle(WharfColor.mutedForeground)
+                    } else if let artist = playback.artist, !artist.isEmpty {
+                        Text(verbatim: artist).font(.caption).foregroundStyle(WharfColor.mutedForeground)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open Now Playing")
+        .accessibilityValue(Text(verbatim: spokenTrack))
+    }
+
+    @ViewBuilder private var buttons: some View {
+        Button { playback.togglePlayPause() } label: {
+            glyph(playback.isPlaying ? "pause.fill" : "play.fill")
+        }
+        .buttonStyle(.plain)
+        .disabled(playback.phase != .ready)
+        .accessibilityLabel(playback.playActionLabel)
+        Button { playback.next() } label: { glyph("forward.fill") }
+            .buttonStyle(.plain)
+            .disabled(!playback.hasNext)
+            .accessibilityLabel("Next")
+        Menu {
+            if !playback.isOfflinePlayback && !playback.isPlayingEmail {
+                Button("Up Next", systemImage: "list.bullet") { expand(.queue) }
+            }
+            Button("Close Player", systemImage: "xmark", role: .destructive) { playback.close() }
+                .accessibilityHint(playback.closePlayerHint)
+        } label: { glyph("ellipsis").foregroundStyle(Color.primary) }
+        .accessibilityLabel("Player Options")
+    }
+
+    private func glyph(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 19, weight: .semibold))
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+}
+
+/// Video retains the independent queue presentation and PiP lifecycle.
+private struct VideoMiniBar: View {
+    @EnvironmentObject private var playback: PlaybackController
     @EnvironmentObject private var viewer: ViewerCenter
     @State private var showQueue = false
 
@@ -686,22 +935,26 @@ struct MiniPlayerBar: View {
                     Group {
                         if let artwork = playback.artwork {
                             Image(uiImage: artwork).resizable().scaledToFill()
+                                .frame(width: 32, height: 32)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         } else {
-                            Image(systemName: "waveform").foregroundStyle(.secondary)
+                            WharfArtworkPlaceholder(systemImage: playback.isRoutedVideo ? "film" : "music.note", side: 32, radius: 6)
                         }
                     }
-                    .frame(width: 32, height: 32)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
                     Text(playback.title).font(.subheadline).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                 }
+                // The bar is 52 pt tall; the button fills 44 of it, not just the 32 pt artwork.
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(isInPiP)
             .accessibilityLabel(isInPiP ? "Picture in Picture, \(playback.title)" : "Now Playing, \(playback.title)")
             Button { playback.togglePlayPause() } label: {
+                // The plain style hit-tests only the glyph; the whole 44 pt square is the target.
                 Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(playback.phase != .ready)
@@ -714,14 +967,16 @@ struct MiniPlayerBar: View {
                     Button("Close Player", systemImage: "xmark", role: .destructive) { playback.close() }
                 }
             } label: {
-                Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                Image(systemName: "ellipsis").foregroundStyle(Color.primary).frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Player Options")
         }
         .padding(.leading, 12)
         .padding(.trailing, 4)
-        .frame(height: 48)
-        .glassEffect(.regular, in: .capsule)
+        .frame(minHeight: 52)
+        // Glass; opaque with a separator edge under Increase Contrast or Reduce Transparency.
+        .dockSurface(Capsule())
         // Like system bars: capped text size, long-press shows the large content viewer.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .accessibilityShowsLargeContentViewer()
@@ -770,7 +1025,7 @@ struct UpNextView: View {
             }
             Section("Up Next") {
                 if playback.upNext.isEmpty {
-                    Text("Nothing else is queued.").foregroundStyle(.secondary)
+                    Text("Nothing else is queued.").foregroundStyle(WharfColor.mutedForeground)
                 }
                 ForEach(playback.upNext) { file in
                     Button { playback.jump(to: file) } label: {
@@ -790,22 +1045,27 @@ struct UpNextView: View {
 /// Use tags already found by Music, when present. Looking at the queue never
 /// opens a file or requests metadata from a connection.
 private struct QueueTrackLabel: View {
+    @EnvironmentObject private var model: AppModel
     let file: FileRef
-    @State private var cachedTitle: String?
+    @State private var cached: (lookup: PlayerQueueLookup, title: String)?
 
     private var isAudio: Bool { ViewerRouter.route(for: file.name) == .audio }
 
     var body: some View {
+        let lookup = PlayerQueueLookup(file: file, model: model)
+        let cachedTitle = cached?.lookup == lookup ? cached?.title : nil
         Label(isAudio ? MusicTitle.display(metadata: cachedTitle, filename: file.name) : file.name,
               systemImage: isAudio ? "waveform" : "film")
             .foregroundStyle(.primary)
             .task(id: file.id) {
-                cachedTitle = nil
-                guard isAudio else { return }
-                let key = file.musicCacheKey
-                let title = await Task.detached { MediaDetailsCache.shared.details(for: key, touch: false)?.title }.value
-                guard !Task.isCancelled else { return }
-                cachedTitle = title
+                cached = nil
+                guard let lookup, lookup.source.session == nil, !Task.isCancelled else { return }
+                let title = await Task.detached { () -> String? in
+                    guard lookup.file.musicScope?.isCurrent != false else { return nil }
+                    return MediaDetailsCache.shared.details(for: lookup.file.musicCacheKey, touch: false)?.title
+                }.value
+                guard let title, !Task.isCancelled, lookup == PlayerQueueLookup(file: file, model: model) else { return }
+                cached = (lookup, title)
             }
     }
 }

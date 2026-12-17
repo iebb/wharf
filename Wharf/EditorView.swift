@@ -32,10 +32,12 @@ struct EditorView: View {
     var inColumn = false
     @State private var controller = EditorController()
     @State private var confirmClose = false
+    @State private var deferredClose = false
     @State private var closeAfterSave = false
     @State private var showChanged = false
     @State private var confirmReplace = false
     @State private var showFailed = false
+    @State private var showTooLarge = false
     @State private var failure: EngineFailureSummary?
     @State private var partialTemp: String?
     @State private var partialBackup: String?
@@ -50,6 +52,9 @@ struct EditorView: View {
     @State private var copyProblem: String?
     @State private var savedLocation: String?
     @State private var copyPlan: TransferPlan?
+    /// The find bar's result count, shown on its own line at accessibility
+    /// sizes, where the find field has no room for it.
+    @State private var findCount: EditorFindCount = .hidden
 
     private var documentID: EditorDocumentID { session?.id ?? file.id }
     private var name: String { documentID.name }
@@ -62,7 +67,7 @@ struct EditorView: View {
         return name
     }
 
-    var body: some View {
+    private var editorSurface: some View {
         Group {
             if inColumn {
                 // The column draws its own bar, so nothing from the folder's
@@ -84,18 +89,28 @@ struct EditorView: View {
         }
         // Moving between the column and full screen rebuilds the text view;
         // hand the draft to the session so the new one shows it.
-        .onDisappear { if dirty { session?.keepDraft(controller.text) } }
-        .onChange(of: viewer.editorCloseRequest) { confirmClose = true }
+        .onDisappear {
+            if dirty, let text = controller.text { session?.keepDraft(text) }
+        }
+        .onChange(of: viewer.editorCloseRequest) { requestClose() }
+        .onChange(of: session?.saving == true) { _, saving in
+            if deferredClose, !saving { requestClose() }
+        }
+        .task(id: dynamicTypeSize.isAccessibilitySize) { await followFindCount() }
         .task(id: savedLocation) {
             guard savedLocation != nil else { return }
             try? await Task.sleep(for: .seconds(4))
             savedLocation = nil
         }
-        .interactiveDismissDisabled(dirty)
+        .interactiveDismissDisabled(dirty || session?.saving == true)
+    }
+
+    var body: some View {
+        editorSurface
         .confirmationDialog("Save Changes to “\(name)”?", isPresented: $confirmClose, titleVisibility: .visible) {
             Button("Save") { closeAfterSave = true; Task { await save() } }
             Button("Don't Save", role: .destructive) { viewer.closeSurface() }
-            Button("Cancel", role: .cancel) { viewer.keepEditorOpen() }
+            Button("Cancel", role: .cancel) { cancelClose() }
         }
         .alert("“\(name)” Has Changed", isPresented: $showChanged) {
             Button("Save a Copy…") { beginSaveCopy() }
@@ -109,6 +124,11 @@ struct EditorView: View {
             Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             Text("The existing item will be overwritten.")
+        }
+        .alert("Draft Too Large to Save", isPresented: $showTooLarge) {
+            Button("Keep Editing", role: .cancel) { cancelClose() }
+        } message: {
+            Text("Your edits are still open. Shorten the text to 2 MB or less, then save again.")
         }
         .alert("Couldn't Save “\(failedName)”", isPresented: $showFailed) {
             Button("Try Again") { Task { await retry() } }
@@ -171,6 +191,7 @@ struct EditorView: View {
         case .ready:
             if let session, let loaded = session.loaded {
                 CodeEditor(
+                    name: name,
                     loaded: loaded,
                     editable: !session.readOnly,
                     showLineNumbers: showLineNumbers,
@@ -188,34 +209,31 @@ struct EditorView: View {
         case .unsupportedEncoding:
             unavailable("Wharf can only edit text saved as UTF-8 or UTF-16.")
         case .failed(let failure):
-            ContentUnavailableView {
-                Label("Couldn't Read “\(name)”", systemImage: "exclamationmark.circle")
-            } description: {
-                Text(readFailureMessage(failure))
-            } actions: {
+            WharfEmptyState(Text("Couldn't Read “\(name)”"), systemImage: "exclamationmark.triangle",
+                            description: Text(readFailureMessage(failure))) {
                 Button("Try Again") { Task { await session?.open(documentID) } }
+                    .buttonStyle(.wharfPrimaryInline)
             }
         }
     }
 
     private func unavailable(_ message: LocalizedStringKey) -> some View {
-        ContentUnavailableView {
-            Label("Can't Open “\(name)”", systemImage: "doc")
-        } description: {
-            Text(message)
-        } actions: {
+        WharfEmptyState(Text("Can't Open “\(name)”"), systemImage: "doc", description: Text(message)) {
             if viewer.canDownload(from: documentID.location) {
                 Button("Download…", systemImage: "arrow.down.to.line") {
                     guard viewer.canDownload(from: documentID.location) else { return }
                     copyPlan = TransferPlan(action: "copy", name: documentID.name, source: documentID.location,
                                             sourceDirectory: documentID.directory, intent: .download)
                 }
+                .wharfSecondaryButton()
             }
-            Button("Copy To…") {
-                copyPlan = TransferPlan(action: "copy", name: documentID.name, source: documentID.location, sourceDirectory: documentID.directory)
+            if let plan = viewer.copyPlan(for: documentID.file) {
+                Button("Copy To…") { copyPlan = plan }
+                    .wharfSecondaryButton()
             }
             if isLocal, let spec = try? model.spec(for: documentID.location, directory: documentID.directory) {
                 ShareLink(item: URL(fileURLWithPath: spec.root).appendingPathComponent(documentID.name))
+                    .wharfSecondaryButton()
             }
         }
     }
@@ -227,11 +245,24 @@ struct EditorView: View {
     }
 
     private func requestClose() {
-        if dirty { confirmClose = true } else { viewer.closeSurface() }
+        guard let session, viewer.editorSession === session else { return }
+        // Done and iPad navigation must not offer a second save or discard
+        // while the first write can still finish. Its alert takes precedence.
+        let resolvingSave = showChanged || confirmReplace || showFailed || showTooLarge || partialTemp != nil || showReadOnly || showSaveCopy
+        let action = EditorCloseAction.next(for: session, resolvingSave: resolvingSave, hasNotice: leftoverNotice != nil)
+        deferredClose = action == .waitForSave
+        switch action {
+        case .waitForSave: break
+        case .afterNotice: closeAfterNotice = true
+        case .afterSave: closeAfterSave = true
+        case .confirm: confirmClose = true
+        case .close: viewer.closeSurface()
+        }
     }
 
     /// Ends a close that was waiting on a save; the draft stays open.
     private func cancelClose() {
+        deferredClose = false
         closeAfterSave = false
         viewer.keepEditorOpen()
     }
@@ -286,7 +317,7 @@ struct EditorView: View {
             Divider()
             // Shares the file as last saved, not the unsaved draft.
             Button("Share", systemImage: "square.and.arrow.up") {
-                viewer.share(FileRef(location: documentID.location, directory: documentID.directory, name: documentID.name, size: nil))
+                viewer.share(documentID.file)
             }
         } label: {
             Label("More", systemImage: "ellipsis.circle")
@@ -297,27 +328,54 @@ struct EditorView: View {
     /// bar and its background are left out and the editor takes the space.
     private var hasStatus: Bool {
         guard let session, session.phase == .ready else { return false }
-        return savedLocation != nil || session.readOnly || !dynamicTypeSize.isAccessibilitySize
+        return savedLocation != nil || session.readOnly || !dynamicTypeSize.isAccessibilitySize || findCount != .hidden
+    }
+
+    /// At accessibility sizes the find field is too narrow for its "1 of 1",
+    /// so the count moves to the status bar while the find bar is open. The
+    /// find session has no change callback; reading it a few times a second
+    /// while the editor shows is cheap.
+    private func followFindCount() async {
+        guard dynamicTypeSize.isAccessibilitySize else {
+            _ = controller.findCount(inFindBar: true)
+            findCount = .hidden
+            return
+        }
+        while !Task.isCancelled {
+            let count = controller.findCount(inFindBar: false)
+            if count != findCount { findCount = count }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
     }
 
     @ViewBuilder
     private var statusBar: some View {
         if let session, hasStatus {
             VStack(alignment: .leading, spacing: 4) {
+                switch findCount {
+                case .position(let current, let total):
+                    Text("\(current) of \(total)").monospacedDigit()
+                        .accessibilityIdentifier("editor-find-count")
+                case .total(let total):
+                    Text(total, format: .number).monospacedDigit()
+                        .accessibilityIdentifier("editor-find-count")
+                case .hidden:
+                    EmptyView()
+                }
                 if let savedLocation {
                     Label("Saved to “\(savedLocation)”", systemImage: "checkmark.circle")
                 }
                 if session.sizeReadOnly {
                     Label("Read Only", systemImage: "lock")
-                    Text("This file is too large to edit in Wharf. You can still view it.").foregroundStyle(.secondary)
+                    Text("This file is too large to edit in Wharf. You can still view it.").foregroundStyle(WharfColor.mutedForeground)
                 } else if session.permissionReadOnly {
                     Label("Read Only", systemImage: "lock")
-                    Text("You don't have permission to change this file.").foregroundStyle(.secondary)
+                    Text("You don't have permission to change this file.").foregroundStyle(WharfColor.mutedForeground)
                 }
                 // Supplementary; yields to the editing area at accessibility sizes.
                 if !dynamicTypeSize.isAccessibilitySize {
                     Text(verbatim: "\(session.language.label) · \(session.encoding.label) · \(session.lineBreak.label)")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WharfColor.mutedForeground)
                         .accessibilityLabel(Text("\(session.language.label), \(session.encoding.label), \(session.lineBreak.label) line endings"))
                 }
             }
@@ -325,17 +383,20 @@ struct EditorView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.bar)
+            // Information, not chrome: an opaque page so the muted text stays readable.
+            .background(WharfColor.page)
+            .overlay(alignment: .top) { Rectangle().fill(Color(.separator)).frame(height: 0.5) }
         }
     }
 
     private func save(replace: Bool = false) async {
-        guard let session else { return }
-        handle(await session.perform(.overwrite(replace: replace), text: controller.text))
+        guard let session, let text = controller.text else { cancelClose(); return }
+        handle(await session.perform(.overwrite(replace: replace), text: text))
     }
 
     private func retry() async {
-        guard let session, let outcome = await session.retryFailed(text: controller.text) else { return }
+        guard let session, let text = controller.text,
+              let outcome = await session.retryFailed(text: text) else { cancelClose(); return }
         handle(outcome)
     }
 
@@ -346,17 +407,18 @@ struct EditorView: View {
     }
 
     private func saveCopy() async {
-        guard let session else { return }
+        guard let session, let text = controller.text else { cancelClose(); return }
         if let problem = NameRules.problem(for: copyName) {
             copyProblem = problem
             showSaveCopy = true
             return
         }
-        handle(await session.perform(.copy(name: copyName), text: controller.text))
+        handle(await session.perform(.copy(name: copyName), text: text))
     }
 
     private func handle(_ outcome: SaveOutcome) {
         switch outcome {
+        case .inProgress: break
         case .saved:
             savedLocation = locationTitle
             AccessibilityNotification.Announcement(String(localized: "Saved to “\(locationTitle)”")).post()
@@ -381,10 +443,96 @@ struct EditorView: View {
         case .partial(let temp, let backup):
             partialBackup = backup
             partialTemp = temp
+        case .failed(let summary) where summary.code == "too-large" && summary.retainedTemp == nil:
+            showTooLarge = true
         case .failed(let summary):
             failure = summary
             showFailed = true
         }
+    }
+}
+
+enum EditorCloseAction {
+    case waitForSave, afterNotice, afterSave, confirm, close
+
+    @MainActor
+    static func next(for session: EditorSession, resolvingSave: Bool, hasNotice: Bool) -> Self {
+        if session.saving { return .waitForSave }
+        if hasNotice { return .afterNotice }
+        if resolvingSave { return .afterSave }
+        return session.isDirty ? .confirm : .close
+    }
+}
+
+/// VoiceOver names for the editor (a11y pass §4.2): the text view is named
+/// after the file, and the system find bar's fields are "Find" and "Replace".
+@MainActor
+enum EditorAccessibility {
+    /// Names the text-input view inside the text view, which is the element
+    /// VoiceOver actually lands on. The text view itself stays unlabelled: a
+    /// label makes the scroll view an element of its own, and on iPad in
+    /// landscape that dropped the bar's Done, Save and More from the
+    /// accessibility tree.
+    static func label(_ view: UIView, as name: String) {
+        func walk(_ parent: UIView) {
+            for child in parent.subviews {
+                if child is UITextInput { child.accessibilityLabel = name } else { walk(child) }
+            }
+        }
+        walk(view)
+    }
+
+    /// The label for one of the system find bar's text fields, from the
+    /// identifier UIKit gives it ("find.searchField", "find.replaceField").
+    /// Nil for any other field.
+    nonisolated static func findFieldLabel(forIdentifier identifier: String?) -> String? {
+        guard let identifier = identifier?.lowercased(), identifier.hasPrefix("find.") else { return nil }
+        return identifier.contains("replace") ? String(localized: "Replace") : String(localized: "Find")
+    }
+}
+
+/// The find bar is system UI with unlabelled fields. When one of its fields
+/// starts editing, every field in that bar gets its name.
+@MainActor
+final class EditorFindFieldLabeler: NSObject {
+    static let shared = EditorFindFieldLabeler()
+    private var installed = false
+
+    func install() {
+        guard !installed else { return }
+        installed = true
+        NotificationCenter.default.addObserver(self, selector: #selector(fieldDidBeginEditing(_:)),
+                                               name: UITextField.textDidBeginEditingNotification, object: nil)
+    }
+
+    @objc private func fieldDidBeginEditing(_ notification: Notification) {
+        guard let field = notification.object as? UITextField,
+              EditorAccessibility.findFieldLabel(forIdentifier: field.accessibilityIdentifier) != nil else { return }
+        var bar: UIView = field
+        while let parent = bar.superview, !(parent is UIWindow) { bar = parent }
+        apply(in: bar)
+    }
+
+    private func apply(in view: UIView) {
+        if let field = view as? UITextField, let label = EditorAccessibility.findFieldLabel(forIdentifier: field.accessibilityIdentifier) {
+            field.accessibilityLabel = label
+        }
+        view.subviews.forEach(apply(in:))
+    }
+}
+
+/// What the find bar's result count says: "2 of 5" with a highlighted
+/// result, just the total without one, nothing before a search.
+enum EditorFindCount: Equatable {
+    case hidden
+    case total(Int)
+    case position(Int, of: Int)
+
+    static func make(query: String?, highlightedIndex: Int, resultCount: Int) -> EditorFindCount {
+        guard let query, !query.isEmpty else { return .hidden }
+        guard resultCount > 0 else { return .total(0) }
+        guard (0..<resultCount).contains(highlightedIndex) else { return .total(resultCount) }
+        return .position(highlightedIndex + 1, of: resultCount)
     }
 }
 
@@ -393,7 +541,23 @@ struct EditorView: View {
 final class EditorController {
     weak var textView: TextView?
 
-    var text: String { textView?.text ?? "" }
+    /// Until Runestone has installed the document, an empty buffer isn't a deletion.
+    var text: String? {
+        guard let textView, let coordinator = textView.editorDelegate as? CodeEditor.Coordinator,
+              coordinator.stateReady else { return nil }
+        return textView.text
+    }
+
+    /// The open find bar's result count. `inFindBar` sets whether the find
+    /// bar shows the count itself; when it doesn't, the editor shows it.
+    func findCount(inFindBar: Bool) -> EditorFindCount {
+        guard let interaction = textView?.findInteraction, let session = interaction.activeFindSession else { return .hidden }
+        let style: UIFindSession.SearchResultDisplayStyle = inFindBar ? .currentAndTotal : .none
+        if session.searchResultDisplayStyle != style { session.searchResultDisplayStyle = style }
+        guard interaction.isFindNavigatorVisible else { return .hidden }
+        return EditorFindCount.make(query: interaction.searchText, highlightedIndex: session.highlightedResultIndex,
+                                    resultCount: session.resultCount)
+    }
 
     func find(replace: Bool) {
         guard let textView else { return }
@@ -416,6 +580,8 @@ final class EditorController {
 }
 
 struct CodeEditor: UIViewRepresentable {
+    /// The file name: VoiceOver's name for the text view.
+    let name: String
     let loaded: LoadedText
     let editable: Bool
     let showLineNumbers: Bool
@@ -449,12 +615,19 @@ struct CodeEditor: UIViewRepresentable {
         view.alwaysBounceVertical = true
         view.keyboardDismissMode = .interactive
         view.accessibilityIdentifier = "editor-text"
+        EditorAccessibility.label(view, as: name)
+        context.coordinator.labelledName = name
+        EditorFindFieldLabeler.shared.install()
         controller.textView = view
         return view
     }
 
     func updateUIView(_ view: TextView, context: Context) {
         let coordinator = context.coordinator
+        if coordinator.labelledName != name {
+            coordinator.labelledName = name
+            EditorAccessibility.label(view, as: name)
+        }
         coordinator.onEdit = onEdit
         coordinator.editable = editable
         if coordinator.contentSize != contentSize || coordinator.theme == nil {
@@ -482,6 +655,8 @@ struct CodeEditor: UIViewRepresentable {
         var theme: WharfEditorTheme?
         var appliedRevision: Int?
         var stateReady = false
+        /// The file name the text-input view was last named after.
+        var labelledName: String?
 
         /// Parses on a background queue; only the latest revision is applied.
         func apply(_ loaded: LoadedText, to view: TextView) {
@@ -578,7 +753,7 @@ final class WharfEditorTheme: Runestone.Theme {
     let textColor = UIColor.label
     let gutterBackgroundColor = UIColor.systemBackground
     let gutterHairlineColor = UIColor.separator
-    let lineNumberColor = UIColor.secondaryLabel
+    let lineNumberColor = WharfColor.mutedForegroundUIColor
     let selectedLineBackgroundColor = UIColor.secondarySystemBackground
     let selectedLinesLineNumberColor = UIColor.label
     let selectedLinesGutterBackgroundColor = UIColor.secondarySystemBackground

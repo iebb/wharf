@@ -49,7 +49,7 @@ struct MadeWithAirBuild: View {
             .contentShape(.rect)
         }
         .font(.footnote)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(WharfColor.mutedForeground)
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }

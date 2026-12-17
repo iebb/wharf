@@ -3,6 +3,7 @@ import ImageIO
 import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
+import WharfTelegram
 
 /// Where an opened file goes. Routing is by file type only; whether a file
 /// actually plays is decided by AVFoundation when it loads.
@@ -77,7 +78,7 @@ enum MusicTitle {
 /// A file in a location. Each queue entry has its own identity, so the same
 /// file can be queued twice.
 struct FileRef: Identifiable, Hashable {
-    let id = UUID()
+    let id: UUID
     let location: LocationRef
     let directory: String
     let name: String
@@ -86,28 +87,51 @@ struct FileRef: Identifiable, Hashable {
     /// The listing's own identity for the file when it isn't the display name
     /// (a Telegram message route). Opening by it needs no lookup by name.
     let handle: String?
+    /// Display-only listing metadata. The route and original filename stay authoritative.
+    let audio: EngineAudioMetadata?
+    let musicScope: MusicScope?
 
     var path: String { directory.isEmpty ? name : directory + "/" + name }
     /// What to pass as the path when opening the file in its directory.
     var openPath: String { handle ?? name }
 
-    var musicCacheKey: String {
-        MediaDetailsCache.musicKey(location: location, directory: directory, name: openPath, size: size, modTime: modTime)
+    /// Unlike a display name, the original message route remains unambiguous
+    /// after a refresh or when another attachment has the same label.
+    var telegramSource: String? {
+        guard let handle, !handle.contains("/"),
+              let media = try? TelegramRoute.decode(handle)?.media,
+              let parent = try? TelegramRoute.decode(directory), parent.media == nil, !parent.topics, parent.folder == media.folder else { return nil }
+        return directory + "/" + handle
     }
 
-    init(location: LocationRef, directory: String, name: String, size: Int64?, handle: String? = nil, modTime: String? = nil) {
+    var musicCacheKey: String {
+        MediaDetailsCache.musicKey(location: location, scope: musicScope, directory: directory, name: openPath, size: size, modTime: modTime)
+    }
+
+    /// The same item revision, independent of the queue entry's UUID.
+    func matchesMusicItem(_ other: FileRef) -> Bool {
+        location == other.location && directory.utf8.elementsEqual(other.directory.utf8) && openPath.utf8.elementsEqual(other.openPath.utf8)
+            && size == other.size && modTime == other.modTime && audio == other.audio
+            && musicScope === other.musicScope && musicScope?.isCurrent != false
+    }
+
+    init(location: LocationRef, directory: String, name: String, size: Int64?, handle: String? = nil, modTime: String? = nil,
+         audio: EngineAudioMetadata? = nil, musicScope: MusicScope? = nil, id: UUID = UUID()) {
+        self.id = id
         self.location = location
         self.directory = directory
         self.name = name
         self.size = size
         self.handle = handle
         self.modTime = modTime
+        self.audio = audio
+        self.musicScope = musicScope
     }
 
     init(_ item: EngineItem, location: LocationRef, directory: String) {
         let last = item.path.split(separator: "/").last.map(String.init)
         self.init(location: location, directory: directory, name: item.name, size: item.hasSize ? item.size : nil,
-                  handle: last == item.name ? nil : last, modTime: item.modTime)
+                  handle: last == item.name ? nil : last, modTime: item.modTime, audio: item.audio, musicScope: item.musicScope)
     }
 }
 
@@ -161,20 +185,26 @@ final class ViewerCenter: ObservableObject {
 
     @Published var surface: Surface? {
         didSet {
+            // Video Done and minimizing Now Playing can bypass closeSurface().
+            // A pending Share must not present over the next surface.
+            if oldValue != surface, oldValue == .video || oldValue == .nowPlaying {
+                playback.checkpointHistory()
+                cancelFetch()
+            }
             if oldValue == .video, surface != .video,
                playback.isRoutedVideo,
                !handingVideoToPiP {
                 playback.close()
             }
             if oldValue == .nowPlaying, surface != .nowPlaying {
-                nowPlayingShowsLyrics = false
+                playerSection = .cover
                 if playback.isPlayingEmail { playback.close() }
             }
             if oldValue == .images, surface != .images { emailImage = nil }
         }
     }
     /// A full Now Playing presentation can move between its sheet and iPad column.
-    @Published var nowPlayingShowsLyrics = false
+    @Published var playerSection = PlayerSection.cover
     @Published var gallery: ImageGallery?
     @Published var quickLookURL: URL?
     @Published var emailDocument: EmailDocumentPreview?
@@ -205,8 +235,13 @@ final class ViewerCenter: ObservableObject {
     let playback: PlaybackController
     private let openedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("Opened", isDirectory: true)
     private var queueChange: AnyCancellable?
+    private var openingCopy: (token: UUID, location: LocationRef, transfer: String?)?
+    private var openingHistory: UUID?
+    private let fetchRequest: @MainActor (EngineRequest) async throws -> EngineResponse
 
-    init(model: AppModel, playback: PlaybackController) {
+    init(model: AppModel, playback: PlaybackController,
+         fetchRequest: @escaping @MainActor (EngineRequest) async throws -> EngineResponse = { try await EngineClient.call($0) }) {
+        self.fetchRequest = fetchRequest
         self.model = model
         self.playback = playback
         try? FileManager.default.removeItem(at: openedRoot)
@@ -254,18 +289,32 @@ final class ViewerCenter: ObservableObject {
     /// Shows a surface. Beside the folder, the list stays usable while the
     /// editor is open, so an unsaved draft is confirmed before it's replaced.
     func present(_ surface: Surface) {
-        whenEditorReleased { self.surface = surface }
+        whenEditorReleased { self.cancelFetch(); self.surface = surface }
+    }
+
+    private var needsEditorDecision: Bool {
+        surface == .editor && (editorSession?.isDirty == true || editorSession?.saving == true)
+    }
+
+    /// Don't let the sidebar retarget a pending Save or a draft to another
+    /// folder. Resolve it while the original binding is still intact.
+    func beforeChanging(_ location: LocationRef, perform action: @escaping () -> Void) {
+        if editorSession?.id.location == location {
+            whenEditorReleased(action)
+        } else {
+            action()
+        }
     }
 
     private func whenEditorReleased(_ action: @escaping () -> Void) {
-        guard surface == .editor, editorSession?.isDirty == true else { action(); return }
+        guard needsEditorDecision else { action(); return }
         afterEditorClose = action
         editorCloseRequest += 1
     }
 
     /// The column was closed by the system; an unsaved draft asks first.
     func requestCloseColumn() {
-        if surface == .editor, editorSession?.isDirty == true { editorCloseRequest += 1 } else { closeSurface() }
+        if needsEditorDecision { editorCloseRequest += 1 } else { closeSurface() }
     }
 
     /// The folder of the file the viewer shows, if one is open.
@@ -283,11 +332,11 @@ final class ViewerCenter: ObservableObject {
     /// sidebar and the pane agree; an unsaved draft asks before it goes, and
     /// `show` runs only once it has gone.
     func chooseLocation(_ location: LocationRef, show: @escaping ([FolderRoute]) -> Void) {
-        endEmailFetch()
+        cancelFetch()
         emailDocument = nil
         let stack = Self.folderStack(choosing: location, openFolder: openFolder)
         guard surface != nil else { show(stack); return }
-        if surface == .editor, editorSession?.isDirty == true {
+        if needsEditorDecision {
             afterEditorClose = { show(stack) }
             editorCloseRequest += 1
         } else {
@@ -298,10 +347,10 @@ final class ViewerCenter: ObservableObject {
 
     /// Home closes the viewer with the same unsaved-editor protection.
     func chooseHome(show: @escaping () -> Void) {
-        endEmailFetch()
+        cancelFetch()
         emailDocument = nil
         guard surface != nil else { show(); return }
-        if surface == .editor, editorSession?.isDirty == true {
+        if needsEditorDecision {
             afterEditorClose = show
             editorCloseRequest += 1
         } else {
@@ -330,14 +379,91 @@ final class ViewerCenter: ObservableObject {
         whenEditorReleased { self.route(item, location: location, directory: directory, siblings: siblings) }
     }
 
+    private var pendingCachedMusic: UUID?
+    private var playingCachedMusic: (connection: UUID, entry: UUID, scope: String)?
+
+    /// A removed cache row can still be pinned during ordinary Clear/Off.
+    /// Only loss of the original authorization should interrupt playback.
+    func checkMusicAuthorization(_ owners: Set<String>) {
+        guard let active = playingCachedMusic else { return }
+        guard playback.offlineEntryID == active.entry else { playingCachedMusic = nil; return }
+        if !owners.contains(where: { active.scope.hasPrefix($0) }) { revokeMusicOwner(active.connection) }
+    }
+
+    /// Unlike Clear Music Cache, losing this authorization ends any lease.
+    func revokeMusicOwner(_ id: UUID) {
+        guard let active = playingCachedMusic, active.connection == id else { return }
+        playingCachedMusic = nil
+        guard playback.offlineEntryID == active.entry else { return }
+        playback.close()
+        if surface == .nowPlaying { surface = nil }
+    }
+
+    /// A row is only a handle. Resolve it locally and hash the actual leased
+    /// bytes before disturbing any existing playback. No provider fallback.
+    func openCachedMusic(_ id: UUID) async throws {
+        guard PlayedMusicPolicy.available, surface == nil, !needsEditorDecision else {
+            throw OfflinePlaybackStoreError.cancelled
+        }
+        let request = UUID(), current = playback.itemID
+        openingHistory = nil
+        pendingCachedMusic = request
+        defer { if pendingCachedMusic == request { pendingCachedMusic = nil } }
+        model.reconcileCachedMusic()
+        guard let entry = model.cachedMusicEntries.first(where: { $0.id == id }) else {
+            throw OfflinePlaybackStoreError.notCached
+        }
+        let lease = try model.offlinePlayback.acquire(id)
+        let url = try lease.validatedURL()
+        let valid = await MusicPayload.matches(url: url, size: entry.byteCount, digest: entry.revision)
+        try Task.checkCancellation()
+        guard pendingCachedMusic == request, playback.itemID == current,
+              surface == nil, !needsEditorDecision else { throw OfflinePlaybackStoreError.cancelled }
+        model.reconcileCachedMusic()
+        guard valid, let owner = model.musicConnection(for: entry.scope), model.cachedMusicEntries.contains(where: { $0.id == id && $0.revision == entry.revision }) else {
+            model.offlinePlayback.remove(id)
+            throw OfflinePlaybackStoreError.notCached
+        }
+        _ = try lease.validatedURL()
+        cancelFetch()
+        emailDocument = nil
+        model.musicViewer = self
+        playingCachedMusic = (owner, entry.id, entry.scope)
+        playback.startOffline(lease)
+        surface = .nowPlaying
+    }
+
+    /// Resolve the row against the current store and file before displacing a
+    /// player, an editor or an in-flight preview. Never fall back to a name.
+    func openHistory(_ entries: [MediaHistoryEntry], at index: Int, startOver: Bool = false) async throws {
+        let token = UUID(), previous = playback.itemID
+        pendingCachedMusic = nil
+        openingHistory = token
+        defer { if openingHistory == token { openingHistory = nil } }
+        let selection = try await model.mediaHistory.selection(entries, at: index)
+        try Task.checkCancellation()
+        guard openingHistory == token, previous == playback.itemID else { throw CancellationError() }
+        // A changed visible list requires a fresh tap, not Play All of a subset.
+        if entries[index].kind == .music, selection.entries.count != entries.count {
+            throw MediaHistoryError.unavailable
+        }
+        whenEditorReleased {
+            self.cancelFetch()
+            self.emailDocument = nil
+            guard self.playback.startHistory(selection.entries, at: selection.index, startOver: startOver) else { return }
+            self.surface = self.playback.isRoutedVideo ? .video : .nowPlaying
+        }
+    }
+
     /// An opaque cache ID is not a FileRef or a writable location. Acquire
     /// before changing the player or its surface, so a stale row cannot
     /// disturb current playback or fall through to the original connection.
     func openOffline(_ id: UUID) throws {
         let lease = try model.offlinePlayback.acquire(id)
+        guard !lease.entry.scope.hasPrefix(PlayedMusicPolicy.scopePrefix) else { throw OfflinePlaybackStoreError.notCached }
         whenEditorReleased {
             // A pending attachment must not replace this newer playback choice.
-            self.endEmailFetch()
+            self.cancelFetch()
             self.emailDocument = nil
             self.playback.startOffline(lease)
             self.surface = self.playback.isRoutedVideo ? .video : .nowPlaying
@@ -345,24 +471,31 @@ final class ViewerCenter: ObservableObject {
     }
 
     private func route(_ item: EngineItem, location: LocationRef, directory: String, siblings: [EngineItem]) {
-        guard model.allowsFolderRoute(location), !model.isSampleFixture(location) else { return }
+        guard model.allowsFolderRoute(location), !model.isSampleFixture(location), item.musicScope?.isCurrent != false else { return }
         let file = FileRef(item, location: location, directory: directory)
-        endEmailFetch()
+        cancelFetch()
         if model.isEmail(location) { openEmail(file); return }
         if emailImage != nil { emailImage = nil }
         switch ViewerRouter.route(for: item.name) {
         case .video, .audio:
-            let media = siblings.filter { !$0.isDir && ViewerRouter.isPlayable($0.name) }
-            let files = media.map { FileRef($0, location: location, directory: directory) }
-            let start = media.firstIndex { $0.name == item.name } ?? 0
-            playback.start(files.isEmpty ? [file] : files, at: files.isEmpty ? 0 : start)
+            let kind = ViewerRouter.route(for: item.name)
+            let media = siblings.filter { !$0.isDir && ViewerRouter.route(for: $0.name) == kind }
+            // Never replace the selected rendition with a stale or edited sibling.
+            if let index = media.firstIndex(where: { $0.id.utf8.elementsEqual(item.id.utf8) && $0.audio == item.audio
+                && $0.modTime == item.modTime && $0.hasSize == item.hasSize && $0.size == item.size
+                && $0.musicScope === item.musicScope }) {
+                guard playback.start(media.map { FileRef($0, location: location, directory: directory) }, at: index) else { return }
+            } else {
+                guard playback.start([file], at: 0) else { return }
+            }
             surface = ViewerRouter.route(for: item.name) == .video ? .video : .nowPlaying
         case .image:
             let images = siblings.filter { !$0.isDir && ViewerRouter.route(for: $0.name) == .image }
-            gallery = ImageGallery(
-                files: images.map { FileRef($0, location: location, directory: directory) },
-                index: images.firstIndex { $0.name == item.name } ?? 0
-            )
+            if let index = images.firstIndex(where: { $0.id == item.id }) {
+                gallery = ImageGallery(files: images.map { FileRef($0, location: location, directory: directory) }, index: index)
+            } else {
+                gallery = ImageGallery(files: [file], index: 0)
+            }
             surface = .images
         case .quickLook:
             openDocument(file)
@@ -395,9 +528,7 @@ final class ViewerCenter: ObservableObject {
         closeSurface()
         emailDocument = nil
         let id = UUID().uuidString
-        openingEmail = (file, id)
-        fetching = FetchState(id: id, name: file.name)
-        emailFetch = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
             defer { if self.openingEmail?.id == id { self.finishEmailFetch() } }
             do {
@@ -445,6 +576,7 @@ final class ViewerCenter: ObservableObject {
                 self.fetchError = PlaybackText.readMessage(code: (error as? EngineFailure)?.code ?? "other")
             }
         }
+        beginEmailFetch(for: file, id: id, task: task)
     }
 
     // Reject disguised playlists and other text or container types before
@@ -490,6 +622,15 @@ final class ViewerCenter: ObservableObject {
 
     #endif
 
+    /// Bind progress and cancellation together. This transition only tracks
+    /// an existing task; creation of real attachment requests stays gated.
+    func beginEmailFetch(for file: FileRef, id: String, task: Task<Void, Never>) {
+        endEmailFetch()
+        openingEmail = (file, id)
+        fetching = FetchState(id: id, name: file.name)
+        emailFetch = task
+    }
+
     private func finishEmailFetch() {
         if fetching?.id == openingEmail?.id { fetching = nil }
         openingEmail = nil
@@ -508,7 +649,8 @@ final class ViewerCenter: ObservableObject {
         let files = items.filter { !$0.isDir && ViewerRouter.isPlayable($0.name) }.map { FileRef($0, location: location, directory: directory) }
         guard let first = files.first else { return }
         whenEditorReleased {
-            self.playback.start(files, at: 0)
+            guard self.playback.start(files, at: 0) else { return }
+            self.cancelFetch()
             self.surface = ViewerRouter.route(for: first.name) == .video ? .video : .nowPlaying
         }
     }
@@ -516,9 +658,14 @@ final class ViewerCenter: ObservableObject {
     /// Text and code files open in the editor.
     func openEditor(_ file: FileRef) {
         guard model.allowsFolderRoute(file.location), !model.isEmail(file.location), !model.isSampleFixture(file.location) else { return }
-        let id = EditorDocumentID(location: file.location, path: file.path)
+        cancelFetch()
+        if model.isTelegram(file.location), file.telegramSource == nil {
+            problem = ViewerProblem(file: file)
+            return
+        }
+        let id = EditorDocumentID(location: file.location, path: file.path, handle: file.handle)
         if surface == .editor, editor?.id == id { return }
-        var io: TextFileIO = EngineTextFileIO(model: model)
+        var io: TextFileIO = EngineTextFileIO(model: model, readRequest: fetchRequest)
         #if DEBUG
         io = EditorFixtures.textIO(io)
         #endif
@@ -537,12 +684,11 @@ final class ViewerCenter: ObservableObject {
     func openDocument(_ file: FileRef) {
         guard model.allowsFolderRoute(file.location), !model.isSampleFixture(file.location) else { return }
         if model.isEmail(file.location) { openEmail(file); return }
-        Task {
-            guard let url = await localCopy(of: file) else { return }
+        openCopy(of: file) { url in
             if QLPreviewController.canPreview(url as NSURL) {
-                quickLookURL = url
+                self.quickLookURL = url
             } else {
-                problem = ViewerProblem(file: file)
+                self.problem = ViewerProblem(file: file)
             }
         }
     }
@@ -555,9 +701,7 @@ final class ViewerCenter: ObservableObject {
             if let preview { shareFile = ShareFile(url: preview.url, emailPreview: preview, emailSource: file.location) }
             return
         }
-        Task {
-            if let url = await localCopy(of: file) { shareFile = ShareFile(url: url) }
-        }
+        openCopy(of: file) { self.shareFile = ShareFile(url: $0) }
     }
 
     func copy(_ file: FileRef) {
@@ -570,6 +714,9 @@ final class ViewerCenter: ObservableObject {
         if model.isEmail(file.location) {
             guard let handle = file.handle, EmailCopyAdapter.isExactHandle(handle), EmailCopyAdapter.isSafeLeaf(file.name) else { return nil }
             plan.sourcePaths[file.name] = handle
+        } else if model.isTelegram(file.location) {
+            guard let path = file.telegramSource else { return nil }
+            plan.sourcePaths[file.name] = path
         }
         return plan
     }
@@ -593,7 +740,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     func closeSurface() {
-        endEmailFetch()
+        cancelFetch()
         if surface == .video { closeVideo(for: playback.itemID); return }
         if surface == .images { gallery = nil }
         if surface == .editor {
@@ -614,7 +761,7 @@ final class ViewerCenter: ObservableObject {
 
     /// The location is going away: drop viewer state that refers to it.
     func forget(_ location: LocationRef) {
-        if openingEmail?.file.location == location { endEmailFetch() }
+        if openingEmail?.file.location == location || openingCopy?.location == location { cancelFetch() }
         if shareFile?.emailSource == location { shareFile = nil }
         if emailDocument?.file.location == location { emailDocument = nil }
         if emailImage?.file.location == location { closeSurface() }
@@ -639,44 +786,85 @@ final class ViewerCenter: ObservableObject {
     }
 
     func cancelFetch() {
-        if openingEmail != nil { endEmailFetch(); return }
-        guard let id = fetching?.id else { return }
-        Task { _ = try? await EngineClient.call(EngineRequest(op: "transferCancel", id: id)) }
+        pendingCachedMusic = nil
+        openingHistory = nil
+        endEmailFetch()
+        guard let copy = openingCopy else { return }
+        openingCopy = nil
+        fetching = nil
+        if let transfer = copy.transfer { cancelTransfer(transfer) }
     }
 
-    /// A local URL for the file: the file itself when it's on this device,
-    /// otherwise a temporary copy fetched with progress.
-    func localCopy(of file: FileRef) async -> URL? {
-        guard model.allowsFolderRoute(file.location), !model.isEmail(file.location), !model.isSampleFixture(file.location) else { return nil }
-        do {
-            let spec = try model.spec(for: file.location, directory: file.directory)
-            if spec.kind == "local" {
-                return URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
-            }
-            let folder = openedRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let started = try await EngineClient.call(EngineRequest(
-                op: "transferStart", action: "copy", src: spec, dst: EngineSpec(kind: "local", root: folder.path),
-                srcPath: file.name, dstPath: file.name, replace: false
-            ))
-            guard let id = started.data?.id else { throw EngineFailure(code: "other", message: "", data: nil) }
-            fetching = FetchState(id: id, name: file.name, total: file.size)
-            defer { fetching = nil }
-            while true {
-                let data = try await EngineClient.call(EngineRequest(op: "transferStatus", id: id)).data
-                fetching?.bytes = data?.bytes ?? 0
-                if data?.hasTotal == true { fetching?.total = data?.total }
-                switch data?.state {
-                case "completed": return folder.appendingPathComponent(file.name)
-                case "canceled": return nil
-                case "failed": throw EngineFailure(code: data?.code ?? "other", message: "", data: nil)
-                default: try await Task.sleep(for: .milliseconds(150))
+    private func cancelTransfer(_ id: String) {
+        Task { [fetchRequest] in _ = try? await fetchRequest(EngineRequest(op: "transferCancel", id: id)) }
+    }
+
+    /// Claim the request before yielding, even while waiting for transferStart.
+    /// Cancellation can race a successful operation; only this token may present it.
+    private func openCopy(of file: FileRef, present: @escaping (URL) -> Void) {
+        cancelFetch()
+        let token = UUID()
+        openingCopy = (token, file.location, nil)
+        Task {
+            guard self.openingCopy?.token == token else { return }
+            var staging: URL?
+            defer {
+                if let staging { try? FileManager.default.removeItem(at: staging) }
+                if self.openingCopy?.token == token {
+                    self.openingCopy = nil
+                    self.fetching = nil
                 }
             }
-        } catch {
-            fetchError = PlaybackText.readMessage(code: (error as? EngineFailure)?.code ?? "other")
-            fetchErrorName = file.name
-            return nil
+            do {
+                guard NameRules.problem(for: file.name) == nil,
+                      !self.model.isTelegram(file.location) || file.telegramSource != nil else {
+                    throw EngineFailure(code: "notfound", message: "", data: nil)
+                }
+                let spec = try self.model.spec(for: file.location, directory: file.directory)
+                if spec.kind == "local" {
+                    present(URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name))
+                    return
+                }
+                let folder = self.openedRoot.appendingPathComponent(token.uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                staging = folder
+                let url = folder.appendingPathComponent(file.name)
+                #if DEBUG
+                if let data = self.model.telegramSampleData(file) {
+                    try data.write(to: url)
+                    staging = nil
+                    present(url)
+                    return
+                }
+                #endif
+                self.fetching = FetchState(id: token.uuidString, name: file.name, total: file.size)
+                let started = try await self.fetchRequest(EngineRequest(
+                    op: "transferStart", action: "copy", src: spec, dst: EngineSpec(kind: "local", root: folder.path),
+                    srcPath: spec.kind == "telegram" ? file.openPath : file.name, dstPath: file.name, replace: false
+                ))
+                guard let id = started.data?.id else { throw EngineFailure(code: "other", message: "", data: nil) }
+                guard self.openingCopy?.token == token else { self.cancelTransfer(id); return }
+                self.openingCopy?.transfer = id
+                while self.openingCopy?.token == token {
+                    let data = try await self.fetchRequest(EngineRequest(op: "transferStatus", id: id)).data
+                    guard self.openingCopy?.token == token else { return }
+                    self.fetching?.bytes = data?.bytes ?? 0
+                    if data?.hasTotal == true { self.fetching?.total = data?.total }
+                    switch data?.state {
+                    case "completed":
+                        staging = nil
+                        present(url)
+                        return
+                    case "canceled": return
+                    case "failed": throw EngineFailure(code: data?.code ?? "other", message: "", data: nil)
+                    default: try await Task.sleep(for: .milliseconds(150))
+                    }
+                }
+            } catch {
+                guard self.openingCopy?.token == token else { return }
+                self.fetchErrorName = file.name
+                self.fetchError = PlaybackText.readMessage(code: (error as? EngineFailure)?.code ?? "other")
+            }
         }
     }
 
@@ -818,16 +1006,29 @@ private struct FetchProgressView: View {
             Text("Opening “\(fetch.name)”…").font(.headline).multilineTextAlignment(.center)
             if let total = fetch.total, total > 0 {
                 ProgressView(value: Double(min(fetch.bytes, total)), total: Double(total))
-                Text("\(FileText.bytes(fetch.bytes)) of \(FileText.bytes(total))").font(.footnote).foregroundStyle(.secondary)
+                Text("\(FileText.bytes(fetch.bytes)) of \(FileText.bytes(total))").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
             } else {
                 ProgressView()
             }
-            Button("Cancel", role: .cancel, action: cancel).frame(minHeight: 44)
+            Button(role: .cancel, action: cancel) {
+                Text("Cancel").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
         }
         .padding(20)
         .frame(maxWidth: 320)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
         .accessibilityElement(children: .contain)
+        // Say what's happening when the progress card appears (a11y pass §4.6).
+        .task(id: fetch.id) {
+            AccessibilityNotification.Announcement(FetchProgressText.announcement(name: fetch.name)).post()
+        }
+    }
+}
+
+enum FetchProgressText {
+    /// Spoken when a file starts downloading so it can be opened.
+    static func announcement(name: String) -> String {
+        String(localized: "Downloading \(name)", comment: "VoiceOver announcement when a file starts downloading so it can be opened; the argument is the file name.")
     }
 }
 
@@ -871,7 +1072,7 @@ struct ViewerColumn: View {
     var body: some View {
         switch viewer.surface {
         case .video: VideoViewerScreen(presented: false)
-        case .nowPlaying: NowPlayingView()
+        case .nowPlaying: NowPlayingView(inColumn: true)
         case .images: ViewerImages()
         case .editor: EditorViewerScreen()
         case nil: EmptyView()
@@ -891,7 +1092,7 @@ private struct ViewerImages: View {
             } actions: {
                 FileActionsMenu(file: image.file)
             } content: {
-                ZoomableImage(image: image.image).accessibilityLabel(image.file.name)
+                ZoomableImageView(image: image.image, name: image.file.name)
             }
             .viewerActions(.images)
         } else {

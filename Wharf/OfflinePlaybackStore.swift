@@ -16,6 +16,10 @@ struct OfflinePlaybackEntry: Codable, Identifiable, Equatable, Sendable {
     let revision: String
     let insertedAt: Date
     fileprivate(set) var lastPlayedAt: Date?
+    // Committed in the same rename as the verified payload. Prior indexes may
+    // still be present after a crash, even with identical digests and dates.
+    fileprivate(set) var supersededIDs: [UUID]?
+    fileprivate(set) var musicInfo: CachedMusicInfo?
 }
 
 /// One-shot start permit shared by the store and the serial fixture bridge.
@@ -133,6 +137,8 @@ final class OfflinePlaybackStore {
     nonisolated static let defaultLimit: Int64 = 4_000_000_000
 
     private(set) var entries: [OfflinePlaybackEntry] = []
+    // Fence captures awaiting a reservation, independently of the active writer.
+    private(set) var captureGeneration = UUID()
     // Retained payload limit; usedBytes also includes the current stage's reported bytes.
     private(set) var limitBytes: Int64
     private(set) var loadFailed = false
@@ -154,6 +160,7 @@ final class OfflinePlaybackStore {
         let scope: String
         let revision: String
         let expectedBytes: Int64?
+        let isCapture: Bool
         let onUnclaimedFence: ((UUID) -> Void)?
         var admitted = true
         var written: Int64 = 0
@@ -209,21 +216,33 @@ final class OfflinePlaybackStore {
 
     func setLimit(_ bytes: Int64) {
         let newLimit = Self.clampedLimit(bytes)
-        if newLimit < limitBytes || newLimit == 0 { fenceWriter() }
+        if newLimit < limitBytes || newLimit == 0 {
+            captureGeneration = UUID()
+            fenceWriter()
+        }
         limitBytes = newLimit
         defaults.set(newLimit, forKey: Self.limitKey)
         reconcile()
     }
 
     func clear() {
+        captureGeneration = UUID()
         fenceWriter()
         clearRequested = true
         reconcile()
     }
 
-    func remove(_ id: UUID) {
-        guard entries.contains(where: { $0.id == id }) || deleting.contains(id) else { return }
-        deleting.insert(id)
+    func remove(_ id: UUID) { removeEntries([id]) }
+
+    /// One ownership change may retire a whole library. Fence before the
+    /// single reconciliation, not once per snapshot.
+    func removeEntries(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        captureGeneration = UUID()
+        let retired = entries.filter { ids.contains($0.id) }
+        guard !retired.isEmpty || !ids.isDisjoint(with: deleting) else { return }
+        if let writer = active, writer.isCapture, retired.contains(where: { $0.scope == writer.scope }) { fenceWriter() }
+        deleting.formUnion(retired.map(\.id))
         reconcile()
     }
 
@@ -269,10 +288,12 @@ final class OfflinePlaybackStore {
     }
 
     func begin(name: String, mediaKind: OfflinePlaybackMediaKind, scope: String, revision: String,
-               expectedBytes: Int64?, onUnclaimedFence: ((UUID) -> Void)? = nil) throws -> OfflinePlaybackReservation {
+               expectedBytes: Int64?, diskHeadroom: Int64 = 0, stageExtension: String? = nil, onUnclaimedFence: ((UUID) -> Void)? = nil) throws -> OfflinePlaybackReservation {
         guard active == nil else { throw OfflinePlaybackStoreError.busy }
         guard limitBytes > 0 else { throw OfflinePlaybackStoreError.disabled }
-        guard Self.validName(name), Self.validScope(scope), Self.validRevision(revision),
+        guard diskHeadroom >= 0,
+              stageExtension.map({ ["flac", "m4a", "mp3"].contains($0) }) ?? true,
+              Self.validName(name), Self.validScope(scope), Self.validRevision(revision),
               expectedBytes.map({ $0 > 0 }) ?? true else { throw OfflinePlaybackStoreError.invalidRequest }
         if let expectedBytes, expectedBytes > limitBytes { throw OfflinePlaybackStoreError.exceedsLimit }
         let revision = revision.lowercased()
@@ -281,14 +302,17 @@ final class OfflinePlaybackStore {
         guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
         // Do not fund staging from bytes that a failed limit trim has yet to reclaim.
         guard used <= limitBytes else { throw OfflinePlaybackStoreError.insufficientRoom }
-        guard !entries.contains(where: { $0.scope == scope && $0.revision == revision }) else { throw OfflinePlaybackStoreError.duplicate }
+        // A capture's provisional revision isn't proof that the old file is intact.
+        if stageExtension == nil, entries.contains(where: { $0.scope == scope && $0.revision == revision }) {
+            throw OfflinePlaybackStoreError.duplicate
+        }
         let allowance: Int64
         if let expectedBytes {
             // One known stage may sit alongside the retained cache. Its entire allowance
             // is bounded by the retained limit at admission and must fit on disk right now.
             // The plan only checks feasibility; no entry is retired until verified publication.
             _ = try evictionPlan(used: used, incoming: expectedBytes, allowEviction: true)
-            guard let free = capacity(staging), expectedBytes <= free else { throw OfflinePlaybackStoreError.insufficientSpace }
+            guard let free = capacity(staging), free >= diskHeadroom, expectedBytes <= free - diskHeadroom else { throw OfflinePlaybackStoreError.insufficientSpace }
             allowance = expectedBytes
         } else {
             // Unknown lengths never evict, and the entire allowance is reserved by this one writer.
@@ -301,7 +325,7 @@ final class OfflinePlaybackStore {
         let id = UUID()
         let directory = stageDirectory(id)
         let reservation = OfflinePlaybackReservation(id: id, directory: directory,
-                                                     file: directory.appendingPathComponent("payload"), allowance: allowance)
+                                                     file: directory.appendingPathComponent(stageExtension.map { "payload." + $0 } ?? "payload"), allowance: allowance)
         var created = false
         let stageIdentity: DirectoryIdentity
         do {
@@ -319,13 +343,32 @@ final class OfflinePlaybackStore {
             throw OfflinePlaybackStoreError.storageUnavailable
         }
         active = Writer(reservation: reservation, stageIdentity: stageIdentity, name: name, mediaKind: mediaKind,
-                        scope: scope, revision: revision, expectedBytes: expectedBytes, onUnclaimedFence: onUnclaimedFence)
+                        scope: scope, revision: revision, expectedBytes: expectedBytes,
+                        isCapture: stageExtension != nil, onUnclaimedFence: onUnclaimedFence)
         return reservation
+    }
+
+    /// Descriptor handoff only. A bridge call cannot choose a destination or
+    /// reopen an untrusted path, and an existing file is never overwritten.
+    func openCaptureFile(_ reservation: OfflinePlaybackReservation) throws -> Int32 {
+        guard let writer = active, writer.admitted, writer.reservation.id == reservation.id,
+              writer.reservation.file == reservation.file else { throw OfflinePlaybackStoreError.cancelled }
+        try requireLayout()
+        let dir = Darwin.open(writer.reservation.directory.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)
+        guard dir >= 0 else { throw posixError() }
+        defer { Darwin.close(dir) }
+        var info = stat()
+        guard fstat(dir, &info) == 0, info.st_dev == writer.stageIdentity.device, info.st_ino == writer.stageIdentity.inode,
+              info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else { throw OfflinePlaybackStoreError.storageUnavailable }
+        let descriptor = WharfCreateCapture(dir, writer.reservation.file.lastPathComponent)
+        guard descriptor >= 0 else { throw posixError() }
+        return descriptor
     }
 
     /// A terminal callback. The transport verifies the digest and closes the file first;
     /// the store separately checks the exact length and file type before atomic publication.
-    func finish(_ id: UUID, verifiedBytes: Int64) throws -> OfflinePlaybackEntry {
+    func finish(_ id: UUID, verifiedBytes: Int64, contentDigest: String? = nil,
+                musicInfo: CachedMusicInfo? = nil) throws -> OfflinePlaybackEntry {
         guard let writer = active, writer.reservation.id == id else { throw OfflinePlaybackStoreError.cancelled }
         defer { abort(id) } // No-op once the reservation has been consumed by publication.
         guard writer.admitted else { throw OfflinePlaybackStoreError.cancelled }
@@ -334,13 +377,20 @@ final class OfflinePlaybackStore {
               writer.expectedBytes.map({ $0 == verifiedBytes }) ?? true else {
             throw OfflinePlaybackStoreError.invalidPayload
         }
-        let entry = OfflinePlaybackEntry(id: id, name: writer.name, mediaKind: writer.mediaKind,
-                                         byteCount: verifiedBytes, scope: writer.scope, revision: writer.revision,
+        let revision = contentDigest ?? writer.revision
+        guard Self.validRevision(revision), revision == revision.lowercased() else {
+            throw OfflinePlaybackStoreError.invalidPayload
+        }
+        var entry = OfflinePlaybackEntry(id: id, name: writer.name, mediaKind: writer.mediaKind,
+                                         byteCount: verifiedBytes, scope: writer.scope, revision: revision,
                                          insertedAt: clock(), lastPlayedAt: nil)
+        if writer.isCapture, writer.mediaKind == .audio, contentDigest != nil, writer.scope.hasPrefix(PlayedMusicPolicy.scopePrefix) {
+            entry.musicInfo = musicInfo
+        }
         let source = writer.reservation.directory
         let destination = entryDirectory(id)
         let victims: [OfflinePlaybackEntry]
-        let retainedBytes: Int64
+        var retainedBytes: Int64
         do {
             try requireLayout()
             // Do not let reconciliation clean up a colliding destination. Rename also checks
@@ -349,7 +399,7 @@ final class OfflinePlaybackStore {
             refresh(trim: false)
             guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
             guard isAdmitted(id) else { throw OfflinePlaybackStoreError.cancelled }
-            guard !entries.contains(where: { $0.scope == writer.scope && $0.revision == writer.revision }) else {
+            if contentDigest == nil, entries.contains(where: { $0.scope == writer.scope && $0.revision == revision }) {
                 throw OfflinePlaybackStoreError.duplicate
             }
             guard let stage = try node(at: source), stage.isPrivateDirectory, stage.identity == writer.stageIdentity,
@@ -357,7 +407,10 @@ final class OfflinePlaybackStore {
                   try children(of: source).map(\.lastPathComponent) == [writer.reservation.file.lastPathComponent] else {
                 throw OfflinePlaybackStoreError.invalidPayload
             }
-            victims = try evictionPlan(used: used, incoming: verifiedBytes, allowEviction: writer.expectedBytes != nil)
+            let prior = contentDigest == nil ? [] : entries.filter { $0.scope == writer.scope }
+            victims = try evictionPlan(used: used, incoming: verifiedBytes,
+                                       allowEviction: writer.expectedBytes != nil, replacing: prior)
+            if !prior.isEmpty { entry.supersededIDs = prior.map(\.id) }
             retainedBytes = victims.reduce(used) { $0 - $1.byteCount } + verifiedBytes
             try moveExclusively(writer.reservation.file, to: payload(in: source, name: writer.name))
             try writeIndex(entry, in: source)
@@ -383,7 +436,7 @@ final class OfflinePlaybackStore {
         active = nil
         var cleanupFailed = false
         for victim in victims {
-            do { _ = try discard(victim.id) }
+            do { try add(discard(victim.id), to: &retainedBytes) }
             catch { cleanupFailed = true }
         }
         // Unreclaimed bytes cannot fund another stage. Reconcile retries pending deletions;
@@ -419,7 +472,7 @@ final class OfflinePlaybackStore {
                   let currentParent = try node(at: directory), currentParent.isPrivateDirectory,
                   currentParent.identity == parent.identity,
                   let current = try node(at: url), current.isRegular, current.singleLink,
-                  current.identity == leaf.identity, current.size == leaf.size else {
+                  current.version == leaf.version else {
                 throw OfflinePlaybackStoreError.notCached
             }
         }, releasePin: { [self] in
@@ -507,13 +560,17 @@ final class OfflinePlaybackStore {
 
     private func sortEntries() { entries.sort(by: Self.moreRecent) }
 
-    /// Pending retired bytes count toward `used` but aren't candidates; neither are pinned entries.
-    private func evictionPlan(used: Int64, incoming: Int64, allowEviction: Bool) throws -> [OfflinePlaybackEntry] {
+    /// Retire prior captures first, even below the cap. A pin may lose its index
+    /// but not its payload, so neither it nor pending removals can fund a fill.
+    private func evictionPlan(used: Int64, incoming: Int64, allowEviction: Bool,
+                              replacing prior: [OfflinePlaybackEntry] = []) throws -> [OfflinePlaybackEntry] {
         let availableForOld = limitBytes - incoming
         var remaining = used
-        var victims: [OfflinePlaybackEntry] = []
+        var victims = prior
+        for entry in prior where !isPinned(entry.id) { remaining -= entry.byteCount }
         if allowEviction {
-            for entry in entries.reversed() where remaining > availableForOld && !isPinned(entry.id) {
+            let replaced = Set(prior.map(\.id))
+            for entry in entries.reversed() where remaining > availableForOld && !replaced.contains(entry.id) && !isPinned(entry.id) {
                 victims.append(entry)
                 remaining -= entry.byteCount
             }
@@ -542,7 +599,8 @@ final class OfflinePlaybackStore {
             }
 
             var seenIDs: Set<UUID> = []
-            var seenKeys: Set<Key> = []
+            var candidates: [OfflinePlaybackEntry] = []
+            var superseded: [String: Set<UUID>] = [:]
             let directories = try children(of: published).sorted { $0.lastPathComponent < $1.lastPathComponent }
             for directory in directories {
                 do {
@@ -554,14 +612,26 @@ final class OfflinePlaybackStore {
                     if limitBytes == 0 || clearRequested || deleting.contains(id) {
                         let remaining = try discard(id)
                         try add(remaining, to: &retiredBytes)
-                    } else if let entry = try readEntry(id), seenKeys.insert(Key(entry)).inserted {
-                        visible.append(entry)
+                    } else if let entry = try readEntry(id, superseded: &superseded) {
+                        candidates.append(entry)
                     } else {
                         let remaining = try discard(id)
                         try add(remaining, to: &retiredBytes)
                     }
                 } catch {
                     failed = true
+                }
+            }
+            // Resolve committed replacements before ordinary (scope, revision)
+            // deduplication or trimming. Neither directory order nor clocks tell
+            // us which verified copy replaced the other.
+            var seenKeys: Set<Key> = []
+            for entry in candidates {
+                if superseded[entry.scope]?.contains(entry.id) != true, seenKeys.insert(Key(entry)).inserted {
+                    visible.append(entry)
+                } else {
+                    do { try add(discard(entry.id), to: &retiredBytes) }
+                    catch { failed = true }
                 }
             }
             deleting.formIntersection(seenIDs)
@@ -615,14 +685,17 @@ final class OfflinePlaybackStore {
         return 0
     }
 
-    private func readEntry(_ id: UUID) throws -> OfflinePlaybackEntry? {
+    private func readEntry(_ id: UUID, superseded: inout [String: Set<UUID>]) throws -> OfflinePlaybackEntry? {
         let directory = entryDirectory(id)
         guard try node(at: directory)?.isDirectory == true,
               let size = try regularSize(at: index(in: directory)), size > 0, size <= 16_384 else { return nil }
         let data = try Data(contentsOf: index(in: directory))
         guard let entry = try? JSONDecoder().decode(OfflinePlaybackEntry.self, from: data), entry.id == id,
               Self.validName(entry.name), Self.validScope(entry.scope), Self.validRevision(entry.revision),
-              entry.revision == entry.revision.lowercased(), entry.byteCount > 0 else { return nil }
+              entry.revision == entry.revision.lowercased(), entry.byteCount > 0,
+              entry.musicInfo?.isValid != false else { return nil }
+        // Even if the OS purged the new payload, its committed retirement stands.
+        if let prior = entry.supersededIDs { superseded[entry.scope, default: []].formUnion(prior) }
         let file = payload(in: directory, name: entry.name)
         guard try regularSize(at: file) == entry.byteCount else { return nil }
         // A promotion contains only these two files. Remove interrupted atomic index-write artifacts.
@@ -638,7 +711,9 @@ final class OfflinePlaybackStore {
     }
 
     private func writeIndex(_ entry: OfflinePlaybackEntry, in directory: URL) throws {
-        try JSONEncoder().encode(entry).write(to: index(in: directory), options: .atomic)
+        let data = try JSONEncoder().encode(entry)
+        guard data.count <= 16_384 else { throw OfflinePlaybackStoreError.storageUnavailable }
+        try data.write(to: index(in: directory), options: .atomic)
     }
 
     private func add(_ bytes: Int64, to total: inout Int64) throws {
@@ -694,6 +769,9 @@ final class OfflinePlaybackStore {
         let size: Int64
         let singleLink: Bool
         let identity: DirectoryIdentity
+        // ctime and mtime with nanoseconds on the audio itself. Updating
+        // the parent index (LRU/Clear) must not break a reader's lease.
+        let version: LocalTransferVersion
         let owner: uid_t
         var isPrivateDirectory: Bool { isDirectory && owner == geteuid() && mode & 0o077 == 0 }
         var isDirectory: Bool { mode & mode_t(S_IFMT) == mode_t(S_IFDIR) }
@@ -707,7 +785,8 @@ final class OfflinePlaybackStore {
             throw posixError()
         }
         return Node(mode: info.st_mode, size: info.st_size, singleLink: info.st_nlink == 1,
-                    identity: DirectoryIdentity(device: info.st_dev, inode: info.st_ino), owner: info.st_uid)
+                    identity: DirectoryIdentity(device: info.st_dev, inode: info.st_ino),
+                    version: DownloadDestination.version(of: info), owner: info.st_uid)
     }
 
     private func regularSize(at url: URL) throws -> Int64? {

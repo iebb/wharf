@@ -62,12 +62,21 @@ struct OfflinePlaybackRoutingTests {
             usesPrivateKey: false, hostKey: "", fingerprint: UUID().uuidString)]
         let attachment = FileRef(location: .connection(connectionID), directory: "", name: "note.txt",
                                  size: nil, handle: "\(UUID().uuidString).opaque")
-        // Stay on MainActor: the fetch task has not performed any I/O.
-        fixture.viewer.openEmail(attachment, mimeType: "text/plain")
-        try #require(fixture.viewer.fetching != nil)
+        // Test pending work, not whether the separate email pilot is enabled.
+        // This task can't run until this synchronous MainActor test returns.
+        if !EmailEngine.enabled {
+            fixture.viewer.openEmail(attachment, mimeType: "text/plain")
+            #expect(fixture.viewer.fetching == nil)
+        }
+        let task = Task { @MainActor in }
+        let id = UUID().uuidString
+        fixture.viewer.beginEmailFetch(for: attachment, id: id, task: task)
+        try #require(fixture.viewer.fetching?.id == id)
         #expect(throws: OfflinePlaybackStoreError.notCached) { try fixture.viewer.openOffline(UUID()) }
-        #expect(fixture.viewer.fetching != nil)
+        #expect(fixture.viewer.fetching?.id == id)
+        #expect(!task.isCancelled)
         try fixture.viewer.openOffline(entry.id)
+        #expect(task.isCancelled)
         #expect(fixture.viewer.fetching == nil)
         #expect(fixture.viewer.emailDocument == nil)
         #expect(fixture.playback.offlineEntryID == entry.id)

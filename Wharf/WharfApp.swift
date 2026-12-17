@@ -1,3 +1,4 @@
+import WidgetKit
 import SwiftUI
 
 @main
@@ -7,6 +8,7 @@ struct WharfApp: App {
     @StateObject private var viewer: ViewerCenter
 
     init() {
+        LyricActivity.cleanUpAbandonedSessions()
         let model = AppModel()
         let playback = PlaybackController(model: model)
         _model = StateObject(wrappedValue: model)
@@ -28,14 +30,42 @@ struct WharfApp: App {
     }
 }
 
-/// Home-only destinations. Offline playback is not a LocationRef and cannot be written to.
+/// Only real locations have a LocationRef and can be transfer destinations.
 enum HomeDestination: Hashable {
     case location(LocationRef)
+    case media(MediaLibrary)
     case offlinePlayback
+
+    var library: MediaLibrary? {
+        if case .media(let library) = self { library } else { nil }
+    }
 }
 
 /// The compact stack accepts this marker alongside its existing FolderRoutes.
 struct OfflinePlaybackRoute: Hashable { }
+
+/// A saved location ID can outlive the directory it points at. Don't reuse
+/// the old listing, selection or confirmations if the binding changes.
+struct BrowserBinding: Hashable {
+    let location: LocationRef
+    var connection: Connection?
+    var bookmark: Data?
+    var revision: UUID?
+
+    @MainActor static func all(in model: AppModel) -> [LocationRef: BrowserBinding] {
+        var result: [LocationRef: BrowserBinding] = [:]
+        for var place in model.connections where place.service != .email && !place.service.isSampleFixture {
+            let key = LocationRef.connection(place.id)
+            place.name = "" // Renaming a connection does not change its root.
+            result[key] = BrowserBinding(location: key, connection: place, revision: model.placeRevisions[key])
+        }
+        for folder in model.pickedFolders {
+            let key = LocationRef.folder(folder.id)
+            result[key] = BrowserBinding(location: key, bookmark: folder.bookmark, revision: model.placeRevisions[key])
+        }
+        return result
+    }
+}
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
@@ -49,6 +79,25 @@ struct RootView: View {
     /// iPad starts on Home in the content pane; choosing a place selects it.
     @State private var selected: HomeDestination?
     @State private var offlinePlayerReturn: OfflinePlaybackView.ReturnAnchor?
+    @State private var mediaPlayerReturn: UUID?
+    @State private var mediaQuery = ""
+    /// Where the detail column's content starts, measured in the window: the
+    /// sidebar's width when it sits beside the detail, about 0 when it's
+    /// hidden (`.detailOnly`) or slid over it.
+    @State private var detailLeading: CGFloat = 0
+    @State private var columns: NavigationSplitViewVisibility = .automatic
+
+    /// Whether the split view's sidebar is showing beside Home (spec §6.1,
+    /// §6.13): Home then leaves Settings and Find a Location to the sidebar.
+    private var sidebarBeside: Bool {
+        HomeChrome.sidebarBeside(regularWidth: sizeClass == .regular, detailLeading: detailLeading)
+    }
+
+    private var sidebarHasMedia: Bool {
+        // An explicitly revealed overlay can obscure only part of Home.
+        // Unlike Settings/search, media entry points shouldn't show twice.
+        sidebarBeside || columns == .all || columns == .doubleColumn
+    }
 
     private func offlinePlayback(inlineTitle: Bool) -> some View {
         OfflinePlaybackView(store: model.offlinePlayback, inlineTitle: inlineTitle,
@@ -63,42 +112,55 @@ struct RootView: View {
         }, set: { if !$0 { model.offlineCacheIssue = nil } })
     }
 
-    private var navigation: some View {
-        Group {
-            if sizeClass == .compact {
-                NavigationStack(path: $phonePath) {
-                    LocationsView(phonePath: $phonePath, padPath: $padPath, selected: $selected, compactLocation: $compactLocation)
-                        .navigationDestination(for: FolderRoute.self) { route in
-                            FolderView(location: route.location, path: route.path)
-                        }
-                        .navigationDestination(for: OfflinePlaybackRoute.self) { _ in
-                            if OfflinePlaybackPilot.enabled { offlinePlayback(inlineTitle: false) }
-                        }
+    /// Keep the same path (library, then any chosen folders) across width
+    /// changes and while an iPad player temporarily replaces the detail column.
+    private func homeStack(isPane: Bool, bindings: [LocationRef: BrowserBinding]) -> some View {
+        NavigationStack(path: $phonePath) {
+            LocationsView(isPane: isPane, sidebarBeside: sidebarBeside, sidebarHasMedia: sidebarHasMedia,
+                          phonePath: $phonePath, padPath: $padPath,
+                          selected: $selected, compactLocation: $compactLocation)
+                .navigationDestination(for: FolderRoute.self) { route in
+                    FolderView(location: route.location, path: route.path, libraryKind: selected?.library?.kind)
+                        .id(bindings[route.location] ?? BrowserBinding(location: route.location))
                 }
+                .navigationDestination(for: MediaLibrary.self) { library in
+                    MediaLibraryView(library: library, playerReturn: $mediaPlayerReturn, query: $mediaQuery) { route in
+                        guard selected == .media(library), phonePath.count == 1 else { return }
+                        compactLocation = route.location
+                        phonePath.append(route)
+                    }
+                    .id(library)
+                }
+                .navigationDestination(for: OfflinePlaybackRoute.self) { _ in
+                    if OfflinePlaybackPilot.enabled { offlinePlayback(inlineTitle: false) }
+                }
+        }
+        .environment(\.pushFolder, PushFolderAction(stack: "phone") { phonePath.append($0) })
+    }
+
+    private var navigation: some View {
+        let bindings = BrowserBinding.all(in: model)
+        return Group {
+            if sizeClass == .compact {
+                homeStack(isPane: false, bindings: bindings)
             } else {
-                NavigationSplitView {
+                NavigationSplitView(columnVisibility: $columns) {
                     LocationsView(isSidebar: true, phonePath: $phonePath, padPath: $padPath, selected: $selected, compactLocation: $compactLocation)
                         .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 360)
                 } detail: {
                     if viewer.surface != nil {
                         ViewerColumn()
                     } else {
-                        // Retain the navigation path in RootView while replacing
-                        // the list. Keeping a hidden NavigationStack here lets its
-                        // toolbar preferences suppress the viewer's own bar.
-                        NavigationStack(path: $padPath) {
-                            if OfflinePlaybackPilot.enabled, selected == .offlinePlayback {
-                                offlinePlayback(inlineTitle: true)
-                            } else if case .location(let location)? = selected {
-                                FolderView(location: location, path: "")
-                                    .id(location)
-                                    .navigationDestination(for: FolderRoute.self) { child in
-                                        FolderView(location: child.location, path: child.path)
-                                    }
+                        Group {
+                            if selected?.library != nil {
+                                homeStack(isPane: true, bindings: bindings)
                             } else {
-                                LocationsView(isPane: true, phonePath: $phonePath, padPath: $padPath, selected: $selected, compactLocation: $compactLocation)
+                                padStack(bindings: bindings)
                             }
                         }
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.frame(in: .global).minX + proxy.safeAreaInsets.leading
+                        } action: { detailLeading = $0 }
                     }
                 }
                 .navigationSplitViewStyle(.balanced)
@@ -106,10 +168,34 @@ struct RootView: View {
         }
     }
 
+    private func padStack(bindings: [LocationRef: BrowserBinding]) -> some View {
+        // Retain the navigation path in RootView while replacing
+        // the list. Keeping a hidden NavigationStack here lets its
+        // toolbar preferences suppress the viewer's own bar.
+        NavigationStack(path: $padPath) {
+            if OfflinePlaybackPilot.enabled, selected == .offlinePlayback {
+                offlinePlayback(inlineTitle: true)
+            } else if case .location(let location)? = selected {
+                FolderView(location: location, path: "")
+                    .id(bindings[location] ?? BrowserBinding(location: location))
+                    .navigationDestination(for: FolderRoute.self) { child in
+                        FolderView(location: child.location, path: child.path)
+                            .id(bindings[child.location] ?? BrowserBinding(location: child.location))
+                    }
+            } else {
+                LocationsView(isPane: true, sidebarBeside: sidebarBeside, sidebarHasMedia: sidebarHasMedia,
+                              phonePath: $phonePath, padPath: $padPath, selected: $selected, compactLocation: $compactLocation)
+            }
+        }
+        .environment(\.pushFolder, PushFolderAction(stack: "pad") { padPath.append($0) })
+    }
+
     var body: some View {
         navigation
-        .tint(.blue)
+        .tint(WharfColor.accent)
         .viewerRoot()
+        .background { MediaLibraryPrivacy(libraryVisible: selected?.library != nil) }
+        .onContinueUserActivity(NSUserActivityTypeLiveActivity, perform: returnToLyrics)
         .overlay {
             // A separate host avoids replacing viewer, conflict, or folder alerts.
             // A compact modal viewer owns presentation until it closes.
@@ -123,6 +209,36 @@ struct RootView: View {
                     } message: { issue in
                         Text(verbatim: issue.message)
                     }
+            }
+        }
+        .onChange(of: phonePath.count) { _, count in
+            viewer.cancelFetch()
+            if selected?.library != nil, count <= 1 {
+                compactLocation = nil
+                if count == 0 { selected = nil }
+            }
+        }
+        .onChange(of: selected?.library) { _, _ in
+            mediaPlayerReturn = nil
+            mediaQuery = ""
+        }
+        .onChange(of: padPath) { _, _ in viewer.cancelFetch() }
+        .onChange(of: BrowserBinding.all(in: model)) { old, current in
+            for (location, previous) in old where current[location] != previous {
+                viewer.forget(location)
+                let removed = current[location] == nil
+                if compactLocation == location {
+                    if let library = selected?.library {
+                        // Don't connect to a replacement account on a library visit.
+                        phonePath = NavigationPath([library])
+                        compactLocation = nil
+                    } else {
+                        phonePath = removed ? NavigationPath() : NavigationPath([FolderRoute(location: location, path: "")])
+                        if removed { compactLocation = nil }
+                    }
+                }
+                padPath.removeAll { $0.location == location }
+                if removed && selected == .location(location) { selected = nil }
             }
         }
         .onChange(of: phonePath.isEmpty) { _, isEmpty in
@@ -139,6 +255,8 @@ struct RootView: View {
             for id in old.subtracting(current) { forgetConnectionRoute(id) }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .background { model.musicCapture?.stop() }
+            if phase == .active { model.reconcileCachedMusic() }
             if OfflinePlaybackPilot.enabled, phase == .background { model.suspendOfflineFill() }
             viewer.playback.updateScenePhase(phase)
             if OfflinePlaybackPilot.enabled, phase == .active { model.offlinePlayback.reconcile() }
@@ -146,12 +264,21 @@ struct RootView: View {
             if phase == .active { Task { await ShareInbox.process(model) } }
         }
         .preferredColorScheme(scheme)
-        .task {
-            while !Task.isCancelled {
-                await model.refreshTransfers()
-                try? await Task.sleep(nanoseconds: 400_000_000)
-            }
-        }
+        // Polls now (saving launch recovery), then only while a job runs; a
+        // job that starts or restarts wakes it again (AppModel).
+        .task { model.startTransferPolling() }
+    }
+
+    private func returnToLyrics(_ intent: NSUserActivity) {
+        let player = viewer.playback
+        guard player.liveLyrics.showing, player.canShowLiveLyrics,
+              viewer.surface == nil || viewer.surface == .nowPlaying,
+              viewer.quickLookURL == nil, viewer.emailDocument == nil, viewer.fetching == nil,
+              viewer.copyPlan == nil, viewer.shareFile == nil, viewer.infoFile == nil else { return }
+        guard let id = intent.userInfo?[WidgetCenter.UserInfoKey.activityID] as? String,
+              player.liveLyrics.acceptsTap(id: id) else { return }
+        viewer.present(.nowPlaying)
+        viewer.playerSection = .lyrics
     }
 
     private func handleEmailRevisions(_ old: [UUID: String], _ current: [UUID: String]) {

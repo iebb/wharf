@@ -40,7 +40,7 @@ struct GoogleDriveSamplePreview: View {
                         ContentUnavailableView {
                             Label(isDoc ? GoogleDriveSample.pdfPreviewFailure : String(localized: "Couldn’t Open ‘\(item.name)’"), systemImage: "exclamationmark.triangle")
                         } description: {
-                            Text(pdfProblem?.message ?? DropboxSample.errorDetail)
+                            Text(pdfProblem?.message ?? DropboxSample.errorDetail).foregroundStyle(WharfColor.mutedForeground)
                         } actions: {
                             if pdfProblem == nil { Button("Try Again") { read() } }
                         }
