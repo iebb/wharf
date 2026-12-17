@@ -182,3 +182,156 @@ final class VideoContinuationTests: XCTestCase {
         add(attachment)
     }
 }
+
+final class TabletVideoTests: XCTestCase {
+    override func setUp() { continueAfterFailure = false }
+
+    @MainActor
+    func testTideTurningPlaysAndReturnsToHarbourVideos() async throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad only")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        let app = XCUIApplication()
+        app.launchEnvironment["WHARF_UI_FIXTURES"] = "1"
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                               "-appearance", "light", "-lyrics.onlineConsent.v1", "disabled"]
+        app.launch()
+
+        visible(app.buttons["sidebar-home"].firstMatch)
+        let window = app.windows.firstMatch.frame
+        check(window.width > window.height, "Expected landscape iPad")
+        let videos = app.buttons["media-videos"].firstMatch
+        visible(videos).tap()
+        openHarbourVideos(in: app)
+
+        let folder = app.navigationBars["Harbour Videos"].firstMatch
+        let title = "Tide Turning.mp4"
+        let tile = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "\(title), video")).firstMatch
+        func assertFolder() {
+            // Unlike the picker and history, FolderView has its own options menu.
+            visible(folder.descendants(matching: .any)["Folder Options"].firstMatch)
+            visible(tile)
+            check(visible(videos).isSelected, "Expected Videos selected beside Harbour Videos")
+        }
+        assertFolder()
+        tile.tap()
+        let viewer = app.navigationBars[title].firstMatch
+        let done = visible(viewer.buttons["Done"].firstMatch)
+        visible(viewer.buttons["Share"].firstMatch)
+        visible(viewer.descendants(matching: .any)["More"].firstMatch)
+        check(visible(videos).isSelected, "Expected Videos selected beside the movie")
+        try await captureAdvancingMovie()
+
+        done.tap()
+        check(viewer.waitForNonExistence(timeout: 10), "Done should close the movie")
+        assertFolder()
+        capture("tablet-after-done", XCUIScreen.main.screenshot())
+    }
+
+    @MainActor
+    private func openHarbourVideos(in app: XCUIApplication) {
+        // Browse Folders is in the toolbar if there's history, otherwise in the empty state.
+        visible(app.buttons["Browse Folders"].firstMatch).tap()
+        let local = app.buttons.matching(
+            NSPredicate(format: "label == 'On My iPad' AND identifier != 'on-my-device'")
+        ).firstMatch
+        let root = app.navigationBars["On My iPad"].firstMatch
+        let deadline = Date().addingTimeInterval(90)
+        while true {
+            check(app.navigationBars["Browse Folders"].waitForExistence(timeout: 10), "Browse Folders picker")
+            visible(local).tap()
+            check(root.waitForExistence(timeout: 10), "Local folder picker")
+            // Refresh the listing until the fixture writer has finished the movie.
+            if app.descendants(matching: .any)["Documents Only"].firstMatch.waitForExistence(timeout: 3) { break }
+            guard Date() < deadline else { return check(false, "Local media fixture generation did not finish") }
+            visible(root.buttons.firstMatch).tap()
+        }
+        visible(app.buttons["Harbour Videos"].firstMatch).tap()
+        check(app.navigationBars["Harbour Videos"].waitForExistence(timeout: 10), "Selected Harbour Videos in the picker")
+        visible(app.buttons["Open in Videos"].firstMatch).tap()
+    }
+
+    @MainActor
+    private func captureAdvancingMovie() async throws {
+        let deadline = Date().addingTimeInterval(12)
+        var first: Int?
+        repeat {
+            let shot = XCUIScreen.main.screenshot()
+            if let center = discCenter(in: shot) {
+                if let first, abs(center - first) >= 10 {
+                    capture("tablet-movie", shot)
+                    return
+                }
+                if first == nil { first = center }
+            }
+            try await Task.sleep(for: .milliseconds(500))
+        } while Date() < deadline
+        check(false, first == nil ? "Could not locate the disc in Tide Turning" : "Tide Turning did not advance")
+    }
+
+    /// Like the phone test, track the white disc in DebugMediaFixtures.writeClip.
+    /// The sidebar makes the movie narrower than the screen. Measure displacement,
+    /// not elapsed time: the long pixel axis may run either way under EXIF rotation.
+    @MainActor
+    private func discCenter(in shot: XCUIScreenshot) -> Int? {
+        guard let image = shot.image.cgImage else { return nil }
+        let side = 480
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        pixels.withUnsafeMutableBytes { bytes in
+            let context = CGContext(data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8,
+                                    bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+            if image.height > image.width {
+                context?.concatenate(CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0))
+            }
+            context?.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        }
+        var centers: [Int] = []
+        for y in (side / 4)..<(3 * side / 4) {
+            func green(_ x: Int) -> Bool {
+                guard (0..<side).contains(x) else { return false }
+                let i = (y * side + x) * 4
+                return Int(pixels[i + 1]) > Int(max(pixels[i], pixels[i + 2])) + 15
+            }
+            // Reject thumbnails and chrome. The 40px disc scales with the detail column.
+            guard (0..<side).count(where: { green($0) }) > side / 2 else { continue }
+            var run = 0
+            for x in 0..<side {
+                let i = (y * side + x) * 4
+                if min(pixels[i], pixels[i + 1], pixels[i + 2]) > 120 {
+                    run += 1
+                } else {
+                    if (22...42).contains(run), green(x - run - 4), green(x + 4) {
+                        centers.append(x - run / 2)
+                    }
+                    run = 0
+                }
+            }
+        }
+        guard centers.count >= 6 else { return nil }
+        return centers.sorted()[centers.count / 2]
+    }
+
+    @MainActor @discardableResult
+    private func visible(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let ready = element.waitForExistence(timeout: 15) && element.wait(for: \.isHittable, toEqual: true, timeout: 5)
+        check(ready, "Expected visible \(element)", file: file, line: line)
+        return element
+    }
+
+    @MainActor
+    private func check(_ condition: Bool, _ message: @autoclosure () -> String,
+                       file: StaticString = #filePath, line: UInt = #line) {
+        if !condition { capture("unexpected-tablet-video", XCUIScreen.main.screenshot()) }
+        XCTAssertTrue(condition, message(), file: file, line: line)
+    }
+
+    @MainActor
+    private func capture(_ state: String, _ shot: XCUIScreenshot) {
+        let attachment = XCTAttachment(screenshot: shot)
+        attachment.name = "WharfMedia-\(state)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}
