@@ -87,7 +87,7 @@ enum DebugMediaFixtures {
 
         let music = folder("Harbour Music")
         let albums: [(album: String, artist: String, hue: CGFloat, tracks: [(String, Double, Int)])] = [
-            ("Harbour Lights", "The Moorings", 0.58, [("Lantern Row", 440, 31), ("Slipway", 392, 24), ("Last Ferry Home", 349, 42)]),
+            ("Harbour Lights", "The Moorings", 0.58, [("Lantern Row", 440, 90), ("Slipway", 392, 24), ("Last Ferry Home", 349, 42)]),
             ("Low Water", "Saltmarsh", 0.08, [("Mudflats", 294, 28), ("Heron", 330, 36), ("Turn of the Tide", 262, 47)]),
         ]
         for entry in albums {
@@ -199,7 +199,9 @@ enum DebugMediaFixtures {
 
     private static func albumArt(title: String, hue: CGFloat) -> Data {
         let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
+        // One genuinely large, embedded JPEG and one intentionally small
+        // one, both drawn from the same 400-point layout at export time.
+        format.scale = title == "Harbour Lights" ? 3 : 1
         format.opaque = true
         let side: CGFloat = 400
         return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).jpegData(withCompressionQuality: 0.8) { context in
