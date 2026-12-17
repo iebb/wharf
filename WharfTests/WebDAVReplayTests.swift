@@ -80,7 +80,11 @@ struct WebDAVReplayTests {
             guard Set(rows.map(\.spokenIdentity)).count == 2 else { throw Failure.identity }
         }
 
+        // A rejected passive copy is not a playback error. Finish both tagged
+        // observations, but never write a successful report for a partial pair.
+        var taggedRejection: Failure?
         for folder in ["East", "West"] {
+            if tagged { print(folder == "East" ? "WHARF_REPLAY_STEP east" : "WHARF_REPLAY_STEP west") }
             guard let digest = env["WHARF_REPLAY_" + folder.uppercased()], digest.count == 64 else { throw Failure.environment }
             if phase != "offline" {
                 print("WHARF_REPLAY_STEP listing")
@@ -109,23 +113,28 @@ struct WebDAVReplayTests {
                 if baseline {
                     guard model.musicCapture == nil, model.offlinePlayback.limitBytes == 0,
                           model.offlinePlayback.entries.isEmpty else { throw Failure.policy }
-                } else {
-                    guard let entry = model.cachedMusicEntries.first(where: { $0.revision == digest }) else {
-                        if model.musicCapture != nil { print("WHARF_REPLAY_STEP pending") }
-                        else if model.cachedMusicEntries.isEmpty { print("WHARF_REPLAY_STEP absent") }
-                        else { print("WHARF_REPLAY_STEP missingdigest") }
-                        throw Failure.commit
-                    }
+                } else if let entry = model.cachedMusicEntries.first(where: { $0.revision == digest }) {
                     print("WHARF_REPLAY_STEP ownership")
                     guard let owner = model.musicOwner(id), entry.scope == PlayedMusicPolicy.scope(owner: owner, file: file),
                           entry.name == file.name, entry.byteCount == file.size else { throw Failure.commit }
                     entryID = entry.id
+                } else {
+                    if model.musicCapture != nil { print("WHARF_REPLAY_STEP pending") }
+                    else if model.cachedMusicEntries.isEmpty { print("WHARF_REPLAY_STEP absent") }
+                    else { print("WHARF_REPLAY_STEP missingdigest") }
+                    guard tagged else { throw Failure.commit }
+                    taggedRejection = .commit
                 }
                 print("WHARF_REPLAY_STEP counters")
-                guard let stats, let requests = stats.requests, let ranged = stats.ranged,
-                      let size = file.size, let bytes = stats.bytes, bytes >= size, requests >= ranged, ranged > 0 else { throw Failure.stream }
-                if tagged, stream.size != size || stats.code?.isEmpty == false { throw Failure.stream }
-                report.songs[folder] = Observation(id: entryID, progress: advance, requests: requests, ranged: ranged, bytes: bytes, live: live)
+                if let stats, let requests = stats.requests, let ranged = stats.ranged,
+                   let size = file.size, let bytes = stats.bytes, bytes >= size, requests >= ranged, ranged > 0,
+                   !tagged || (stream.size == size && stats.code?.isEmpty != false) {
+                    report.songs[folder] = Observation(id: entryID, progress: advance, requests: requests, ranged: ranged, bytes: bytes, live: live)
+                } else {
+                    guard tagged else { throw Failure.stream }
+                    print("WHARF_REPLAY_STEP badcounters")
+                    taggedRejection = .stream
+                }
             } else {
                 // Pick by persisted tags (same filename AND duration) or, for
                 // the small untagged case, by duration. Never use list order.
@@ -159,7 +168,19 @@ struct WebDAVReplayTests {
             }
             playback.close()
         }
-        guard !LyricsPreferences.shared.lookUpOnline, model.cachedMusicEntries.count == (baseline ? 0 : 2) else { throw Failure.policy }
+        guard !LyricsPreferences.shared.lookUpOnline else { throw Failure.policy }
+        if let taggedRejection {
+            if baseline {
+                guard model.offlinePlayback.entries.isEmpty else { throw Failure.policy }
+                print("WHARF_REPLAY_STEP baselinecounters")
+            } else { print("WHARF_REPLAY_STEP pairrejected") }
+            throw taggedRejection
+        }
+        guard model.cachedMusicEntries.count == (baseline ? 0 : 2) else { throw Failure.policy }
+        if tagged, !baseline {
+            let ids = Set(report.songs.values.compactMap(\.id))
+            guard ids.count == 2, ids == Set(model.cachedMusicEntries.map(\.id)) else { throw Failure.identity }
+        }
         let url = URL.cachesDirectory.appending(path: "Replay-\(run)-\(phase).json")
         try JSONEncoder().encode(report).write(to: url, options: .withoutOverwriting)
     }
@@ -191,7 +212,9 @@ struct WebDAVReplayTests {
                 let now = ProcessInfo.processInfo.systemUptime
                 if let last { maxGap = max(maxGap, now - last.uptime) }
                 if time > (last?.time ?? -1) { last = (time, now) }
-                if advanced, player.timeControlStatus == .paused, player.rate == 0 {
+                // Single-item, seek-free playback: the controller sets this
+                // flag in didPlayToEndTimeNotification, not on a mere pause.
+                if advanced, playback.lyricsAtEnd, player.timeControlStatus == .paused, player.rate == 0 {
                     guard playback.phase == .ready, player.currentItem?.status == .readyToPlay,
                           first < 1, abs(time - 24) < 0.05, playback.duration?.rounded() == 24 else { throw Failure.progress }
                     let live = Live(end: time, gapMS: Int((maxGap * 1000).rounded()))

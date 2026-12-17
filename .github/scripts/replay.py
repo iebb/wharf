@@ -47,6 +47,10 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
+class TaggedAccountingFailure(RuntimeError):
+    """Both songs played, but their stream or origin evidence failed validation."""
+
+
 def report_checkpoint(output):
     # More than one observer may report a state before the test assertion.
     # Keep the order so an earlier rejection is not hidden by the final check.
@@ -55,7 +59,7 @@ def report_checkpoint(output):
                      reservemissed sizechanged fenced attachfailed attached cancelled pollinvalid pollfailed
                      played collected inspectfailed digestfailed commitfailed ownerchanged storefailed stored
                      proofnoeof proofbody proofclose proofabort proofopen proofvalidator proofpressure proofsealed
-                     proofdisk proofdigest'''.split())
+                     proofdisk proofdigest east west badcounters baselinecounters pairrejected'''.split())
     steps = [s for s in re.findall(rb'WHARF_REPLAY_STEP ([a-z]{1,36})\b', output) if s in allowed]
     print('Replay checkpoints:', ' '.join(s.decode() for s in steps[:64]), flush=True)
     print('Last observed test step:', steps[-1].decode() if steps else 'no test marker', flush=True)
@@ -81,8 +85,13 @@ def command(*args, **kwargs):
     except subprocess.TimeoutExpired as exc:
         report_checkpoint((exc.stdout or b'') + (exc.stderr or b''))
         raise RuntimeError(f'{Path(args[0]).name} {args[1]} reached replay deadline') from None
-    if result.returncode:
+    tagged_phase = TAGGED and args[:2] == ('xcodebuild', 'test-without-building')
+    if result.returncode or tagged_phase:
         report_checkpoint(result.stdout + result.stderr)
+    if result.returncode:
+        # Only emitted after both baseline EOFs and the cache-off policy checks.
+        if tagged_phase and re.search(rb'WHARF_REPLAY_STEP baselinecounters\b', result.stdout + result.stderr):
+            raise TaggedAccountingFailure('Rejected baseline stream counters')
         raise RuntimeError(f'{Path(args[0]).name} {args[1]} failed ({result.returncode})')
     return result.stdout.decode(errors='replace').strip()
 
@@ -288,6 +297,8 @@ def phase(root, env, name):
     report = json.loads((home / 'Library' / 'Caches' / f"Replay-{env['RUN']}-{name}.json").read_text())
     require(report['phase'] == name and set(report['songs']) == {'East', 'West'}, 'Incomplete native report')
     if name != 'baseline':
+        if TAGGED:
+            require(all(s.get('id') for s in report['songs'].values()), 'Missing tagged recording')
         require(len({s['id'] for s in report['songs'].values()}) == 2, 'Duplicate recording')
     for folder, song in report['songs'].items():
         require(type(song['progress']) in (int, float) and .75 <= song['progress'] < math.inf, 'Unobserved player clock')
@@ -364,6 +375,7 @@ def run(root, device, nonce, files, baseline):
             env[path.split('/')[1].upper()] = digest
             server.spans[path] = []
         server.auth = 'Basic ' + base64.b64encode(('fixture:' + password).encode()).decode()
+        tagged_media = {}
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -376,44 +388,68 @@ def run(root, device, nonce, files, baseline):
             print(f'DAV requests={len(server.calls)} PROPFIND={server.calls.count("PROPFIND")} GET={server.calls.count("GET")} failures={len(server.errors)}', flush=True)
             for path, spans in server.spans.items():
                 if TAGGED:
+                    # Keep aggregate evidence even when Swift rejected a copy.
+                    # MusicArtwork.flacPrefixArt reads one 256 KiB prefix in
+                    # both legs. Include its cost, never its coverage.
+                    prefix = (0, 256 << 10, 206, server.tags[path])
+                    media = spans.copy()
+                    if prefix in media:
+                        media.remove(prefix)
+                    tagged_media[path] = media
                     edge = covered = 0
-                    for a, b, _, _ in sorted(spans):
+                    for a, b, _, _ in sorted(media):
                         covered += max(0, b - max(a, edge))
                         edge = max(edge, b)
-                    print(f"{path.split('/')[1]}: origin GETs={len(spans)} uncoveredBytes={len(files[path]) - covered}", flush=True)
-                print(f"{path.split('/')[1]}: served={sum(b - a for a, b, _, _ in spans)} bytes; "
-                      f"first ranges (start, exclusive end, status)={[span[:3] for span in spans[:10]]}", flush=True)
-    require(not server.errors and server.calls.count('PROPFIND') >= 2, 'Incomplete authenticated DAV observations')
+                    print(f"{path.split('/')[1]}: origin GETs={len(spans)} payload={sum(b - a for a, b, _, _ in spans)} "
+                          f"artworkPrefix={len(spans) - len(media)} media206={sum(s == 206 for _, _, s, _ in media)} "
+                          f"uncoveredBytes={len(files[path]) - covered}", flush=True)
+                else:
+                    print(f"{path.split('/')[1]}: served={sum(b - a for a, b, _, _ in spans)} bytes; "
+                          f"first ranges (start, exclusive end, status)={[span[:3] for span in spans[:10]]}", flush=True)
+
+    # A cancelled range can leave a handler error or mismatched byte counts.
+    # Keep every check, but expose both tagged observations before rejecting.
+    rejected = False
+
+    def check(ok, reason):
+        nonlocal rejected
+        if not TAGGED:
+            require(ok, reason)
+        elif not ok:
+            rejected = True
+            print('Tagged accounting rejected:', reason, flush=True)
+
+    require(not any(error != 'handler' for error in server.errors) and server.calls.count('PROPFIND') >= 2,
+            'Incomplete authenticated DAV observations')
+    check(not server.errors, 'Incomplete authenticated DAV observations')
     measurements = {}
     for path, spans in server.spans.items():
         folder = path.split('/')[1]
         song = captured['songs'][folder]
         if TAGGED:
-            # These FLACs have no pictures. Ordinary MusicArtwork.flacPrefixArt
-            # reads exactly one 256 KiB prefix outside the stream in BOTH legs.
-            # Include it in the cost, never in proof of the player's coverage.
             measurements[folder] = dict(end=song['live']['end'], advance=song['progress'],
                                         maxAdvanceGapMs=song['live']['gapMS'], GETs=len(spans),
                                         payload=sum(b - a for a, b, _, _ in spans), streamRequests=song['requests'])
             print(f"{folder}: live {measurements[folder]}", flush=True)
-            prefix = (0, 256 << 10, 206, server.tags[path])
-            require(prefix in spans, 'Missing ordinary FLAC artwork range')
-            spans = spans.copy()
-            spans.remove(prefix)
-        edge = count = ranges = 0
+            check(len(tagged_media[path]) == len(spans) - 1, 'Missing ordinary FLAC artwork range')
+            spans = tagged_media[path]
+        edge = count = ranges = unique = 0
         tags = {span[3] for span in spans}
-        require(tags == {server.tags[path]}, 'Missing or changing ETag')
+        check(tags == {server.tags[path]}, 'Missing or changing ETag')
         for start, end, status, _ in sorted(spans):
-            require(start <= edge, 'Gap in served media')
+            check(start <= edge, 'Gap in served media')
+            unique += max(0, end - max(start, edge))
             edge = max(edge, end)
             count += end - start
             ranges += status == 206
         kind = 'origin excluding artwork prefix' if TAGGED else 'origin'
-        print(f"{folder}: {kind} GETs={len(spans)} 206={ranges} payload={count} unique={edge} strongETags={len(tags)}; "
+        print(f"{folder}: {kind} GETs={len(spans)} 206={ranges} payload={count} unique={unique} strongETags={len(tags)}; "
               f"stream requests={song['requests']} ranged={song['ranged']} bytes={song['bytes']}", flush=True)
-        require(edge == len(files[path]) and ranges and count == song['bytes'] and len(spans) <= song['requests'],
-                'Missing coverage, ranges or unexplained provider bytes')
+        check(edge == len(files[path]) and ranges and count == song['bytes'] and len(spans) <= song['requests'],
+              'Missing coverage, ranges or unexplained provider bytes')
 
+    if rejected:
+        raise TaggedAccountingFailure('Rejected tagged origin accounting')
     if baseline:
         return measurements
     replayed = offline(root, env, address)
@@ -463,10 +499,15 @@ def main():
                                            [69, 67, 64, 60, 65, 64, 62, 59, 60, 64, 67, 65, 64, 62, 59, 57]),
         }
     print('Tagged FLAC: cold install, cache off', flush=True)
-    off = fresh(temp, files, baseline=True)
-    print('Tagged FLAC: cold install, cache on', flush=True)
+    try:
+        off = fresh(temp, files, baseline=True)
+    except TaggedAccountingFailure:
+        off = None
+        print('Tagged FLAC: cache-off accounting FAILED; collecting independent cache-on evidence', flush=True)
+    print('Tagged FLAC: cold install, cache on (up to 10s after EOF per pending commit)', flush=True)
     on = fresh(temp, files)
     print('Offline: tagged titles, artists, durations and recording identities verified')
+    require(off is not None, 'Tagged FLAC cache-off accounting failed')
     # Seek-free playback to natural EOF on both installs. Compare only exact
     # AV windows; gaps are sampled observation intervals, not audio loss.
     if all(off[f][key] == on[f][key] for f in off for key in ('end', 'advance')):
