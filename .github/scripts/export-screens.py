@@ -1,4 +1,4 @@
-"""Only the explicit, fictional media screens may leave the disposable runner."""
+"""Only explicitly named scenes from synthetic test data may leave the disposable runner."""
 import json
 from pathlib import Path
 import re
@@ -8,10 +8,17 @@ import sys
 source, output = map(Path, sys.argv[1:])
 output.mkdir(exist_ok=True, parents=True)
 for test in json.loads((source / 'manifest.json').read_text()):
-    if not any(name in test['testIdentifier'] for name in ('MediaNavigationTests', 'VideoContinuationTests', 'TabletVideoTests')):
-        continue
+    case = test['testIdentifier']
+    if output.name in ('selection', 'grid'):
+        if 'SelectionSafetyTests/testMovedFileDoesNotSelectReplacementFolder' not in case:
+            continue
+        pattern = r'WharfLocal-(ready|picked|replacement)'
+    else:
+        if not any(name in case for name in ('MediaNavigationTests', 'VideoContinuationTests', 'TabletVideoTests')):
+            continue
+        pattern = r'WharfMedia-([A-Za-z0-9-]+)'
     for item in test['attachments']:
-        match = re.fullmatch(r'WharfMedia-([A-Za-z0-9-]+)(?:_[0-9]+_[A-Fa-f0-9-]+)?\.(png|jpe?g)',
+        match = re.fullmatch(pattern + r'(?:_[0-9]+_[A-Fa-f0-9-]+)?\.(png|jpe?g)',
                              item.get('suggestedHumanReadableName', ''))
         if not match:
             continue
