@@ -82,7 +82,8 @@ struct MediaLibraryRow: View {
             }
         }
         .listRowInsets(EdgeInsets(top: 0, leading: layout.inset, bottom: 0, trailing: layout.inset))
-        .listRowSeparator(.hidden, edges: .top)
+        // The Cached Music row below Last Played owns its full-width rule.
+        .listRowSeparator(.hidden, edges: library == .music && featured ? .all : .top)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) { actions }
         .task(id: entry.id) {
             guard leadPreview == nil, preview?.id != entry.id else { return }
