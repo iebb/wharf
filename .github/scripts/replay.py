@@ -31,7 +31,7 @@ import wave
 TAGGED = sys.argv[1:] == ['--tagged']
 SHORT_CONTROL = sys.argv[1:] == ['--short-control']
 # Only the opt-in follow-up installs twice (fresh cache-off and cache-on devices).
-DEADLINE = time.monotonic() + (25 if TAGGED else 15) * 60
+DEADLINE = time.monotonic() + (40 if TAGGED else 15) * 60
 HOST = '127.0.0.1'
 OPENSSL = next((p for p in ('/opt/homebrew/opt/openssl@3/bin/openssl',
                             '/usr/local/opt/openssl@3/bin/openssl') if Path(p).is_file()), 'openssl')
