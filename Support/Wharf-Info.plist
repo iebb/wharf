@@ -8,6 +8,8 @@
 	<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>WharfKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(WHARF_KEYCHAIN_GROUP)</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>This lets Wharf add photos and videos to your photo library when you choose to save them.</string>
 	<key>UIBackgroundModes</key>

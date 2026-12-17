@@ -1,0 +1,417 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rclone/rclone/backend/webdav"
+	"github.com/rclone/rclone/fs"
+	"golang.org/x/sys/unix"
+)
+
+const musicSample = "0123456789"
+
+// Like net/http's fixed-length body, return EOF with the last bytes.
+type musicExactBody struct{ *strings.Reader }
+
+func (b musicExactBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == nil && b.Len() == 0 {
+		err = io.EOF
+	}
+	return n, err
+}
+
+// Synthetic proof and body only. No network, credential lookup, trust store
+// change, or production test switch. Drive the real loopback handler and fd.
+func musicFixture(t *testing.T, change func(*http.Response)) (*streamSession, *int) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &streamSession{token: t.Name(), size: int64(len(musicSample)), contentType: "audio/mpeg", ctx: ctx, cancel: cancel}
+	s.token = strings.ReplaceAll(s.token, "/", "-")
+	s.music = musicSourceFor(spec{Kind: "webdav", URL: "https://dav.invalid/dav", Root: "music", User: "test", Pass: "test"}, "a b.mp3", &webdav.Object{})
+	calls := 0
+	s.music.open = func(ctx context.Context, observe func(*http.Response), options ...fs.OpenOption) (io.ReadCloser, error) {
+		calls++
+		req, _ := http.NewRequestWithContext(ctx, "GET", "https://dav.invalid/dav/music/a%20b.mp3", nil)
+		req.SetBasicAuth("test", "test")
+		resp := &http.Response{Request: req, StatusCode: 200, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header), TLS: &tls.ConnectionState{
+			HandshakeComplete: true, Version: tls.VersionTLS13, VerifiedChains: [][]*x509.Certificate{{new(x509.Certificate)}},
+		}}
+		data := musicSample
+		if len(options) > 0 {
+			r := options[0].(*fs.RangeOption)
+			req.Header.Set(r.Header())
+			resp.StatusCode = 206
+			resp.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.Start, r.End, s.size))
+			data = data[r.Start : r.End+1]
+		}
+		resp.ContentLength = int64(len(data))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(data)))
+		resp.Header.Set("Content-Type", "audio/mpeg")
+		resp.Header.Set("Cache-Control", "public")
+		resp.Header.Set("ETag", `"v1"`)
+		resp.Body = io.NopCloser(musicExactBody{strings.NewReader(data)})
+		if change != nil {
+			change(resp)
+		}
+		observe(resp)
+		return resp.Body, nil
+	}
+	streamMu.Lock()
+	streams[s.token] = s
+	streamMu.Unlock()
+	t.Cleanup(func() { streamClose(s.token) })
+	return s, &calls
+}
+
+func musicFD(t *testing.T) (int, string) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "stage")
+	fd, err := unix.Open(file, unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal("stage open failed")
+	}
+	return fd, file
+}
+
+func attachMusic(t *testing.T, s *streamSession) (*musicCapture, int, string) {
+	t.Helper()
+	fd, name := musicFD(t)
+	if !MusicCaptureBegin(s.token, fd, s.size) {
+		t.Fatal("did not attach")
+	}
+	return musicForID(s.token), fd, name
+}
+
+func checkMusicGET(t *testing.T, s *streamSession, header, want string) {
+	t.Helper()
+	r := httptest.NewRequest("GET", "http://127.0.0.1/"+s.token+"/song", nil)
+	status := 200
+	if header != "" {
+		r.Header.Set("Range", header)
+		status = 206
+	}
+	w := httptest.NewRecorder()
+	serveStream(w, r)
+	if w.Code != status || w.Body.String() != want || w.Header().Get("ETag") != "" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("capture changed the loopback response")
+	}
+}
+
+func checkMusicStatus(t *testing.T, c *musicCapture, state string) {
+	t.Helper()
+	if state != "pending" {
+		select {
+		case <-c.done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not close")
+		}
+	}
+	var status musicStatus
+	if err := json.Unmarshal([]byte(MusicCapturePoll(c.id)), &status); err != nil || status.State != state {
+		t.Fatalf("want %s, got %s", state, status.State)
+	}
+	if state == "complete" {
+		if status.Bytes != int64(len(musicSample)) || status.Digest != fmt.Sprintf("%x", sha256.Sum256([]byte(musicSample))) {
+			t.Fatal("incorrect coverage or digest")
+		}
+	} else if status.Digest != "" {
+		t.Fatal("published unverified digest")
+	}
+}
+
+func TestStreamMusicCapturePassivePlayback(t *testing.T) {
+	for _, mode := range []string{"whole", "ranges"} {
+		t.Run(mode, func(t *testing.T) {
+			s, opens := musicFixture(t, nil)
+			c, fd, name := attachMusic(t, s)
+			if mode == "whole" {
+				checkMusicGET(t, s, "", musicSample)
+			} else {
+				checkMusicGET(t, s, "bytes=0-1", "01")
+				checkMusicGET(t, s, "bytes=-3", "789")
+				checkMusicGET(t, s, "bytes=0-4", "01234")
+				checkMusicGET(t, s, "bytes=0-4", "01234")
+				checkMusicStatus(t, c, "pending") // 15 bytes, 2 missing
+				checkMusicGET(t, s, "bytes=3-7", "34567")
+			}
+			checkMusicStatus(t, c, "complete")
+			if MusicCaptureCommit("wrong") || !MusicCaptureCommit(s.token) || MusicCaptureCommit(s.token) || musicForID(s.token) != nil {
+				t.Fatal("commit must consume exactly one verified capture")
+			}
+			if err := unix.Fstat(fd, &unix.Stat_t{}); err != unix.EBADF {
+				t.Fatal("published completion with writer open")
+			}
+			got, err := os.ReadFile(name)
+			if err != nil || string(got) != musicSample || int64(*opens) != s.requests.Load() ||
+				(mode == "ranges" && s.bytes.Load() != 20) || (mode == "whole" && s.bytes.Load() != 10) {
+				t.Fatal("unexpected staged file, opens, or transfer count")
+			}
+		})
+	}
+}
+
+func TestStreamMusicCaptureRejectsUnprovenResponseWithoutAffectingPlayback(t *testing.T) {
+	cases := map[string]func(*http.Response){
+		"redirect":       func(r *http.Response) { r.Request.Response = &http.Response{} },
+		"downgrade":      func(r *http.Response) { r.Request.URL.Scheme = "http" },
+		"unverified":     func(r *http.Response) { r.TLS.VerifiedChains = nil },
+		"object":         func(r *http.Response) { r.Request.URL.Path = "/other" },
+		"auth":           func(r *http.Response) { r.Request.SetBasicAuth("other", "test") },
+		"ambiguous auth": func(r *http.Response) { r.Request.Header.Add("Authorization", "second") },
+		"cookie":         func(r *http.Response) { r.Header.Set("Set-Cookie", "a=b") },
+		"no-store":       func(r *http.Response) { r.Header.Add("Cache-Control", "No-Store") },
+		"max age":        func(r *http.Response) { r.Header.Set("Cache-Control", "public, max-age=300") },
+		"age":            func(r *http.Response) { r.Header.Set("Age", "60") },
+		"trailer":        func(r *http.Response) { r.Header.Set("Trailer", "Cache-Control") },
+		"unknown proto":  func(r *http.Response) { r.ProtoMajor = 0 },
+		"no actual eof":  func(r *http.Response) { r.Body = io.NopCloser(strings.NewReader(musicSample + "extra")) },
+		"restricted":     func(r *http.Response) { r.Header.Set("Cache-Control", "private, no-cache") },
+		"revalidation":   func(r *http.Response) { r.Header.Set("Cache-Control", "must-revalidate") },
+		"vary":           func(r *http.Response) { r.Header.Set("Vary", "*") },
+		"etag absent":    func(r *http.Response) { r.Header.Del("ETag") },
+		"etag weak":      func(r *http.Response) { r.Header.Set("ETag", `W/"weak"`) },
+		"etag empty":     func(r *http.Response) { r.Header.Set("ETag", `""`) },
+		"etag duplicate": func(r *http.Response) { r.Header.Add("ETag", `"other"`) },
+		"etag invalid":   func(r *http.Response) { r.Header.Set("ETag", `"x", "y"`) },
+		"length":         func(r *http.Response) { r.Header.Set("Content-Length", "9") },
+		"unknown":        func(r *http.Response) { r.ContentLength = -1 },
+		"encoded":        func(r *http.Response) { r.Header.Set("Content-Encoding", "gzip") },
+		"inflated":       func(r *http.Response) { r.Uncompressed = true },
+		"range":          func(r *http.Response) { r.Header.Set("Content-Range", "bytes 0-9/*") },
+		"status":         func(r *http.Response) { r.StatusCode = 200 },
+		"request":        func(r *http.Response) { r.Request.Header.Set("Range", "bytes=2-9") },
+		"video":          func(r *http.Response) { r.Header.Set("Content-Type", "video/mp4") },
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			s, _ := musicFixture(t, change)
+			c, _, _ := attachMusic(t, s)
+			checkMusicGET(t, s, "bytes=0-9", musicSample)
+			checkMusicStatus(t, c, "failed")
+		})
+	}
+}
+
+func TestStreamMusicCaptureRejectsReplacementAndShortRead(t *testing.T) {
+	for _, mode := range []string{"etag", "overlap", "short", "purge"} {
+		t.Run(mode, func(t *testing.T) {
+			second := false
+			s, _ := musicFixture(t, func(r *http.Response) {
+				if second {
+					switch mode {
+					case "etag":
+						r.Header.Set("ETag", `"v2"`)
+					case "overlap":
+						r.Body = io.NopCloser(musicExactBody{strings.NewReader("X56789")})
+					case "short":
+						r.Body = io.NopCloser(strings.NewReader("45678"))
+					}
+				}
+			})
+			c, _, name := attachMusic(t, s)
+			checkMusicGET(t, s, "bytes=0-4", "01234")
+			second = true
+			if mode == "purge" && os.Remove(name) != nil {
+				t.Fatal("unlink failed")
+			}
+			want := map[string]string{"etag": "456789", "overlap": "X56789", "short": "45678", "purge": "456789"}
+			checkMusicGET(t, s, "bytes=4-9", want[mode])
+			checkMusicStatus(t, c, "failed")
+		})
+	}
+}
+
+func TestStreamMusicAttachmentAdmissionAndOwnership(t *testing.T) {
+	for _, mode := range []string{"id", "size", "limit", "empty", "late", "nonempty", "permissions", "link", "wrong access", "not webdav", "duplicate"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := musicFixture(t, nil)
+			id, size := s.token, s.size
+			fd, name := musicFD(t)
+			switch mode {
+			case "id":
+				id = "unknown"
+			case "size":
+				size++
+			case "limit":
+				size = musicSizeLimit + 1
+				s.size = size
+			case "empty":
+				size, s.size = 0, 0
+			case "late":
+				s.requests.Add(1)
+			case "nonempty":
+				if unix.Ftruncate(fd, 1) != nil {
+					t.Fatal("truncate failed")
+				}
+			case "permissions":
+				if os.Chmod(name, 0644) != nil {
+					t.Fatal("chmod failed")
+				}
+			case "link":
+				if os.Link(name, name+".other") != nil {
+					t.Fatal("hard link failed")
+				}
+			case "wrong access":
+				_ = unix.Close(fd)
+				var err error
+				fd, err = unix.Open(name, unix.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal("open failed")
+				}
+			case "not webdav":
+				s.music = nil
+			case "duplicate":
+				attachMusic(t, s)
+			}
+			if MusicCaptureBegin(id, fd, size) || unix.Fstat(fd, &unix.Stat_t{}) != unix.EBADF {
+				t.Fatal("admitted invalid attachment or leaked descriptor")
+			}
+		})
+	}
+	if strings.Contains(Call(`{"op":"musicCaptureBegin","descriptor":3,"path":"unused"}`), `"ok":true`) {
+		t.Fatal("generic bridge admitted capture")
+	}
+}
+
+type musicReplacement struct{ fs.Object }
+
+func (musicReplacement) Open(context.Context, ...fs.OpenOption) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("abcdefghij")), nil
+}
+
+func TestStreamMusicCommitFencesLateGET(t *testing.T) {
+	for _, phase := range []string{"verifying", "complete", "closed", "aborted"} {
+		t.Run(phase, func(t *testing.T) {
+			s, _ := musicFixture(t, nil)
+			s.obj = musicReplacement{}
+			c, _, _ := attachMusic(t, s)
+			if MusicCaptureCommit(s.token) {
+				t.Fatal("committed before the first read")
+			}
+			if phase == "verifying" {
+				// Hold the sealed-but-not-done state deterministically.
+				c.mu.Lock()
+				c.sealed = true
+				c.mu.Unlock()
+			} else {
+				checkMusicGET(t, s, "", musicSample)
+				checkMusicStatus(t, c, "complete")
+			}
+			switch phase {
+			case "closed":
+				streamClose(s.token)
+			case "aborted":
+				MusicCaptureEnd(s.token)
+			default:
+				// A second, same-size object still plays normally but A must
+				// no longer be eligible for publication, even after Poll.
+				checkMusicGET(t, s, "", "abcdefghij")
+			}
+			checkMusicStatus(t, c, "failed")
+			if MusicCaptureCommit(s.token) {
+				t.Fatal("committed invalidated snapshot")
+			}
+		})
+	}
+}
+
+func TestStreamMusicEndDuringOpenPreservesPlayback(t *testing.T) {
+	var id string
+	s, opens := musicFixture(t, func(*http.Response) { MusicCaptureEnd(id) })
+	id = s.token
+	c, _, _ := attachMusic(t, s)
+	checkMusicGET(t, s, "", musicSample)
+	checkMusicStatus(t, c, "failed")
+	if *opens != 1 || s.ctx.Err() != nil || s.bytes.Load() != s.size {
+		t.Fatal("ending capture interfered with playback")
+	}
+}
+
+func TestStreamMusicEndRacingClose(t *testing.T) {
+	s, _ := musicFixture(t, nil)
+	c, fd, _ := attachMusic(t, s)
+	_, inflight := lookupStreamRequest(s.token, http.MethodGet)
+	checkMusicGET(t, s, "", musicSample)
+	checkMusicStatus(t, c, "pending")
+	closed := make(chan struct{})
+	go func() {
+		streamClose(s.token)
+		close(closed)
+	}()
+	MusicCaptureEnd(s.token)
+	if unix.Fstat(fd, &unix.Stat_t{}) != unix.EBADF {
+		t.Fatal("End returned with writer open")
+	}
+	<-closed
+	inflight.capture(0, []byte(musicSample)) // may return after End
+	checkMusicStatus(t, c, "failed")
+}
+
+type musicFailedWrite struct{ *httptest.ResponseRecorder }
+
+func (musicFailedWrite) Write(p []byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestStreamMusicPlayerWriteFailure(t *testing.T) {
+	s, _ := musicFixture(t, nil)
+	c, _, _ := attachMusic(t, s)
+	r := httptest.NewRequest("GET", "http://127.0.0.1/"+s.token+"/song", nil)
+	serveStream(musicFailedWrite{httptest.NewRecorder()}, r)
+	checkMusicStatus(t, c, "failed")
+	if s.bytes.Load() != s.size || s.code != "" {
+		t.Fatal("player write failed but remote read accounting changed")
+	}
+}
+
+func TestStreamMusicQueueDropDoesNotWaitForWorker(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &musicCapture{ctx: ctx, cancel: cancel, queue: make(chan musicBlock, 1)}
+	returned := make(chan struct{})
+	go func() {
+		c.capture(0, []byte("a"))
+		c.capture(1, []byte("b"))
+		close(returned)
+	}()
+	select {
+	case <-returned:
+		if ctx.Err() == nil || len(c.queue) != 1 {
+			t.Fatal("dropped bytes without abandoning capture")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("playback waited on a full queue")
+	}
+}
+
+func TestStreamMusicStageReadbackRejectsSameSizeMutation(t *testing.T) {
+	fd, _ := musicFD(t)
+	stage := musicStage{fd: fd, scratch: make([]byte, musicBlockSize)}
+	defer func() {
+		if stage.fd >= 0 {
+			_ = unix.Close(stage.fd)
+		}
+	}()
+	if !stage.store(musicBlock{0, []byte(musicSample)}, int64(len(musicSample))) {
+		t.Fatal("write failed")
+	}
+	if _, err := unix.Pwrite(fd, []byte("X"), 1); err != nil {
+		t.Fatal("mutation failed")
+	}
+	if stage.verify(context.Background()) != "" {
+		t.Fatal("published bytes differing from the response")
+	}
+}

@@ -1,0 +1,248 @@
+import AVFoundation
+import SwiftUI
+
+/// Asking for a change never writes through the picker. In particular, querying
+/// the effect of a lower limit must not fence a writer or evict any tracks.
+enum CachedMusicConfirmation: Equatable {
+    case turnOff, reduce(Int64), clear
+
+    @MainActor static func changingLimit(to bytes: Int64, in store: OfflinePlaybackStore) -> Self? {
+        guard bytes < store.limitBytes else { return nil }
+        if bytes == 0 { return store.canClear || store.pendingRemoval ? .turnOff : nil }
+        // The store trims published copies, not the reported usage (which can
+        // include a stage or an already retired copy held by the player).
+        if store.loadFailed { return .reduce(bytes) }
+        var remaining = bytes
+        for entry in store.entries {
+            if entry.byteCount > remaining { return .reduce(bytes) }
+            remaining -= entry.byteCount
+        }
+        return nil
+    }
+
+    var title: Text {
+        switch self {
+        case .turnOff: Text("Turn Off Music Caching?")
+        case .reduce(let bytes): Text("Reduce Music Cache to \(PlaybackCacheLimit.formattedBytes(bytes))?")
+        case .clear: Text("Clear Music Cache?")
+        }
+    }
+
+    var action: LocalizedStringKey {
+        switch self {
+        case .turnOff: "Turn Off and Clear"
+        case .reduce: "Reduce Limit"
+        case .clear: "Clear Music Cache"
+        }
+    }
+
+    func message(playing: Bool) -> Text {
+        switch self {
+        case .turnOff:
+            playing
+                ? Text("Wharf will clear cached music and stop caching tracks. Your files and downloads won’t change. The current track will keep playing.")
+                : Text("Wharf will clear cached music and stop caching tracks. Your files and downloads won’t change.")
+        case .reduce:
+            Text("Wharf will remove some cached tracks to make room. Your files and downloads won’t change.")
+        case .clear:
+            playing
+                ? Text("This removes temporary copies, not your files or downloads. Music caching stays on. The current track will keep playing.")
+                : Text("This removes temporary copies, not your files or downloads. Music caching stays on.")
+        }
+    }
+}
+
+/// The same measured usage, cleanup state and clear action in Settings and
+/// Cached Music. The list doesn't offer a second limit picker.
+struct CachedMusicStorage: View {
+    enum Placement { case settings, list, shortcut }
+    var placement: Placement = .settings
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
+    @AccessibilityFocusState private var usageFocused: Bool
+    @State private var confirmation: CachedMusicConfirmation?
+
+    private var store: OfflinePlaybackStore { model.offlinePlayback }
+    private var canClear: Bool { store.limitBytes > 0 && store.canClear }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if placement != .list {
+                settingsHeader("Music Cache")
+                limitPicker
+                footnote("Wharf can keep temporary copies of tracks you stream from supported servers. It skips videos and tracks you haven’t played.")
+                settingsSeparator()
+            }
+            usage
+            if store.loadFailed {
+                footnote("Couldn’t Load Cached Music")
+                Button("Try Again") { model.reconcileCachedMusic() }
+                    .buttonStyle(.wharfRowAction)
+                    .padding(.horizontal, 16)
+            } else if store.pendingRemoval {
+                if let id = viewer.playback.offlineEntryID, !store.entries.contains(where: { $0.id == id }) {
+                    footnote("Wharf will free the space when the track is no longer in use.")
+                } else {
+                    footnote("Clearing cached music…")
+                }
+            }
+            if placement == .settings && store.limitBytes > 0 {
+                settingsSeparator()
+                NavigationLink {
+                    CachedMusicList()
+                } label: {
+                    HStack {
+                        Text("Cached Music").fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary).accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("manage-cached-music")
+            }
+            if canClear {
+                settingsSeparator()
+                Button(role: .destructive) { confirmation = .clear } label: {
+                    Text("Clear Music Cache")
+                        .foregroundStyle(WharfColor.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("clear-music-cache")
+            }
+            if placement != .list {
+                footnote("Wharf may remove tracks you haven’t played recently to make room. Your device can also clear the cache. To keep a file, choose Download… in its original folder.")
+            }
+        }
+        .onAppear { model.reconcileCachedMusic() }
+        .alert(confirmation?.title ?? Text(""), isPresented: isConfirming, presenting: confirmation) { request in
+            Button(request.action, role: .destructive) { apply(request) }
+            Button("Cancel", role: .cancel) { }
+        } message: { request in
+            let playback = viewer.playback
+            request.message(playing: !playback.isRoutedVideo && playback.player.timeControlStatus == .playing)
+        }
+    }
+
+    private func footnote(_ text: LocalizedStringKey) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(WharfColor.mutedForeground)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 12)
+    }
+
+    private var limitPicker: some View {
+        Menu {
+            Picker("Cache Played Music", selection: limit) {
+                ForEach(PlaybackCacheLimit.choices, id: \.self) { bytes in
+                    PlaybackCacheLimit.label(bytes).tag(bytes)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text("Cache Played Music").fixedSize()
+                    Spacer(minLength: 8)
+                    limitValue.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Cache Played Music")
+                    limitValue
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.body)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Cache Played Music")
+        .accessibilityValue(PlaybackCacheLimit.label(store.limitBytes))
+        .accessibilityHint("Choose how much space Wharf can use for streamed music, or turn caching off.")
+        .accessibilityIdentifier("cache-played-music")
+    }
+
+    private var limitValue: some View {
+        HStack(spacing: 6) {
+            PlaybackCacheLimit.label(store.limitBytes)
+            Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold))
+        }
+        .foregroundStyle(SettingsColor.value)
+    }
+
+    private var usage: some View {
+        Group {
+            if let bytes = store.usedBytes {
+                if store.limitBytes > 0 {
+                    Text("\(PlaybackCacheLimit.formattedBytes(bytes)) of \(PlaybackCacheLimit.formattedBytes(store.limitBytes)) used")
+                        .accessibilityLabel("\(spoken(bytes)) of \(spoken(store.limitBytes)) used")
+                } else {
+                    Text("\(PlaybackCacheLimit.formattedBytes(bytes)) used")
+                        .accessibilityLabel("\(spoken(bytes)) used")
+                }
+            } else {
+                Text("Storage usage unavailable")
+            }
+        }
+        .font(.body.monospacedDigit())
+        .foregroundStyle(SettingsColor.value)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .accessibilityFocused($usageFocused)
+        .accessibilityIdentifier("music-cache-usage")
+    }
+
+    private func spoken(_ bytes: Int64) -> String {
+        let unit: UnitInformationStorage = switch bytes {
+        case 1_000_000_000...: .gigabytes
+        case 1_000_000...: .megabytes
+        case 1_000...: .kilobytes
+        default: .bytes
+        }
+        let size = Measurement(value: Double(bytes), unit: UnitInformationStorage.bytes).converted(to: unit)
+        return size.formatted(.measurement(width: .wide, usage: .asProvided, numberFormatStyle: .number.precision(.fractionLength(0...2))))
+    }
+
+    private var limit: Binding<Int64> {
+        Binding(get: { store.limitBytes }, set: { bytes in
+            guard bytes != store.limitBytes else { return }
+            if let request = CachedMusicConfirmation.changingLimit(to: bytes, in: store) {
+                confirmation = request
+            } else {
+                store.setLimit(bytes)
+            }
+        })
+    }
+
+    private var isConfirming: Binding<Bool> {
+        Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })
+    }
+
+    private func apply(_ request: CachedMusicConfirmation) {
+        switch request {
+        case .turnOff: store.setLimit(0)
+        case .reduce(let bytes): store.setLimit(bytes)
+        case .clear:
+            guard canClear else { return }
+            store.clear()
+        }
+        Task { @MainActor in
+            await Task.yield()
+            usageFocused = true
+        }
+    }
+}

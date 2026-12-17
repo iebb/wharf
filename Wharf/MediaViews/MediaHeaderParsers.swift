@@ -244,15 +244,15 @@ enum ISOBoxes {
         let limit = min(end, b.count)
         while i + 8 <= limit, result.count < 512, let box = box(b, at: i) {
             result.append(box)
-            guard let size = box.size else { break }
-            i += Int(clamping: size)
+            guard let size = box.size, size <= Int64(limit - i) else { break }
+            i += Int(size)
         }
         return result
     }
 
     static func end(_ box: ISOBox, within limit: Int) -> Int {
-        guard let size = box.size else { return limit }
-        return min(limit, box.start + Int(clamping: size))
+        guard let size = box.size, size <= Int64(limit - box.start) else { return limit }
+        return box.start + Int(size)
     }
 
     static func isISOBMFF(_ b: ByteView) -> Bool { b.fourCC(4) == "ftyp" }
@@ -369,13 +369,52 @@ struct AudioTags: Equatable, Sendable {
     var duration: Double?
     var artwork: Data?
 
+    /// APIC and FLAC PICTURE share their type codes. Keep a small, stable
+    /// shortlist so an undecodable first cover doesn't hide the next one.
+    /// MP4 covr doesn't declare a role. Never retain a link as a candidate.
+    struct Picture: Equatable, Sendable {
+        let type: Int
+        let data: Data
+
+        var priority: Int {
+            switch type {
+            case 3: 0       // front
+            case 0: 1       // unspecified
+            case 4: 2       // back
+            case 1, 2: 4    // file icons
+            default: 3
+            }
+        }
+    }
+
+    static let pictureLimit = 4
+    var pictures: [Picture] = []
+
+    mutating func addPicture(_ picture: Picture) {
+        guard (0...20).contains(picture.type), !picture.data.isEmpty, picture.data.count <= MediaLimits.perFileBudget else { return }
+        let index = pictures.firstIndex { $0.priority > picture.priority } ?? pictures.count
+        guard index < Self.pictureLimit else { return }
+        pictures.insert(picture, at: index)
+        if pictures.count > Self.pictureLimit { pictures.removeLast() }
+    }
+
+    /// Keep the single-image API for the catalog. Only inspect properties;
+    /// playback can also try the next candidate if actual decoding fails.
+    mutating func selectArtwork() {
+        artwork = pictures.first { MusicArtwork.hasUsableDimensions($0.data) }?.data
+    }
+
     /// Fills what this lacks from `other`.
     func merged(with other: AudioTags) -> AudioTags {
-        AudioTags(
+        var result = AudioTags(
             title: title ?? other.title, artist: artist ?? other.artist, album: album ?? other.album,
             albumArtist: albumArtist ?? other.albumArtist, track: track ?? other.track, disc: disc ?? other.disc,
             year: year ?? other.year, duration: duration ?? other.duration, artwork: artwork ?? other.artwork
         )
+        result.pictures = pictures
+        for picture in other.pictures { result.addPicture(picture) }
+        if artwork != nil, other.artwork != nil, !result.pictures.isEmpty { result.selectArtwork() }
+        return result
     }
 
     static func cleaned(_ value: String?) -> String? {
@@ -420,10 +459,9 @@ enum ID3Reader {
             if major == 4, let extended = b.syncsafe(0) { i = extended }
         }
         var tags = AudioTags()
-        var pictures: [(type: UInt8, data: Data)] = []
         let idLength = major == 2 ? 3 : 4
         let headerLength = major == 2 ? 6 : 10
-        while i + headerLength <= b.count {
+        while i + headerLength <= b.count, !Task.isCancelled {
             guard let idBytes = b.slice(i, idLength), idBytes[0] != 0, let id = String(bytes: idBytes, encoding: .ascii) else { break }
             let frameSize: Int?
             switch major {
@@ -456,11 +494,11 @@ enum ID3Reader {
             case "TDRC", "TYER", "TYE", "TDOR": tags.year = tags.year ?? AudioTags.year(text(frame))
             case "APIC", "PIC":
                 // A picture cut off by the read is dropped, never shown half-decoded.
-                if frameSize <= b.count - start, let picture = picture(frame, v22: id == "PIC") { pictures.append(picture) }
+                if frameSize <= b.count - start, let picture = picture(frame, v22: id == "PIC") { tags.addPicture(picture) }
             default: break
             }
         }
-        tags.artwork = (pictures.first { $0.type == 3 } ?? pictures.first)?.data
+        tags.selectArtwork()
         return tags
     }
 
@@ -509,20 +547,30 @@ enum ID3Reader {
         return (value, used)
     }
 
-    private static func picture(_ frame: [UInt8], v22: Bool) -> (type: UInt8, data: Data)? {
-        guard let encoding = frame.first else { return nil }
+    private static func picture(_ frame: [UInt8], v22: Bool) -> AudioTags.Picture? {
+        guard let encoding = frame.first, encoding <= 3 else { return nil }
         var i = 1
-        if v22 { i += 3 } else {
-            guard let zero = frame[i...].firstIndex(of: 0) else { return nil }
+        if v22 {
+            guard frame.count >= 4, !frame[1..<4].elementsEqual("-->".utf8) else { return nil }
+            i += 3
+        } else {
+            guard let zero = frame[i...].firstIndex(of: 0), !frame[i..<zero].elementsEqual("-->".utf8) else { return nil }
             i = zero + 1
         }
         guard i < frame.count else { return nil }
         let type = frame[i]
         i += 1
-        let (_, used) = string(Array(frame[min(i, frame.count)...]), encoding: encoding)
-        i += used
+        // The description is not displayed. Skip its aligned terminator
+        // without allocating or interpreting the rest of the picture as text.
+        if encoding == 1 || encoding == 2 {
+            while i + 1 < frame.count, frame[i] != 0 || frame[i + 1] != 0 { i += 2 }
+            i += 2
+        } else {
+            guard let zero = frame[i...].firstIndex(of: 0) else { return nil }
+            i = zero + 1
+        }
         guard i < frame.count else { return nil }
-        return (type, Data(frame[i...]))
+        return AudioTags.Picture(type: Int(type), data: Data(frame[i...]))
     }
 }
 
@@ -610,6 +658,7 @@ enum MP4TagReader {
             default: break
             }
         }
+        tags.selectArtwork()
         return tags
     }
 
@@ -621,12 +670,25 @@ enum MP4TagReader {
         for list in ISOBoxes.children(b, from: first, to: end) where list.type == "ilst" {
             let listEnd = ISOBoxes.end(list, within: end)
             for item in ISOBoxes.children(b, from: list.contentStart, to: listEnd) {
+                guard !Task.isCancelled else { return tags }
                 let itemEnd = ISOBoxes.end(item, within: listEnd)
-                guard let data = ISOBoxes.children(b, from: item.contentStart, to: itemEnd).first(where: { $0.type == "data" }),
-                      let size = data.size, data.start + Int(clamping: size) <= b.count else { continue }
+                let fields = ISOBoxes.children(b, from: item.contentStart, to: itemEnd)
+                if item.type == "covr" {
+                    // There can be multiple data atoms in one cover item.
+                    for data in fields where data.type == "data" {
+                        guard let size = data.size, size <= Int64(itemEnd - data.start),
+                              size > Int64(data.headerSize + 8), let kind = b.u32(data.contentStart),
+                              [0, 13, 14, 27].contains(kind & 0xFFFFFF) else { continue }
+                        let start = data.contentStart + 8
+                        let payload = Data(b.bytes[start..<(data.start + Int(size))])
+                        tags.addPicture(.init(type: 0, data: payload))
+                    }
+                    continue
+                }
+                guard let data = fields.first(where: { $0.type == "data" }),
+                      let size = data.size, size <= Int64(itemEnd - data.start) else { continue }
                 let payloadStart = data.contentStart + 8
-                guard let payload = b.slice(payloadStart, data.start + Int(size) - payloadStart),
-                      let kind = b.u32(data.contentStart) else { continue }
+                guard let payload = b.slice(payloadStart, data.start + Int(size) - payloadStart) else { continue }
                 let text = { AudioTags.cleaned(String(bytes: payload, encoding: .utf8)) }
                 switch item.type {
                 case "\u{A9}nam": tags.title = tags.title ?? text()
@@ -636,8 +698,6 @@ enum MP4TagReader {
                 case "\u{A9}day": tags.year = tags.year ?? AudioTags.year(text())
                 case "trkn": tags.track = tags.track ?? ByteView(payload).u16(2).flatMap { $0 > 0 ? $0 : nil }
                 case "disk": tags.disc = tags.disc ?? ByteView(payload).u16(2).flatMap { $0 > 0 ? $0 : nil }
-                case "covr":
-                    if tags.artwork == nil, [0, 13, 14, 27].contains(kind & 0xFFFFFF), !payload.isEmpty { tags.artwork = Data(payload) }
                 default: break
                 }
             }
@@ -656,26 +716,29 @@ enum FLACReader {
         var tags = AudioTags()
         guard isFLAC(b, at: start) else { return (tags, nil) }
         var i = start + 4
+        var neededEnd: Int?
         for _ in 0..<128 {
-            guard let header = b[i], let length = b.u24(i + 1) else { return (tags, i + 4) }
+            guard !Task.isCancelled else { return (AudioTags(), nil) }
+            guard let header = b[i], let length = b.u24(i + 1) else { neededEnd = i + 4; break }
             let body = i + 4
-            guard body + length <= b.count else { return (tags, body + length) }
+            guard body + length <= b.count else { neededEnd = body + length; break }
             switch header & 0x7F {
             case 0:
-                if let packed = b.u64(body + 10) {
+                if length >= 18, let packed = b.u64(body + 10) {
                     let rate = Int(packed >> 44), total = packed & 0xF_FFFF_FFFF
                     if rate > 0, total > 0 { tags.duration = Double(total) / Double(rate) }
                 }
             case 4:
                 tags = tags.merged(with: vorbisComments(b, at: body, end: body + length))
             case 6:
-                if tags.artwork == nil { tags.artwork = picture(b, at: body, end: body + length) }
+                if let picture = picture(b, at: body, end: body + length) { tags.addPicture(picture) }
             default: break
             }
             if header & 0x80 != 0 { break }
             i = body + length
         }
-        return (tags, nil)
+        tags.selectArtwork()
+        return (tags, neededEnd)
     }
 
     static func vorbisComments(_ b: ByteView, at start: Int, end: Int) -> AudioTags {
@@ -702,12 +765,23 @@ enum FLACReader {
         return tags
     }
 
-    private static func picture(_ b: ByteView, at start: Int, end: Int) -> Data? {
-        guard let mime = b.u32(start + 4) else { return nil }
-        let descriptionAt = start + 8 + mime
-        guard let description = b.u32(descriptionAt) else { return nil }
-        let lengthAt = descriptionAt + 4 + description + 16
-        guard let length = b.u32(lengthAt), length > 0, lengthAt + 4 + length <= end, let data = b.slice(lengthAt + 4, length) else { return nil }
-        return Data(data)
+    private static func picture(_ b: ByteView, at start: Int, end: Int) -> AudioTags.Picture? {
+        // Every length is relative to this block, never to the rest of the
+        // header. A broken block must not borrow bytes from the next one.
+        guard end - start >= 32, let type = b.u32(start), type <= 20,
+              let mimeLength = b.u32(start + 4), mimeLength <= min(255, end - start - 32),
+              let mime = b.slice(start + 8, mimeLength), mime.allSatisfy({ (0x21...0x7e).contains($0) }),
+              let mediaType = String(bytes: mime, encoding: .ascii), mediaType.lowercased().hasPrefix("image/"),
+              mimeLength > 6 else { return nil } // excludes --> links
+        let descriptionAt = start + 8 + mimeLength
+        guard let description = b.u32(descriptionAt), description <= end - descriptionAt - 24 else { return nil }
+        let dimensions = descriptionAt + 4 + description
+        // Zero means unspecified. The encoded image is independently checked
+        // before decoding; declarations alone are never trusted.
+        guard let width = b.u32(dimensions), let height = b.u32(dimensions + 4),
+              MusicArtwork.withinDimensionLimits(width: width, height: height),
+              let length = b.u32(dimensions + 16), length > 0, length <= MediaLimits.perFileBudget,
+              length == end - dimensions - 20 else { return nil }
+        return AudioTags.Picture(type: type, data: Data(b.bytes[(dimensions + 20)..<end]))
     }
 }

@@ -2,21 +2,30 @@ import SwiftUI
 import UIKit
 
 enum WharfColor {
+    /// The fill of every prominent button, in both appearances (#005AC1).
+    /// White on it is 6.5:1; never fill with the dark `accent`.
     static let primaryAction = Color(red: 0, green: 90 / 255, blue: 193 / 255)
     /// Video surround in either appearance (#080B10).
     static let playerSurround = Color(red: 8 / 255, green: 11 / 255, blue: 16 / 255)
 
-    /// Home and Save to Wharf (design rev. 2 §1).
+    /// All tinted text, links, toolbar text buttons, tappable icons and
+    /// bordered button text (a11y pass §1). Also the app's AccentColor asset.
     static let accent = dynamic(light: 0x005AC1, dark: 0x64A9FF)
     static let page = Color(.systemGroupedBackground)
     static let card = Color(.secondarySystemGroupedBackground)
     static let success = dynamic(light: 0x1D7A35, dark: 0x5AD27A)
-    static let error = Color(.systemRed)
+    /// Status text, inline errors and the destructive text buttons the app
+    /// draws itself (#B42320 / #FF857F).
+    static let error = dynamic(light: 0xB42320, dark: 0xFF857F)
     /// The primary button when it can't be used: visible against the page.
     static let disabledFill = dynamic(light: 0xE3E3E8, dark: 0x2C2C2E)
 
-    /// Readable neutral foreground for unavailable rows and unselected icon glyphs.
-    static let mutedForeground = dynamic(light: 0x636366, dark: 0xAEAEB2)
+    /// All secondary text: subtitles, metadata, captions, footers, section
+    /// headers, empty-state descriptions. Darker (lighter in Dark) with
+    /// Increase Contrast.
+    static let mutedForeground = Color(mutedForegroundUIColor)
+    static let mutedForegroundUIColor = dynamicUIColor(light: 0x636366, dark: 0xAEAEB2,
+                                                       increasedLight: 0x48484A, increasedDark: 0xD1D1D6)
 
     static func hex(_ value: UInt32) -> UIColor {
         UIColor(red: CGFloat((value >> 16) & 0xFF) / 255, green: CGFloat((value >> 8) & 0xFF) / 255, blue: CGFloat(value & 0xFF) / 255, alpha: 1)
@@ -24,6 +33,16 @@ enum WharfColor {
 
     static func dynamic(light: UInt32, dark: UInt32) -> Color {
         Color(UIColor { $0.userInterfaceStyle == .dark ? hex(dark) : hex(light) })
+    }
+
+    /// A colour that also follows Increase Contrast (`colorSchemeContrast`
+    /// reaches UIKit colours as `accessibilityContrast`).
+    static func dynamicUIColor(light: UInt32, dark: UInt32, increasedLight: UInt32, increasedDark: UInt32) -> UIColor {
+        UIColor { traits in
+            let high = traits.accessibilityContrast == .high
+            if traits.userInterfaceStyle == .dark { return hex(high ? increasedDark : dark) }
+            return hex(high ? increasedLight : light)
+        }
     }
 }
 
@@ -185,15 +204,10 @@ extension View {
     func wharfCard(radius: CGFloat = 22) -> some View { modifier(WharfCard(radius: radius)) }
 }
 
-/// "Locations", "Connections", "Save To": 17 pt semibold secondary.
+/// "Locations", "Connections", "Save To": the shared section header.
 struct CardTitle: View {
     let title: LocalizedStringKey
-    var body: some View {
-        Text(title)
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .accessibilityAddTraits(.isHeader)
-    }
+    var body: some View { WharfSectionHeader(title) }
 }
 
 /// The separator inside cards: from `leading` to the card's trailing edge.

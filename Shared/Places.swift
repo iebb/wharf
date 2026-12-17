@@ -104,16 +104,43 @@ enum NameRules {
         return nil
     }
 
-    static func keepBothName(original: String, existing: Set<String>) -> String {
-        let ext = (original as NSString).pathExtension
-        let base = (original as NSString).deletingPathExtension
-        var index = 2
-        var candidate = ""
-        repeat {
-            candidate = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
-            index += 1
-        } while existing.contains(candidate) && index < 10000
-        return candidate
+    // Conservative bound for generated components, not a restriction on
+    // user-selected source names. Never cut a grapheme or the counter.
+    static func fitted(_ name: String, counter: Int? = nil) -> String {
+        let limit = 255
+        if counter == nil, name.utf8.count <= limit { return name }
+        let ext = (name as NSString).pathExtension
+        let stem = (name as NSString).deletingPathExtension
+        let serial = counter.map { " \($0)" } ?? ""
+        let suffix = serial + (ext.isEmpty ? "" : "." + ext)
+        if stem.utf8.count + suffix.utf8.count <= limit { return stem + suffix }
+        // A pathological extension or single oversized grapheme still has
+        // to leave a nonempty stem, and a counter to guarantee uniqueness.
+        let tail = suffix.utf8.count < limit ? suffix : serial
+        let available = limit - tail.utf8.count
+        if stem.utf8.count <= available { return stem + tail }
+        var end = ""
+        for character in stem.reversed() {
+            let piece = String(character)
+            guard end.utf8.count + piece.utf8.count <= min(40, available / 3) else { break }
+            end = piece + end
+        }
+        var start = ""
+        for character in stem {
+            let piece = String(character)
+            guard start.utf8.count + piece.utf8.count + end.utf8.count <= available else { break }
+            start += piece
+        }
+        return (start.isEmpty && end.isEmpty ? "_" : start + end) + tail
+    }
+
+    static func keepBothName(original: String, existing: Set<String>, key: (String) -> String = { $0 }) -> String {
+        var counter = 2
+        while true {
+            let candidate = fitted(original, counter: counter)
+            if !existing.contains(key(candidate)) { return candidate }
+            counter += 1
+        }
     }
 }
 

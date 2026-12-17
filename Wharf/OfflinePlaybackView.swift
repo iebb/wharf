@@ -46,8 +46,12 @@ struct OfflinePlaybackView: View {
         return inlineTitle ? artworkSide * 40 / 48 : artworkSide
     }
 
+    private var pilotEntries: [OfflinePlaybackEntry] {
+        store.entries.filter { !$0.scope.hasPrefix(PlayedMusicPolicy.scopePrefix) }
+    }
+
     var body: some View {
-        let sorted = store.entries.sorted(by: ordered)
+        let sorted = pilotEntries.sorted(by: ordered)
         let music = sorted.filter { $0.mediaKind == .audio }
         let videos = sorted.filter { $0.mediaKind == .video }
         return ScrollViewReader { scroll in
@@ -146,7 +150,7 @@ struct OfflinePlaybackView: View {
                     .accessibilityAction(named: Text("Remove from Cache")) { removal = entry }
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                     .listRowBackground(WharfColor.card)
-                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + slotSide + 12 }
+                    .alignmentGuide(.listRowSeparatorLeading) { [slotSide] in $0[.leading] + slotSide + 12 }
                 }
             } header: {
                 Text(title)
@@ -214,7 +218,7 @@ struct OfflinePlaybackView: View {
             Label("Couldn't Load Files", systemImage: "exclamationmark.triangle")
         } actions: {
             Button("Try Again") { store.reconcile() }
-                .frame(minHeight: 44)
+                .buttonStyle(.wharfPrimaryInline)
         }
     }
 
@@ -228,9 +232,9 @@ struct OfflinePlaybackView: View {
     private func restore(_ anchor: ReturnAnchor, scroll: ScrollViewProxy, scrollToRow: Bool) async {
         await Task.yield()
         guard !Task.isCancelled else { return }
-        let surviving = Set(store.entries.map(\.id))
+        let surviving = Set(pilotEntries.map(\.id))
         let id = ([anchor.id] + anchor.alternatives).first(where: surviving.contains)
-            ?? store.entries.sorted(by: ordered).first?.id
+            ?? pilotEntries.sorted(by: ordered).first?.id
         if let id {
             if scrollToRow { scroll.scrollTo(id) }
             await Task.yield()

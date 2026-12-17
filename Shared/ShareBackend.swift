@@ -33,8 +33,11 @@ protocol ShareBackend: AnyObject {
     func remember(_ destination: ShareDestination)
     func folders(in destination: ShareDestination) async throws -> [ShareFolderEntry]
     func existingNames(in destination: ShareDestination) async throws -> Set<String>
-    /// Saves one item; throws CancellationError after Stop, having removed
-    /// the partial file.
+    func replacementDirectory(in destination: ShareDestination) -> URL?
+    func save(_ item: ShareItem, as name: String, replacing approval: ShareReplacement?, to destination: ShareDestination,
+              progress: @escaping @MainActor (Int64, Int64?) -> Void) async throws
+    /// Returns when committed, even if Stop raced it. Cancellation before
+    /// completion leaves the item pending.
     func save(_ item: ShareItem, as name: String, replace: Bool, to destination: ShareDestination,
               progress: @escaping @MainActor (Int64, Int64?) -> Void) async throws
     /// Stages items for Wharf to send (Telegram). Never reports them as sent.
@@ -44,6 +47,15 @@ protocol ShareBackend: AnyObject {
 }
 
 extension ShareBackend {
+    // Sample backends cannot authorize destructive choices from a name alone.
+    func replacementDirectory(in destination: ShareDestination) -> URL? { nil }
+
+    func save(_ item: ShareItem, as name: String, replacing approval: ShareReplacement?, to destination: ShareDestination,
+              progress: @escaping @MainActor (Int64, Int64?) -> Void) async throws {
+        try approval?.verify(name, in: replacementDirectory(in: destination))
+        try await save(item, as: name, replace: approval != nil, to: destination, progress: progress)
+    }
+
     /// The sheet's first destination: the last one used, else On My iPhone.
     func initialDestination() -> ShareDestination {
         recents().first ?? ShareDestination.top(.local, placeName: deviceName, kind: .device)
@@ -68,6 +80,12 @@ final class EngineShareBackend: ShareBackend {
         snapshot.connections.first { $0.connection.id == id && $0.connection.service.isWritableDestination }
     }
 
+    private func telegramAccountID(_ id: UUID) -> Int64? {
+        guard let saved = connection(id)?.connection, saved.service == .telegram,
+              let account = Int64(saved.user), account > 0, String(account) == saved.user else { return nil }
+        return account
+    }
+
     func places() -> SharePlaceList {
         var list = SharePlaceList()
         var device = SharePlace(destination: .top(.local, placeName: deviceName, kind: .device))
@@ -82,7 +100,7 @@ final class EngineShareBackend: ShareBackend {
             let connection = entry.connection
             var place = SharePlace(destination: .top(.connection(connection.id), placeName: connection.name, kind: PlaceKind(connection.service)),
                                    detail: PlaceText.connectionDetail(connection))
-            let telegramReady = !(snapshot.telegram[connection.id] ?? []).isEmpty
+            let telegramReady = !(snapshot.telegram[connection.id] ?? []).isEmpty && telegramAccountID(connection.id) != nil
             if connection.service == .telegram ? !telegramReady : entry.needsApp {
                 place.unavailable = String(localized: "Open Wharf to Sign In")
             }
@@ -94,7 +112,17 @@ final class EngineShareBackend: ShareBackend {
     func recents() -> [ShareDestination] {
         let usable = places()
         let ready = Set((usable.locations + usable.connections).filter { $0.unavailable == nil }.map { FolderKeyText.key($0.destination.location, path: "") })
-        return ShareRecents.load().filter { !$0.kind.isSampleFixture && ready.contains(FolderKeyText.key($0.location, path: "")) }
+        return ShareRecents.load().compactMap { recent in
+            guard !recent.kind.isSampleFixture, ready.contains(FolderKeyText.key(recent.location, path: "")) else { return nil }
+            guard recent.isTelegram else { return recent }
+            // Recents can outlive a change of title or posting rights.
+            guard case .connection(let id) = recent.location,
+                  let owner = recent.chat?.accountID, owner == telegramAccountID(id),
+                  let chat = snapshot.telegram[id]?.first(where: { $0.path == recent.path }), chat.kind != .forum else { return nil }
+            return telegramEntries(id, in: ShareDestination(location: recent.location, path: chat.parent ?? "",
+                                                            placeName: recent.placeName, kind: .telegram))
+                .first { $0.destination.path == recent.path }?.destination
+        }
     }
 
     func remember(_ destination: ShareDestination) {
@@ -120,6 +148,7 @@ final class EngineShareBackend: ShareBackend {
     }
 
     private func telegramEntries(_ id: UUID, in destination: ShareDestination) -> [ShareFolderEntry] {
+        guard let owner = telegramAccountID(id), destination.chat == nil || destination.chat?.accountID == owner else { return [] }
         let all = snapshot.telegram[id] ?? []
         let parent: String? = destination.path.isEmpty ? nil : destination.path
         let chats = all.filter { $0.parent == parent }
@@ -128,7 +157,7 @@ final class EngineShareBackend: ShareBackend {
         return ordered.map { chat in
             var child = destination
             child.path = chat.path
-            child.chat = ShareDestination.Chat(kind: chat.kind, canSend: chat.canSend)
+            child.chat = ShareDestination.Chat(kind: chat.kind, canSend: chat.canSend, accountID: owner)
             child.chatTitle = chat.kind == .topic ? forumTitle.map { "\($0) › \(chat.title)" } ?? chat.title : chat.title
             return ShareFolderEntry(destination: child, opensOnly: chat.kind == .forum)
         }
@@ -141,44 +170,94 @@ final class EngineShareBackend: ShareBackend {
         return Set(items.map(\.name))
     }
 
+    func replacementDirectory(in destination: ShareDestination) -> URL? {
+        let base: URL?
+        switch destination.location {
+        case .local: base = SharedContainer.localRoot
+        case .folder(let id): base = folderURL(id)
+        case .connection, .shareInbox: return nil
+        }
+        func validFolder(_ url: URL) -> Bool {
+            guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .volumeIsLocalKey]) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink == false && values.volumeIsLocal == true
+        }
+        guard var directory = base, validFolder(directory) else { return nil }
+        if destination.path.isEmpty { return directory }
+        for part in destination.path.split(separator: "/", omittingEmptySubsequences: false) {
+            guard NameRules.problem(for: String(part)) == nil else { return nil }
+            directory.append(path: String(part), directoryHint: .isDirectory)
+            guard validFolder(directory) else { return nil }
+        }
+        return directory
+    }
+
     func save(_ item: ShareItem, as name: String, replace: Bool, to destination: ShareDestination,
               progress: @escaping @MainActor (Int64, Int64?) -> Void) async throws {
-        guard let file = item.file else { throw EngineFailure(code: "other", message: "", data: nil) }
-        let source = EngineSpec(kind: "local", root: file.deletingLastPathComponent().path)
+        guard !replace else { throw ShareReplacement.Changed() }
+        try await save(item, as: name, replacing: nil, to: destination, progress: progress)
+    }
+
+    func save(_ item: ShareItem, as name: String, replacing approval: ShareReplacement?, to destination: ShareDestination,
+              progress: @escaping @MainActor (Int64, Int64?) -> Void) async throws {
+        guard let file = item.file, !destination.isTelegram, NameRules.problem(for: name) == nil else {
+            throw EngineFailure(code: "other", message: "", data: nil)
+        }
         let target = try spec(destination)
-        let started = try await EngineClient.call(EngineRequest(op: "transferStart", action: "copy", src: source, dst: target,
-                                                                 srcPath: file.lastPathComponent, dstPath: name, replace: replace))
-        guard let id = started.data?.id else { throw EngineFailure(code: "other", message: "", data: nil) }
+        if let approval, replacementDirectory(in: destination) != approval.directory { throw ShareReplacement.Changed() }
+        try await Self.transfer(file, as: name, replacing: approval, to: target, progress: progress, call: EngineClient.call)
+    }
+
+    static func transfer(_ file: URL, as name: String, replacing approval: ShareReplacement?, to target: EngineSpec,
+                         progress: @MainActor (Int64, Int64?) -> Void,
+                         call: @MainActor (EngineRequest) async throws -> EngineResponse) async throws {
+        // Final validation is per write, after all conflict sheets and any
+        // earlier copies. No suspension before dispatching the engine request.
+        if let approval {
+            guard target.kind == "local", target.root.utf8.elementsEqual(approval.directory.path.utf8) else {
+                throw ShareReplacement.Changed()
+            }
+            try approval.verify(name, in: approval.directory)
+        }
+        try Task.checkCancellation()
+        let source = EngineSpec(kind: "local", root: file.deletingLastPathComponent().path)
+        let started = try await call(EngineRequest(op: "transferStart", action: "copy", src: source, dst: target,
+                                                  srcPath: file.lastPathComponent, dstPath: name, replace: approval != nil))
+        guard let id = started.data?.id else { throw EngineFailure(code: "save-unconfirmed", message: "", data: nil) }
         var canceled = false
         while true {
             if Task.isCancelled && !canceled {
                 canceled = true
-                _ = try? await EngineClient.call(EngineRequest(op: "transferCancel", id: id))
+                _ = try? await call(EngineRequest(op: "transferCancel", id: id))
             }
-            let status = try await EngineClient.call(EngineRequest(op: "transferStatus", id: id)).data
-            let state = status?.state ?? "failed"
+            // Losing a poll after dispatch is not proof the copy failed.
+            guard let status = try? await call(EngineRequest(op: "transferStatus", id: id)).data,
+                  let state = status.state else { throw EngineFailure(code: "save-unconfirmed", message: "", data: nil) }
             switch state {
             case "completed":
-                if canceled { await removePartial(name, status: status, replace: replace, target: target) ; throw CancellationError() }
-                progress(status?.bytes ?? 0, status?.hasTotal == true ? status?.total : nil)
+                // Stop is only a request. Neither destinationExists nor a
+                // directory diff proves that the final name belongs to us.
+                progress(status.bytes ?? 0, status.hasTotal == true ? status.total : nil)
                 return
             case "canceled":
-                await removePartial(name, status: status, replace: replace, target: target)
                 throw CancellationError()
             case "failed":
-                if canceled { await removePartial(name, status: status, replace: replace, target: target); throw CancellationError() }
-                throw EngineFailure(code: status?.code ?? "other", message: status?.error ?? "", data: nil)
+                if canceled { throw CancellationError() }
+                throw EngineFailure(code: status.code ?? "other", message: status.error ?? "", data: nil)
+            case "waiting", "copying", "moving":
+                progress(status.bytes ?? 0, status.hasTotal == true ? status.total : nil)
             default:
-                progress(status?.bytes ?? 0, status?.hasTotal == true ? status?.total : nil)
+                throw EngineFailure(code: "save-unconfirmed", message: "", data: nil)
             }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            if canceled {
+                // A canceled task's sleep throws immediately. Keep polling
+                // at the usual interval until the engine settles.
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { continuation.resume() }
+                }
+            } else {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
         }
-    }
-
-    /// Stop removes the partial file, but only one this save created.
-    private func removePartial(_ name: String, status: EngineData?, replace: Bool, target: EngineSpec) async {
-        guard !replace, status?.destinationExists == true, status?.newNames?.contains(name) == true else { return }
-        _ = try? await EngineClient.call(EngineRequest(op: "delete", spec: target, path: name))
     }
 
     func icon(for destination: ShareDestination) -> PlaceIcon {
@@ -200,23 +279,42 @@ final class EngineShareBackend: ShareBackend {
 
     func handOff(_ items: [ShareItem], to destination: ShareDestination) throws {
         guard !destination.kind.isSampleFixture, case .connection(let id) = destination.location,
-              connection(id)?.connection.service == .telegram else {
+              let owner = destination.chat?.accountID, owner == telegramAccountID(id), destination.canSendFiles,
+              let chat = snapshot.telegram[id]?.first(where: { $0.path == destination.path }),
+              chat.kind != .forum, chat.canSend != false else {
             throw EngineFailure(code: "denied", message: "", data: nil)
         }
         guard let inbox = SharedContainer.inbox else { throw EngineFailure(code: "other", message: "", data: nil) }
+        try Self.stage(items, to: destination, in: inbox)
+    }
+
+    static func stage(_ items: [ShareItem], to destination: ShareDestination, in inbox: URL) throws {
+        guard destination.canSendFiles, !items.isEmpty else {
+            throw EngineFailure(code: "denied", message: "", data: nil)
+        }
         var record = ShareHandoff(id: UUID(), created: Date(), destination: destination, entries: [])
         let folder = record.folder(in: inbox)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var used: Set<String> = []
-        for item in items {
-            guard let file = item.file else { continue }
-            let name = used.contains(item.name) ? NameRules.keepBothName(original: item.name, existing: used) : item.name
-            used.insert(name)
-            try FileManager.default.copyItem(at: file, to: folder.appendingPathComponent(name))
-            record.entries.append(ShareHandoff.Entry(file: name))
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        do {
+            var used: Set<String> = []
+            for item in items {
+                guard let file = item.file, file.isFileURL, NameRules.problem(for: item.name) == nil,
+                      try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw EngineFailure(code: "other", message: "", data: nil)
+                }
+                let name = used.contains(item.name) ? NameRules.keepBothName(original: item.name, existing: used) : item.name
+                used.insert(name)
+                try FileManager.default.copyItem(at: file, to: folder.appendingPathComponent(name))
+                record.entries.append(ShareHandoff.Entry(file: name))
+            }
+            // The record last: the app only sees complete hand-offs.
+            try record.write(in: inbox)
+        } catch {
+            // Only this unpublished UUID directory; the inputs remain available for retry.
+            try? FileManager.default.removeItem(at: folder)
+            throw error
         }
-        // The record last: the app only sees complete hand-offs.
-        try record.write(in: inbox)
     }
 
     private func folderURL(_ id: UUID) -> URL? {

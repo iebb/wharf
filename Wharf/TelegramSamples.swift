@@ -1,11 +1,13 @@
 #if DEBUG
 import Foundation
+import UIKit
 import WharfTelegram
 
 /// Invented chats and chat folders for the sample Telegram connection
 /// (HomeSamples), so captures never use a real account. Nothing reaches
 /// Telegram. WHARF_SAMPLE_TELEGRAM=folders adds the sample folders,
-/// =folders-long also a long folder name, =nofolders shows none.
+/// =folders-long also a long folder name, =nofolders shows none, =media
+/// adds a chat with a few invented photos and a note (`mediaChat`).
 enum TelegramSamples {
     static var mode: String? { HomeSamples.mode == nil ? nil : ProcessInfo.processInfo.environment["WHARF_SAMPLE_TELEGRAM"] }
     /// Fixed, so a remembered tab survives a relaunch.
@@ -51,10 +53,75 @@ enum TelegramSamples {
     static let archived = [group(120, "School Reunion 2019", hoursAgo: 900, archived: true), channel(121, "Flat Listings", hoursAgo: 1200, archived: true),
                            user(122, "Old Delivery Bot", contact: false, bot: true, hoursAgo: 2000, archived: true), group(123, "Marathon Training", hoursAgo: 3000, archived: true)]
 
+    /// Only with WHARF_SAMPLE_TELEGRAM=media: the one sample chat with files.
+    static let mediaChat = group(130, "Regatta Photos", hoursAgo: 0.1)
+
     /// The main list in Telegram's order, then the archive.
     static var chats: [TelegramChat] {
-        [saved, harbourCrew, projectAtlas, portNews, studioBand, family, designReview, lyricBot, ferry, weekendTrips,
-         readingCircle, nightOwls, pixelGarden, ana, oldTown, recipes] + archived
+        let main: [TelegramChat] = [saved, harbourCrew, projectAtlas, portNews, studioBand, family, designReview, lyricBot, ferry, weekendTrips,
+                                    readingCircle, nightOwls, pixelGarden, ana, oldTown, recipes]
+        return (mode == "media" ? [mediaChat] : []) + main + archived
+    }
+
+    // MARK: Sample chat media (=media)
+
+    /// An invented file sent to `mediaChat`: drawn photos and a short note,
+    /// served from memory, so no file is fetched from Telegram.
+    struct File {
+        let name: String
+        let messageID: Int32
+        let minutesAgo: Double
+        let data: Data
+    }
+
+    /// Newest first, as Telegram lists them; a few minutes apart.
+    static let files: [File] = [
+        File(name: "Harbour Lights.jpg", messageID: 905, minutesAgo: 2, data: photo(sky: (0.10, 0.14, 0.32), sea: (0.05, 0.22, 0.40), sun: (1.00, 0.84, 0.40))),
+        File(name: "Blue Dinghy.jpg", messageID: 904, minutesAgo: 4, data: photo(sky: (0.55, 0.78, 0.95), sea: (0.10, 0.42, 0.72), sun: (1.00, 0.95, 0.70))),
+        File(name: "Regatta Notes.txt", messageID: 903, minutesAgo: 6,
+             data: Data("Regatta notes\n\nStart line at 10:00 by the red buoy.\nBring spare rope and sunscreen.\n".utf8)),
+        File(name: "Lighthouse at Dusk.jpg", messageID: 902, minutesAgo: 8, data: photo(sky: (0.85, 0.45, 0.35), sea: (0.20, 0.25, 0.45), sun: (1.00, 0.70, 0.30))),
+        File(name: "Pier Morning.jpg", messageID: 901, minutesAgo: 10, data: photo(sky: (0.80, 0.88, 0.92), sea: (0.30, 0.55, 0.60), sun: (1.00, 1.00, 0.85))),
+    ]
+
+    /// The sample chat's files as listing rows, filtered like an in-chat search.
+    static func mediaRows(in folder: TelegramFolder, query: String, now: Date = Date()) throws -> [TelegramRow]? {
+        guard mode == "media", folder.peer == mediaChat.peer, folder.topicID == nil else { return nil }
+        let chatPath = try TelegramRoute.folder(folder).appending(to: "")
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try files.filter { trimmed.isEmpty || $0.name.localizedCaseInsensitiveContains(trimmed) }.map { file in
+            let id = TelegramMediaID(folder: folder, messageID: file.messageID)
+            let date = now.addingTimeInterval(-file.minutesAgo * 60)
+            return TelegramRow(item: EngineItem(name: file.name, path: try TelegramRoute.media(id).appending(to: chatPath), isDir: false,
+                                                size: Int64(file.data.count), hasSize: true, modTime: ISO8601DateFormatter().string(from: date)),
+                               kind: .file, readOnly: true, protected: false)
+        }
+    }
+
+    /// The bytes of a sample file, by its listing path; nil for anything else.
+    static func data(connection id: UUID, path: String) -> Data? {
+        guard isSample(id), mode == "media", let media = (try? TelegramRoute.decode(path))?.media,
+              media.folder.peer == mediaChat.peer else { return nil }
+        return files.first { $0.messageID == media.messageID }?.data
+    }
+
+    private typealias RGB = (Double, Double, Double)
+
+    /// Sky, sea and a low sun: an invented, recognisably different photo.
+    private static func photo(sky: RGB, sea: RGB, sun: RGB) -> Data {
+        let size = CGSize(width: 480, height: 360)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            func color(_ rgb: RGB) -> UIColor { UIColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1) }
+            color(sky).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            color(sun).setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: size.width * 0.6, y: size.height * 0.3, width: 80, height: 80))
+            color(sea).setFill()
+            context.fill(CGRect(x: 0, y: size.height * 0.58, width: size.width, height: size.height * 0.42))
+        }
+        return image.jpegData(compressionQuality: 0.85) ?? Data()
     }
 
     static var folders: [TelegramDialogFilter] {

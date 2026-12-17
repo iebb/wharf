@@ -730,6 +730,351 @@
     },
     "When “%@” has chats in Telegram, they appear here." : {
       "comment" : "Telegram root: empty folder message. %@ is the chat folder's name."
+    },
+    "Ascending" : {
+      "comment" : "Spoken value of the active Music column heading: sorted in ascending order."
+    },
+    "Descending" : {
+      "comment" : "Spoken value of the active Music column heading: sorted in descending order."
+    },
+    "Changes the sort order." : {
+      "comment" : "Accessibility hint of the Music column headings."
+    },
+    "%@ times" : {
+      "comment" : "Spoken playback speed. %@ is the rate as a number, such as 1 or 1.5."
+    },
+    "Using Saved Key" : {
+      "comment" : "SFTP form: the private key row when the saved key is kept."
+    },
+    "Key Selected" : {
+      "comment" : "SFTP form: the private key row after a key file is chosen."
+    },
+    "Optional." : {
+      "comment" : "Accessibility hint of an optional connection form field."
+    },
+    "Optional" : {
+      "comment" : "Connection form placeholder for an optional field."
+    },
+    "Choose a name for this connection." : {
+      "comment" : "Accessibility hint of the connection Name field."
+    },
+    "Address" : {
+      "comment" : "Connection form field label: the server's host name or IP address."
+    },
+    "Server URL" : {
+      "comment" : "WebDAV form field label."
+    },
+    "Endpoint" : {
+      "comment" : "S3 form field label: the storage service's endpoint."
+    },
+    "Port" : {
+      "comment" : "Connection form field label and placeholder."
+    },
+    "User Name" : {
+      "comment" : "Connection form field label and placeholder."
+    },
+    "Password" : {
+      "comment" : "Connection form field label and placeholder."
+    },
+    "Passphrase" : {
+      "comment" : "SFTP form field label and placeholder: the private key's passphrase."
+    },
+    "Start in Folder" : {
+      "comment" : "Connection form field label: the folder the connection opens in."
+    },
+    "Home Server" : {
+      "comment" : "Connection form Name placeholder."
+    },
+    "Access Key ID" : {
+      "comment" : "S3 form field label and placeholder."
+    },
+    "Secret Access Key" : {
+      "comment" : "S3 form field label and placeholder."
+    },
+    "Saved — enter to replace" : {
+      "comment" : "Placeholder of a secret field that already has a saved value."
+    },
+    "Region" : {
+      "comment" : "S3 form field label."
+    },
+    "Use the region specified by your storage provider." : {
+      "comment" : "Accessibility hint of the S3 Region field."
+    },
+    "Bucket" : {
+      "comment" : "S3 form field label and placeholder."
+    },
+    "Wharf stores saved passwords and keys in this device's Keychain." : {
+      "comment" : "Connection form footer."
+    },
+    "Clear Search" : {
+      "comment" : "Accessibility label of the button that empties the dock's search field."
+    },
+    "Fingerprint %@" : {
+      "comment" : "Accessibility label of the server fingerprint. %@ is the fingerprint."
+    },
+    "The server's identity no longer matches the saved fingerprint. Check with its administrator before continuing." : {
+      "comment" : "Fingerprint sheet message when the server's key changed."
+    },
+    "Check this fingerprint against the one provided by your server's administrator before connecting to “%@”." : {
+      "comment" : "Fingerprint sheet message for a new server. %@ is the server address."
+    },
+    "Trust New Fingerprint" : {
+      "comment" : "Fingerprint sheet button when the server's key changed."
+    },
+    "Trust and Connect" : {
+      "comment" : "Fingerprint sheet button for a new server."
+    },
+    "Connection Successful" : {
+      "comment" : "VoiceOver announcement after a connection test succeeds."
+    },
+    "Country or Region" : {
+      "comment" : "Telegram sign-in: label of the country picker row and its title."
+    },
+    "Phone Number" : {
+      "comment" : "Telegram sign-in: accessibility label of the phone number field."
+    },
+    "Enter your Telegram two-step verification password." : {
+      "comment" : "Telegram sign-in: two-step verification instructions."
+    },
+    "Two-Step Verification Password" : {
+      "comment" : "Telegram sign-in: accessibility label of the two-step verification password field."
+    },
+    "Try again in %@" : {
+      "comment" : "Spoken label of a disabled Try Again button while Telegram limits requests. %@ is the wait in words, such as 42 seconds."
+    },
+    "Try Again in %@" : {
+      "comment" : "Visible label of a disabled Try Again button while Telegram limits requests. %@ is the countdown, such as 0:42."
+    },
+    "Telegram is limiting requests. Try again in %@." : {
+      "comment" : "Telegram flood-wait message. %@ is the wait."
+    },
+    "Topics" : {
+      "comment" : "Telegram group section header for its topics."
+    },
+    "Read Only · You don't have permission to send files to this chat." : {
+      "comment" : "Telegram chat banner for a read-only chat."
+    },
+    "Couldn't Load More" : {
+      "comment" : "Inline error row title when the next page of a list fails to load."
+    },
+    "Send File from Files…" : {
+      "comment" : "Telegram chat empty state button: picks a file in the Files app to send."
+    },
+    "No files in this topic match “%@”." : {
+      "comment" : "Telegram topic search with no results. %@ is the search text."
+    },
+    "No files in this chat match “%@”." : {
+      "comment" : "Telegram chat search with no results. %@ is the search text."
+    },
+    "Copy a file here to send it to Saved Messages." : {
+      "comment" : "Telegram Saved Messages empty state."
+    },
+    "Photos, videos, audio and documents appear here. Text messages and stickers aren't shown." : {
+      "comment" : "Telegram chat empty state."
+    },
+    "Your chats will appear here when Telegram returns them." : {
+      "comment" : "Telegram chat list empty state."
+    },
+    "GIF" : {
+      "comment" : "Badge on an animated GIF thumbnail."
+    },
+    "Sign In" : {
+      "comment" : "Button that opens Telegram sign-in."
+    },
+    "%lld Selected" : {
+      "comment" : "Number of selected items in selection mode."
+    },
+    "No items in this folder match “%@”." : {
+      "comment" : "Folder search with no results. %@ is the search text."
+    },
+    "This Folder Is Empty" : {
+      "comment" : "Empty folder title."
+    },
+    "Loading Files…" : {
+      "comment" : "Folder loading state."
+    },
+    "Loading Folders…" : {
+      "comment" : "Email account loading state."
+    },
+    "Loading Attachments…" : {
+      "comment" : "Email folder loading state."
+    },
+    "No Attachments" : {
+      "comment" : "Email folder empty state title."
+    },
+    "No files are attached to the email in this folder." : {
+      "comment" : "Email folder empty state message."
+    },
+    "Couldn’t Load Attachments" : {
+      "comment" : "Email folder error title."
+    },
+    "Connection Unavailable" : {
+      "comment" : "Folder error title when the connection can't be reached."
+    },
+    "Edit Connection" : {
+      "comment" : "Folder error action: opens the connection's settings."
+    },
+    "Download…" : {
+      "comment" : "Selection action: downloads the selected files to a chosen place."
+    },
+    "Previously loaded files. Refresh to check availability." : {
+      "comment" : "Folder note when showing a cached listing."
+    },
+    "Select All" : {
+      "comment" : "Selection mode: selects every item shown."
+    },
+    "Deselect All" : {
+      "comment" : "Selection mode: clears the selection."
+    },
+    "Copy and move apply to selected files only. Selected folders can be deleted; folder copies and moves aren't available." : {
+      "comment" : "Selection mode note when folders are selected."
+    },
+    "New Folder" : {
+      "comment" : "Folder menu: creates a folder."
+    },
+    "Google Doc" : {
+      "comment" : "Kind of a Google Docs document in a Google Drive folder."
+    },
+    "Settings" : {
+      "comment" : "Accessibility label of the Settings button."
+    },
+    "No Longer Cached" : {
+      "comment" : "Offline item status when its cached copy is gone."
+    },
+    "This item isn’t available offline. To play it offline again, reconnect and cache it from its original location." : {
+      "comment" : "Offline item explanation when its cached copy is gone."
+    },
+    "From: %@" : {
+      "comment" : "Transfer row source. %@ is the location and folder path."
+    },
+    "To: %@" : {
+      "comment" : "Transfer row destination. %@ is the location and folder path."
+    },
+    "%@, %@ of %@" : {
+      "comment" : "Spoken transfer progress: percent, transferred bytes, total bytes."
+    },
+    "Copy" : {
+      "comment" : "Transfer kind."
+    },
+    "Move" : {
+      "comment" : "Transfer kind."
+    },
+    "Download" : {
+      "comment" : "Transfer kind."
+    },
+    "Export as PDF" : {
+      "comment" : "Transfer kind: a Google Doc exported as a PDF."
+    },
+    "Copying" : {
+      "comment" : "Transfer status."
+    },
+    "Moving" : {
+      "comment" : "Transfer status."
+    },
+    "Downloading" : {
+      "comment" : "Transfer status."
+    },
+    "Sending" : {
+      "comment" : "Transfer status: sending to Telegram."
+    },
+    "Exporting" : {
+      "comment" : "Transfer status: exporting a Google Doc as a PDF."
+    },
+    "Waiting" : {
+      "comment" : "Transfer status: queued."
+    },
+    "Sent" : {
+      "comment" : "Transfer status: sent to Telegram."
+    },
+    "Completed" : {
+      "comment" : "Transfer status."
+    },
+    "Canceled" : {
+      "comment" : "Transfer status."
+    },
+    "Failed" : {
+      "comment" : "Transfer status."
+    },
+    "No Transfers" : {
+      "comment" : "Transfers empty state title."
+    },
+    "Files you copy, move, download or send appear here." : {
+      "comment" : "Transfers empty state message."
+    },
+    "Keep Wharf open while transferring. Retry starts a new copy from the beginning." : {
+      "comment" : "Transfers info note."
+    },
+    "Retry" : {
+      "comment" : "Transfer row action: starts the transfer again."
+    },
+    "Retry %@" : {
+      "comment" : "Accessibility label of a transfer's Retry button. %@ is the file name."
+    },
+    "Show in Folder" : {
+      "comment" : "Transfer row action: opens the folder that holds the file."
+    },
+    "Show %@ in Folder" : {
+      "comment" : "Accessibility label of a transfer's Show in Folder button. %@ is the file name."
+    },
+    "Cancel Transfer for %@" : {
+      "comment" : "Accessibility label of a transfer's cancel button. %@ is the file name."
+    },
+    "Copy confirmed. Removing the original…" : {
+      "comment" : "Move transfer status after the copy is verified."
+    },
+    "Copied to “%@”, but the original couldn't be deleted." : {
+      "comment" : "Move transfer note. %@ is the destination."
+    },
+    "The original is still in its source folder." : {
+      "comment" : "Failed transfer note."
+    },
+    "A file remains at the destination. Check it before retrying." : {
+      "comment" : "Failed transfer note."
+    },
+    "Ready to Play Offline" : {
+      "comment" : "Transfer status after a file is cached for offline playback."
+    },
+    "Go Up" : {
+      "comment" : "Destination picker: opens the parent folder."
+    },
+    "Choose Another Location" : {
+      "comment" : "Destination picker: goes back to the list of locations."
+    },
+    "Loading More…" : {
+      "comment" : "Row shown while the next page of a list loads."
+    },
+    "“%@” Already Exists" : {
+      "comment" : "File conflict title. %@ is the file name."
+    },
+    "Choose what to do with the item already in this folder. Each conflict is decided separately." : {
+      "comment" : "File conflict message."
+    },
+    "Keep Both" : {
+      "comment" : "File conflict option."
+    },
+    "Skip" : {
+      "comment" : "File conflict option."
+    },
+    "Cancel Transfer" : {
+      "comment" : "File conflict option and transfer row action."
+    },
+    "Replaces the existing file. This can’t be undone." : {
+      "comment" : "File conflict: explanation of Replace."
+    },
+    "Saves this one as “%@”." : {
+      "comment" : "File conflict: explanation of Keep Both. %@ is the new name."
+    },
+    "Keeps the existing file and leaves this item out." : {
+      "comment" : "File conflict: explanation of Skip."
+    },
+    "Nothing is added to this folder." : {
+      "comment" : "File conflict: explanation of Cancel for a single item."
+    },
+    "Cancels the whole transfer. Nothing is added to this folder." : {
+      "comment" : "File conflict: explanation of Cancel Transfer."
+    },
+    "Downloading %@" : {
+      "comment" : "VoiceOver announcement when a file starts downloading so it can be opened; the argument is the file name."
     }
   },
   "version" : "1.0"

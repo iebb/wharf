@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -140,6 +141,7 @@ type transfer struct {
 	resumes     bool
 	background  bool
 	stats       *accounting.StatsInfo
+	admission   *localTransfer
 }
 
 var (
@@ -627,6 +629,7 @@ func transferStart(req request) string {
 		state:      "waiting",
 		resumes:    false,
 		background: false,
+		admission:  admitLocal(*req.Src, *req.Dst, srcPath, dstPath),
 	}
 	transfersMu.Lock()
 	transfers[id] = tr
@@ -638,7 +641,18 @@ func transferStart(req request) string {
 	return okData(map[string]any{"id": id, "resumes": false, "backgroundCompletion": false})
 }
 
+// checkAfterCopy lets tests simulate external edits between publication and removal.
+var checkAfterCopy func()
+
+// checkStagedCopy lets tests simulate changes before a local copy is published.
+var checkStagedCopy func(string)
+
 func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, replace bool) {
+	files := tr.admission
+	tr.admission = nil // completed status entries need not retain local paths
+	if files == nil {
+		files = admitLocal(srcSpec, dstSpec, srcPath, dstPath)
+	}
 	mutationMu.Lock()
 	defer mutationMu.Unlock()
 	if tr.ctx.Err() != nil {
@@ -708,6 +722,18 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 			before[path.Base(entry.Remote())] = true
 		}
 	}
+	// Hash an upload move before checking the remote name. A file created
+	// during the read must still trigger the ordinary no-Replace conflict.
+	// Leave missing or invalid endpoints to their existing checks below.
+	uploadMove := tr.action == "move" && files.src.name != "" && files.dst.name == ""
+	if uploadMove && files.err == nil && files.src.size >= 0 {
+		files.copied, err = files.src.digest(ctx, errSourceChanged)
+		if err != nil {
+			recordOutcome(tr, srcFs, dstFs, srcPath, dstPath, before)
+			finishWithoutWrite(secrets, err)
+			return
+		}
+	}
 	existed, _, destinationIsDir, statErr := objectInfo(ctx, dstFs, dstPath)
 	if statErr != nil {
 		finishWithoutWrite(secrets, statErr)
@@ -717,12 +743,17 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		finishErr(tr, secrets, errors.New("A folder with that name already exists here."))
 		return
 	}
-	if existed && !replace {
+	if !replace && (existed || (files.dst.name != "" && files.dst.size >= 0)) {
 		tr.mu.Lock()
 		tr.state = "failed"
 		tr.code = "exists"
 		tr.errText = "An item with that name already exists here."
 		tr.mu.Unlock()
+		return
+	}
+	if err := files.check(); err != nil {
+		recordOutcome(tr, srcFs, dstFs, srcPath, dstPath, before)
+		finishWithoutWrite(secrets, err)
 		return
 	}
 	srcObj, err := srcFs.NewObject(ctx, srcPath)
@@ -738,7 +769,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	}
 	tr.mu.Unlock()
 	var dstObj fs.Object
-	if existed && replace {
+	if existed && replace && files.dst.name == "" {
 		dstObj, _ = dstFs.NewObject(ctx, dstPath)
 	}
 	stop := make(chan struct{})
@@ -762,7 +793,14 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 			}
 		}
 	}()
-	_, err = operations.Copy(ctx, dstFs, dstObj, dstPath, srcObj)
+	if files.dst.name != "" {
+		err = files.stage(ctx, dstFs, dstPath, srcObj, tr.action == "move")
+	} else {
+		_, err = operations.Copy(ctx, dstFs, dstObj, dstPath, srcObj)
+	}
+	if err == nil && checkAfterCopy != nil {
+		checkAfterCopy()
+	}
 	close(stop)
 	n := stats.GetBytes()
 	if pending := stats.GetBytesWithPending(); pending > n {
@@ -787,15 +825,23 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		return
 	}
 	if tr.action == "move" {
-		// Check the written destination before deleting any source.
-		destination, verifyErr := dstFs.NewObject(ctx, dstPath)
-		if verifyErr != nil {
-			finishWithoutWrite(secrets, verifyErr)
+		// Finish any full-file local reads before confirming the remote.
+		// Otherwise a slow source re-read can leave a stale remote result
+		// authorizing removal of the only remaining copy.
+		if err := files.verifyMove(ctx); err != nil {
+			finishWithoutWrite(secrets, err)
 			return
 		}
-		if total >= 0 && destination.Size() != total {
-			finishErr(tr, secrets, errors.New("The destination size could not be confirmed. The original was kept."))
-			return
+		if files.dst.name == "" {
+			destination, verifyErr := dstFs.NewObject(ctx, dstPath)
+			if verifyErr != nil {
+				finishWithoutWrite(secrets, verifyErr)
+				return
+			}
+			if total >= 0 && destination.Size() != total {
+				finishErr(tr, secrets, errors.New("The destination size could not be confirmed. The original was kept."))
+				return
+			}
 		}
 		tr.mu.Lock()
 		if tr.ctx.Err() != nil {
@@ -803,6 +849,14 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 			tr.code = "canceled"
 			tr.mu.Unlock()
 			recordOutcome(tr, srcFs, dstFs, srcPath, dstPath, before)
+			return
+		}
+		// Last identity/version check after any wait on the status lock.
+		// Neither unlink nor replacement rename is a compare-and-swap with
+		// another process; keep the final check-to-mutation window short.
+		if err := files.check(); err != nil {
+			tr.mu.Unlock()
+			finishWithoutWrite(secrets, err)
 			return
 		}
 		tr.state = "moving"
@@ -1206,6 +1260,16 @@ func classify(err error, secrets []string) (code, message string) {
 	if err == nil {
 		return "", ""
 	}
+	switch err {
+	case errSourceChanged:
+		return "source-changed", err.Error()
+	case errDestinationChanged:
+		return "destination-changed", err.Error()
+	case errLongComponent:
+		return "name-too-long", err.Error()
+	case errVerifyTransfer:
+		return "verification-failed", err.Error()
+	}
 	if errors.Is(err, errFingerprintRequired) {
 		return "fingerprint", ""
 	}
@@ -1303,6 +1367,11 @@ func sameTarget(a, b spec, src, dst string) bool {
 	if a.Kind == "local" {
 		left, _ := filepath.Abs(filepath.Join(a.Root, src))
 		right, _ := filepath.Abs(filepath.Join(b.Root, dst))
+		leftInfo, leftErr := os.Stat(left)
+		rightInfo, rightErr := os.Stat(right)
+		if leftErr == nil && rightErr == nil && os.SameFile(leftInfo, rightInfo) {
+			return true
+		}
 		if real, err := filepath.EvalSymlinks(left); err == nil {
 			left = real
 		}

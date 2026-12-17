@@ -1,0 +1,122 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"hash"
+	"slices"
+	"sort"
+
+	"golang.org/x/sys/unix"
+)
+
+// One worker owns all disk operations. Extents are sorted, disjoint [lo, hi).
+// Keep the hashes of bytes seen in transit independently of the staged file:
+// sparse size, summed network bytes, and a digest of disk alone prove too little.
+type musicExtent struct {
+	lo, hi int64
+	sum    hash.Hash
+}
+
+type musicStage struct {
+	fd      int
+	scratch []byte
+	extents []musicExtent
+	covered int64
+}
+
+func (s *musicStage) store(block musicBlock, size int64) bool {
+	pos, p := block.offset, block.data
+	end := pos + int64(len(p))
+	if pos < 0 || pos >= size || end > size || len(p) > len(s.scratch) {
+		return false
+	}
+	i := sort.Search(len(s.extents), func(i int) bool { return s.extents[i].hi > pos })
+	for pos < end {
+		if i < len(s.extents) && s.extents[i].lo <= pos {
+			// Repeated probes and overlapping seeks only count once. A lying
+			// or reused validator must not paper over conflicting bytes.
+			limit := min(end, s.extents[i].hi)
+			buf := s.scratch[:limit-pos]
+			n, err := unix.Pread(s.fd, buf, pos)
+			if err != nil || n != len(buf) || !bytes.Equal(buf, p[:n]) {
+				return false
+			}
+			pos, p = limit, p[n:]
+			i++
+			continue
+		}
+		limit := end
+		if i < len(s.extents) {
+			limit = min(limit, s.extents[i].lo)
+		}
+		if i == 0 || s.extents[i-1].hi != pos {
+			if len(s.extents) >= 256 {
+				return false
+			}
+			s.extents = slices.Insert(s.extents, i, musicExtent{pos, pos, sha256.New()})
+			i++
+		}
+		part := p[:limit-pos]
+		n, err := unix.Pwrite(s.fd, part, pos)
+		if err != nil || n != len(part) {
+			return false
+		}
+		s.extents[i-1].sum.Write(part)
+		s.extents[i-1].hi = limit
+		s.covered += int64(n)
+		pos, p = limit, p[n:]
+	}
+	return true
+}
+
+func (s *musicStage) verify(ctx context.Context) string {
+	if ctx.Err() != nil || !musicFileOK(s.fd, s.covered) || unix.Fsync(s.fd) != nil {
+		return ""
+	}
+	// Close the writer, retaining a handle to exactly this inode for
+	// readback. Never reopen a pathname (which could have been replaced).
+	reader, err := unix.Dup(s.fd)
+	if err != nil {
+		return ""
+	}
+	err = unix.Close(s.fd)
+	s.fd = reader
+	if err != nil {
+		return ""
+	}
+	whole := sha256.New()
+	var pos int64
+	for _, e := range s.extents {
+		if e.lo != pos {
+			return ""
+		}
+		actual := sha256.New()
+		for pos < e.hi {
+			if ctx.Err() != nil {
+				return ""
+			}
+			buf := s.scratch[:min(e.hi-pos, int64(len(s.scratch)))]
+			n, err := unix.Pread(reader, buf, pos)
+			if err != nil || n != len(buf) {
+				return ""
+			}
+			actual.Write(buf)
+			whole.Write(buf)
+			pos += int64(n)
+		}
+		if !bytes.Equal(actual.Sum(nil), e.sum.Sum(nil)) {
+			return ""
+		}
+	}
+	if pos != s.covered || !musicFileOK(reader, pos) {
+		return ""
+	}
+	s.fd = -1
+	if unix.Close(reader) != nil || ctx.Err() != nil {
+		return ""
+	}
+	return hex.EncodeToString(whole.Sum(nil))
+}

@@ -63,8 +63,8 @@ struct ChangeIconSheet: View {
                         PlaceIconView(icon: preview, kind: kind, size: 72)
                             .padding(.top, 18)
                         Text(verbatim: name)
-                            .font(.system(size: 17, weight: .semibold))
-                            .lineLimit(1)
+                            .font(.headline)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                             .truncationMode(.middle)
                     }
                     .frame(maxWidth: .infinity)
@@ -75,7 +75,7 @@ struct ChangeIconSheet: View {
                     if selection != .automatic {
                         Text(verbatim: deviceFooter)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(WharfColor.mutedForeground)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 16)
                     }
@@ -125,7 +125,8 @@ struct ChangeIconSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Default").font(.body).foregroundStyle(.primary)
                     if let automaticDetail {
-                        Text(verbatim: automaticDetail).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                        Text(verbatim: automaticDetail).font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     }
                 }
                 Spacer(minLength: 8)

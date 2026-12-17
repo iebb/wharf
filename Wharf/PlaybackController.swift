@@ -3,6 +3,7 @@ import AVKit
 import MediaPlayer
 import os
 import SwiftUI
+import WharfTelegram
 
 enum PlaybackFailure: Equatable {
     /// AVFoundation verified it can't play this file's format.
@@ -137,6 +138,7 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var index: Int?
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isPlaying = false
+    @Published private(set) var isBuffering = false
     @Published private(set) var elapsed: Double = 0
     @Published private(set) var duration: Double?
     @Published private(set) var seekable = false
@@ -160,17 +162,46 @@ final class PlaybackController: ObservableObject {
     private var offlineLease: OfflinePlaybackLease?
     private var recordedOfflineStart = false
 
+    // Keep replay authorization attached to each queue entry across edits,
+    // skips and retries. Other sources never acquire a history session.
+    private var historyQueue: [UUID: MediaHistoryEntry] = [:]
+    private var history: MediaHistoryStore?
+    private var localVersion: LocalTransferVersion?
+
     let player = AVPlayer()
     /// Lyrics for the current audio track; cancelled whenever the track changes.
     let lyrics = LyricsCoordinator()
+    let liveLyrics = LyricActivity()
+    private var cueBoundary: (time: Double, token: Any)?
+    private var filteredCue: (boundary: Double?, words: LyricActivityFrame.Words)?
+    private var lyricSeek: (id: UUID, previous: Double)?
+    private(set) var lyricsAtEnd = false
+    private var lyricProtectionCheck: Task<Void, Never>?
+    @Published private var mayDisplayOutside = false
+    var lyricPosition: Double { lyricSeek?.previous ?? elapsed }
     private let model: AppModel
+    private var capture: PlayedMusicCapture?
     private(set) var session: StreamSession?
     private(set) var itemID = UUID()
+    // Preserve explicit Pause through rapid manual skips, even while the
+    // previous choice is still loading. The observed rate may already be 0 at
+    // a natural boundary; an end-of-item continuation is not a manual skip.
+    private var transportIntent = TrackChangeIntent()
+    private var playAfterManualChange: Bool {
+        transportIntent.continueAfterSkip(ready: phase == .ready, paused: player.timeControlStatus == .paused)
+    }
     private(set) var videoPresentation: VideoPlaybackPresentation?
     private var scenePhase: ScenePhase = .active
     private var continuingThroughBuffering = false
     private var loadTask: Task<Void, Never>?
     private var enrichmentTask: Task<Void, Never>?
+    typealias TelegramOpen = @Sendable (EngineSpec, String, TelegramBrowseSession, EngineAudioMetadata?) async throws -> StreamSession
+    private let telegramOpen: TelegramOpen
+    private let telegramCoverFetch: AppModel.TelegramMusicFetch
+    private let telegramNetwork: MediaNetwork
+    private var telegramLogin: TelegramBrowseSession?
+    private var telegramImageGeneration: UUID?
+    private var usingTelegramThumbnail = false
     private var stagedEmail: (fileID: UUID, preview: EmailPreviewFile)?
     var isPlayingEmail: Bool { stagedEmail != nil }
 
@@ -186,15 +217,21 @@ final class PlaybackController: ObservableObject {
     private let remoteAdmission = OSAllocatedUnfairLock(initialState: (id: UUID?.none, commands: Set<RemoteCommand>()))
     private let routeDetector = AVRouteDetector()
 
-    init(model: AppModel) {
+    init(model: AppModel, telegramNetwork: MediaNetwork = .system,
+         telegramCoverFetch: @escaping AppModel.TelegramMusicFetch = AppModel.telegramMusicFetch,
+         telegramOpen: @escaping TelegramOpen = { try await StreamSession.open(spec: $0, path: $1, telegramBrowseSession: $2, expectedAudio: $3) }) {
         self.model = model
+        self.telegramNetwork = telegramNetwork
+        self.telegramCoverFetch = telegramCoverFetch
+        self.telegramOpen = telegramOpen
+        lyrics.stateChanged = { [weak self] in self?.lyricsChanged() }
         player.automaticallyWaitsToMinimizeStalling = true
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.phase == .ready else { return }
                 // A callback queued before a track switch must not carry its old time.
-                let time = self.player.currentTime()
-                if time.isNumeric { self.elapsed = time.seconds }
+                self.samplePlaybackTime()
+                self.sampleHistory()
             }
         }
         playerObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
@@ -202,18 +239,47 @@ final class PlaybackController: ObservableObject {
                 guard let self else { return }
                 // Read the current status, not a notification from a prior item.
                 let status = self.player.timeControlStatus
+                if status == .playing, self.phase == .ready, !self.hasVideo { self.capture?.playing() }
                 if status == .playing, self.phase == .ready, let id = self.offlineEntryID, !self.recordedOfflineStart {
                     self.recordedOfflineStart = true
                     self.model.offlinePlayback.markPlayed(id)
                 }
+                self.samplePlaybackTime()
+                self.sampleHistory(checkpoint: status == .paused)
                 let playing = self.phase == .ready && status != .paused
                 self.updateVideoBackgroundPolicy()
-                guard self.isPlaying != playing else { return }
-                self.isPlaying = playing
+                if self.isPlaying != playing { self.isPlaying = playing }
+                let waiting = playing && status == .waitingToPlayAtSpecifiedRate
+                if self.isBuffering != waiting { self.isBuffering = waiting }
+                // Waiting still has play intent, but the system clock must stop.
                 self.publishNowPlaying()
             }
         }
         let center = NotificationCenter.default
+        // Don't wait for RootView's next update: a suspended load, enrichment
+        // or queued command could otherwise publish using the old account.
+        tokens.append(center.addObserver(forName: .wharfMusicScopeRetired, object: nil, queue: .main) { [weak self] note in
+            guard let scope = note.object as? MusicScope else { return }
+            MainActor.assumeIsolated { self?.discardMusic(scope: scope) }
+        })
+        tokens.append(center.addObserver(forName: .wharfTelegramImagesCleared, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.telegramLogin != nil else { return }
+                self.telegramImageGeneration = nil
+                if self.usingTelegramThumbnail {
+                    self.usingTelegramThumbnail = false
+                    self.artwork = nil
+                    self.publishNowPlaying()
+                }
+            }
+        })
+        tokens.append(center.addObserver(forName: .wharfTelegramSessionChanged, object: nil, queue: .main) { [weak self] note in
+            guard let connection = note.object as? UUID else { return }
+            MainActor.assumeIsolated { self?.discardTelegramMusic(connection: connection) }
+        })
+        tokens.append(center.addObserver(forName: TelegramAudioRendition.invalidated, object: nil, queue: nil) { [weak self] _ in
+            Task { @MainActor in self?.discardTelegramMusic() }
+        })
         tokens.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let began = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
             // Pause on a call or alarm. Never resume by ourselves afterwards:
@@ -248,6 +314,63 @@ final class PlaybackController: ObservableObject {
     }
     var isActive: Bool { phase != .idle && currentName != nil }
 
+    private func discardMusic(scope: MusicScope) {
+        guard let index, queue.contains(where: { $0.musicScope === scope }) else { return }
+        if current?.musicScope === scope {
+            close()
+            embeddedTitle = nil; artist = nil; duration = nil
+            return
+        }
+        // Preserve the current occurrence, including when the same FileRef
+        // appears on both sides of the retired entries.
+        let removedBefore = queue[..<index].count { $0.musicScope === scope }
+        queue.removeAll { $0.musicScope === scope }
+        self.index = index - removedBefore
+        updateCommands()
+        publishNowPlaying()
+    }
+
+    /// The queue may contain several copies of the same rendition. Remove
+    /// invalidated entries even when another provider is currently playing.
+    private func discardTelegramMusic(connection: UUID? = nil) {
+        let stale = Set(queue.filter { file in
+            if let connection { return file.location == .connection(connection) }
+            return file.audio?.binding?.isCurrent() == false
+        }.map(\.id))
+        if session?.openedAudio?.binding?.isCurrent() == false || current.map({ stale.contains($0.id) }) == true {
+            close()
+            embeddedTitle = nil; artist = nil; duration = nil
+        } else if !stale.isEmpty, let prior = index, queue.indices.contains(prior) {
+            // firstIndex(of:) would jump to the first copy of a repeated song.
+            let removedBefore = queue.prefix(prior).filter { stale.contains($0.id) }.count
+            queue.removeAll { stale.contains($0.id) }
+            index = prior - removedBefore
+            updateCommands()
+            publishNowPlaying()
+        }
+    }
+
+    /// Same-rendition details from ordinary playback, never a provider read.
+    func musicPresentation(for file: FileRef) -> (title: String?, artist: String?, duration: Double?, artwork: UIImage?)? {
+        guard phase == .ready, !hasVideo, !isRoutedVideo, let current, current.matchesMusicItem(file) else { return nil }
+        if telegramLogin != nil || model.isTelegram(file.location) || file.audio?.binding != nil {
+            guard let audio = session?.openedAudio, audio == file.audio, telegramLogin == model.telegramBrowseSession(file.location),
+                  audio.matches(session: telegramLogin, directory: file.directory, handle: file.openPath) else { return nil }
+        }
+        return (embeddedTitle, artist, duration, artwork)
+    }
+
+    /// A visible row may finish first. Native playback art still wins.
+    func useAvailableMusicCover(for file: FileRef) {
+        guard artwork == nil, telegramImageGeneration == model.telegramCache.musicImageGeneration,
+              musicPresentation(for: file) != nil,
+              let cover = model.cachedTelegramMusicCover(location: file.location, path: file.openPath,
+                                                         artworkKey: file.audio?.artworkKey) else { return }
+        usingTelegramThumbnail = true
+        artwork = cover
+        publishNowPlaying()
+    }
+
     // MARK: Video continuation
 
     /// The same route that owns the video viewer (including UTType movie
@@ -278,12 +401,18 @@ final class PlaybackController: ObservableObject {
     }
 
     func updateScenePhase(_ phase: ScenePhase) {
+        if phase != .active, phase != scenePhase { sampleHistory(checkpoint: true) }
         if phase == .background && scenePhase != .background {
             continuingThroughBuffering = backgroundAudioEnabled && player.timeControlStatus == .playing
         } else if phase == .active {
             continuingThroughBuffering = false
         }
         scenePhase = phase
+        if phase == .active {
+            model.refreshMediaHistoryIfLoaded()
+            liveLyrics.reconcile()
+            samplePlaybackTime()
+        }
         updateVideoBackgroundPolicy()
         if isRoutedVideo && !hasVideo && phase == .background { pause() }
     }
@@ -310,16 +439,45 @@ final class PlaybackController: ObservableObject {
 
     // MARK: Queue
 
-    func start(_ files: [FileRef], at start: Int) {
-        guard !files.isEmpty, !files.contains(where: { model.isEmail($0.location) }) else { return }
-        // Take the old AVPlayerItem down before releasing its staged file.
+    private func canQueue(_ file: FileRef) -> Bool {
+        guard !model.isEmail(file.location), model.acceptsMusicScope(file.musicScope, at: file.location) else { return false }
+        if let audio = file.audio, audio.binding != nil || model.isTelegram(file.location) {
+            return file.telegramSource != nil && audio.matches(session: model.telegramBrowseSession(file.location),
+                                                               directory: file.directory, handle: file.openPath)
+        }
+        return true
+    }
+
+    @discardableResult
+    func start(_ files: [FileRef], at start: Int) -> Bool {
+        startQueue(files, at: start, replay: [:], resumeAt: 0)
+    }
+
+    @discardableResult
+    func startHistory(_ entries: [MediaHistoryEntry], at index: Int, startOver: Bool) -> Bool {
+        guard entries.indices.contains(index) else { return false }
+        let replay = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return startQueue(entries.map(\.file), at: index, replay: replay, resumeAt: startOver ? 0 : entries[index].resumeAt ?? 0)
+    }
+
+    private func startQueue(_ files: [FileRef], at start: Int, replay: [UUID: MediaHistoryEntry], resumeAt: Double) -> Bool {
+        guard !files.isEmpty, files.allSatisfy({ canQueue($0) }) else { return false }
+        let position = min(max(0, start), files.count - 1)
+        // The editor can defer a validated selection. Don't displace another
+        // player, or publish even the filename, if it expired meanwhile.
+        if let row = replay[files[position].id], !model.mediaHistory.isPlayable(row) { return false }
         if stagedEmail != nil { close() }
+        liveLyrics.stop()
+        historyQueue = replay
         queue = files
-        load(min(max(0, start), files.count - 1))
+        load(.file(files[position]), at: position, resumeAt: resumeAt)
+        return true
     }
 
     func startOffline(_ lease: OfflinePlaybackLease) {
+        liveLyrics.stop()
         if stagedEmail != nil { close() }
+        historyQueue = [:]
         queue = []
         recordedOfflineStart = false
         load(.offline(lease), at: nil)
@@ -333,17 +491,24 @@ final class PlaybackController: ObservableObject {
     }
 
     func playNext(_ file: FileRef) {
-        guard !isOfflinePlayback, stagedEmail == nil, !model.isEmail(file.location) else { return }
+        guard !isOfflinePlayback, stagedEmail == nil, canQueue(file) else { return }
         guard let index else { start([file], at: 0); return }
         queue.insert(file, at: index + 1)
         updateCommands()
     }
 
     func addToQueue(_ file: FileRef) {
-        guard !isOfflinePlayback, stagedEmail == nil, !model.isEmail(file.location) else { return }
+        guard !isOfflinePlayback, stagedEmail == nil, canQueue(file) else { return }
         guard index != nil else { start([file], at: 0); return }
         queue.append(file)
         updateCommands()
+    }
+
+    /// A FileRef can appear twice. Address the exact upcoming occurrence.
+    func jumpUpNext(at offset: Int) {
+        guard mayAdvanceQueue, let index, queue.indices.contains(index),
+              offset >= 0, offset < queue.count - index - 1 else { return }
+        load(index + 1 + offset)
     }
 
     func jump(to file: FileRef) {
@@ -365,21 +530,30 @@ final class PlaybackController: ObservableObject {
     }
 
     func next() {
-        guard canGoNext, let index else { return }
-        load(index + 1)
+        guard canGoNext else { return }
+        _ = advance(by: 1, startPlaying: playAfterManualChange)
     }
 
     func previous() {
         guard canGoPrevious else { return }
-        if canSeek && (elapsed > 3 || previousPosition == nil) { seek(to: 0) }
-        else if let previousPosition { load(previousPosition) }
+        switch PreviousTrackAction.resolve(canSeek: canSeek, elapsed: elapsed, index: index) {
+        case .restart: seek(to: 0)
+        case .previous: _ = advance(by: -1, startPlaying: playAfterManualChange)
+        case .disabled: break
+        }
     }
 
     func retry() {
         if let offlineLease {
-            load(.offline(offlineLease), at: nil, resumeAt: elapsed)
+            load(.offline(offlineLease), at: nil, resumeAt: elapsed, startPlaying: transportIntent.playing)
         } else if let index {
-            load(index, resumeAt: elapsed)
+            // Retry is not consent to play a replacement at the same path.
+            if let localVersion, let current, HistoryFile.version(current, root: model.localRoot) != localVersion {
+                model.mediaHistory.reconcile()
+                close()
+                return
+            }
+            load(index, resumeAt: elapsed, startPlaying: transportIntent.playing)
         }
     }
 
@@ -389,6 +563,7 @@ final class PlaybackController: ObservableObject {
 
     private func startPlayback(request: VideoBackgroundPlayback.StartRequest) {
         guard canStartPlayback(request: request) else { return }
+        transportIntent.setPlaying(true)
         activateSession()
         // A paused video leaves the policy at `.pauses`. An explicit Lock
         // Screen Play can re-arm the opted-in item before asking AVPlayer to
@@ -403,7 +578,9 @@ final class PlaybackController: ObservableObject {
     }
 
     func pause() {
+        transportIntent.setPlaying(false)
         player.pause()
+        sampleHistory(checkpoint: true)
         updateVideoBackgroundPolicy()
     }
 
@@ -419,10 +596,21 @@ final class PlaybackController: ObservableObject {
     func seek(to seconds: Double, exact: Bool = false) {
         guard canSeek, seconds.isFinite else { return }
         let target = max(0, min(seconds, duration ?? seconds))
+        let request = UUID()
+        lyricSeek = (request, lyricPosition)
+        // A slow seek (including an interruption during a remote seek) must
+        // not keep the outgoing lyric on the Lock Screen.
+        liveLyrics.clearForTransition()
         elapsed = target
-        let time = CMTime(seconds: target, preferredTimescale: 600)
+        let time = CMTime(seconds: target, preferredTimescale: exact ? 1_000_000 : 600)
         let completion: @Sendable (Bool) -> Void = { [weak self] _ in
-            Task { @MainActor in self?.publishNowPlaying() }
+            Task { @MainActor in
+                guard let self, self.lyricSeek?.id == request else { return }
+                self.lyricSeek = nil
+                self.lyricsAtEnd = self.duration.map { self.player.currentTime().seconds >= $0 } ?? false
+                self.samplePlaybackTime(force: true)
+                self.publishNowPlaying()
+            }
         }
         if exact { player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: completion) }
         else { player.seek(to: time, completionHandler: completion) }
@@ -435,11 +623,16 @@ final class PlaybackController: ObservableObject {
     func setRate(_ value: Float) {
         rate = value
         player.defaultRate = value
-        if isPlaying { player.rate = value }
+        if transportIntent.playing && canPause { player.rate = value }
+        samplePlaybackTime(force: true)
         publishNowPlaying()
     }
 
     func close() {
+        liveLyrics.stop()
+        endHistory()
+        historyQueue = [:]
+        localVersion = nil
         itemID = UUID()
         lyrics.cancel()
         teardownItem()
@@ -449,6 +642,7 @@ final class PlaybackController: ObservableObject {
         index = nil
         phase = .idle
         isPlaying = false
+        isBuffering = false
         updateVideoBackgroundPolicy()
         routeDetector.isRouteDetectionEnabled = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -457,12 +651,57 @@ final class PlaybackController: ObservableObject {
 
     // MARK: Loading
 
-    private func load(_ position: Int, resumeAt: Double = 0) {
-        guard queue.indices.contains(position) else { return }
-        load(.file(queue[position]), at: position, resumeAt: resumeAt)
+    private func isAvailable(_ file: FileRef) -> Bool {
+        if emailPreview(for: file) != nil { return true }
+        guard canQueue(file) else { return false }
+        if let row = historyQueue[file.id] { return model.mediaHistory.isPlayable(row) }
+        return true
     }
 
-    private func load(_ source: Source, at position: Int?, resumeAt: Double = 0) {
+    /// Once Play All has started a row can still disappear. Skip only on
+    /// sequential navigation; an explicit tap never opens its neighbor.
+    private func advance(by step: Int, startPlaying: Bool, audioOnly: Bool = false) -> Bool {
+        guard let position = index else { return false }
+        var cursor = position + step
+        while queue.indices.contains(cursor) {
+            let file = queue[cursor]
+            if isAvailable(file) {
+                if audioOnly, ViewerRouter.route(for: file.name) != .audio { return false }
+                load(.file(file), at: cursor, startPlaying: startPlaying)
+                return true
+            }
+            discardUnavailable(at: cursor)
+            if step < 0 { cursor -= 1 }
+        }
+        return false
+    }
+
+    private func discardUnavailable(at position: Int) {
+        guard let active = index, position != active else { close(); return }
+        queue.remove(at: position)
+        if position < active { index = active - 1 }
+        updateCommands()
+        publishNowPlaying()
+    }
+
+    private func load(_ position: Int, resumeAt: Double = 0, startPlaying: Bool = true) {
+        guard queue.indices.contains(position) else { return }
+        let file = queue[position]
+        guard isAvailable(file) else { discardUnavailable(at: position); return }
+        load(.file(file), at: position, resumeAt: resumeAt, startPlaying: startPlaying)
+    }
+
+    private func load(_ source: Source, at position: Int?, resumeAt: Double = 0, startPlaying: Bool = true) {
+        transportIntent.setPlaying(startPlaying)
+        // Only a known, eligible outgoing song can pass on the session. Two
+        // rapid skips must not bypass an unresolved, possibly untimed song.
+        if liveLyrics.showing {
+            if canShowLiveLyrics { liveLyrics.clearForTransition() }
+            else { liveLyrics.stop() }
+        }
+        let previousVersion = localVersion
+        endHistory()
+        localVersion = nil
         let id = UUID()
         itemID = id
         lyrics.cancel()
@@ -472,15 +711,24 @@ final class PlaybackController: ObservableObject {
         case .file: offlineLease = nil
         }
         index = position
+        telegramLogin = current.flatMap { model.telegramBrowseSession($0.location) }
+        telegramImageGeneration = telegramLogin == nil ? nil : model.telegramCache.musicImageGeneration
         let email = current.flatMap { emailPreview(for: $0) }
+        let replay = current.flatMap { historyQueue[$0.id] }
+        if case .file(let file) = source, email == nil, HistoryFile.kind(file) != nil {
+            history = model.mediaHistory
+            history?.begin(file, id: id)
+        }
         phase = .loading
         isPlaying = false
+        isBuffering = false
         elapsed = resumeAt
         duration = nil
-        embeddedTitle = nil
-        artist = nil
+        embeddedTitle = offlineLease?.entry.musicInfo?.title
+        artist = offlineLease?.entry.musicInfo?.artist
         seekable = false
         hasVideo = isRoutedVideo
+        if hasVideo || email != nil { liveLyrics.stop() }
         installCommands(for: id)
         updateVideoBackgroundPolicy()
         publishNowPlaying()
@@ -505,20 +753,59 @@ final class PlaybackController: ObservableObject {
                         folderSource = (file, EngineSpec(kind: "email"))
                         break
                     }
+                    guard canQueue(file) else { close(); return }
                     let spec = try model.spec(for: file.location, directory: file.directory)
                     guard spec.kind != "email" else { throw EngineFailure(code: "denied", message: "", data: nil) }
                     folderSource = (file, spec)
-                    options = nil
+                    if spec.kind != "telegram", file.audio?.binding != nil || telegramLogin != nil {
+                        throw EngineFailure(code: "auth", message: "", data: nil)
+                    }
+                    if history != nil {
+                        if let replay {
+                            localVersion = try verifyLocal(file, expected: replay.version, replay: replay)
+                        } else {
+                            localVersion = HistoryFile.version(file, root: model.localRoot)
+                            // Not being eligible for local history must not block
+                            // the existing ordinary (non-history) file opener.
+                            if localVersion == nil { endHistory() }
+                        }
+                    }
+                    if localVersion != nil {
+                        options = [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)]
+                    } else {
+                        options = nil
+                    }
                     if spec.kind == "local" {
                         url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
                     } else {
-                        let stream = try await StreamSession.open(spec: spec, path: file.openPath)
+                        let stream: StreamSession
+                        if spec.kind == "telegram" {
+                            guard let login = telegramLogin, login.ownerID != nil,
+                                  model.telegramBrowseSession(file.location) == login,
+                                  file.audio == nil || (file.telegramSource != nil && file.audio?.matches(session: login, directory: file.directory, handle: file.openPath) == true)
+                            else { throw EngineFailure(code: "auth", message: "", data: nil) }
+                            stream = try await telegramOpen(spec, file.openPath, login, file.audio)
+                        } else {
+                            if scenePhase == .active, !isRoutedVideo, transportIntent.playing {
+                                capture = PlayedMusicCapture(model: model, file: file, spec: spec)
+                            }
+                            stream = try await StreamSession.open(spec: spec, path: file.openPath)
+                        }
                         opened = stream
                         url = stream.url
                     }
                 }
                 guard id == itemID, !Task.isCancelled else { await opened?.close(); return }
                 session = opened
+                let verifiedAudio = opened?.openedAudio
+                @MainActor func verifiedLogin() -> Bool {
+                    guard let login = telegramLogin else { return verifiedAudio == nil && current?.musicScope?.isCurrent != false }
+                    guard let file = current, login == model.telegramBrowseSession(file.location),
+                          file.audio == nil || file.audio == verifiedAudio else { return false }
+                    return verifiedAudio?.matches(session: login, directory: file.directory, handle: file.openPath) != false
+                }
+                guard verifiedLogin() else { close(); return }
+                if let opened { capture?.attach(opened) }
                 seekable = opened?.seekable ?? true
                 // An AirPlay receiver can't reach this device's loopback bridge,
                 // so remote video plays here and only its audio may be routed.
@@ -527,6 +814,11 @@ final class PlaybackController: ObservableObject {
                 let protected: Bool
                 if case .offline = source { protected = try await asset.load(.hasProtectedContent) }
                 else { protected = false }
+                // Ordinary playback isn't contingent on history eligibility.
+                // A replay, however, cannot use protected or unverifiable media.
+                let unprotected: Bool
+                if history != nil { unprotected = (try? await asset.load(.hasProtectedContent)) == false }
+                else { unprotected = false }
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
                 guard id == itemID, !Task.isCancelled else { return }
                 guard playable && !protected else {
@@ -540,14 +832,39 @@ final class PlaybackController: ObservableObject {
                 // AV property loading suspended above. Recheck the same lease
                 // before installing the item and letting AVPlayer reopen it.
                 if case .offline(let lease) = source { _ = try lease.validatedURL() }
+                if let localVersion, let file = folderSource?.file {
+                    _ = try verifyLocal(file, expected: localVersion, replay: replay)
+                    if let replay, !unprotected {
+                        history?.remove(replay.id)
+                        throw EngineFailure(code: "denied", message: "", data: nil)
+                    }
+                }
                 hasVideo = !visual.isEmpty
-                if time.isNumeric, time.seconds > 0 { duration = time.seconds }
-                embeddedTitle = metadata.title
-                artist = metadata.artist
+                if hasVideo { capture?.stop(); capture = nil; liveLyrics.stop() }
+                else { capture?.observe(metadata) }
+                let assetDuration = time.isNumeric && time.seconds > 0 ? time.seconds : nil
+                guard verifiedLogin() else { close(); return }
+                duration = assetDuration ?? verifiedAudio?.duration
+                embeddedTitle = offlineLease?.entry.musicInfo?.title ?? verifiedAudio?.title ?? metadata.title
+                artist = offlineLease?.entry.musicInfo?.artist ?? verifiedAudio?.artist ?? metadata.artist
                 let item = AVPlayerItem(asset: asset)
                 observe(item, id: id)
                 player.replaceCurrentItem(with: item)
-                if resumeAt > 0, seekable {
+                if let localVersion, let file = folderSource?.file {
+                    // Only a verified history tap or a retry of the very same
+                    // local version can carry a timestamp across AVPlayerItems.
+                    let sameVersion = (replay?.version ?? previousVersion) == localVersion
+                    if resumeAt > 0, seekable, sameVersion, let duration, resumeAt < duration {
+                        _ = try verifyLocal(file, expected: localVersion, replay: replay)
+                        let time = CMTime(seconds: resumeAt, preferredTimescale: 600)
+                        let reached = await player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+                        guard id == itemID, !Task.isCancelled, phase == .loading, player.currentItem === item else { return }
+                        _ = try verifyLocal(file, expected: localVersion, replay: replay)
+                        elapsed = reached ? resumeAt : 0
+                    } else { elapsed = 0 }
+                    history?.loaded(id: id, version: localVersion, unprotected: unprotected, title: title,
+                                    artist: artist, duration: duration, seekable: seekable)
+                } else if resumeAt > 0, seekable, folderSource?.file.location != .local {
                     player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600), completionHandler: { _ in })
                 }
                 if isRoutedVideo {
@@ -558,7 +875,7 @@ final class PlaybackController: ObservableObject {
                 updateVideoBackgroundPolicy()
                 routeDetector.isRouteDetectionEnabled = true
                 multipleRoutes = routeDetector.multipleRoutesDetected
-                play()
+                if transportIntent.playing { play() }
                 publishNowPlaying()
                 guard let (file, spec) = folderSource else {
                     if case .offline(let lease) = source {
@@ -567,6 +884,7 @@ final class PlaybackController: ObservableObject {
                     return
                 }
                 let isVideo = hasVideo
+                if verifiedAudio != nil { useAvailableMusicCover(for: file) }
                 // Decode off the playback startup path. The remote fallback
                 // is only for this opened track, not other files in its folder.
                 if !hasVideo || metadata.artwork != nil {
@@ -574,27 +892,107 @@ final class PlaybackController: ObservableObject {
                         MusicArtwork.WebDAVFLAC.forPlayback(spec: spec, file: file, size: $0.size)
                     }
                     // The listing key may describe an older file than the one we opened.
-                    let sizeChanged = webDAVFLAC != nil && file.size != nil && file.size != opened?.size
-                    let cacheKey = isVideo || email != nil || spec.kind == "telegram" || sizeChanged ? nil : file.musicCacheKey
+                    let sizeChanged = opened != nil && (file.size == nil || file.size != opened?.size)
+                    let cacheKey: String?
+                    if isVideo || email != nil || spec.kind == "telegram" || sizeChanged { cacheKey = nil }
+                    else if let replay { cacheKey = replay.sleeveKey }
+                    else if file.location == .local || file.modTime?.isEmpty != false { cacheKey = nil }
+                    else { cacheKey = file.musicCacheKey }
                     let remoteOnline: @MainActor @Sendable () -> Bool = { [weak model = self.model] in model?.offline == false }
-                    enrichmentTask = Task { [weak self] in
+                    enrichmentTask = Task { [weak self = self] in
                         let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: url, cacheKey: cacheKey,
-                                                                  allowHeaderFallback: !isVideo && email == nil, webDAVFLAC: webDAVFLAC,
+                                                                  allowHeaderFallback: !isVideo && email == nil && spec.kind != "telegram" && (replay == nil || file.location == .local),
+                                                                  webDAVFLAC: webDAVFLAC,
                                                                   remoteOnline: remoteOnline)
-                        guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
+                        guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready,
+                              file.musicScope?.isCurrent != false else { return }
+                        if let login = self.telegramLogin {
+                            guard login == self.model.telegramBrowseSession(file.location),
+                                  verifiedAudio?.matches(session: login, directory: file.directory, handle: file.openPath) != false else { return }
+                            if cover == nil {
+                                if !isVideo, let verifiedAudio {
+                                    await self.loadOpenedTelegramCover(file: file, audio: verifiedAudio, login: login, id: id)
+                                }
+                                return
+                            }
+                            self.usingTelegramThumbnail = false
+                        }
+                        if let version = self.localVersion, HistoryFile.version(file, root: self.model.localRoot) != version { return }
                         self.artwork = cover
+                        self.history?.rememberCover(cover, id: id)
                         self.publishNowPlaying()
                     }
                 }
                 // Audio only and from the open asset, never from a listed file.
                 if !hasVideo && email == nil {
                     lyrics.start(asset: asset, spec: spec, name: file.name,
-                                 metadata: metadata.lyricsMetadata(duration: duration), offline: model.offline)
+                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: replay != nil || model.offline)
                 }
             } catch {
+                guard id == itemID, !Task.isCancelled else { return }
+                if let replay, HistoryFile.version(replay.file, root: model.localRoot) != replay.version ||
+                    history?.entries.contains(where: { $0.id == replay.id }) != true {
+                    // The row was valid at tap time but disappeared while AV
+                    // properties or a seek were pending. Discard this item too.
+                    history?.remove(replay.id)
+                    close()
+                    return
+                }
                 await fail(error, id: id)
             }
         }
+    }
+
+    /// Files → Play need not have visited Music. One bounded provider cover
+    /// for this open song only; this never asks the asset/stream for bytes.
+    private func loadOpenedTelegramCover(file: FileRef, audio: EngineAudioMetadata, login: TelegramBrowseSession, id: UUID) async {
+        @MainActor func currentSong() -> Bool {
+            !Task.isCancelled && id == itemID && phase == .ready && artwork == nil
+                && telegramImageGeneration == model.telegramCache.musicImageGeneration
+                && login == model.telegramBrowseSession(file.location) && session?.openedAudio == audio
+                && audio.matches(session: login, directory: file.directory, handle: file.openPath)
+        }
+        guard currentSong(), audio.artworkKey != nil, let path = file.telegramSource else { return }
+        let item = EngineItem(name: file.name, path: path, isDir: false, size: file.size ?? 0,
+                              hasSize: file.size != nil, modTime: file.modTime, audio: audio)
+        guard let image = await model.telegramMusicCover(location: file.location, directory: file.directory, item: item, session: login,
+                                                       network: telegramNetwork, fetch: telegramCoverFetch),
+              currentSong() else { return }
+        usingTelegramThumbnail = true
+        artwork = image
+        publishNowPlaying()
+    }
+
+    private func verifyLocal(_ file: FileRef, expected: LocalTransferVersion?, replay: MediaHistoryEntry?) throws -> LocalTransferVersion {
+        guard let version = HistoryFile.version(file, root: model.localRoot), expected == nil || expected == version,
+              replay.map({ row in history?.entries.contains(where: { $0.id == row.id }) == true }) ?? true else {
+            if let replay { history?.remove(replay.id) }
+            throw EngineFailure(code: "notfound", message: "", data: nil)
+        }
+        return version
+    }
+
+    func checkpointHistory() { sampleHistory(checkpoint: true) }
+
+    private func sampleHistory(checkpoint: Bool = false, ended: Bool = false) {
+        guard let history, phase == .ready, lyricSeek == nil, player.currentItem?.status == .readyToPlay else { return }
+        // isPlaying includes buffering and cannot be used as proof of a play.
+        let issue = history.sample(id: itemID, status: player.timeControlStatus, elapsed: player.currentTime().seconds,
+                                   checkpoint: checkpoint, ended: ended)
+        if issue == nil, !hasVideo { history.rememberCover(artwork, id: itemID) }
+        if issue != nil, let current, historyQueue[current.id] != nil {
+            // A replacement at AVPlayer's final reopen must not keep playing
+            // under the previous item's metadata. Don't close a newer item.
+            let id = itemID
+            player.pause()
+            Task { [weak self] in if self?.itemID == id { self?.close() } }
+        }
+    }
+
+    private func endHistory() {
+        sampleHistory(checkpoint: true)
+        history?.end(itemID)
+        history = nil
     }
 
     private func enrichOffline(asset: AVURLAsset, metadata: SongMetadata, lease: OfflinePlaybackLease, id: UUID) {
@@ -602,7 +1000,7 @@ final class PlaybackController: ObservableObject {
         enrichmentTask = Task { [weak self] in
             // Keep the pin until in-flight reads of this asset finish, including after cancellation.
             defer { withExtendedLifetime(lease) {} }
-            let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: asset.url, cacheKey: nil,
+            let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork ?? lease.entry.musicInfo?.thumbnail, from: asset.url, cacheKey: nil,
                                                        allowHeaderFallback: false)
             guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
             self.artwork = cover
@@ -617,11 +1015,17 @@ final class PlaybackController: ObservableObject {
             guard let text = await EmbeddedLyricsReader.read(from: asset),
                   !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
             self.offlineLyrics = TrackLyrics(contents: text, source: String(localized: "Song file"))
+            self.lyricsChanged()
         }
     }
 
     private func fail(_ error: Error, id: UUID) async {
         guard id == itemID else { return }
+        capture?.stop()
+        capture = nil
+        endHistory()
+        liveLyrics.stop()
+        resetCueObservation()
         let failure: PlaybackFailure
         if let offlineLease {
             // A decoder/read error alone doesn't mean the snapshot is gone.
@@ -668,11 +1072,18 @@ final class PlaybackController: ObservableObject {
         itemTokens.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, id == self.itemID else { return }
-                // A retained video ends on this item. Don't unexpectedly play
-                // another file while floating, locked or in another app.
-                if self.canGoNext {
-                    self.next()
-                } else { self.pause() }
+                self.sampleHistory(ended: true)
+                // The system pauses at EOF. Preserve the user's intent, but
+                // don't advance from (or into) a movie or a paused item.
+                if !self.isRoutedVideo, !self.hasVideo, self.canGoNext, self.transportIntent.playing,
+                   self.advance(by: 1, startPlaying: true, audioOnly: true) {
+                    return
+                } else {
+                    self.liveLyrics.stop()
+                    self.lyricsAtEnd = true
+                    self.samplePlaybackTime()
+                    self.pause()
+                }
             }
         })
         itemTokens.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] note in
@@ -684,6 +1095,8 @@ final class PlaybackController: ObservableObject {
     private func clearEnrichment() {
         enrichmentTask?.cancel()
         enrichmentTask = nil
+        usingTelegramThumbnail = false
+        telegramImageGeneration = nil
         artwork = nil
         offlineLyrics = nil
     }
@@ -697,12 +1110,20 @@ final class PlaybackController: ObservableObject {
     }
 
     private func teardownItem() {
+        telegramLogin = nil
+        capture?.stop()
+        capture = nil
+        resetCueObservation()
+        lyricSeek = nil
+        lyricsAtEnd = false
+        liveLyrics.issue = nil
         loadTask?.cancel()
         loadTask = nil
         removeCommands()
         releaseVideoPresentation()
         clearEnrichment()
         player.pause()
+        player.currentItem?.cancelPendingSeeks()
         player.replaceCurrentItem(with: nil)
         itemObservation = nil
         for token in itemTokens { NotificationCenter.default.removeObserver(token) }
@@ -722,7 +1143,9 @@ final class PlaybackController: ObservableObject {
     // MARK: Now Playing and remote commands
 
     private func publishNowPlaying() {
-        guard currentName != nil else {
+        guard currentName != nil, current?.musicScope?.isCurrent != false, current?.audio?.binding?.isCurrent() != false,
+              session?.openedAudio?.binding?.isCurrent() != false,
+              telegramLogin == nil || current.flatMap({ model.telegramBrowseSession($0.location) }) == telegramLogin else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
@@ -730,7 +1153,7 @@ final class PlaybackController: ObservableObject {
             // The file or embedded title only: never a server address or path.
             MPMediaItemPropertyTitle: title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0,
+            MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .playing ? Double(player.rate) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: (hasVideo ? MPNowPlayingInfoMediaType.video : .audio).rawValue,
             MPNowPlayingInfoPropertyPlaybackQueueCount: isOfflinePlayback ? 1 : queue.count,
@@ -738,14 +1161,14 @@ final class PlaybackController: ObservableObject {
         if let position = isOfflinePlayback ? 0 : index { info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = position }
         if let artist { info[MPMediaItemPropertyArtist] = artist }
         if let duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        if let artwork { info[MPMediaItemPropertyArtwork] = Self.nowPlayingArtwork(artwork) }
+        if let artwork { info[MPMediaItemPropertyArtwork] = Self.nowPlayingArtwork(artwork, scope: current?.musicScope) }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     /// MediaPlayer asks for the image off the main thread; a handler made in
     /// this main-actor class would trap there, so it's made outside it.
-    nonisolated static func nowPlayingArtwork(_ image: UIImage) -> MPMediaItemArtwork {
-        MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in image }
+    nonisolated static func nowPlayingArtwork(_ image: UIImage, scope: MusicScope? = nil) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in scope?.isCurrent == false ? UIImage() : image }
     }
 
     private func removeCommands() {
@@ -833,5 +1256,109 @@ final class PlaybackController: ObservableObject {
         for command in RemoteCommand.allCases where command != .stop || isRoutedVideo {
             command.systemCommand(in: center).isEnabled = enabled.contains(command)
         }
+    }
+}
+
+// MARK: - The same media clock for the artwork, reader and optional activity
+
+extension PlaybackController {
+    private var timedLyrics: TrackLyrics? {
+        guard phase == .ready, !hasVideo, !isRoutedVideo, !isPlayingEmail else { return nil }
+        if isOfflinePlayback { return offlineLyrics?.isSynced == true ? offlineLyrics : nil }
+        guard case .loaded(let track) = lyrics.state, track.isSynced else { return nil }
+        return track
+    }
+
+    var canShowLiveLyrics: Bool {
+        guard mayDisplayOutside, !lyricsAtEnd, let track = timedLyrics else { return false }
+        return LyricExcerpt(lyrics: track, elapsed: lyricPosition) != nil
+    }
+
+    func startLiveLyrics(for id: UUID) {
+        guard itemID == id else { liveLyrics.issue = .changed; return }
+        guard scenePhase == .active, UIApplication.shared.applicationState == .active,
+              lyricSeek == nil else { liveLyrics.issue = .unavailable; return }
+        let time = player.currentTime().seconds
+        guard canShowLiveLyrics, let track = timedLyrics, let cue = LyricExcerpt(lyrics: track, elapsed: time) else {
+            liveLyrics.issue = .untimed
+            return
+        }
+        liveLyrics.start(frame(cue, at: time))
+    }
+
+    private func frame(_ cue: LyricExcerpt, at time: Double) -> LyricActivityFrame {
+        let status = player.timeControlStatus
+        // The next boundary identifies an interval inside this set of lyrics.
+        // Do not rescan the same Unicode text on every periodic callback.
+        if filteredCue == nil || filteredCue?.boundary != cue.nextBoundary {
+            filteredCue = (cue.nextBoundary, .init(cue))
+        }
+        return .make(cue, at: time, duration: duration, rate: status == .playing ? Double(player.rate) : 0,
+                     paused: status == .paused, filtered: filteredCue?.words)
+    }
+
+    private func lyricsChanged() {
+        resetCueObservation()
+        guard let track = timedLyrics, LyricExcerpt(lyrics: track, elapsed: lyricPosition) != nil,
+              let asset = player.currentItem?.asset else {
+            switch lyrics.state {
+            case .idle: break // load, close and failure clear synchronously at their source
+            case .loading: liveLyrics.clearForTransition()
+            default: liveLyrics.stop()
+            }
+            return
+        }
+        samplePlaybackTime()
+        // Query only the currently open AVAsset. Never reopen the source or
+        // perform a second lookup. Unknown protection fails closed for export.
+        let id = itemID
+        let offline = isOfflinePlayback // the lease was already checked before playback
+        lyricProtectionCheck = Task { [weak self] in
+            let allowed: Bool
+            if offline { allowed = true }
+            else { allowed = (try? await asset.load(.hasProtectedContent)) == false }
+            guard !Task.isCancelled, let self, self.itemID == id, self.phase == .ready else { return }
+            if !allowed { self.liveLyrics.stop(); return }
+            self.mayDisplayOutside = true
+            self.samplePlaybackTime()
+        }
+    }
+
+    private func resetCueObservation() {
+        filteredCue = nil
+        lyricProtectionCheck?.cancel()
+        lyricProtectionCheck = nil
+        mayDisplayOutside = false
+        armBoundary(nil)
+    }
+
+    private func samplePlaybackTime(force: Bool = false) {
+        guard phase == .ready, lyricSeek == nil else { return }
+        let time = player.currentTime()
+        guard time.isNumeric else { return }
+        elapsed = time.seconds
+        guard !lyricsAtEnd, let track = timedLyrics, let cue = LyricExcerpt(lyrics: track, elapsed: elapsed) else {
+            armBoundary(nil)
+            if lyricsAtEnd { liveLyrics.stop() }
+            return
+        }
+        armBoundary(cue.nextBoundary)
+        if liveLyrics.showing, mayDisplayOutside { liveLyrics.display(frame(cue, at: elapsed), force: force) }
+    }
+
+    private func armBoundary(_ target: Double?) {
+        guard target != cueBoundary?.time else { return }
+        if let old = cueBoundary { player.removeTimeObserver(old.token); cueBoundary = nil }
+        guard let target, target.isFinite, target > elapsed, target < 86_400 * 7 else { return }
+        let id = itemID
+        let mark = CMTime(seconds: target, preferredTimescale: 1_000_000)
+        let token = player.addBoundaryTimeObserver(forTimes: [NSValue(time: mark)], queue: .main) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.itemID == id, self.cueBoundary?.time == target else { return }
+                // An old callback cannot advance a paused or just-seeked song.
+                self.samplePlaybackTime()
+            }
+        }
+        cueBoundary = (target, token)
     }
 }

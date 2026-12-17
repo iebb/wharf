@@ -58,6 +58,22 @@ struct TelegramAdapterTests {
         #expect(throws: (any Error).self) { try TelegramRoute.decode("display name.mp4") }
     }
 
+    @Test func sameMessageEditsKeepDistinctViewerAndTransferHandles() throws {
+        let folder = TelegramFolder(peer: TelegramPeer(kind: .user, id: 7))
+        let directory = try TelegramRoute.folder(folder).component()
+        let location = LocationRef.connection(UUID())
+        let files = try ["photo:1", "photo:2", "document:1"].map { attachment in
+            let media = TelegramMediaID(folder: folder, messageID: 10, attachment: attachment)
+            let item = EngineItem(name: "same.jpg", path: try TelegramRoute.media(media).appending(to: directory),
+                                  isDir: false, size: 100, hasSize: true)
+            let file = FileRef(item, location: location, directory: directory)
+            #expect(try TelegramRoute.decode(file.openPath)?.media == media)
+            #expect(file.telegramSource == item.path)
+            return file
+        }
+        #expect(Set(files.map(\.openPath)).count == files.count)
+    }
+
     @Test(arguments: ["tg1-clip (2).mp4", "Archive/tg1-clip.mp4", "tg1-clip%20raw.mp4", ""])
     func copyKeepsExplicitDestinationPath(_ path: String) {
         #expect(TelegramEngineAdapter.copyDestinationPath(path, originalName: "clip.mp4") == path)
@@ -65,6 +81,42 @@ struct TelegramAdapterTests {
 
     @Test func copyFallsBackToOriginalNameOnlyWithoutDestinationPath() {
         #expect(TelegramEngineAdapter.copyDestinationPath(nil, originalName: "clip.mp4") == "clip.mp4")
+    }
+
+    @Test func listingAudioProjectionDoesNotRenameOrReaddressTheFile() throws {
+        let folder = TelegramFolder(peer: TelegramPeer(kind: .channel, id: 7, accessHash: 8), topicID: 9)
+        let id = TelegramMediaID(folder: folder, messageID: 10, attachment: "document:10")
+        let root = try TelegramRoute.folder(folder).component()
+        let media = TelegramMediaItem(id: id, kind: .audio, fileName: "Take 03.flac", originalName: "Take 03.flac",
+                                     size: 6_255_418, mimeType: "audio/flac", date: Date(timeIntervalSince1970: 0),
+                                     duration: 132, hasThumbnail: true, isProtected: true,
+                                     audio: TelegramAudioMetadata(title: "Invented Title", artist: "Invented Artist", artworkKey: "fixture-cover"))
+        let projected = try TelegramEngineAdapter.engineItem(media, root: root)
+        #expect(projected.name == media.fileName)
+        #expect(projected.id == projected.path)
+        #expect(projected.size == media.size && projected.hasSize)
+        #expect(projected.modTime == "1970-01-01T00:00:00Z")
+        #expect(try TelegramRoute.decode(projected.path)?.media == id)
+        #expect(projected.audio == nil) // An unowned tag is not a current rendition.
+        let login = TelegramBrowseSession(connection: UUID(), account: "42", generation: 3)
+        #expect(throws: CancellationError.self) { try TelegramEngineAdapter.engineItem(media, root: root, session: login) }
+        var tagged = projected
+        tagged.audio = EngineAudioMetadata(title: "Invented Title", artist: "Invented Artist", duration: 132,
+                                            artworkKey: "fixture-cover", revisionKey: "fixture-revision")
+        let bytes = try JSONEncoder().encode(EngineData(items: [tagged], openedAudio: tagged.audio))
+        let decoded = try JSONDecoder().decode(EngineData.self, from: bytes)
+        #expect(decoded.items == [projected])
+        #expect(decoded.openedAudio == nil)
+        let request = EngineRequest(op: "streamOpen", telegramBrowseSession: login, expectedAudio: tagged.audio)
+        let encoded = try JSONEncoder().encode(request)
+        #expect(String(decoding: encoded, as: UTF8.self) == #"{"op":"streamOpen"}"#)
+        var voice = media
+        voice.kind = .voice
+        #expect(try TelegramEngineAdapter.engineItem(voice, root: root).audio == nil)
+        let oldListing = Data(#"{"name":"Old.flac","path":"Old.flac","isDir":false,"size":42,"hasSize":true}"#.utf8)
+        let old = try JSONDecoder().decode(EngineItem.self, from: oldListing)
+        #expect(old.audio == nil)
+        #expect(try JSONDecoder().decode(EngineItem.self, from: JSONEncoder().encode(old)) == old)
     }
 
     @Test func onlyNativeRequestsAreIntercepted() {

@@ -149,8 +149,8 @@ struct TelegramChatListTests {
 
     @Test func transferLinesNameTheChatNotItsRoute() {
         #expect(TransferText.destination(label: "Telegram", directory: "tg1-eyJmb2xkZXIiOnt9fQ", name: "a.pdf", chat: "Saved Messages") == "To Saved Messages")
-        #expect(TransferText.destination(label: "NAS", directory: "", name: "a.pdf", chat: nil) == "To: NAS / Root / a.pdf")
-        #expect(TransferText.source(label: "NAS", directory: "Photos", chat: nil) == "From: NAS / Photos")
+        #expect(TransferText.destination(label: "NAS", directory: "", name: "a.pdf", chat: nil) == "To: NAS › a.pdf")
+        #expect(TransferText.source(label: "NAS", directory: "Photos", chat: nil) == "From: NAS › Photos")
         #expect(TransferText.source(label: "Telegram", directory: "tg1-x", chat: "Harbour Crew") == "From Harbour Crew")
     }
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import Synchronization
@@ -63,6 +64,69 @@ struct LocalFileSource: ByteRangeSource {
         try handle.seek(toOffset: UInt64(offset))
         let data = try handle.read(upToCount: length) ?? Data()
         return RangeChunk(bytes: Array(data), fileSize: Int64(size))
+    }
+}
+
+/// Only for the player, where a file URL can also mean a security-scoped
+/// Files provider. Classify lexically before touching the file. One descriptor
+/// pins all bounded spans to the same revision; reject replacement or writes
+/// while reading or decoding, even if the listing size/date did not change.
+actor PlaybackFileSource: ByteRangeSource {
+    private let url: URL
+    private let handle: FileHandle
+    private let revision: LocalTransferVersion
+
+    static func ownedURL(_ url: URL) -> URL? {
+        guard url.isFileURL, url.host?.isEmpty != false else { return nil }
+        let path = url.path(percentEncoded: false)
+        guard !path.utf8.contains(0), !path.split(separator: "/").contains("..") else { return nil }
+        let roots: [(URL?, [String])] = [(URL.documentsDirectory, ["Wharf"]), (URL.temporaryDirectory, []),
+                                         (SharedContainer.url, ["Wharf", "ShareInbox"])]
+        for (root, allowed) in roots {
+            guard let root else { continue }
+            let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+            guard path.utf8.starts(with: prefix.utf8) else { continue }
+            let relative = String(path.dropFirst(prefix.count))
+            guard allowed.isEmpty || allowed.contains(where: { relative.hasPrefix($0 + "/") }) else { continue }
+            // Resolve only the trusted container prefix (e.g. /var). Keep
+            // /private in the canonical path for O_NOFOLLOW_ANY.
+            let resolved = root.withUnsafeFileSystemRepresentation { path in
+                path.flatMap { Darwin.realpath($0, nil) }
+            }
+            guard let resolved else { return nil }
+            defer { free(resolved) }
+            return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+                .appending(path: relative, directoryHint: .notDirectory)
+        }
+        return nil
+    }
+
+    init?(ownedURL url: URL) {
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0, let revision = DownloadDestination.version(at: url),
+              revision.identity.device == info.st_dev, revision.identity.inode == info.st_ino else { return nil }
+        self.url = url
+        self.handle = handle
+        self.revision = revision
+    }
+
+    func read(offset: Int64, length: Int) throws -> RangeChunk {
+        try Task.checkCancellation()
+        guard offset >= 0, length > 0 else { throw MediaReadError.unreadable }
+        try handle.seek(toOffset: UInt64(offset))
+        let data = try handle.read(upToCount: length) ?? Data()
+        return RangeChunk(bytes: Array(data), fileSize: revision.size)
+    }
+
+    func finish() -> Bool {
+        try? handle.close()
+        return !Task.isCancelled && DownloadDestination.version(at: url) == revision
     }
 }
 
@@ -200,6 +264,7 @@ enum MediaHeaderReader {
     static func audio(_ source: BoundedSource, fileExtension: String) async throws -> AudioTags {
         var bytes = try await source.read(offset: 0, length: MediaLimits.audioWindow)
         let fileSize = await source.fileSize
+        try Task.checkCancellation()
         var tags = AudioTags()
         var audioStart = 0
         if let size = ID3Reader.tagSize(bytes) {
@@ -208,27 +273,33 @@ enum MediaHeaderReader {
             if wanted > bytes.count, fileSize.map({ Int64(bytes.count) < $0 }) ?? true {
                 bytes += (try? await source.read(offset: Int64(bytes.count), length: wanted - bytes.count)) ?? []
             }
+            try Task.checkCancellation()
             tags = ID3Reader.parse(bytes)
             audioStart = size
         }
         let b = ByteView(bytes)
         if FLACReader.isFLAC(b, at: audioStart) {
             var parsed = FLACReader.parse(bytes, start: audioStart)
+            // On our one local descriptor include the next 4-byte block
+            // header. Padding, a bad picture and a front can then fit the
+            // same three follow-ups. Never expand a remote range or budget.
+            let localPlayback = source.base is PlaybackFileSource
             var hops = 0
             while let needed = parsed.neededEnd, needed > bytes.count, hops < 3 {
-                guard let more = try? await source.read(offset: Int64(bytes.count), length: needed - bytes.count), !more.isEmpty else { break }
+                if localPlayback, needed > source.budget || Int64(needed) > (fileSize ?? Int64.max) { break }
+                let length = needed - bytes.count + (localPlayback ? 4 : 0)
+                guard let more = try? await source.read(offset: Int64(bytes.count), length: length), !more.isEmpty else { break }
                 bytes += more
                 parsed = FLACReader.parse(bytes, start: audioStart)
                 hops += 1
             }
-            return parsed.tags.merged(with: tags)
-        }
-        if ISOBoxes.isISOBMFF(b) {
-            return (await mp4(bytes, source: source)).merged(with: tags)
-        }
-        if ["mp3", "mp2", "mpga"].contains(fileExtension.lowercased()) {
+            tags = parsed.tags.merged(with: tags)
+        } else if ISOBoxes.isISOBMFF(b) {
+            tags = (await mp4(bytes, source: source)).merged(with: tags)
+        } else if ["mp3", "mp2", "mpga"].contains(fileExtension.lowercased()) {
             tags.duration = MPEGAudioReader.duration(bytes, audioStart: audioStart, fileSize: fileSize)
         }
+        try Task.checkCancellation()
         return tags
     }
 
@@ -237,6 +308,7 @@ enum MediaHeaderReader {
         var offset: Int64 = 0
         for _ in 0..<12 {
             let header: [UInt8]
+            guard !Task.isCancelled, offset <= Int64.max - 16 else { return AudioTags() }
             if offset + 16 <= Int64(window.count) {
                 header = Array(window[Int(offset)..<Int(offset) + 16])
             } else {
@@ -247,6 +319,7 @@ enum MediaHeaderReader {
             if box.type == "moov" {
                 let fileSize = await source.fileSize
                 let size = box.size ?? fileSize.map { $0 - offset } ?? Int64(MediaLimits.maxRangeBytes)
+                guard size >= Int64(box.headerSize), size <= Int64.max - offset else { return AudioTags() }
                 let length = Int(min(size, Int64(MediaLimits.maxRangeBytes)))
                 let moov: [UInt8]
                 if offset + Int64(length) <= Int64(window.count) {
@@ -257,7 +330,7 @@ enum MediaHeaderReader {
                 }
                 return MP4TagReader.parseMoov(moov)
             }
-            guard let size = box.size, size >= 8 else { return AudioTags() }
+            guard let size = box.size, size >= 8, size <= Int64.max - offset else { return AudioTags() }
             offset += size
         }
         return AudioTags()

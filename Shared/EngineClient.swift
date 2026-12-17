@@ -49,6 +49,18 @@ struct EngineRequest: Codable, Sendable {
     var offset: Int64?
     /// readRange: if supplied, fail before opening the body if this size changed.
     var expectedSize: Int64?
+    /// Native Telegram sends only. Never serialize the confirmed owner into
+    /// engine JSON, transfer history or any diagnostics from the Go bridge.
+    var expectedTelegramAccountID: Int64? = nil
+    /// Native listing and playback only. Never cross the Go/JSON boundary.
+    var telegramBrowseSession: TelegramBrowseSession? = nil
+    var expectedAudio: EngineAudioMetadata? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case op, spec, path, newPath, isDir, action, src, dst, srcPath, dstPath, replace, id
+        case host, port, trustedHostKey, data, maxBytes, expected, createOnly, cursor, search, filter, limit
+        case offset, expectedSize
+    }
 }
 
 /// The content an editor opened, as measured by the engine.
@@ -56,6 +68,66 @@ struct FileVersion: Codable, Hashable, Sendable {
     var size: Int64
     var modTime: String?
     var sha256: String
+}
+
+/// A connection UUID can be reused for a new account or login. An old
+/// request may only publish into the identity and login it started with.
+struct TelegramBrowseSession: Hashable, Sendable {
+    let connection: UUID
+    let account: String
+    let generation: UInt64
+
+    var ownerID: Int64? {
+        guard let value = Int64(account), value > 0, String(value) == account else { return nil }
+        return value
+    }
+}
+
+/// A native provider can revoke a rendition while an image is decoding or
+/// waiting in the queue. The predicate is never part of equality or storage.
+struct TelegramMusicBinding: Hashable, Sendable {
+    let session: TelegramBrowseSession
+    let directory: String
+    let handle: String
+    let revision: String
+    let token: UUID
+    let isCurrent: @Sendable () -> Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.token == rhs.token && lhs.session == rhs.session && lhs.handle == rhs.handle
+            && lhs.directory == rhs.directory && lhs.revision == rhs.revision
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(token); hasher.combine(session); hasher.combine(handle)
+        hasher.combine(directory); hasher.combine(revision)
+    }
+}
+
+/// Display only; not a filename, file identity or persistent cache record.
+struct EngineAudioMetadata: Hashable, Sendable {
+    var title: String?
+    var artist: String?
+    var duration: TimeInterval?
+    var artworkKey: String?
+    var revisionKey: String? = nil
+    var binding: TelegramMusicBinding? = nil
+
+    func matches(session: TelegramBrowseSession?, directory: String, handle: String) -> Bool {
+        guard let binding, binding.session.ownerID != nil, binding.session == session,
+              binding.directory == directory, binding.handle == handle, binding.revision == revisionKey, !binding.revision.isEmpty else { return false }
+        return binding.isCurrent()
+    }
+}
+
+/// In-memory only. A delayed reader or artwork handler can outlive the
+/// authorization that produced a listing, even after the same place is readded.
+final class MusicScope: Hashable, Sendable {
+    let id = UUID()
+    private let active = Mutex(true)
+    var isCurrent: Bool { active.withLock { $0 } }
+    func retire() { active.withLock { $0 = false } }
+    static func == (lhs: MusicScope, rhs: MusicScope) -> Bool { lhs === rhs }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
 struct EngineItem: Codable, Identifiable, Hashable, Sendable {
@@ -66,7 +138,11 @@ struct EngineItem: Codable, Identifiable, Hashable, Sendable {
     var hasSize: Bool
     var modTime: String?
     var count: Int64?
+    var audio: EngineAudioMetadata? = nil
+    var musicScope: MusicScope? = nil
     var id: String { path }
+
+    enum CodingKeys: String, CodingKey { case name, path, isDir, size, hasSize, modTime, count }
 }
 
 struct EmailEngineItem: Codable, Sendable {
@@ -118,6 +194,15 @@ struct EngineData: Codable, Sendable {
     var nextCursor: String?
     var mailboxes: [String]?
     var emailAttachments: [EmailEngineItem]?
+    var openedAudio: EngineAudioMetadata? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case items, fingerprint, hostKey, algorithm, id, state, bytes, total, hasTotal, error, code
+        case sourcePresent, destinationExists, destinationBytes, newNames, resumes, backgroundCompletion
+        case backends, rangeServer, exists, size, isDir, hasSize, url, seekable, contentType, requests, ranged
+        case data, modTime, sha256, writable, method, tempName, backupName, retained, leftover, nextCursor
+        case mailboxes, emailAttachments
+    }
 }
 
 struct EngineResponse: Codable, Sendable {
@@ -358,12 +443,17 @@ struct StreamSession: Sendable {
     let size: Int64?
     let seekable: Bool
 
-    static func open(spec: EngineSpec, path: String) async throws -> StreamSession {
-        let data = try await EngineClient.call(EngineRequest(op: "streamOpen", spec: spec, path: path)).data
+    var openedAudio: EngineAudioMetadata? = nil
+
+    static func open(spec: EngineSpec, path: String, telegramBrowseSession: TelegramBrowseSession? = nil,
+                     expectedAudio: EngineAudioMetadata? = nil) async throws -> StreamSession {
+        let data = try await EngineClient.call(EngineRequest(op: "streamOpen", spec: spec, path: path,
+            telegramBrowseSession: telegramBrowseSession, expectedAudio: expectedAudio)).data
         guard let data, let id = data.id, let raw = data.url, let url = URL(string: raw) else {
             throw EngineFailure(code: "other", message: "", data: nil)
         }
-        return StreamSession(id: id, url: url, size: data.hasSize == true ? data.size : nil, seekable: data.seekable ?? false)
+        return StreamSession(id: id, url: url, size: data.hasSize == true ? data.size : nil, seekable: data.seekable ?? false,
+                             openedAudio: data.openedAudio)
     }
 
     /// Bytes fetched from the remote so far, plus the last remote read error.

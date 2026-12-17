@@ -35,59 +35,66 @@ struct StorageConnectionForm: View {
     var body: some View {
         Form {
             Section {
-                field("Name") { TextField("Home Server", text: $name).accessibilityIdentifier("connection-name") }
-                Text("Choose a name for this connection.").font(.footnote).foregroundStyle(.secondary)
+                field("Name", hint: "Choose a name for this connection.") {
+                    TextField(text: $name, prompt: Text("Home Server")) { Text("Name") }.accessibilityIdentifier("connection-name")
+                }
+                Text("Choose a name for this connection.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                    .accessibilityHidden(true)
             }
             Section {
                 if service != .s3 {
-                    field(service == .webdav ? "Server URL" : (service == .ftp ? "Address" : "Endpoint")) {
-                        TextField(service == .ftp ? "server.example.com" : "https://server.example.com", text: $address)
+                    field(addressTitle) {
+                        TextField(text: $address, prompt: Text(verbatim: service == .ftp ? "server.example.com" : "https://server.example.com")) { Text(addressTitle) }
                             .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                             .accessibilityIdentifier("connection-address")
                     }
                 }
                 if service == .ftp {
-                    field("Port") { TextField("21", text: $port).keyboardType(.numberPad).accessibilityLabel("Port") }
+                    field("Port") { TextField(text: $port, prompt: Text(verbatim: "21")) { Text("Port") }.keyboardType(.numberPad) }
                     Text("FTP sends your sign-in details and files without encryption.").font(.footnote).foregroundStyle(.primary)
                 } else if service != .s3 && endpoint.lowercased().hasPrefix("http://") {
                     Text("This connection sends your sign-in details and files without encryption.").font(.footnote).foregroundStyle(.primary)
                 }
                 if service.isS3 {
                     field("Access Key ID") {
-                        SecureField(existing == nil ? "Access Key ID" : "Saved — enter to replace", text: $accessKey)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityLabel("Access Key ID")
+                        SecureField(text: $accessKey, prompt: existing == nil ? Text("Access Key ID") : Text("Saved — enter to replace")) { Text("Access Key ID") }
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     field("Secret Access Key") {
-                        SecureField(existing == nil ? "Secret Access Key" : "Saved — enter to replace", text: $password)
-                            .accessibilityLabel("Secret Access Key").accessibilityIdentifier("connection-password")
+                        SecureField(text: $password, prompt: existing == nil ? Text("Secret Access Key") : Text("Saved — enter to replace")) { Text("Secret Access Key") }
+                            .accessibilityIdentifier("connection-password")
                     }
-                    field("Region") {
-                        TextField("Region", text: $region).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("connection-region")
+                    field("Region", hint: "Use the region specified by your storage provider.") {
+                        TextField(text: $region, prompt: Text("Region")) { Text("Region") }
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("connection-region")
                     }
-                    Text("Use the region specified by your storage provider.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Use the region specified by your storage provider.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                        .accessibilityHidden(true)
                     field("Bucket") {
-                        TextField("Bucket", text: $bucket).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("connection-bucket")
+                        TextField(text: $bucket, prompt: Text("Bucket")) { Text("Bucket") }.textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("connection-bucket")
                     }
                 } else {
                     field("User Name") {
-                        TextField("User Name", text: $user).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("connection-user")
+                        TextField(text: $user, prompt: Text("User Name")) { Text("User Name") }.textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("connection-user")
                     }
                     field("Password") {
-                        SecureField(existing == nil ? "Password" : "Saved — enter to replace", text: $password)
-                            .accessibilityLabel("Password").accessibilityIdentifier("connection-password")
+                        SecureField(text: $password, prompt: existing == nil ? Text("Password") : Text("Saved — enter to replace")) { Text("Password") }
+                            .accessibilityIdentifier("connection-password")
                     }
                 }
             }
             Section {
-                field("Start in Folder") { TextField("Optional", text: $folder).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                field("Start in Folder", hint: "Optional.") {
+                    TextField(text: $folder, prompt: Text("Optional")) { Text("Start in Folder") }.textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
             }
             Section {
-                Text("Wharf stores saved passwords and keys in this device's Keychain.").font(.footnote).foregroundStyle(.secondary)
+                Text("Wharf stores saved passwords and keys in this device's Keychain.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                 Button { Task { await test() } } label: {
                     HStack { Text(testing ? "Testing…" : "Test Connection"); if testing { Spacer(); ProgressView() } }
                 }.accessibilityIdentifier("test-connection")
-                if !testMessage.isEmpty { Text(testMessage).font(.footnote).foregroundStyle(.secondary) }
-                if !validation.isEmpty { Text(validation).font(.footnote).foregroundStyle(.red) }
+                if !testMessage.isEmpty { Text(testMessage).font(.footnote).foregroundStyle(WharfColor.mutedForeground) }
+                if !validation.isEmpty { Text(validation).font(.footnote).foregroundStyle(WharfColor.error) }
             }
         }
         .disabled(testing)
@@ -104,6 +111,7 @@ struct StorageConnectionForm: View {
         } message: { Text(validation) }
         .onAppear(perform: load)
         .onChange(of: values) { _, _ in testMessage = ""; validation = "" }
+        .onChange(of: testMessage) { _, message in ConnectionTestAnnouncement.post(message) }
         .interactiveDismissDisabled(dirty)
         .confirmationDialog("Discard Changes?", isPresented: $discard, titleVisibility: .visible) {
             Button("Discard Changes", role: .destructive) { dismiss() }
@@ -111,8 +119,16 @@ struct StorageConnectionForm: View {
         }
     }
 
-    private func field<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) { Text(title).font(.footnote).foregroundStyle(.secondary); content() }.padding(.vertical, 3)
+    private var addressTitle: LocalizedStringKey { service == .webdav ? "Server URL" : (service == .ftp ? "Address" : "Endpoint") }
+
+    /// The caption is visible but not read on its own: it is the field's
+    /// label, and the helper line under the field is its hint (spec §4.1).
+    private func field<Content: View>(_ title: LocalizedStringKey, hint: LocalizedStringKey? = nil, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.footnote).foregroundStyle(WharfColor.mutedForeground).accessibilityHidden(true)
+            content().modifier(FieldTarget())
+                .accessibilityLabel(Text(title)).accessibilityHint(hint.map { Text($0) } ?? Text(verbatim: ""))
+        }.padding(.vertical, 3)
     }
 
     private func load() {

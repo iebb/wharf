@@ -35,7 +35,7 @@ struct MediaStorageSection: View {
             if footerInside {
                 Text("Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files.")
                     .font(.footnote)
-                    .foregroundStyle(SettingsColor.footer)
+                    .foregroundStyle(WharfColor.mutedForeground)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
@@ -76,8 +76,8 @@ struct MediaStorageSection: View {
 }
 
 enum SettingsColor {
-    static var footer: Color { WharfColor.dynamic(light: 0x636366, dark: 0xAEAEB2) }
-    static var value: Color { footer }
+    /// Header and value text: the app's secondary text colour.
+    static var value: Color { WharfColor.mutedForeground }
 }
 
 func settingsHeader(_ title: LocalizedStringKey) -> some View {

@@ -142,10 +142,23 @@ extension TelegramService {
         try await perform { try await self.refreshChat(peer) }
     }
 
-    func refreshChat(_ peer: TelegramPeer) async throws -> TelegramChat {
+    /// Send preflight must not even look up the chosen peer through a new login.
+    public func chat(_ peer: TelegramPeer, expectedAccountID: Int64) async throws -> TelegramChat {
+        let owner = UploadOwner(accountID: expectedAccountID, generation: generation)
+        return try await perform(uploadOwner: owner) {
+            try self.checkUpload(owner)
+            let result = try await self.refreshChat(peer, uploadOwner: owner)
+            try self.checkUpload(owner)
+            return result
+        }
+    }
+
+    func refreshChat(_ peer: TelegramPeer, uploadOwner: UploadOwner? = nil) async throws -> TelegramChat {
         let epoch = generation
-        let api = try await primary()
+        let api = try await primary(uploadOwner: uploadOwner)
+        if let uploadOwner { try checkUpload(uploadOwner) }
         let result = try await api.messages.getPeerDialogs(peers: [.inputDialogPeer(TL.InputDialogPeer(peer: input(peer)))])
+        if let uploadOwner { try checkUpload(uploadOwner) }
         try check(epoch)
         cachePeers(chats: result.chats, users: result.users)
         guard let chat = chatCache[peer.key] else { throw TelegramError.mediaUnavailable }
@@ -173,18 +186,21 @@ extension TelegramService {
         }
     }
 
-    public func media(in folder: TelegramFolder, filter: TelegramMediaFilter = .all, after: TelegramPageCursor? = nil, limit: Int = 100) async throws -> TelegramPage<TelegramMediaItem> {
-        try await search("", in: folder, filter: filter, after: after, limit: limit)
+    public func media(in folder: TelegramFolder, filter: TelegramMediaFilter = .all, after: TelegramPageCursor? = nil, limit: Int = 100,
+                      expectedAccountID: Int64? = nil) async throws -> TelegramPage<TelegramMediaItem> {
+        try await search("", in: folder, filter: filter, after: after, limit: limit, expectedAccountID: expectedAccountID)
     }
 
     /// Server-side search, including topic scope. A folder is required: Wharf's
     /// search UI searches the open chat/topic, not the loaded page in memory.
-    public func search(_ query: String, in folder: TelegramFolder, filter: TelegramMediaFilter = .all, after: TelegramPageCursor? = nil, limit: Int = 100) async throws -> TelegramPage<TelegramMediaItem> {
-        try await perform {
+    public func search(_ query: String, in folder: TelegramFolder, filter: TelegramMediaFilter = .all, after: TelegramPageCursor? = nil, limit: Int = 100,
+                      expectedAccountID: Int64? = nil) async throws -> TelegramPage<TelegramMediaItem> {
+        try await performRead(accountID: expectedAccountID) { owner in
             let epoch = self.generation
-            let api = try await self.primary()
+            let api = try await self.primary(uploadOwner: owner)
             let size = max(1, min(limit, 100))
-            let chat = try await self.refreshChat(folder.peer)
+            let chat = try await self.refreshChat(folder.peer, uploadOwner: owner)
+            if let owner { try self.checkUpload(owner) }
             let raw: TL.Messages.MessagesType
             if query.isEmpty && filter == .all {
                 // An empty unfiltered search can be rejected with
@@ -203,13 +219,27 @@ extension TelegramService {
                     filter: filter.input, minDate: 0, maxDate: 0, offsetId: after?.offsetID ?? 0,
                     addOffset: 0, limit: Int32(size), maxId: 0, minId: 0, hash: 0)
             }
+            if let owner { try self.checkUpload(owner) }
             let result = Self.messages(raw)
             try self.check(epoch)
             self.cachePeers(chats: result.chats, users: result.users)
             var items: [TelegramMediaItem] = []
             for raw in result.messages {
-                guard case let .message(message) = raw,
-                      let reference = Self.mapMedia(message, folder: folder, protected: chat.isProtected), filter.accepts(reference.item.kind) else { continue }
+                guard Self.matches(raw, peer: folder.peer, id: Self.messageID(raw)) else { continue }
+                guard case let .message(message) = raw else {
+                    self.forgetMusic(TelegramMediaID(folder: folder, messageID: Self.messageID(raw)))
+                    continue
+                }
+                guard let reference = Self.mapMedia(message, folder: folder, protected: chat.isProtected) else {
+                    self.forgetMusic(TelegramMediaID(folder: folder, messageID: message.id))
+                    continue
+                }
+                guard filter.accepts(reference.item.kind) else {
+                    if self.musicRenditions[self.musicKey(reference.item.id)]?.value?.revision != reference.item.audio?.revisionKey {
+                        self.forgetMusic(reference.item.id)
+                    }
+                    continue
+                }
                 items.append(self.remember(reference))
             }
             let last = result.messages.last
@@ -219,25 +249,42 @@ extension TelegramService {
         }
     }
 
-    public func item(_ id: TelegramMediaID) async throws -> TelegramMediaItem {
-        try await perform { try await self.refreshReference(id).item }
+    public func item(_ id: TelegramMediaID, expectedAccountID: Int64? = nil) async throws -> TelegramMediaItem {
+        try await performRead(accountID: expectedAccountID) { owner in
+            try await self.refreshReference(id, owner: owner).item
+        }
     }
 
-    func refreshReference(_ id: TelegramMediaID) async throws -> MediaReference {
+    func refreshReference(_ id: TelegramMediaID, owner: UploadOwner? = nil) async throws -> MediaReference {
         let epoch = generation
-        let api = try await primary()
+        let api = try await primary(uploadOwner: owner)
+        if let owner { try checkUpload(owner) }
         let ids: [TL.InputMessageType] = [.inputMessageID(TL.InputMessageID(id: id.messageID))]
         let response: TL.Messages.MessagesType
         if id.folder.peer.kind == .channel { response = try await api.channels.getMessages(channel: id.folder.peer.channel, id: ids) }
         else { response = try await api.messages.getMessages(id: ids) }
+        if let owner { try checkUpload(owner) }
         try check(epoch)
         let result = Self.messages(response)
         try check(epoch)
         cachePeers(chats: result.chats, users: result.users)
-        guard let raw = result.messages.first(where: { Self.matches($0, peer: id.folder.peer, id: id.messageID) }),
+        return try refreshedReference(id, from: result.messages)
+    }
+
+    func refreshedReference(_ id: TelegramMediaID, from messages: [TL.MessageType]) throws -> MediaReference {
+        guard let raw = messages.first(where: { Self.matches($0, peer: id.folder.peer, id: id.messageID) }),
               case let .message(message) = raw,
-              let reference = Self.mapMedia(message, folder: id.folder, protected: chatCache[id.folder.peer.key]?.isProtected ?? true) else { throw TelegramError.mediaUnavailable }
+              let reference = Self.mapMedia(message, folder: id.folder, protected: chatCache[id.folder.peer.key]?.isProtected ?? true) else {
+            forgetMusic(id)
+            throw TelegramError.mediaUnavailable
+        }
+        // Edits can replace media without changing the message. Only legacy
+        // message-only routes lack an attachment ID; pin them on first lookup.
+        guard id.attachment == "media" || reference.item.id == id else {
+            if musicRenditions[musicKey(id)]?.value?.revision != reference.item.audio?.revisionKey { forgetMusic(id) }
+            throw TelegramError.mediaUnavailable
+        }
         _ = remember(reference)
-        return mediaCache[id] ?? reference
+        return mediaCache[reference.item.id] ?? reference
     }
 }

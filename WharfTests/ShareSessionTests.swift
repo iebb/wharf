@@ -114,6 +114,14 @@ struct ShareSessionTests {
         #expect(ShareText.savedDetail(count: 1, destination: telegram()) == "1 item")
     }
 
+    @Test func hostNamesBreakOnlyAtTheirDots() {
+        let shown = ShareText.breakingAtDots("SFTP · photos.example.net")
+        #expect(shown == "SFTP · photos.\u{200B}example.\u{200B}net")
+        // Only the break opportunities are added: the visible text is unchanged.
+        #expect(shown.replacingOccurrences(of: "\u{200B}", with: "") == "SFTP · photos.example.net")
+        #expect(ShareText.breakingAtDots("Home NAS › Family › Photos") == "Home NAS › Family › Photos")
+    }
+
     @Test func failureNotes() {
         #expect(ShareText.failureNote(failed: 1, saved: 2, destination: folder()) == "1 item couldn't be saved. The others are in “Photos”.")
         #expect(ShareText.failureNote(failed: 2, saved: 1, destination: folder()) == "2 items couldn't be saved. The others are in “Photos”.")

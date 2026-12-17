@@ -1,0 +1,260 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"sync"
+	"sync/atomic"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	musicSizeLimit = 8_000_000_000
+	musicBlockSize = 64 << 10
+	musicQueueSize = 64
+)
+
+// streamMu protects attachment. Retain the slot even after streamClose
+// removes the stream. Concurrent End callers must join the same fd owner.
+var musicSlot *musicCapture
+
+type musicCapture struct {
+	session *streamSession
+	id      string
+	size    int64
+	ctx     context.Context
+	cancel  context.CancelFunc
+	queue   chan musicBlock
+	done    chan struct{}
+	bytes   atomic.Int64
+	digest  string // published only via done, after closing the stage
+
+	// Never hold this mutex over disk, network, queue sends, or a join.
+	mu       sync.Mutex
+	tag      string
+	requests int
+	active   int // open GETs, excluding already served queued markers
+	inflight int // includes all markers not yet consumed by the worker
+	sealed   bool
+}
+
+type musicBlock struct {
+	offset int64
+	data   []byte // nil marks a fully served and closed response
+}
+
+func musicFileOK(fd int, size int64) bool {
+	var st unix.Stat_t
+	return unix.Fstat(fd, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG &&
+		st.Mode&07777 == 0600 && st.Nlink == 1 && int(st.Uid) == os.Geteuid() && st.Size == size
+}
+
+// MusicCaptureBegin consumes fd on every outcome. Only the dedicated native
+// bridge can transfer ownership. No JSON request can nominate a file or fd.
+func MusicCaptureBegin(id string, fd int, size int64) bool {
+	if fd < 0 {
+		return false
+	}
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil || flags&unix.O_ACCMODE != unix.O_RDWR || flags&unix.O_APPEND != 0 ||
+		size <= 0 || size > musicSizeLimit || !musicFileOK(fd, 0) {
+		_ = unix.Close(fd)
+		return false
+	}
+	streamMu.Lock()
+	s := streams[id]
+	if s == nil || s.music == nil || s.musicUsed || s.size != size || s.requests.Load() != 0 || musicSlot != nil {
+		streamMu.Unlock()
+		_ = unix.Close(fd)
+		return false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &musicCapture{
+		session: s, id: id, size: size, ctx: ctx, cancel: cancel,
+		queue: make(chan musicBlock, musicQueueSize), done: make(chan struct{}),
+	}
+	s.musicUsed = true
+	musicSlot = c
+	streamMu.Unlock()
+	go c.run(fd)
+	return true
+}
+
+func musicForID(id string) *musicCapture {
+	streamMu.Lock()
+	defer streamMu.Unlock()
+	if musicSlot != nil && musicSlot.id == id {
+		return musicSlot
+	}
+	return nil
+}
+
+// MusicCaptureCommit is the publication fence. GET registration, close and
+// abort all take streamMu, so no new reader can slip between check and detach.
+// Never wait for the writer here; an unsuccessful caller must abort with End.
+func MusicCaptureCommit(id string) bool {
+	streamMu.Lock()
+	defer streamMu.Unlock()
+	c := musicSlot
+	if c == nil || c.id != id || streams[id] != c.session || c.session.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-c.done:
+	default:
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.sealed || c.requests == 0 || c.active != 0 || c.inflight != 0 || c.tag == "" ||
+		c.ctx.Err() != nil || c.digest == "" || c.bytes.Load() != c.size {
+		return false
+	}
+	musicSlot = nil
+	c.cancel()
+	return true
+}
+
+func MusicCaptureEnd(id string) {
+	streamMu.Lock()
+	c := musicSlot
+	if c == nil || c.id != id {
+		streamMu.Unlock()
+		return
+	}
+	c.cancel()
+	streamMu.Unlock()
+	<-c.done
+	streamMu.Lock()
+	if musicSlot == c {
+		musicSlot = nil
+	}
+	streamMu.Unlock()
+}
+
+type musicStatus struct {
+	State  string `json:"state"`
+	Bytes  int64  `json:"bytes"`
+	Digest string `json:"digest"`
+}
+
+func MusicCapturePoll(id string) string {
+	status := musicStatus{State: "failed"}
+	if c := musicForID(id); c != nil {
+		status.Bytes = c.bytes.Load()
+		select {
+		case <-c.done:
+			if c.digest != "" && c.ctx.Err() == nil {
+				status = musicStatus{State: "complete", Bytes: c.size, Digest: c.digest}
+			}
+		default:
+			status.State = "pending"
+		}
+	}
+	data, _ := json.Marshal(status)
+	return string(data)
+}
+
+// Called under streamMu at token lookup, before the remote open. A concurrent
+// request must never let a duplicate finish while its own proof is pending.
+func (s *streamSession) startMusicReadLocked() *musicCapture {
+	c := musicSlot
+	if c == nil || c.session != s {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Verification freezes the snapshot. Any further GET before Commit
+	// could play a replacement; abandon only the fill, not the new GET.
+	if c.sealed || c.ctx.Err() != nil || c.requests >= 4096 || c.active >= 8 {
+		c.cancel()
+		return nil
+	}
+	c.requests++
+	c.active++
+	c.inflight++
+	return c
+}
+
+func (c *musicCapture) accept(tag string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tag == "" || (c.tag != "" && tag != c.tag) || c.ctx.Err() != nil {
+		c.cancel()
+		return false
+	}
+	c.tag = tag
+	return true
+}
+
+// Never close queue: a late player read is allowed to outlive End. Serialize
+// only the nonblocking offer against teardown, never against file operations.
+func (c *musicCapture) offer(block musicBlock) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sealed || c.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case c.queue <- block:
+		if block.data == nil {
+			c.active--
+		}
+		return true
+	default:
+		c.cancel()
+		return false
+	}
+}
+
+func (c *musicCapture) capture(offset int64, p []byte) {
+	for len(p) > 0 && c.ctx.Err() == nil {
+		n := min(len(p), musicBlockSize)
+		if !c.offer(musicBlock{offset: offset, data: append([]byte(nil), p[:n]...)}) {
+			return
+		}
+		offset += int64(n)
+		p = p[n:]
+	}
+}
+
+func (c *musicCapture) run(fd int) {
+	defer close(c.done)
+	stage := musicStage{fd: fd, scratch: make([]byte, musicBlockSize)}
+	defer func() {
+		if stage.fd >= 0 {
+			_ = unix.Close(stage.fd)
+		}
+		if c.digest == "" {
+			c.cancel()
+		}
+		c.mu.Lock()
+		c.queue = nil // release every discarded buffer before End returns
+		c.mu.Unlock()
+	}()
+	for c.ctx.Err() == nil {
+		select {
+		case <-c.ctx.Done():
+			return
+		case block := <-c.queue:
+			if block.data != nil {
+				if !stage.store(block, c.size) {
+					return
+				}
+				c.bytes.Store(stage.covered)
+				continue
+			}
+			c.mu.Lock()
+			c.inflight--
+			seal := c.inflight == 0 && stage.covered == c.size
+			c.sealed = seal
+			c.mu.Unlock()
+			if seal {
+				c.digest = stage.verify(c.ctx)
+				return
+			}
+		}
+	}
+}

@@ -6,6 +6,7 @@ import UIKit
 /// sends are handed to the app (design rev. 2 §7).
 final class ShareViewController: UIViewController {
     private var model: ShareSheetModel?
+    private var intake: Task<Void, Never>?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -23,13 +24,16 @@ final class ShareViewController: UIViewController {
 
         // Handed to the loader once and not touched here again.
         nonisolated(unsafe) let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
-        Task {
-            let items = await ShareItemLoader.load(providers)
+        intake = Task {
+            // Include failures in the final count before enabling Save or Send.
+            let items = await ShareItemLoader.load(providers) { model.showLoaded($0) }
+            guard !Task.isCancelled else { return }
             model.setItems(items)
         }
     }
 
     private func finish(_ completed: Bool) {
+        intake?.cancel()
         if completed {
             extensionContext?.completeRequest(returningItems: nil)
         } else {

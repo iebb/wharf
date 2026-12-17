@@ -18,8 +18,8 @@ public actor TelegramService {
         func send(_ body: Data) async throws -> Data { try await client.invokeRaw(body) }
     }
     struct Connection: Sendable {
-        var mtproto: MTProtoClient
-        var api: TLClient
+        let api: TLClient
+        let disconnect: @Sendable () async throws -> Void
     }
     struct Endpoint: Sendable { var host: String; var port: Int }
     static let seeds: [Int32: Endpoint] = [
@@ -31,8 +31,24 @@ public actor TelegramService {
     ]
     let keychain: SessionKeychain
     var credentials: TelegramAPICredentials?
-    var state: SessionKeychain.Snapshot
-    var generation: UInt64 = 0
+    var state: SessionKeychain.Snapshot {
+        didSet { if oldValue.account?.userID != state.account?.userID { invalidateMusic() } }
+    }
+    var generation: UInt64 = 0 {
+        didSet { if oldValue != generation { invalidateMusic() } }
+    }
+    // Reference-cache eviction must not revoke a still-open song. Keep only
+    // weak links to leases held by references, visible rows and playback.
+    struct MusicLease { weak var value: TelegramAudioRendition? }
+    var musicRenditions: [String: MusicLease] = [:]
+
+    private func invalidateMusic() {
+        let live = musicRenditions.values.compactMap(\.value)
+        for token in live { token.invalidate(notify: false) }
+        musicRenditions.removeAll()
+        mediaCache = mediaCache.filter { $0.value.item.audio == nil }
+        if !live.isEmpty { NotificationCenter.default.post(name: TelegramAudioRendition.invalidated, object: nil) }
+    }
     var connections: [Int32: Connection] = [:]
     var connecting: [Int32: Task<Connection, Error>] = [:]
     var endpoints: [Int32: [Endpoint]] = [:]
@@ -90,13 +106,19 @@ public actor TelegramService {
         guard generation == expected else { throw CancellationError() }
     }
 
-    func perform<T: Sendable>(checkAfter: Bool = true, _ operation: () async throws -> T) async throws -> T {
+    func perform<T: Sendable>(checkAfter: Bool = true, uploadOwner: UploadOwner? = nil,
+                              _ operation: () async throws -> T) async throws -> T {
         let epoch = generation
         do {
             let result = try await operation()
             if checkAfter { try check(epoch) }
             return result
         } catch {
+            // Even a failed await can resume under another account. Never
+            // apply the old upload's authentication errors to that session.
+            if let uploadOwner, error is TelegramUploadFailure || !isCurrent(uploadOwner) {
+                throw TelegramUploadFailure.accountNotVerified
+            }
             let mapped = TelegramError.map(error)
             if mapped as? TelegramError == .notSignedIn, epoch == generation {
                 try? await forgetSession()
@@ -105,15 +127,34 @@ public actor TelegramService {
         }
     }
 
-    func primary() async throws -> TLClient {
+    /// Reuse the same guarded login boundary as sends, including failure
+    /// paths: an old 401 must not remove a replacement session's keys.
+    func performRead<T: Sendable>(accountID: Int64?, _ operation: (UploadOwner?) async throws -> T) async throws -> T {
+        let owner = (accountID ?? state.account?.userID).map { UploadOwner(accountID: $0, generation: generation) }
+        do {
+            return try await perform(uploadOwner: owner) {
+                if let owner { try self.checkUpload(owner) }
+                let value = try await operation(owner)
+                if let owner { try self.checkUpload(owner) }
+                return value
+            }
+        } catch TelegramUploadFailure.accountNotVerified {
+            throw CancellationError()
+        }
+    }
+
+    func primary(uploadOwner: UploadOwner? = nil) async throws -> TLClient {
+        if let uploadOwner { try checkUpload(uploadOwner) }
         guard state.account != nil else { throw TelegramError.notSignedIn }
         let epoch = generation
-        let api = try await connection(state.primaryDC).api
+        let api = try await connection(state.primaryDC, uploadOwner: uploadOwner).api
+        if let uploadOwner { try checkUpload(uploadOwner) }
         try check(epoch)
         return api
     }
 
-    func connection(_ dc: Int32) async throws -> Connection {
+    func connection(_ dc: Int32, uploadOwner: UploadOwner? = nil) async throws -> Connection {
+        if let uploadOwner { try checkUpload(uploadOwner) }
         if let cached = connections[dc] { return cached }
         if let pending = connecting[dc] { return try await pending.value }
         guard let credentials else { throw TelegramError.notConfigured }
@@ -127,6 +168,7 @@ public actor TelegramService {
             var lastError: Error = TelegramError.network
             for endpoint in candidates {
                 for modulus in Self.rsaModuli {
+                    if let uploadOwner { try self.checkUpload(uploadOwner) }
                     try Task.checkCancellation()
                     guard let rsa = RSAPublicKey(modulusHex: modulus, publicExponentHex: "010001") else { continue }
                     let client = MTProtoClient(host: endpoint.host, port: endpoint.port,
@@ -137,10 +179,12 @@ public actor TelegramService {
                         ))
                     do {
                         try await client.connect()
+                        if let uploadOwner { try self.checkUpload(uploadOwner) }
                         let config = try await client.invoke(TL.InvokeWithLayer(layer: Self.layer, query: TL.InitConnection(
                             apiId: credentials.apiID, deviceModel: "Wharf", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
                             appVersion: "1.0", systemLangCode: Locale.current.language.languageCode?.identifier ?? "en",
                             langPack: "", langCode: Locale.current.language.languageCode?.identifier ?? "en", query: TL.Help.GetConfig())))
+                        if let uploadOwner { try self.checkUpload(uploadOwner) }
                         try self.check(epoch)
                         for option in config.dcOptions where !option.ipv6 && !option.cdn && !option.mediaOnly && !option.tcpoOnly {
                             let endpoint = Endpoint(host: option.ipAddress, port: Int(option.port))
@@ -148,10 +192,10 @@ public actor TelegramService {
                                 self.endpoints[option.id, default: []].append(endpoint)
                             }
                         }
-                        return Connection(mtproto: client, api: TLClient(transport: Transport(client: client)))
+                        return Connection(api: TLClient(transport: Transport(client: client)), disconnect: { try await client.disconnect() })
                     } catch {
                         try? await client.disconnect()
-                        if error is CancellationError { throw error }
+                        if error is CancellationError || error is TelegramUploadFailure { throw error }
                         lastError = error
                         if resume != nil { throw error } // Never destroy a session because the network is down.
                     }
@@ -162,8 +206,8 @@ public actor TelegramService {
         connecting[dc] = task
         do {
             let value = try await task.value
-            guard generation == epoch else {
-                try? await value.mtproto.disconnect()
+            guard generation == epoch, uploadOwner.map({ isCurrent($0) }) ?? true else {
+                try? await value.disconnect()
                 throw CancellationError()
             }
             // Cache the shared connection even if this individual caller was
@@ -179,14 +223,18 @@ public actor TelegramService {
         }
     }
 
-    func fileConnection(_ dc: Int32) async throws -> TLClient {
+    func fileConnection(_ dc: Int32, owner: UploadOwner? = nil) async throws -> TLClient {
         let epoch = generation
-        let target = try await connection(dc)
+        let target = try await connection(dc, uploadOwner: owner)
+        if let owner { try checkUpload(owner) }
         guard state.account != nil else { throw TelegramError.notSignedIn }
         if dc == state.primaryDC || authorized.contains(dc) { return target.api }
-        let source = try await primary()
+        let source = try await primary(uploadOwner: owner)
+        if let owner { try checkUpload(owner) }
         let exported = try await source.auth.exportAuthorization(dcId: dc)
+        if let owner { try checkUpload(owner) }
         _ = try await target.api.auth.importAuthorization(id: exported.id, bytes: exported.bytes)
+        if let owner { try checkUpload(owner) }
         try check(epoch)
         authorized.insert(dc)
         return target.api
@@ -195,7 +243,7 @@ public actor TelegramService {
     func invalidateConnection(_ dc: Int32) async {
         let old = connections.removeValue(forKey: dc)
         authorized.remove(dc)
-        try? await old?.mtproto.disconnect()
+        try? await old?.disconnect()
     }
 
     static func migration(_ message: String) -> Int32? {
@@ -223,6 +271,6 @@ public actor TelegramService {
         phoneNumber = ""; phoneCodeHash = ""
         state = SessionKeychain.Snapshot()
         try keychain.clear()
-        for value in old { try? await value.mtproto.disconnect() }
+        for value in old { try? await value.disconnect() }
     }
 }

@@ -37,17 +37,36 @@ enum MediaSourceRef: Sendable {
 /// one: only on a network that isn't expensive (cellular, Personal Hotspot)
 /// or constrained (Low Data Mode).
 struct MediaNetwork: Sendable {
-    let allowsWholePhotos: @Sendable () -> Bool
+    /// nil until the first path update; false once a path is known to disallow reads.
+    let unmeteredPath: @Sendable () -> Bool?
 
     static let system = MediaNetwork { PathWatcher.shared.unmetered }
     static let unmetered = MediaNetwork { true }
     static let metered = MediaNetwork { false }
 
+    func allowsWholePhotos() -> Bool { unmeteredPath() == true }
+
+    /// Only Telegram music covers wait for the initial decision. Sample the
+    /// shared monitor's in-memory state; never wait for a known denied path to change.
+    @MainActor
+    func allowsRemoteTelegramCover(isOffline: @MainActor () -> Bool) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(500)
+        while !Task.isCancelled && !isOffline() {
+            let now = clock.now
+            guard now < deadline else { return false }
+            if let unmetered = unmeteredPath() { return unmetered }
+            do { try await clock.sleep(until: min(now + .milliseconds(20), deadline)) }
+            catch { return false }
+        }
+        return false
+    }
+
     /// Unmetered only once the first path update says so.
     private final class PathWatcher: @unchecked Sendable {
         static let shared = PathWatcher()
         private let monitor = NWPathMonitor()
-        private let state = Mutex(false)
+        private let state = Mutex<Bool?>(nil)
 
         private init() {
             monitor.pathUpdateHandler = { [weak self] path in
@@ -57,7 +76,7 @@ struct MediaNetwork: Sendable {
             monitor.start(queue: DispatchQueue(label: "ad.neko.wharf.media-network"))
         }
 
-        var unmetered: Bool { state.withLock { $0 } }
+        var unmetered: Bool? { state.withLock { $0 } }
     }
 }
 
@@ -66,6 +85,23 @@ struct MediaLoadResult: Sendable {
     var bytes: Int
     var requests: Int
     var cacheHit: Bool
+}
+
+/// A row may be retired while waiting on the limiter or inside a read that
+/// can't be cancelled. Never use its result, even for the on-disk cache.
+private final class MusicRead: Sendable {
+    private let generation: UUID?
+    private let retired = Mutex(false)
+    private let scope: MusicScope?
+
+    init(generation: UUID?, scope: MusicScope?) {
+        self.generation = generation
+        self.scope = scope
+    }
+    func retire() { retired.withLock { $0 = true } }
+    func isCurrent(in cache: MediaDetailsCache) -> Bool {
+        !Task.isCancelled && scope?.isCurrent != false && generation != nil && generation == cache.musicGeneration && !retired.withLock { $0 }
+    }
 }
 
 enum MediaLoader {
@@ -83,6 +119,13 @@ enum MediaLoader {
     static let videoPixels = 512
     static let artworkPixels = 192
 
+    @concurrent
+    static func decodeTelegramMusicCover(_ data: Data?) async -> UIImage? {
+        guard let data, data.count <= 256 * 1024, !Task.isCancelled,
+              let thumbnail = MusicArtwork.thumbnail(data, pixels: 320) else { return nil }
+        return UIImage(data: thumbnail)?.preparingForDisplay()
+    }
+
     /// Cached details when there are any, else one bounded read of the file's
     /// header. A remote photo with no preview of its own and no larger than
     /// `MediaLimits.wholePhoto` is then read whole, if `network` allows, and
@@ -91,9 +134,19 @@ enum MediaLoader {
     /// isn't cached, so it's tried again).
     @concurrent
     static func load(kind: MediaKind, source: MediaSourceRef, key: String, cache: MediaDetailsCache = .shared,
-                     network: MediaNetwork = .system) async -> MediaLoadResult? {
+                     network: MediaNetwork = .system, musicScope: MusicScope? = nil) async -> MediaLoadResult? {
+        await load(kind: kind, source: source, key: key, cache: cache, network: network,
+                   musicRead: kind == .music ? MusicRead(generation: cache.musicGeneration, scope: musicScope) : nil)
+    }
+
+    @concurrent
+    fileprivate static func load(kind: MediaKind, source: MediaSourceRef, key: String, cache: MediaDetailsCache,
+                                 network: MediaNetwork = .system, musicRead: MusicRead?) async -> MediaLoadResult? {
+        func current() -> Bool { musicRead?.isCurrent(in: cache) ?? true }
+        guard current() else { return nil }
         if var record = cache.record(for: key), record.details.dateOnly != true {
-            guard record.details.previewPending == true, network.allowsWholePhotos(), let base = source.rangeSource else {
+            guard current() else { return nil }
+            guard kind == .photos, record.details.previewPending == true, network.allowsWholePhotos(), let base = source.rangeSource else {
                 return MediaLoadResult(record: record, bytes: 0, requests: 0, cacheHit: true)
             }
             let bounded = BoundedSource(base)
@@ -113,9 +166,9 @@ enum MediaLoader {
         case (_, .remote), (_, .range): slots = remoteSlots
         }
         guard await slots.acquire() else { return nil }
-        let produced = await produce(kind: kind, source: source, network: network)
+        let produced = current() ? await produce(kind: kind, source: source, network: network) : nil
         await slots.release()
-        guard var produced else { return nil }
+        guard var produced, current() else { return nil }
         if let whole = produced.whole {
             // The header slot is free again before the long read starts.
             switch await wholePreview(whole.source, head: whole.head) {
@@ -127,7 +180,14 @@ enum MediaLoader {
             produced.bytes = await whole.source.bytesRead
             produced.requests = await whole.source.requests
         }
-        if produced.cacheable { cache.store(produced.record, for: key) }
+        if produced.cacheable {
+            if let musicRead {
+                cache.storeMusic(produced.record, for: key) { musicRead.isCurrent(in: cache) }
+                guard current() else { return nil }
+            } else {
+                cache.store(produced.record, for: key)
+            }
+        }
         return MediaLoadResult(record: produced.record, bytes: produced.bytes, requests: produced.requests, cacheHit: false)
     }
 
@@ -285,8 +345,7 @@ enum MediaLoader {
             details.album = AudioTags.cleaned(metadata.album) ?? details.album
             details.duration = await duration(asset) ?? details.duration
             record.details = details
-            record.thumbnail = MusicArtwork.thumbnail(metadata.artwork, pixels: artworkPixels)
-                ?? MusicArtwork.thumbnail(tags.artwork, pixels: artworkPixels)
+            record.thumbnail = MusicArtwork.catalogThumbnail(embedded: metadata.artwork, tags: tags, pixels: artworkPixels)
         }
         return Produced(record: record)
     }
@@ -392,6 +451,24 @@ final class MediaSlot {
     var details: MediaDetails?
     @ObservationIgnored var finished = false
     @ObservationIgnored var loading = false
+    @ObservationIgnored fileprivate var musicRead: MusicRead?
+}
+
+private extension EngineItem {
+    /// The listing fields that determine the Music key within a folder. Avoid
+    /// recomputing every digest on refresh, and don't fold Unicode filenames.
+    func matchesMusic(_ other: EngineItem?) -> Bool {
+        guard let other else { return false }
+        return musicScope === other.musicScope && hasSize == other.hasSize && (!hasSize || size == other.size) && modTime == other.modTime
+            && path.utf8.elementsEqual(other.path.utf8) && name.utf8.elementsEqual(other.name.utf8)
+    }
+}
+
+struct TelegramMusicArtworkTaskID: Hashable {
+    let session: TelegramBrowseSession
+    let path: String
+    let artworkKey: String
+    let revision: Int
 }
 
 /// Thumbnails and details for the folder on screen. Cells load their own
@@ -399,6 +476,9 @@ final class MediaSlot {
 @MainActor @Observable
 final class MediaFolderStore {
     @ObservationIgnored private var slots: [String: MediaSlot] = [:]
+    @ObservationIgnored private var browseSession: TelegramBrowseSession?
+    private var musicArtworkRevision = 0
+    private var musicImageGeneration: UUID?
     /// Details known so far by item path, for sorting and month headers.
     @ObservationIgnored private(set) var known: [String: MediaDetails] = [:]
     @ObservationIgnored let meter = MediaReadMeter()
@@ -406,18 +486,40 @@ final class MediaFolderStore {
     @ObservationIgnored private var location: LocationRef = .local
     @ObservationIgnored private var path = ""
     @ObservationIgnored private var fillTask: Task<Void, Never>?
+    @ObservationIgnored private var fillingMusic = false
+    @ObservationIgnored private var placeRevision: UUID?
+    @ObservationIgnored private var musicScope: MusicScope?
+    @ObservationIgnored private var listing = 0
+    @ObservationIgnored private var musicItems: [String: EngineItem]?
+    @ObservationIgnored private var musicGeneration: UUID?
+    private static let musicStores = NSHashTable<MediaFolderStore>.weakObjects()
     /// Bumped when a background read of the whole folder has finished.
     private(set) var revision = 0
 
     func begin(model: AppModel, location: LocationRef, path: String) {
-        if self.location != location || self.path != path {
+        let binding = model.placeRevisions[location]
+        let scope = model.musicScope(for: location)
+        if self.location != location || !self.path.utf8.elementsEqual(path.utf8) || placeRevision != binding || musicScope !== scope {
+            listing += 1
+            if let musicItems {
+                for path in musicItems.keys { retireMusic(path) }
+                self.musicItems = nil
+            }
             slots = [:]
             known = [:]
             cancelFill()
         }
+        let session = model.telegramBrowseSession(location)
+        if self.location != location || self.path != path || browseSession != session {
+            clearTelegramMusicArtwork()
+        }
+        browseSession = session
+        musicImageGeneration = session == nil ? nil : model.telegramCache.musicImageGeneration
         self.model = model
         self.location = location
         self.path = path
+        placeRevision = binding
+        musicScope = scope
         meter.begin(label: FolderViewStore.folderKey(location, path: path))
     }
 
@@ -425,27 +527,99 @@ final class MediaFolderStore {
 
     func key(for item: EngineItem, kind: MediaKind = .photos) -> String {
         if kind == .music { return FileRef(item, location: location, directory: path).musicCacheKey }
+        if kind == .videos, location == .local, !path.isEmpty {
+            return MediaDetailsCache.key(location: location, path: path + "/" + item.name,
+                                         size: item.hasSize ? item.size : nil, modTime: item.modTime)
+        }
         return MediaDetailsCache.key(location: location, path: item.path.isEmpty ? item.name : item.path,
                               size: item.hasSize ? item.size : nil, modTime: item.modTime)
+    }
+
+    /// Refresh against the complete listing, not filtered rows. Continue to
+    /// retire old music even if the user switched back to List or Grid.
+    func reconcileMusic(_ items: [EngineItem], active: Bool) {
+        guard (active || musicItems != nil), !isTelegram, model?.acceptsMusicScope(musicScope, at: location) == true,
+              items.allSatisfy({ $0.musicScope === musicScope }) else { return }
+        listing += 1
+        if musicItems == nil {
+            Self.musicStores.add(self)
+            musicGeneration = MediaDetailsCache.shared.musicGeneration
+        } else {
+            discardClearedMusic()
+        }
+        var next: [String: EngineItem] = [:]
+        for item in items where MediaKind.of(item) == .music { next[item.path] = item }
+        if let musicItems {
+            for (path, old) in musicItems where !old.matchesMusic(next[path]) { retireMusic(path) }
+        }
+        musicItems = next
+    }
+
+    private func retireMusic(_ path: String) {
+        let slot = slots.removeValue(forKey: path)
+        slot?.musicRead?.retire()
+        slot?.thumbnail = nil
+        slot?.details = nil
+        known[path] = nil
+    }
+
+    static func retireMusicScope(_ scope: MusicScope) {
+        for store in musicStores.allObjects where store.musicScope === scope {
+            store.listing += 1
+            if store.fillingMusic { store.cancelFill() }
+            if let items = store.musicItems {
+                for path in items.keys { store.retireMusic(path) }
+                store.musicItems = nil
+            }
+            store.revision += 1
+        }
+    }
+
+    static func cacheCleared(_ cache: MediaDetailsCache) {
+        guard cache === MediaDetailsCache.shared else { return }
+        for store in musicStores.allObjects { store.discardClearedMusic() }
+    }
+
+    private func discardClearedMusic() {
+        let generation = MediaDetailsCache.shared.musicGeneration
+        guard let musicItems, musicGeneration != generation else { return }
+        musicGeneration = generation
+        if fillingMusic { cancelFill() }
+        for path in musicItems.keys { retireMusic(path) }
+        revision += 1
     }
 
     /// Details already on this device, read before the view is drawn so its
     /// order and month headers don't change under the reader.
     func prepare(_ items: [EngineItem], kind: MediaKind) async {
         guard !isTelegram else { return }
-        let pending = items.filter { MediaKind.of($0) == kind && known[$0.path] == nil }.map { ($0.path, key(for: $0, kind: kind)) }
+        reconcileMusic(items, active: kind == .music)
+        let request = listing
+        let generation = musicGeneration
+        let pending = items.compactMap { item -> (String, String)? in
+            guard known[item.path] == nil,
+                  kind == .music ? item.matchesMusic(musicItems?[item.path]) : MediaKind.of(item) == kind else { return nil }
+            return (item.path, key(for: item, kind: kind))
+        }
         guard !pending.isEmpty else { return }
+        let scope = musicScope
         let found = await Task.detached(priority: .userInitiated) {
             var result: [String: MediaDetails] = [:]
             for (path, key) in pending {
+                if scope?.isCurrent == false { break }
                 if let details = MediaDetailsCache.shared.details(for: key, touch: false) { result[path] = details }
             }
             return result
         }.value
+        guard request == listing, !Task.isCancelled,
+              kind != .music || (generation != nil && generation == MediaDetailsCache.shared.musicGeneration
+                && model?.placeRevisions[location] == placeRevision) else { return }
         known.merge(found) { current, _ in current }
     }
 
     func slot(for item: EngineItem) -> MediaSlot {
+        if item.musicScope !== musicScope || musicScope?.isCurrent == false { return MediaSlot() }
+        if let musicItems, !item.matchesMusic(musicItems[item.path]), MediaKind.of(item) == .music { return MediaSlot() }
         if let slot = slots[item.path] { return slot }
         let slot = MediaSlot()
         slot.details = known[item.path]
@@ -453,19 +627,46 @@ final class MediaFolderStore {
         return slot
     }
 
+    func telegramMusicArtworkTaskID(for item: EngineItem) -> TelegramMusicArtworkTaskID? {
+        guard let browseSession, model?.telegramBrowseSession(location) == browseSession,
+              musicImageGeneration == model?.telegramCache.musicImageGeneration,
+              let audio = item.audio, let artworkKey = audio.artworkKey, let handle = item.path.split(separator: "/").last,
+              audio.matches(session: browseSession, directory: path, handle: String(handle)) else { return nil }
+        return TelegramMusicArtworkTaskID(session: browseSession, path: item.path, artworkKey: artworkKey, revision: musicArtworkRevision)
+    }
+
+    func clearTelegramMusicArtwork() {
+        musicArtworkRevision += 1
+    }
+
+    func loadTelegramMusicArtwork(_ item: EngineItem, id: TelegramMusicArtworkTaskID) async -> UIImage? {
+        guard let model, telegramMusicArtworkTaskID(for: item) == id else { return nil }
+        let image = await model.telegramMusicCover(location: location, directory: path, item: item, session: id.session)
+        guard !Task.isCancelled, telegramMusicArtworkTaskID(for: item) == id,
+              model.telegramBrowseSession(location) == id.session else { return nil }
+        return image
+    }
+
     func load(_ item: EngineItem, kind: MediaKind) async {
         guard let model else { return }
+        if kind == .music {
+            // Telegram is visibility- and session-scoped. It must not fall
+            // through to a local header read or an audio range for a picture.
+            guard !isTelegram, item.audio == nil else { return }
+            discardClearedMusic()
+            guard !Task.isCancelled, musicScope?.isCurrent != false, item.matchesMusic(musicItems?[item.path]),
+                  model.placeRevisions[location] == placeRevision else { return }
+        }
         let slot = slot(for: item)
         guard !slot.finished, !slot.loading else { return }
         slot.loading = true
-        defer { slot.loading = false }
+        defer { slot.loading = false; slot.musicRead = nil }
         meter.loadStarted()
         if isTelegram {
-            // Telegram's own thumbnails; music has none.
-            let image = kind == .music ? nil : await model.telegramThumbnail(location: location, directory: path, item: item)
+            let image = await model.telegramThumbnail(location: location, directory: path, item: item)
             meter.loadFinished(bytes: 0, requests: 0, cacheHit: false)
             if let image { slot.thumbnail = image }
-            slot.finished = image != nil || kind == .music
+            slot.finished = image != nil
             return
         }
         guard let spec = try? model.spec(for: location, directory: path) else {
@@ -475,10 +676,13 @@ final class MediaFolderStore {
         let source: MediaSourceRef = spec.kind == "local"
             ? .local(URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(item.name))
             : .remote(spec, name: item.name)
-        let result = await MediaLoader.load(kind: kind, source: source, key: key(for: item, kind: kind))
+        let read = kind == .music ? MusicRead(generation: musicGeneration, scope: musicScope) : nil
+        slot.musicRead = read
+        let result = await MediaLoader.load(kind: kind, source: source, key: key(for: item, kind: kind), cache: .shared, musicRead: read)
         meter.loadFinished(bytes: result?.bytes ?? 0, requests: result?.requests ?? 0, cacheHit: result?.cacheHit ?? false)
-        guard let result else { return }
-        known[item.path] = result.record.details
+        guard let result, slots[item.path] === slot, read?.isCurrent(in: .shared) != false,
+              model.placeRevisions[location] == placeRevision else { return }
+        if kind != .music { known[item.path] = result.record.details }
         // A cell's own read can land after the folder fill has redrawn; if its
         // capture date replaces the file date, redraw so the photo moves month.
         if kind == .photos, fillTask == nil, result.record.details.date != nil,
@@ -488,6 +692,11 @@ final class MediaFolderStore {
             guard let thumbnail else { return nil }
             return UIImage(data: thumbnail)?.preparingForDisplay()
         }.value
+        if let read {
+            guard read.isCurrent(in: .shared), slots[item.path] === slot,
+                  model.placeRevisions[location] == placeRevision else { return }
+            known[item.path] = result.record.details
+        }
         slot.details = result.record.details
         slot.thumbnail = image
         // A photo waiting for Wi-Fi tries again when its cell next appears.
@@ -498,8 +707,14 @@ final class MediaFolderStore {
     /// track's tags, or every photo's date for month headers. Still bounded
     /// per file and by the shared slot limits.
     func fill(_ items: [EngineItem], kind: MediaKind) {
+        if kind == .music {
+            guard musicScope?.isCurrent != false, items.allSatisfy({ $0.musicScope === musicScope }) else { return }
+            discardClearedMusic()
+        }
         let missing = items.filter { MediaKind.of($0) == kind && known[$0.path] == nil }
         guard fillTask == nil, !missing.isEmpty, !isTelegram else { return }
+        fillingMusic = kind == .music
+        let generation = musicGeneration
         fillTask = Task { [weak self] in
             if kind == .photos {
                 await self?.fillDates(missing)
@@ -512,6 +727,13 @@ final class MediaFolderStore {
             }
             guard let self, !Task.isCancelled else { return }
             fillTask = nil
+            fillingMusic = false
+            // A refresh may have retired some reads; keep unaffected tracks
+            // and redraw once, never for an entirely superseded fill.
+            if kind == .music {
+                guard generation != nil, generation == MediaDetailsCache.shared.musicGeneration,
+                      missing.contains(where: { $0.matchesMusic(self.musicItems?[$0.path]) }) else { return }
+            }
             revision += 1
         }
     }
@@ -535,7 +757,7 @@ final class MediaFolderStore {
                 guard let done = await group.next() else { break }
                 running -= 1
                 // A cell's full read may have landed first; keep it.
-                if let details = done.details, known[done.path] == nil { known[done.path] = details }
+                if !Task.isCancelled, let details = done.details, known[done.path] == nil { known[done.path] = details }
             }
         }
     }
@@ -543,5 +765,6 @@ final class MediaFolderStore {
     func cancelFill() {
         fillTask?.cancel()
         fillTask = nil
+        fillingMusic = false
     }
 }

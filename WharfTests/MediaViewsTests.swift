@@ -89,6 +89,52 @@ struct MediaOrderingTests {
         #expect(sections.last?.id == "none")
     }
 
+    /// Harbour Photos after Clear Thumbnails: until capture dates are read,
+    /// every photo has the same modification date, so they sit in one month in
+    /// name order; then they move to their own months, newest first. Lines
+    /// keyed by their first photo alone kept their identity across that move
+    /// ("IMG_4104" and "IMG_4108" start a line in both), and the lazy stack
+    /// reused the old lines: 18 tiles for 14 photos. A line that changes must
+    /// be a new line.
+    @Test func photoLinesChangeIdentityWhenTheirPhotosChange() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let names = (4100...4113).map { "IMG_\($0).jpg" }
+        let items = names.map { file($0, modTime: "2026-12-08T20:00:00Z") }
+        var known: [String: MediaDetails] = [:]
+        for (index, name) in names.enumerated() {
+            let month = index < 4 ? 9 : (index < 9 ? 10 : 11)
+            let stamp = String(format: "2026-%02d-%02dT10:00:00Z", month, index + 1)
+            known["Media/" + name] = MediaDetails(date: try Date(stamp, strategy: .iso8601))
+        }
+        func lines(_ sections: [MediaOrdering.PhotoSection]) -> [FolderGrid.Line<EngineItem>] {
+            sections.flatMap { MediaOrdering.lines($0, columns: 4) }
+        }
+        let loading = lines(MediaOrdering.photos(items, sort: MediaSortState(), known: [:], calendar: calendar))
+        let read = MediaOrdering.photos(items, sort: MediaSortState(), known: known, calendar: calendar)
+        let settled = lines(read)
+
+        #expect(loading.map { $0.items.map(\.name) }.first == ["IMG_4100.jpg", "IMG_4101.jpg", "IMG_4102.jpg", "IMG_4103.jpg"])
+        #expect(read.map(\.items.count) == [5, 5, 4])
+        #expect(settled.map { $0.items.map(\.name) } == [
+            ["IMG_4113.jpg", "IMG_4112.jpg", "IMG_4111.jpg", "IMG_4110.jpg"], ["IMG_4109.jpg"],
+            ["IMG_4108.jpg", "IMG_4107.jpg", "IMG_4106.jpg", "IMG_4105.jpg"], ["IMG_4104.jpg"],
+            ["IMG_4103.jpg", "IMG_4102.jpg", "IMG_4101.jpg", "IMG_4100.jpg"],
+        ])
+        // The case that went wrong: lines starting with the same photo before and after.
+        let sharedFirst = Set(loading.compactMap(\.items.first?.path)).intersection(settled.compactMap(\.items.first?.path))
+        #expect(sharedFirst == ["Media/IMG_4104.jpg", "Media/IMG_4108.jpg"])
+        // Every line is unique, and an identity seen in both layouts has the same photos.
+        #expect(Set(settled.map(\.id)).count == settled.count)
+        let before = Dictionary(uniqueKeysWithValues: loading.map { ($0.id, $0.items.map(\.path)) })
+        for line in settled {
+            if let photos = before[line.id] { #expect(photos == line.items.map(\.path)) }
+        }
+        #expect(Set(loading.map(\.id)).isDisjoint(with: settled.map(\.id)))
+        // Unchanged photos keep their line's identity, so nothing redraws needlessly.
+        #expect(lines(read).map(\.id) == settled.map(\.id))
+    }
+
     @Test func tracksByTitleFallBackToFileNameAndUnknownArtistsSortLast() {
         let items = ["03.mp3", "01.mp3", "02.mp3"].map { file($0) }
         let known: [String: MediaDetails] = [

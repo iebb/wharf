@@ -25,11 +25,11 @@ struct AddConnectionView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 14)
-                    // The native bottom search bar can overlay content at the initial offset.
-                    // Keep enough scrollable space to bring the last tile above it.
-                    .padding(.bottom, 80)
                 }
             }
+            // The bottom search bar's safe-area inset keeps the last tile
+            // above it; this is only the breathing room below the grid.
+            .contentMargins(.bottom, 24, for: .scrollContent)
             .background(WharfColor.page.ignoresSafeArea())
             .navigationTitle("Add Connection")
             .navigationBarTitleDisplayMode(.inline)
@@ -71,7 +71,7 @@ struct AddConnectionView: View {
             VStack(alignment: .leading, spacing: 8) {
                 KindSquare(kind: PlaceKind(item), size: 40)
                 Text(item.title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                Text(item.detail).font(.footnote).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+                Text(item.detail).font(.footnote).foregroundStyle(WharfColor.mutedForeground).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
                 Spacer(minLength: 0)
             }
             .padding(16)
@@ -92,11 +92,20 @@ enum SampleConnectionCatalogue {
     static var services: [Service] { DropboxSample.catalogue + (OneDriveSample.enabled ? [.oneDriveSample] : []) + (GoogleDriveSample.enabled ? [.googleDriveSample] : []) }
 }
 
-/// "Choose where your files live." under the title (iOS 26).
+/// "Choose where your files live." under the title (iOS 26), in the muted
+/// text colour (the system subtitle grey is 3.33:1 on the sheet).
 private struct AddConnectionSubtitle: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26, *) {
-            content.navigationSubtitle("Choose where your files live.")
+            // The navigation bar draws `navigationSubtitle` in its own grey and
+            // ignores a Text colour, so the subtitle is a toolbar item.
+            content.toolbar {
+                ToolbarItem(placement: .subtitle) {
+                    Text("Choose where your files live.")
+                        .font(.footnote)
+                        .foregroundStyle(WharfColor.mutedForeground)
+                }
+            }
         } else {
             content
         }
@@ -140,6 +149,59 @@ struct ConnectionEditor: View {
     }
 }
 
+/// Gives a one-line text field (about 22 pt tall) a 44 pt tall touch area
+/// and accessibility frame (spec §9) without moving anything: the extra
+/// height overlaps the space above and below the field instead of adding
+/// to the row, and a tap in it focuses the field.
+struct FieldTarget: ViewModifier {
+    @State private var height: CGFloat = 44
+    @FocusState private var focused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .focused($focused)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
+            .padding(.vertical, -max(0, 44 - height) / 2)
+    }
+}
+
+/// The values a person can edit in the SMB/SFTP form. The form counts as
+/// changed only when these differ from the values it opened with, so loading
+/// a saved connection into the fields never marks it changed (Ato 5506).
+struct ConnectionFormFields: Equatable {
+    var name = ""
+    var address = ""
+    var portText = ""
+    var user = ""
+    var share = ""
+    var startFolder = ""
+    var guest = false
+    var usesPrivateKey = false
+    var password = ""
+    var passphrase = ""
+    var keyReplaced = false
+}
+
+extension ConnectionFormFields {
+    /// What the form shows when it opens: the saved connection, or a new form's defaults.
+    /// Saved passwords, keys and passphrases stay in the Keychain and are never shown.
+    init(service: Service, existing: Connection?) {
+        portText = service == .sftp ? "22" : "445"
+        guard let existing else { return }
+        name = existing.name
+        address = existing.address
+        if let port = existing.port { portText = String(port) }
+        user = existing.user
+        share = existing.share
+        startFolder = existing.startFolder
+        guest = existing.guest
+        usesPrivateKey = existing.usesPrivateKey
+    }
+}
+
 struct ConnectionFormView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -171,36 +233,46 @@ struct ConnectionFormView: View {
     @State private var offeredHostKey = ""
     @State private var confirmDiscard = false
     @State private var chooseKey = false
-    @State private var dirty = false
+    @State private var original: ConnectionFormFields?
+
+    private var fields: ConnectionFormFields {
+        ConnectionFormFields(name: name, address: address, portText: portText, user: user, share: share,
+                             startFolder: startFolder, guest: guest, usesPrivateKey: usesPrivateKey,
+                             password: password, passphrase: passphrase, keyReplaced: keyReplaced)
+    }
+
+    /// Changed only after someone edits the form, not when load() fills it in.
+    private var dirty: Bool { original.map { $0 != fields } ?? false }
 
     var body: some View {
         Form {
             Section {
-                labeled("Name") {
-                    TextField("Name", text: $name)
+                labeled("Name", hint: "Choose a name for this connection.") {
+                    TextField(text: $name, prompt: Text("Name")) { Text("Name") }
                         .textContentType(.name)
                         .accessibilityIdentifier("connection-name")
                 }
                 Text("Choose a name for this connection.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WharfColor.mutedForeground)
+                    .accessibilityHidden(true)
             }
             Section {
                 labeled("Address") {
-                    TextField("Address", text: $address, prompt: Text(service == .smb ? "nas.local" : "server.example.com"))
+                    TextField(text: $address, prompt: Text(verbatim: service == .smb ? "nas.local" : "server.example.com")) { Text("Address") }
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                         .accessibilityIdentifier("connection-address")
                 }
                 if service == .sftp {
-                    labeled("Port") { TextField("Port", text: $portText).keyboardType(.numberPad).accessibilityLabel("Port") }
+                    labeled("Port") { TextField(text: $portText, prompt: Text("Port")) { Text("Port") }.keyboardType(.numberPad) }
                 }
                 if service == .smb {
-                    labeled("Share") { TextField("Share", text: $share).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                    labeled("Share") { TextField(text: $share, prompt: Text("Share")) { Text("Share") }.textInputAutocapitalization(.never).autocorrectionDisabled() }
                     Toggle("Sign In as Guest", isOn: $guest)
                 }
                 if !guest {
                     labeled("User Name") {
-                        TextField("User Name", text: $user).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField(text: $user, prompt: Text("User Name")) { Text("User Name") }.textInputAutocapitalization(.never).autocorrectionDisabled()
                             .accessibilityIdentifier("connection-user")
                     }
                     if service == .sftp {
@@ -215,37 +287,42 @@ struct ConnectionFormView: View {
                         Button("Choose Key File…") { chooseKey = true }
                             .accessibilityIdentifier("choose-key")
                         if keyChosen || (existing?.usesPrivateKey == true && keyPEM.isEmpty) {
-                            Text(keyChosen ? "Key Selected" : "Key Selected")
+                            Text(keyChosen ? "Key Selected" : "Using Saved Key")
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(WharfColor.mutedForeground)
                         }
-                        labeled("Passphrase") { SecureField("Passphrase", text: $passphrase).accessibilityLabel("Passphrase") }
+                        labeled("Passphrase", hint: "Optional.") { SecureField(text: $passphrase, prompt: Text("Passphrase")) { Text("Passphrase") } }
                         Text("Optional")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(WharfColor.mutedForeground)
+                            .accessibilityHidden(true)
                     } else {
                         labeled("Password") {
-                            SecureField("Password", text: $password).accessibilityLabel("Password").accessibilityIdentifier("connection-password")
+                            SecureField(text: $password, prompt: Text("Password")) { Text("Password") }.accessibilityIdentifier("connection-password")
                         }
                     }
                 }
             }
             Section {
-                labeled("Start in Folder") { TextField("Start in Folder", text: $startFolder).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                labeled("Start in Folder", hint: "Optional.") {
+                    TextField(text: $startFolder, prompt: Text("Start in Folder")) { Text("Start in Folder") }.textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
                 Text("Optional")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WharfColor.mutedForeground)
+                    .accessibilityHidden(true)
                 if service == .smb {
-                    labeled("Port") { TextField("Port", text: $portText).keyboardType(.numberPad).accessibilityLabel("Port") }
+                    labeled("Port", hint: "Optional.") { TextField(text: $portText, prompt: Text("Port")) { Text("Port") }.keyboardType(.numberPad) }
                     Text("Optional")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WharfColor.mutedForeground)
+                        .accessibilityHidden(true)
                 }
             }
             Section {
                 Text("Wharf stores saved passwords and keys in this device's Keychain.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WharfColor.mutedForeground)
                 Button {
                     Task { await test() }
                 } label: {
@@ -259,12 +336,12 @@ struct ConnectionFormView: View {
                 if !testMessage.isEmpty {
                     Text(testMessage)
                         .font(.footnote)
-                        .foregroundStyle(testOK ? Color.secondary : Color.red)
+                        .foregroundStyle(testOK ? WharfColor.mutedForeground : WharfColor.error)
                 }
                 if !validation.isEmpty {
                     Text(validation)
                         .font(.footnote)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(WharfColor.error)
                 }
             }
         }
@@ -287,7 +364,6 @@ struct ConnectionFormView: View {
             Button("OK", role: .cancel) { validation = "" }
         } message: { Text(validation) }
         .onAppear(perform: load)
-        .onChange(of: name) { _, _ in markDirty() }
         .onChange(of: address) { _, _ in invalidateTest() }
         .onChange(of: password) { _, _ in invalidateTest() }
         .onChange(of: user) { _, _ in invalidateTest() }
@@ -297,6 +373,7 @@ struct ConnectionFormView: View {
         .onChange(of: guest) { _, _ in invalidateTest() }
         .onChange(of: usesPrivateKey) { _, _ in invalidateTest() }
         .onChange(of: passphrase) { _, _ in invalidateTest() }
+        .onChange(of: testMessage) { _, message in ConnectionTestAnnouncement.post(message) }
         .interactiveDismissDisabled(dirty)
         .confirmationDialog("Discard Changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("Discard Changes", role: .destructive) { dismiss() }
@@ -311,7 +388,6 @@ struct ConnectionFormView: View {
                 keyChosen = true
                 keyReplaced = true
                 usesPrivateKey = true
-                dirty = true
                 testOK = false
             }
         }
@@ -331,34 +407,34 @@ struct ConnectionFormView: View {
         }
     }
 
-    private func labeled<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
+    /// The caption is visible but not read on its own: it is the field's
+    /// label, and the helper line under the field is its hint (spec §4.1).
+    private func labeled<Content: View>(_ title: LocalizedStringKey, hint: LocalizedStringKey? = nil, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.footnote).foregroundStyle(.secondary)
-            content()
+            Text(title).font(.footnote).foregroundStyle(WharfColor.mutedForeground).accessibilityHidden(true)
+            content().modifier(FieldTarget())
+                .accessibilityLabel(Text(title)).accessibilityHint(hint.map { Text($0) } ?? Text(verbatim: ""))
         }.padding(.vertical, 3)
     }
 
     private func load() {
-        portText = service == .sftp ? "22" : "445"
+        let loaded = ConnectionFormFields(service: service, existing: existing)
+        portText = loaded.portText
+        defer { original = loaded }
         guard let existing else { return }
-        name = existing.name
-        address = existing.address
-        if let port = existing.port { portText = String(port) }
-        user = existing.user
-        share = existing.share
-        startFolder = existing.startFolder
-        guest = existing.guest
-        usesPrivateKey = existing.usesPrivateKey
+        name = loaded.name
+        address = loaded.address
+        user = loaded.user
+        share = loaded.share
+        startFolder = loaded.startFolder
+        guest = loaded.guest
+        usesPrivateKey = loaded.usesPrivateKey
         hostKey = existing.hostKey
         fingerprint = existing.fingerprint
         keyChosen = existing.usesPrivateKey
-        dirty = false
     }
 
-    private func markDirty() { dirty = true }
-
     private func invalidateTest() {
-        dirty = true
         testOK = false
         if testMessage == "Connection Successful" { testMessage = "" }
     }
@@ -530,40 +606,69 @@ struct ConnectionFormView: View {
     }
 }
 
+/// Speaks a Test Connection result when it appears (spec §4.6). The result
+/// line stays on screen as before; progress ("Testing…") and a cleared
+/// result are not announced.
+enum ConnectionTestAnnouncement {
+    static func shouldAnnounce(_ message: String) -> Bool {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && text != "Testing…"
+    }
+
+    static func post(_ message: String) {
+        guard shouldAnnounce(message) else { return }
+        AccessibilityNotification.Announcement(message).post()
+    }
+}
+
 struct FingerprintSheet: View {
     var address: String
     var fingerprint: String
     var changed: Bool
     var onTrust: () -> Void
     var onCancel: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(changed
-                     ? "The server's identity no longer matches the saved fingerprint. Check with its administrator before continuing."
-                     : "Check this fingerprint against the one provided by your server's administrator before connecting to “\(address)”.")
-                    .font(.body)
-                Text(fingerprint)
-                    .font(.body.monospaced())
-                    .textSelection(.enabled)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemBackground))
-                    .accessibilityLabel("Fingerprint \(fingerprint)")
-                Spacer()
-                Button(changed ? "Trust New Fingerprint" : "Trust and Connect") { onTrust() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(WharfColor.primaryAction)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .accessibilityIdentifier("trust-connect")
-                Button("Cancel", role: .cancel) { onCancel() }
-                    .frame(maxWidth: .infinity, minHeight: 44)
+            // The warning and fingerprint scroll; the two buttons stay
+            // reachable below them at every text size (spec §2).
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(changed
+                         ? "The server's identity no longer matches the saved fingerprint. Check with its administrator before continuing."
+                         : "Check this fingerprint against the one provided by your server's administrator before connecting to “\(address)”.")
+                        .font(.body)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(fingerprint)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .accessibilityLabel("Fingerprint \(fingerprint)")
+                }
+                .padding(20)
             }
-            .padding(20)
+            .scrollBounceBehavior(.basedOnSize)
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 8) {
+                    Button(changed ? "Trust New Fingerprint" : "Trust and Connect") { onTrust() }
+                        .buttonStyle(.wharfPrimary)
+                        .accessibilityIdentifier("trust-connect")
+                    Button(role: .cancel) { onCancel() } label: {
+                        Text("Cancel").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
+                .background(.bar)
+            }
             .navigationTitle(changed ? "Server Fingerprint Changed" : "New Server Fingerprint")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .presentationDetents([.medium, .large])
+        // At accessibility sizes the warning alone fills a medium sheet.
+        .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
     }
 }

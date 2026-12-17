@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Runestone
 import Testing
 import UIKit
 @testable import Wharf
@@ -269,6 +270,151 @@ struct EditorSessionTests {
         #expect(!session.mayClose(after: .saved))
         session.keepDraft("3")
         #expect(session.loaded?.text == "3")
+    }
+
+    @Test func unavailableTextIsNotAnIntentionalDeletion() async throws {
+        let controller = EditorController()
+        #expect(controller.text == nil)
+        let view = TextView()
+        let coordinator = CodeEditor.Coordinator()
+        view.editorDelegate = coordinator
+        controller.textView = view
+        #expect(controller.text == nil)
+        coordinator.stateReady = true
+        view.text = ""
+        let deletion = try #require(controller.text)
+        let io = FakeTextIO()
+        io.files = [a.path: Data("old".utf8)]
+        let session = EditorSession(id: a, io: io)
+        await session.open(a)
+        session.markEdited()
+        session.keepDraft(deletion)
+        #expect(session.loaded?.text == "")
+        #expect(await session.save(text: deletion) == .saved)
+        #expect(io.files[a.path] == Data())
+    }
+
+    @Test(arguments: [SaveRequest.overwrite(replace: false), .overwrite(replace: true), .copy(name: "b.py")])
+    func cancellingOversizeSaveKeepsEditorAndDropsPendingNavigation(request: SaveRequest) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let viewer = ViewerCenter(model: model, playback: PlaybackController(model: model))
+        let url = model.localRoot.appending(path: a.name)
+        let file = String(repeating: "x", count: 2_097_152)
+        let original = Data(file.utf8)
+        try original.write(to: url)
+        viewer.openEditor(FileRef(location: .local, directory: "", name: a.name, size: nil))
+        let session = try #require(viewer.editorSession)
+        for _ in 0..<200 where session.phase == .loading { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(session.phase == .ready)
+        session.markEdited()
+        var wentHome = false
+        viewer.chooseHome { wentHome = true }
+        let draft = file + "y"
+        let outcome = await session.perform(request, text: draft)
+        #expect(outcome == .failed(EngineFailureSummary(code: "too-large", message: "")))
+        #expect(EditorCloseAction.next(for: session, resolvingSave: true, hasNotice: false) == .afterSave)
+        viewer.keepEditorOpen()
+        #expect(!wentHome)
+        #expect(viewer.editorSession === session)
+        #expect(session.isDirty)
+        #expect(!session.mayClose(after: outcome))
+        session.keepDraft(draft)
+        #expect(session.loaded?.text == draft)
+        #expect(try Data(contentsOf: url) == original)
+        let copy = model.localRoot.appending(path: b.name)
+        #expect(!FileManager.default.fileExists(atPath: copy.path))
+        let reduced = String(draft.dropFirst())
+        #expect(reduced.utf8.count == 2_097_152)
+        session.markEdited()
+        #expect(await session.perform(request, text: reduced) == .saved)
+        #expect(!session.isDirty)
+        if case .copy = request {
+            #expect(try Data(contentsOf: url) == original)
+            #expect(try Data(contentsOf: copy) == Data(reduced.utf8))
+        } else {
+            #expect(try Data(contentsOf: url) == Data(reduced.utf8))
+        }
+        viewer.closeSurface()
+        #expect(!wentHome)
+    }
+
+    @Test func cleanCopyInProgressBlocksCloseAndSecondWrite() async {
+        let io = FakeTextIO()
+        io.files = [a.path: Data("one".utf8)]
+        let session = EditorSession(id: a, io: io)
+        await session.open(a)
+        io.holdWrites = true
+        let copy = Task { await session.saveCopy(text: "one", name: b.name) }
+        await until { io.heldWrite != nil }
+        io.holdWrites = false
+        #expect(!session.isDirty)
+        #expect(!session.mayClose(after: .saved))
+        #expect(EditorCloseAction.next(for: session, resolvingSave: false, hasNotice: false) == .waitForSave)
+        #expect(await session.save(text: "two") == .inProgress)
+        io.releaseWrite()
+        #expect(await copy.value == .saved)
+        #expect(io.files == [a.path: Data("one".utf8), b.path: Data("one".utf8)])
+        #expect(session.mayClose(after: .saved))
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func rebuildDuringSaveKeepsNewerDraft(asCopy: Bool, retry: Bool) async throws {
+        let io = FakeTextIO()
+        let original = Data("one".utf8)
+        io.files = [a.path: original]
+        let session = EditorSession(id: a, io: io)
+        await session.open(a)
+        session.markEdited()
+        let request: SaveRequest = asCopy ? .copy(name: b.name) : .overwrite(replace: false)
+        if retry {
+            io.writeFailure = EngineFailure(code: "timeout", message: "", data: nil)
+            let failed = await session.perform(request, text: "two")
+            #expect(failed == .failed(EngineFailureSummary(code: "timeout", message: "")))
+            #expect(!session.mayClose(after: failed))
+            #expect(session.isDirty)
+            #expect(io.files == [a.path: original])
+            io.writeFailure = nil
+        }
+        io.holdWrites = true
+        let save = Task {
+            if retry { return await session.retryFailed(text: "two") }
+            return await session.perform(request, text: "two")
+        }
+        await until { io.heldWrite != nil }
+        #expect(session.saving)
+        #expect(EditorCloseAction.next(for: session, resolvingSave: false, hasNotice: false) == .waitForSave)
+        // An already queued second tap must not start another write.
+        io.holdWrites = false
+        #expect(await session.perform(request, text: "two") == .inProgress)
+        #expect(session.saving)
+        #expect(session.failedRequest == (retry ? request : nil))
+        #expect(io.files == [a.path: original])
+        session.markEdited()
+        // Moving from the iPad column to full screen hands off the draft
+        // before the save finishes and the new text view takes it up.
+        session.keepDraft("three")
+        let revision = session.loaded?.revision
+        io.releaseWrite()
+        #expect(await save.value == .saved)
+        let target = asCopy ? b : a
+        let rebuilt = try #require(session.loaded)
+        #expect(rebuilt.text == "three")
+        #expect(rebuilt.revision == revision)
+        #expect(rebuilt.id == target)
+        #expect(rebuilt.language == (asCopy ? .python : .swift))
+        #expect(!session.mayClose(after: .saved))
+        #expect(session.isDirty)
+        #expect(EditorCloseAction.next(for: session, resolvingSave: false, hasNotice: false) == .confirm)
+        #expect(session.version == FakeTextIO.version(of: Data("two".utf8)))
+        #expect(io.files[target.path] == Data("two".utf8))
+        #expect(await session.save(text: rebuilt.text) == .saved)
+        #expect(io.files[target.path] == Data("three".utf8))
+        if asCopy { #expect(io.files[a.path] == original) }
+        #expect(session.mayClose(after: .saved))
+        #expect(EditorCloseAction.next(for: session, resolvingSave: false, hasNotice: false) == .close)
+        #expect(EditorCloseAction.next(for: session, resolvingSave: false, hasNotice: true) == .afterNotice)
     }
 
     @Test func saveFinishingAfterAnotherOpenLeavesNewFileAlone() async {

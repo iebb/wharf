@@ -1,4 +1,5 @@
 // Generalized from Telisten's TelegramMapping (BSD-3-Clause). See LICENSE-Telisten.
+import CryptoKit
 import Foundation
 import TelegramAPI
 import UniformTypeIdentifiers
@@ -35,14 +36,32 @@ struct MediaReference: Sendable {
 struct PhotoRepresentation {
     var type: String
     var size: Int64
-    var area: Int64
+    var width: Int32
+    var height: Int32
+    var area: Int64 { Int64(width) * Int64(height) }
     var bytes: Data?
     static func parse(_ size: TL.PhotoSizeType) -> Self? {
         switch size {
-        case let .photoSize(p): Self(type: p.type, size: Int64(p.size), area: Int64(p.w) * Int64(p.h))
-        case let .photoSizeProgressive(p): Self(type: p.type, size: Int64(p.sizes.max() ?? 0), area: Int64(p.w) * Int64(p.h))
-        case let .photoCachedSize(p): Self(type: p.type, size: Int64(p.bytes.count), area: Int64(p.w) * Int64(p.h), bytes: p.bytes)
+        case let .photoSize(p): Self(type: p.type, size: Int64(p.size), width: p.w, height: p.h)
+        case let .photoSizeProgressive(p): Self(type: p.type, size: Int64(p.sizes.max() ?? 0), width: p.w, height: p.h)
+        case let .photoCachedSize(p): Self(type: p.type, size: Int64(p.bytes.count), width: p.w, height: p.h, bytes: p.bytes)
         default: nil // stripped/path thumbnails are not standalone images
+        }
+    }
+
+    static func musicArtwork(in sizes: [TL.PhotoSizeType]?) -> Self? {
+        sizes?.compactMap(Self.parse).filter { cover in
+            // Telegram's standalone image variants use a one-letter size
+            // code. In particular, the empty string addresses the song.
+            guard cover.type.utf8.count == 1, let code = cover.type.utf8.first,
+                  (97...122).contains(code) else { return false }
+            return cover.size > 0 && cover.size <= TelegramService.musicArtworkByteLimit
+                && (1...1024).contains(cover.width) && (1...1024).contains(cover.height)
+        }.min {
+            // Prefer artwork already in the message; otherwise take the smallest
+            // advertised standalone image. Do not probe embedded track artwork.
+            if ($0.bytes != nil) != ($1.bytes != nil) { return $0.bytes != nil }
+            return ($0.size, $0.area, $0.type) < ($1.size, $1.area, $1.type)
         }
     }
 }
@@ -118,9 +137,11 @@ extension TelegramService {
     static func mapMedia(_ message: TL.Message, folder: TelegramFolder, protected: Bool) -> MediaReference? {
         // A TTL on either the message or media excludes it even before expiry.
         guard message.ttlPeriod == nil, let media = message.media else { return nil }
+        let attachment: String
         var kind: TelegramMediaItem.Kind
         var original: String?
         var duration: TimeInterval?
+        var audioMetadata: TelegramAudioMetadata?
         var mime: String
         var size: Int64
         var dc: Int32
@@ -132,6 +153,7 @@ extension TelegramService {
         case let .messageMediaPhoto(value):
             guard value.ttlSeconds == nil, case let .photo(photo)? = value.photo,
                   let largest = photo.sizes.compactMap(PhotoRepresentation.parse).max(by: { $0.area < $1.area }), largest.size > 0 else { return nil }
+            attachment = "photo:\(photo.id)"
             kind = .photo; mime = "image/jpeg"; dc = photo.dcId; size = largest.size
             func photoLocation(_ type: String) -> TL.InputFileLocationType {
                 .inputPhotoFileLocation(TL.InputPhotoFileLocation(id: photo.id, accessHash: photo.accessHash, fileReference: photo.fileReference, thumbSize: type))
@@ -146,6 +168,7 @@ extension TelegramService {
             }
         case let .messageMediaDocument(value):
             guard value.ttlSeconds == nil, case let .document(doc)? = value.document else { return nil }
+            attachment = "document:\(doc.id)"
             kind = .document; mime = doc.mimeType; dc = doc.dcId; size = doc.size
             var audio: TL.DocumentAttributeAudio?
             var video: TL.DocumentAttributeVideo?
@@ -164,27 +187,73 @@ extension TelegramService {
             else if let audio { kind = audio.voice ? .voice : .audio; duration = TimeInterval(audio.duration) }
             else if let video { kind = video.roundMessage ? .roundVideo : .video; duration = video.duration }
             location = .inputDocumentFileLocation(TL.InputDocumentFileLocation(id: doc.id, accessHash: doc.accessHash, fileReference: doc.fileReference, thumbSize: ""))
-            if let thumb = doc.thumbs?.compactMap(PhotoRepresentation.parse).max(by: { $0.area < $1.area }) {
+            let thumb: PhotoRepresentation?
+            if kind == .audio, let audio {
+                thumb = PhotoRepresentation.musicArtwork(in: doc.thumbs)
+                func tag(_ value: String?) -> String? {
+                    guard let value else { return nil }
+                    let cleaned = value.components(separatedBy: .controlCharacters.union(.newlines))
+                        .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return cleaned.isEmpty ? nil : cleaned
+                }
+                if audio.duration <= 0 { duration = nil }
+                // File references rotate without an edit. Bind tags, duration
+                // and the actual inline bytes even for edits in the same second.
+                let coverKey = thumb.map { cover in
+                    let digest = cover.bytes.map { SHA256.hash(data: $0).description } ?? ""
+                    return "\(cover.type):\(cover.width)x\(cover.height):\(cover.size):\(digest)"
+                }
+                let title = tag(audio.title), artist = tag(audio.performer)
+                let fields = [String(doc.id), String(doc.size), String(doc.date), String(message.date),
+                              message.editDate.map(String.init) ?? "", tag(original) ?? "", tag(mime) ?? "",
+                              String(audio.duration), title ?? "", artist ?? "", coverKey ?? ""]
+                let revision = SHA256.hash(data: Data(fields.joined(separator: "\u{0}").utf8)).description
+                audioMetadata = TelegramAudioMetadata(title: title, artist: artist, artworkKey: thumb == nil ? nil : revision,
+                                                      revisionKey: revision)
+            } else {
+                thumb = doc.thumbs?.compactMap(PhotoRepresentation.parse).max(by: { $0.area < $1.area })
+            }
+            if let thumb {
                 thumbnailSize = thumb.size
                 thumbnailBytes = thumb.bytes
                 if thumb.bytes == nil { thumbnailLocation = .inputDocumentFileLocation(TL.InputDocumentFileLocation(id: doc.id, accessHash: doc.accessHash, fileReference: doc.fileReference, thumbSize: thumb.type)) }
             }
         default: return nil
         }
-        let id = TelegramMediaID(folder: folder, messageID: message.id)
+        let id = TelegramMediaID(folder: folder, messageID: message.id, attachment: attachment)
         return MediaReference(item: TelegramMediaItem(id: id, kind: kind,
             fileName: MediaNaming.name(original: original, kind: kind, date: message.date, messageID: message.id, mime: mime),
             originalName: original, size: size, mimeType: mime, date: Date(timeIntervalSince1970: TimeInterval(message.date)),
             duration: duration, hasThumbnail: thumbnailBytes != nil || thumbnailLocation != nil,
-            isProtected: protected || message.noforwards), dc: dc, location: location,
+            isProtected: protected || message.noforwards, audio: audioMetadata), dc: dc, location: location,
             thumbnailLocation: thumbnailLocation, thumbnailBytes: thumbnailBytes, thumbnailSize: thumbnailSize)
+    }
+
+    // A message may also be listed under its topic. An attachment replacement
+    // must revoke both projections, not just the new attachment's cache slot.
+    func musicKey(_ id: TelegramMediaID) -> String { "\(id.folder.peer.key):\(id.messageID)" }
+
+    func forgetMusic(_ id: TelegramMediaID) {
+        musicRenditions.removeValue(forKey: musicKey(id))?.value?.invalidate()
     }
 
     func remember(_ reference: MediaReference) -> TelegramMediaItem {
         var reference = reference
         let item = reference.item
+        let key = musicKey(item.id)
+        if let previous = musicRenditions[key]?.value, previous.revision != item.audio?.revisionKey {
+            forgetMusic(item.id)
+        }
+        if let revision = item.audio?.revisionKey, let owner = state.account?.userID, owner > 0 {
+            let token = musicRenditions[key]?.value ?? TelegramAudioRendition(accountID: owner, generation: generation, revision: revision)
+            musicRenditions[key] = MusicLease(value: token)
+            reference.item.audio?.rendition = token
+            if musicRenditions.count > 2000 && musicRenditions.count.isMultiple(of: 512) {
+                musicRenditions = musicRenditions.filter { $0.value.value != nil }
+            }
+        }
         if item.originalName != nil {
-            if let existing = namedItems[item.id.folder]?[item.fileName], existing != item.id {
+            if let existing = namedItems[item.id.folder]?[item.fileName], existing.messageID != item.id.messageID {
                 reference.item.fileName = MediaNaming.disambiguate(item.fileName, messageID: item.id.messageID)
             } else { namedItems[item.id.folder, default: [:]][item.fileName] = item.id }
         }

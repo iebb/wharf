@@ -98,7 +98,7 @@ struct EmailFolderView: View {
         } else if let mailbox = EmailMailboxRoute.mailbox(for: path) {
             EmailMailboxPage(connection: connection, mailbox: mailbox)
         } else {
-            ContentUnavailableView("Couldn’t Load Attachments", systemImage: "exclamationmark.triangle")
+            WharfEmptyState(Text("Couldn’t Load Attachments"), systemImage: "exclamationmark.triangle") { EmptyView() }
                 .navigationTitle(connection.name)
         }
     }
@@ -112,22 +112,30 @@ private struct EmailMailboxList: View {
 
     var body: some View {
         List {
-            if let issue = listing.issue {
-                EmailIssuePane(issue: issue, retry: { Task { await reload() } }, edit: edit)
-                if listing.value != nil { previouslyLoaded }
+            if let issue = listing.issue, listing.value != nil {
+                EmailIssueRow(issue: issue, retry: { Task { await reload() } }, edit: edit)
+                previouslyLoaded
             }
             if let mailboxes = listing.value {
-                if mailboxes.isEmpty && listing.issue == nil {
-                    ContentUnavailableView("This Folder Is Empty", systemImage: "folder")
-                        .listRowSeparator(.hidden)
-                }
                 ForEach(mailboxes) { route in
                     NavigationLink(value: FolderRoute(location: .connection(connection.id), path: route.id)) {
                         EmailBrowserRow(title: route.mailbox, symbol: "folder", type: String(localized: "Folder"), isFolder: true)
                     }
                 }
-            } else if listing.issue == nil {
-                EmailLoadingRow(title: "Loading Folders…")
+            }
+        }
+        // Loading, error and empty states sit centred over the list, not in a row.
+        .overlay {
+            if let issue = listing.issue {
+                if listing.value == nil {
+                    EmailIssuePane(issue: issue, retry: { Task { await reload() } }, edit: edit)
+                }
+            } else if let mailboxes = listing.value {
+                if mailboxes.isEmpty {
+                    WharfEmptyState(Text("This Folder Is Empty"), systemImage: "folder") { EmptyView() }
+                }
+            } else {
+                EmailLoadingState(title: "Loading Folders…")
             }
         }
         .emailListStyle(title: connection.name)
@@ -211,9 +219,9 @@ private struct EmailMailboxPage: View {
                 }
                 .disabled(listing.value == nil && listing.issue == nil)
             }
-            if let issue = listing.issue {
-                EmailIssuePane(issue: issue, retry: { Task { await reload() } }, edit: edit)
-                if listing.value != nil { previouslyLoaded }
+            if let issue = listing.issue, listing.value != nil {
+                EmailIssueRow(issue: issue, retry: { Task { await reload() } }, edit: edit)
+                previouslyLoaded
             }
             if case .some(.share(_)) = pending {
                 VStack(spacing: 8) {
@@ -225,8 +233,18 @@ private struct EmailMailboxPage: View {
             }
             if let listing = listing.value {
                 snapshotContent(listing)
-            } else if listing.issue == nil {
-                EmailLoadingRow(title: "Loading Attachments…")
+            }
+        }
+        // Loading, error, empty and no-results states sit centred over the list.
+        .overlay {
+            if let issue = listing.issue {
+                if listing.value == nil {
+                    EmailIssuePane(issue: issue, retry: { Task { await reload() } }, edit: edit)
+                }
+            } else if let snapshot = listing.value {
+                if isEmpty(snapshot) { emptyState }
+            } else {
+                EmailLoadingState(title: "Loading Attachments…")
             }
         }
         .emailListStyle(title: title)
@@ -263,9 +281,7 @@ private struct EmailMailboxPage: View {
     private func snapshotContent(_ snapshot: EmailMailboxSnapshot) -> some View {
         switch scope {
         case .bySender:
-            let senders = snapshot.senders.filter { matches($0.title) }
-            if senders.isEmpty && listing.issue == nil { emptyState }
-            ForEach(senders, id: \.self) { sender in
+            ForEach(senders(in: snapshot), id: \.self) { sender in
                 NavigationLink {
                     EmailMailboxPage(connection: connection, mailbox: mailbox, scope: .sender(sender), listing: listing)
                 } label: {
@@ -273,12 +289,23 @@ private struct EmailMailboxPage: View {
                 }
             }
         case .mailbox, .sender:
-            let files = attachments(in: snapshot).filter { matches($0.name) || matches(EmailSenderKey($0.sender).title) }
-            if files.isEmpty && listing.issue == nil { emptyState }
-            ForEach(files) { attachment in
+            ForEach(files(in: snapshot)) { attachment in
                 attachmentRow(attachment)
             }
         }
+    }
+
+    private func senders(in snapshot: EmailMailboxSnapshot) -> [EmailSenderKey] {
+        snapshot.senders.filter { matches($0.title) }
+    }
+
+    private func files(in snapshot: EmailMailboxSnapshot) -> [EmailAttachment] {
+        attachments(in: snapshot).filter { matches($0.name) || matches(EmailSenderKey($0.sender).title) }
+    }
+
+    private func isEmpty(_ snapshot: EmailMailboxSnapshot) -> Bool {
+        if case .bySender = scope { return senders(in: snapshot).isEmpty }
+        return files(in: snapshot).isEmpty
     }
 
     private func attachments(in snapshot: EmailMailboxSnapshot) -> [EmailAttachment] {
@@ -290,10 +317,11 @@ private struct EmailMailboxPage: View {
 
     @ViewBuilder private var emptyState: some View {
         if query.isEmpty {
-            ContentUnavailableView("No Attachments", systemImage: "paperclip", description: Text("No files are attached to the email in this folder."))
-                .listRowSeparator(.hidden)
+            WharfEmptyState(Text("No Attachments"), systemImage: "paperclip",
+                            description: Text("No files are attached to the email in this folder.")) { EmptyView() }
         } else {
-            ContentUnavailableView.search(text: query).listRowSeparator(.hidden)
+            WharfEmptyState(Text("No Results"), systemImage: "magnifyingglass",
+                            description: Text("No items in this folder match “\(query)”.")) { EmptyView() }
         }
     }
 
@@ -410,31 +438,56 @@ private struct EmailBrowseIssue {
     }
 }
 
+/// The error state over an empty list: Try Again prominent, Edit Connection
+/// secondary (prominent when it is the only way forward). It is an overlay,
+/// not a List row, so each button is its own tap target.
 private struct EmailIssuePane: View {
     let issue: EmailBrowseIssue
     let retry: () -> Void
     let edit: () -> Void
 
     var body: some View {
-        ContentUnavailableView {
-            Label(issue.title, systemImage: "exclamationmark.triangle")
-        } description: {
-            Text(issue.message)
-        } actions: {
-            if issue.retry { Button("Try Again", action: retry) }
-            if issue.edit { Button("Edit Connection", action: edit) }
+        WharfEmptyState(issue.title, systemImage: "exclamationmark.triangle", description: Text(issue.message)) {
+            if issue.retry { Button("Try Again", action: retry).buttonStyle(.wharfPrimaryInline) }
+            if issue.edit {
+                if issue.retry {
+                    Button("Edit Connection", action: edit).wharfSecondaryButton()
+                } else {
+                    Button("Edit Connection", action: edit).buttonStyle(.wharfPrimaryInline)
+                }
+            }
+        }
+    }
+}
+
+/// The same error above previously loaded rows: one row whose text actions
+/// each have their own hit area.
+private struct EmailIssueRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let issue: EmailBrowseIssue
+    let retry: () -> Void
+    let edit: () -> Void
+
+    var body: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 24))
+        WharfInlineErrorRow(title: Text(issue.title), message: Text(issue.message)) {
+            layout {
+                if issue.retry { Button("Try Again", action: retry).buttonStyle(.wharfRowAction) }
+                if issue.edit { Button("Edit Connection", action: edit).buttonStyle(.wharfRowAction) }
+            }
         }
         .listRowSeparator(.hidden)
     }
 }
 
-private struct EmailLoadingRow: View {
+private struct EmailLoadingState: View {
     let title: LocalizedStringKey
 
     var body: some View {
-        ProgressView(title)
-            .frame(maxWidth: .infinity, minHeight: 64)
-            .listRowSeparator(.hidden)
+        ProgressView { Text(title).foregroundStyle(WharfColor.mutedForeground) }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -445,11 +498,14 @@ private struct EmailBrowserRow: View {
     let symbol: String
     let type: String
     var isFolder = false
+    @ScaledMetric(relativeTo: .title2) private var glyphSlot: CGFloat = 32
 
     var body: some View {
-        HStack(spacing: 12) {
+        // At accessibility sizes the glyph lines up with the first line of the
+        // title, in a slot that grows with it (spec §6.14).
+        HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center, spacing: 12) {
             Image(systemName: symbol)
-                .font(.title2).frame(width: 32)
+                .font(.title2).frame(width: glyphSlot)
                 .foregroundStyle(isFolder ? WharfColor.accent : WharfColor.mutedForeground)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {

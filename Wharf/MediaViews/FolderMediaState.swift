@@ -1,5 +1,14 @@
 import SwiftUI
 
+extension FolderViewStore {
+    /// A library visit may supersede an explicit folder choice, but only an
+    /// explicit change in View Options writes back to the per-folder store.
+    func browsingChoice(_ location: LocationRef, path: String, initial: FolderViewChoice, libraryKind: MediaKind?) -> FolderViewChoice {
+        if let libraryKind { return FolderPresentation.media(libraryKind).choice }
+        return choice(location, path: path, initial: initial)
+    }
+}
+
 /// The view a folder is shown with, its media sort and its thumbnails.
 /// One per folder screen; the view is decided once the first page lists.
 @MainActor @Observable
@@ -20,6 +29,8 @@ final class FolderMediaState {
     @ObservationIgnored private var path = ""
     @ObservationIgnored private var started = false
     @ObservationIgnored private var initial: FolderViewChoice = .automatic
+    @ObservationIgnored private var listing = 0
+    @ObservationIgnored private var libraryKind: MediaKind?
     /// A Telegram chat directory: List or Grid only, saved apart from folders.
     private(set) var isDirectory = false
 
@@ -40,8 +51,10 @@ final class FolderMediaState {
 
     /// Call when the folder screen appears or its route changes. `initial`
     /// is the view with nothing saved (Telegram folders open in Grid).
-    func begin(model: AppModel, location: LocationRef, path: String, initial: FolderViewChoice = .automatic, directory: Bool = false) {
-        let changed = !started || self.location != location || self.path != path || isDirectory != directory
+    func begin(model: AppModel, location: LocationRef, path: String, initial: FolderViewChoice = .automatic,
+               directory: Bool = false, libraryKind: MediaKind? = nil) {
+        let changed = !started || self.location != location || !self.path.utf8.elementsEqual(path.utf8) || isDirectory != directory || self.libraryKind != libraryKind
+        self.libraryKind = libraryKind
         started = true
         self.location = location
         self.path = path
@@ -49,7 +62,9 @@ final class FolderMediaState {
         isDirectory = directory
         if !directory { store.begin(model: model, location: location, path: path) }
         guard changed else { return }
-        choice = directory ? folders.directoryChoice(location, path: path) : folders.choice(location, path: path, initial: initial)
+        listing += 1
+        choice = directory ? folders.directoryChoice(location, path: path)
+            : folders.browsingChoice(location, path: path, initial: initial, libraryKind: libraryKind)
         presentation = directory ? FolderPresentation(choice, fallback: .list) : nil
         sort = MediaSortState(photoLevel: folders.photoLevel(location, path: path))
     }
@@ -60,7 +75,14 @@ final class FolderMediaState {
         store.meter.listed(items: items.count)
         automatic = MediaClassifier.presentation(choice: .automatic, items: items, fallback: fallback)
         let next = MediaClassifier.presentation(choice: choice, items: items, fallback: fallback)
-        if let kind = next.mediaKind, presentation == nil { await store.prepare(items, kind: kind) }
+        listing += 1
+        if let kind = next.mediaKind, presentation == nil {
+            let request = listing
+            await store.prepare(items, kind: kind)
+            guard listing == request else { return }
+        } else {
+            store.reconcileMusic(items, active: mediaKind == .music)
+        }
         if presentation == nil || choice != .automatic { presentation = next }
     }
 
@@ -72,10 +94,12 @@ final class FolderMediaState {
             presentation = FolderPresentation(allowed, fallback: .list)
             return
         }
+        listing += 1
         folders.setChoice(choice, location, path: path, initial: initial)
         self.choice = choice
         automatic = MediaClassifier.presentation(choice: .automatic, items: items, fallback: fallback)
         presentation = MediaClassifier.presentation(choice: choice, items: items, fallback: fallback)
+        if mediaKind == .music { store.reconcileMusic(items, active: true) }
     }
 
     /// The view on screen; until it's decided, the hand-picked or default layout.

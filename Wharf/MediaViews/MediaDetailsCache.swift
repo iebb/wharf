@@ -48,6 +48,11 @@ final class MediaDetailsCache: Sendable {
         var total: Int64 = 0
     }
     private let state = Mutex(State())
+    // Clear and the final Music write must not pass one another. Reading the
+    // epoch from a row never waits on file I/O; nil means a clear is underway.
+    private let musicWrites = Mutex(())
+    private let epoch = Mutex<UUID?>(UUID())
+    var musicGeneration: UUID? { epoch.withLock { $0 } }
 
     init(directory: URL, capacity: Int64) {
         self.directory = directory
@@ -61,11 +66,20 @@ final class MediaDetailsCache: Sendable {
         return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    // Unbound references can still be compared, never admitted for I/O.
+    private static let unbound = UUID()
+
     /// Music listing paths may be relative to the folder being listed. Use
     /// separate fields for the location, directory and exact file identity.
     /// Never reuse old ambiguous music records (including old root entries).
-    static func musicKey(location: LocationRef, directory: String, name: String, size: Int64?, modTime: String?) -> String {
-        let fields = ["wharf-music-v2", FolderViewStore.folderKey(location, path: ""),
+    static func musicKey(location: LocationRef, scope: MusicScope?, directory: String, name: String, size: Int64?, modTime: String?) -> String {
+        let namespace: String
+        switch location {
+        case .local, .shareInbox: namespace = "wharf-music-v2" // Retain persistent app-owned entries.
+        case .connection, .folder:
+            namespace = "wharf-music-v3:" + (scope?.id ?? unbound).uuidString
+        }
+        let fields = [namespace, FolderViewStore.folderKey(location, path: ""),
                       directory, name, size.map(String.init) ?? "", modTime ?? ""]
         let key = fields.map { "\($0.utf8.count):\($0)" }.joined()
         return SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -81,10 +95,17 @@ final class MediaDetailsCache: Sendable {
         return details
     }
 
-    func record(for key: String) -> MediaRecord? {
-        guard let details = details(for: key) else { return nil }
+    func record(for key: String, touch: Bool = true) -> MediaRecord? {
+        guard let generation = musicGeneration, let details = details(for: key, touch: touch) else { return nil }
         let thumbnail = details.hasThumbnail ? try? Data(contentsOf: imageURL(key)) : nil
+        guard generation == musicGeneration else { return nil }
         return MediaRecord(details: details, thumbnail: thumbnail)
+    }
+
+    func storeMusic(_ record: MediaRecord, for key: String, ifCurrent: () -> Bool) {
+        musicWrites.withLock { _ in
+            if ifCurrent() { store(record, for: key) }
+        }
     }
 
     func store(_ record: MediaRecord, for key: String) {
@@ -127,9 +148,14 @@ final class MediaDetailsCache: Sendable {
     }
 
     func clear() {
-        state.withLock { $0 = State(indexed: true) }
-        try? FileManager.default.removeItem(at: directory)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        musicWrites.withLock { _ in
+            epoch.withLock { $0 = nil }
+            state.withLock { $0 = State(indexed: true) }
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            epoch.withLock { $0 = UUID() }
+        }
+        Task { @MainActor in MediaFolderStore.cacheCleared(self) }
     }
 
     /// Last use is the details file's modification date, so it survives a relaunch.

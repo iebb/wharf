@@ -1,6 +1,7 @@
 // Portions derived from Telisten (BSD 3-Clause, Copyright (c) 2026 Kitta Ltd).
 // See LICENSE-Telisten in this package.
 import Foundation
+import Synchronization
 
 /// Telegram application credentials. The host app injects these at runtime from
 /// its secure build route; the package never reads them from files or defaults.
@@ -181,6 +182,49 @@ public struct TelegramPage<Item: Sendable>: Sendable {
 
 // MARK: - Media
 
+/// A process-local lease on the message's current rendition. Identity is stable
+/// through file-reference rotation, but never through an edit or a new login.
+public final class TelegramAudioRendition: Sendable, Hashable {
+    public static let invalidated = Notification.Name("WharfTelegramAudioRenditionInvalidated")
+    public let id = UUID()
+    public let accountID: Int64
+    let generation: UInt64
+    let revision: String
+    private let valid = Mutex(true)
+
+    init(accountID: Int64, generation: UInt64, revision: String) {
+        self.accountID = accountID
+        self.generation = generation
+        self.revision = revision
+    }
+
+    public static func == (lhs: TelegramAudioRendition, rhs: TelegramAudioRendition) -> Bool { lhs === rhs }
+    public func hash(into hasher: inout Hasher) { hasher.combine(id) }
+    public var isCurrent: Bool { valid.withLock { $0 } }
+    func invalidate(notify: Bool = true) {
+        valid.withLock { $0 = false }
+        if notify { NotificationCenter.default.post(name: Self.invalidated, object: nil) }
+    }
+}
+
+/// Non-voice audio tags and a bounded cover hint from the message listing.
+public struct TelegramAudioMetadata: Sendable, Hashable {
+    public var title: String?
+    public var artist: String?
+    /// An opaque cover version; never a Telegram file reference or a file path.
+    public var artworkKey: String?
+    /// The document ID and message edit revision that own the audio and tags.
+    public var revisionKey: String?
+    public internal(set) var rendition: TelegramAudioRendition?
+
+    public init(title: String? = nil, artist: String? = nil, artworkKey: String? = nil, revisionKey: String? = nil) {
+        self.title = title
+        self.artist = artist
+        self.artworkKey = artworkKey
+        self.revisionKey = revisionKey
+    }
+}
+
 public struct TelegramMediaItem: Sendable, Hashable, Identifiable {
     public enum Kind: String, Sendable, Codable { case photo, video, audio, voice, roundVideo, gif, document }
 
@@ -194,10 +238,11 @@ public struct TelegramMediaItem: Sendable, Hashable, Identifiable {
     public var date: Date
     public var duration: TimeInterval?
     public var hasThumbnail: Bool
+    public var audio: TelegramAudioMetadata?
     /// Protected chat or message: preview/stream only; `read(.export)` throws.
     public var isProtected: Bool
 
-    public init(id: TelegramMediaID, kind: Kind, fileName: String, originalName: String? = nil, size: Int64, mimeType: String, date: Date, duration: TimeInterval? = nil, hasThumbnail: Bool, isProtected: Bool) {
+    public init(id: TelegramMediaID, kind: Kind, fileName: String, originalName: String? = nil, size: Int64, mimeType: String, date: Date, duration: TimeInterval? = nil, hasThumbnail: Bool, isProtected: Bool, audio: TelegramAudioMetadata? = nil) {
         self.id = id
         self.kind = kind
         self.fileName = fileName
@@ -207,6 +252,7 @@ public struct TelegramMediaItem: Sendable, Hashable, Identifiable {
         self.date = date
         self.duration = duration
         self.hasThumbnail = hasThumbnail
+        self.audio = audio
         self.isProtected = isProtected
     }
 }
@@ -216,6 +262,8 @@ public struct TelegramMediaItem: Sendable, Hashable, Identifiable {
 public struct TelegramMediaID: Sendable, Hashable, Codable {
     public var folder: TelegramFolder
     public var messageID: Int32
+    /// The Telegram photo or document ID, including its type. Older routes
+    /// and message-only upload confirmations use the unpinned value "media".
     public var attachment: String = "media"
 
     public init(folder: TelegramFolder, messageID: Int32, attachment: String = "media") { self.folder = folder; self.messageID = messageID; self.attachment = attachment }
@@ -291,16 +339,19 @@ public enum TelegramError: LocalizedError, Sendable, Equatable {
 /// must never auto-retry `.unconfirmed`; a retry could post a duplicate.
 public enum TelegramUploadFailure: Error, LocalizedError, Sendable, Equatable {
     case notDispatched(TelegramError)
+    /// The account that confirmed the upload is not the active owner.
+    case accountNotVerified
     case cancelledBeforeDispatch
     case rejected(TelegramError)
     case unconfirmed
 
     public var wasDispatched: Bool {
-        switch self { case .notDispatched, .cancelledBeforeDispatch: false; case .rejected, .unconfirmed: true }
+        switch self { case .notDispatched, .accountNotVerified, .cancelledBeforeDispatch: false; case .rejected, .unconfirmed: true }
     }
     public var errorDescription: String? {
         switch self {
         case let .notDispatched(cause), let .rejected(cause): cause.localizedDescription
+        case .accountNotVerified: String(localized: "The Telegram account for this upload could not be verified.")
         case .cancelledBeforeDispatch: CancellationError().localizedDescription
         case .unconfirmed: TelegramError.sendUnconfirmed.localizedDescription
         }

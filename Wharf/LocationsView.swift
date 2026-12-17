@@ -11,9 +11,20 @@ struct LocationsView: View {
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .title2) private var emptySymbolSize: CGFloat = 24
+    /// Grid tiles: 16 + 40 icon + 12 + two title lines + 2 + one detail line + 16.
+    @ScaledMetric(relativeTo: .body) private var minTileHeight: CGFloat = 148
+    /// Each tile's title-and-detail height, so a section's tiles can share
+    /// the tallest one's height.
+    @State private var tileTextHeights: [HomeDestination: CGFloat] = [:]
     var isSidebar = false
     /// Home as the iPad content pane: opening a place selects it in the sidebar.
     var isPane = false
+    /// Home as the pane with the split view's sidebar showing beside it: the
+    /// sidebar then holds the one Settings gear and Find a Location field
+    /// (spec §6.1).
+    var sidebarBeside = false
+    var sidebarHasMedia = false
     @Binding var phonePath: NavigationPath
     @Binding var padPath: [FolderRoute]
     @Binding var selected: HomeDestination?
@@ -55,6 +66,14 @@ struct LocationsView: View {
         var connection: Connection?
     }
 
+    // Only the destination names participate in Home search. Never read
+    // history, cached files, or a provider to build these two entries.
+    private var mediaPlaces: [Place] {
+        MediaLibrary.matching(query, hidden: isPane && sidebarHasMedia).map {
+            Place(id: .media($0), name: $0.title, kind: .device)
+        }
+    }
+
     private var locationPlaces: [Place] {
         var places: [Place] = []
         if matches(model.deviceName) {
@@ -93,10 +112,16 @@ struct LocationsView: View {
         switch place.id {
         case .location(let location):
             if place.detailIsError, let folder = place.folder {
-                reauthorizeFolder = folder
-                importFolder = true
+                chooseFolderAgain(folder)
             } else {
                 open(location)
+            }
+        case .media(let library):
+            viewer.chooseHome {
+                compactLocation = nil
+                padPath = []
+                phonePath = NavigationPath([library])
+                selected = place.id
             }
         case .offlinePlayback:
             if isSidebar || isPane {
@@ -104,6 +129,13 @@ struct LocationsView: View {
             } else {
                 showOfflinePlayback()
             }
+        }
+    }
+
+    private func chooseFolderAgain(_ folder: PickedFolder) {
+        viewer.beforeChanging(.folder(folder.id)) {
+            reauthorizeFolder = folder
+            importFolder = true
         }
     }
 
@@ -117,18 +149,27 @@ struct LocationsView: View {
         selected = .offlinePlayback
     }
 
-    private func leaveOfflinePlayback() {
-        if selected == .offlinePlayback { phonePath = NavigationPath() }
+    private func leaveAppDestination() {
+        if selected == .offlinePlayback || selected?.library != nil {
+            phonePath = NavigationPath()
+            compactLocation = nil
+        }
     }
 
     @ViewBuilder
     private func placeMenu(_ place: Place) -> some View {
         if let folder = place.folder {
-            Button("Choose Folder Again") { reauthorizeFolder = folder; importFolder = true }
+            Button("Choose Folder Again") { chooseFolderAgain(folder) }
             Button("Change Icon") { iconEdit = makeIconEdit(place) }
-            Button("Remove from Locations", role: .destructive) { pendingFolderRemoval = folder }
+            Button("Remove from Locations", role: .destructive) {
+                viewer.beforeChanging(.folder(folder.id)) { pendingFolderRemoval = folder }
+            }
         } else if let connection = place.connection {
-            if !connection.service.isSampleFixture { Button("Edit Connection") { editing = connection } }
+            if !connection.service.isSampleFixture {
+                Button("Edit Connection") {
+                    viewer.beforeChanging(.connection(connection.id)) { editing = connection }
+                }
+            }
             Button("Change Icon") {
                 guard model.allowsFolderRoute(.connection(connection.id)) else { return }
                 iconEdit = makeIconEdit(place)
@@ -138,7 +179,7 @@ struct LocationsView: View {
             } else {
                 Button("Remove Connection", role: .destructive) {
                     guard model.allowsFolderRoute(.connection(connection.id)) else { return }
-                    pendingRemoval = connection
+                    viewer.beforeChanging(.connection(connection.id)) { pendingRemoval = connection }
                 }
             }
         } else if place.id == .location(.local) {
@@ -189,6 +230,7 @@ struct LocationsView: View {
         case .location(.folder): "folder-\(place.name)"
         case .location(.connection): "connection-\(place.name)"
         case .location(.shareInbox): "share-inbox"
+        case .media(let library): "media-\(library.rawValue)"
         case .offlinePlayback: "offline-playback"
         }
     }
@@ -213,6 +255,7 @@ struct LocationsView: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: effectiveView)
         }
         .background(WharfColor.page.ignoresSafeArea())
+        .overlay { if noResults { noResultsView } }
     }
 
     private var addFolderButton: some View {
@@ -223,12 +266,18 @@ struct LocationsView: View {
         HeaderAddButton(label: "Add Connection", identifier: "add-connection") { showAdd = true }
     }
 
-    private var noResults: Bool { !query.isEmpty && locationPlaces.isEmpty && connectionPlaces.isEmpty }
+    private var noResults: Bool {
+        !query.isEmpty && mediaPlaces.isEmpty && locationPlaces.isEmpty && connectionPlaces.isEmpty
+    }
 
     private var listContent: some View {
+        let media = mediaPlaces
         let locations = locationPlaces
         let connections = connectionPlaces
         return VStack(spacing: 14) {
+            if !media.isEmpty {
+                listCard(title: "Media", add: nil as EmptyView?) { listRows(media) }
+            }
             if !locations.isEmpty {
                 listCard(title: "Locations", add: addFolderButton) {
                     listRows(locations)
@@ -242,7 +291,6 @@ struct LocationsView: View {
                 // No connection matches the search: Add Connection stays reachable.
                 listCard(title: "Connections", add: addConnectionButton) { EmptyView() }
             }
-            if noResults { noResultsView }
         }
         .padding(.horizontal, 16)
     }
@@ -267,7 +315,7 @@ struct LocationsView: View {
     private func listRows(_ places: [Place]) -> some View {
         ForEach(Array(places.enumerated()), id: \.element.id) { index, place in
             if index > 0 { CardSeparator(leading: 62) }
-            Button { activate(place) } label: { HomeListRow(name: place.name, kind: place.kind, icon: icon(for: place), offline: place.id == .offlinePlayback, detail: place.detail, detailIsError: place.detailIsError) }
+            Button { activate(place) } label: { HomeListRow(name: place.name, kind: place.kind, icon: icon(for: place), destination: place.id, detail: place.detail, detailIsError: place.detailIsError) }
                 .buttonStyle(HomePressStyle())
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: place.name))
@@ -282,21 +330,26 @@ struct LocationsView: View {
     private var gridColumnCount: Int { max(1, Int((gridWidth + 12) / (136 + 12))) }
 
     private var gridContent: some View {
+        let media = mediaPlaces
         let locations = locationPlaces
         let connections = connectionPlaces
         return VStack(alignment: .leading, spacing: 0) {
+            if !media.isEmpty {
+                gridHeader(title: "Media", add: nil as EmptyView?)
+                gridTiles(media, maxColumns: 2)
+            }
             if !locations.isEmpty {
                 gridHeader(title: "Locations", add: addFolderButton)
+                    .padding(.top, media.isEmpty ? 0 : 14)
                 gridTiles(locations)
             }
             gridHeader(title: "Connections", add: showsEmptyConnections ? nil : addConnectionButton)
-                .padding(.top, locations.isEmpty ? 0 : 14)
+                .padding(.top, media.isEmpty && locations.isEmpty ? 0 : 14)
             if showsEmptyConnections {
                 emptyConnections.wharfCard()
             } else {
                 gridTiles(connections)
             }
-            if noResults { noResultsView }
         }
         .padding(.horizontal, 16)
         .onGeometryChange(for: CGFloat.self) { $0.size.width - 32 } action: { gridWidth = $0 }
@@ -312,15 +365,23 @@ struct LocationsView: View {
         .frame(minHeight: 44)
     }
 
-    /// Tiles in a row share the tallest height and grow with their text.
-    private func gridTiles(_ places: [Place]) -> some View {
-        let count = gridColumnCount
+    /// All tiles in a section share the tallest tile's height (at least
+    /// `minTileHeight`) and grow with their text.
+    private func gridTiles(_ places: [Place], maxColumns: Int = .max) -> some View {
+        let count = min(maxColumns, gridColumnCount)
+        let tallestText = places.compactMap { tileTextHeights[$0.id] }.max() ?? 0
+        let tileHeight = HomeGridTile.height(textHeight: tallestText, minimum: minTileHeight)
         let rows = stride(from: 0, to: places.count, by: count).map { Array(places[$0..<min($0 + count, places.count)]) }
         return Grid(horizontalSpacing: 12, verticalSpacing: 12) {
             ForEach(rows, id: \.first?.id) { row in
                 GridRow {
                     ForEach(row) { place in
-                        Button { activate(place) } label: { HomeGridTile(name: place.name, kind: place.kind, icon: icon(for: place), offline: place.id == .offlinePlayback, detail: place.detail, detailIsError: place.detailIsError) }
+                        Button { activate(place) } label: {
+                            HomeGridTile(name: place.name, kind: place.kind, icon: icon(for: place), destination: place.id,
+                                         detail: place.detail, detailIsError: place.detailIsError, height: tileHeight) { height in
+                                if tileTextHeights[place.id] != height { tileTextHeights[place.id] = height }
+                            }
+                        }
                             .buttonStyle(HomePressStyle())
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(Text(verbatim: place.name))
@@ -339,28 +400,37 @@ struct LocationsView: View {
         VStack(spacing: 6) {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .fill(WharfColor.accent.opacity(0.13))
-                .frame(width: 52, height: 52)
+                .frame(width: emptySymbolSize * 52 / 24, height: emptySymbolSize * 52 / 24)
                 .overlay {
-                    Image(systemName: "server.rack").font(.system(size: 24, weight: .medium)).foregroundStyle(WharfColor.accent)
+                    Image(systemName: "server.rack").font(.system(size: emptySymbolSize, weight: .medium)).foregroundStyle(WharfColor.accent)
                 }
                 .accessibilityHidden(true)
                 .padding(.bottom, 8)
+            // The card's text and its button label wrap to their full height
+            // at accessibility sizes, never truncated ("…cloud storag…").
             Text("Add Your First Connection")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.headline)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             Text("Browse files on your NAS, servers and cloud storage.")
-                .font(.system(size: 15))
-                .foregroundStyle(.secondary)
+                .font(.subheadline)
+                .foregroundStyle(WharfColor.mutedForeground)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            // At accessibility sizes the button takes the card's width and
+            // shows its title alone, so "Add Connection" wraps between its
+            // words, and the capsule grows with every line (at least 44 pt).
             Button { showAdd = true } label: {
-                Label { Text("Add Connection") } icon: { Image(systemName: "plus").frame(width: 28) }
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .frame(minHeight: 44)
-                    .background(WharfColor.primaryAction, in: Capsule())
+                if dynamicTypeSize.isAccessibilitySize {
+                    Text("Add Connection")
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    Label { Text("Add Connection") } icon: { Image(systemName: "plus").frame(width: 28) }
+                }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WharfPrimaryButtonStyle(width: dynamicTypeSize.isAccessibilitySize ? .fill : .intrinsic, minHeight: 44))
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 12)
             .accessibilityIdentifier("add-connection-empty")
         }
@@ -371,31 +441,40 @@ struct LocationsView: View {
         .accessibilityElement(children: .contain)
     }
 
+    /// Centred in the visible area below the (still listed) Connections
+    /// header (spec §3.4). It has no actions, so it never takes taps from
+    /// the header's Add Connection button.
     private var noResultsView: some View {
-        Text("No Results")
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.top, 48)
+        WharfEmptyState("No Results", systemImage: "magnifyingglass")
+            .allowsHitTesting(false)
     }
+
+    /// With the sidebar beside it, Home leaves Settings and Find a Location
+    /// to the sidebar; Transfers stays in the dock (spec §6.1).
+    private var leavesChromeToSidebar: Bool { isPane && sidebarBeside }
 
     private func withHomeChrome(_ content: some View) -> some View {
         content
         .navigationTitle("Wharf")
         .navigationBarTitleDisplayMode(.large)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            BrowserDock(query: $query, prompt: String(localized: "Find a Location"), showTransfers: $showTransfers, background: WharfColor.page)
+            BrowserDock(query: $query, prompt: String(localized: "Find a Location"), showTransfers: $showTransfers,
+                        background: WharfColor.page, showsSearch: !leavesChromeToSidebar)
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 homeViewOptions
-                Button { showSettings = true } label: {
-                    Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44)
+                if !leavesChromeToSidebar {
+                    Button { showSettings = true } label: {
+                        Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("Settings")
+                    .accessibilityIdentifier("settings")
                 }
-                .accessibilityLabel("Settings")
-                .accessibilityIdentifier("settings")
             }
         }
+        // A hidden field mustn't keep filtering Home.
+        .onChange(of: leavesChromeToSidebar) { _, hidden in if hidden { query = "" } }
     }
 
     /// The same native Menu + inline Picker folders use: List and Grid.
@@ -426,7 +505,7 @@ struct LocationsView: View {
             Section {
                 Button {
                     viewer.chooseHome {
-                        leaveOfflinePlayback()
+                        leaveAppDestination()
                         selected = nil
                         padPath = []
                     }
@@ -438,55 +517,53 @@ struct LocationsView: View {
                     }
                     .frame(minHeight: 52)
                 }
-                .listRowBackground(selected == nil ? Color.accentColor.opacity(0.12) : Color.clear)
+                .listRowBackground(selected == nil ? WharfColor.accent.opacity(0.12) : Color.clear)
                 .accessibilityIdentifier("sidebar-home")
             }
-            Section("Locations") {
+            if !mediaPlaces.isEmpty {
+                Section {
+                    ForEach(mediaPlaces) { place in sidebarRow(place) }
+                } header: {
+                    WharfSectionHeader("Media")
+                }
+            }
+            Section {
                 ForEach(locationPlaces) { place in sidebarRow(place) }
                 Button { reauthorizeFolder = nil; importFolder = true } label: {
                     Label { Text("Add Folder from Files") } icon: { Image(systemName: "plus").frame(width: 28) }
                 }
                 .foregroundStyle(WharfColor.accent)
                 .accessibilityIdentifier("add-folder")
+            } header: {
+                WharfSectionHeader("Locations")
             }
-            Section("Connections") {
-                if showsEmptyConnections {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Add Your First Connection")
-                            .font(.headline)
-                        Text("Browse files on your NAS, servers and cloud storage.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Button("Add Connection") { showAdd = true }
-                            .buttonStyle(.borderedProminent)
-                            .tint(WharfColor.primaryAction)
-                            .accessibilityIdentifier("add-connection-empty")
-                    }
-                    .padding(.vertical, 8)
-                    .accessibilityElement(children: .contain)
-                }
+            // With no connections the Home card holds the one call to action;
+            // the sidebar keeps just its Add Connection row (spec §6.1).
+            Section {
                 ForEach(connectionPlaces) { place in sidebarRow(place) }
-                if !showsEmptyConnections {
-                    Button { showAdd = true } label: {
-                        Label { Text("Add Connection") } icon: { Image(systemName: "plus").frame(width: 28) }
-                    }
-                    .foregroundStyle(WharfColor.accent)
-                    .accessibilityIdentifier("add-connection")
+                Button { showAdd = true } label: {
+                    Label { Text("Add Connection") } icon: { Image(systemName: "plus").frame(width: 28) }
                 }
+                .foregroundStyle(WharfColor.accent)
+                .accessibilityIdentifier("add-connection")
+            } header: {
+                WharfSectionHeader("Connections")
             }
         }
     }
 
     private func sidebarRow(_ place: Place) -> some View {
         let isSelected = selected == place.id
+        // At accessibility sizes the icon stays by the first line of a
+        // wrapped name instead of centring on the block (spec §6.14).
         return Button { activate(place) } label: {
-            HStack(spacing: 12) {
-                HomePlaceIcon(icon: icon(for: place), kind: place.kind, offline: place.id == .offlinePlayback, size: 28)
+            HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 12) {
+                HomePlaceIcon(icon: icon(for: place), kind: place.kind, destination: place.id, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: place.name).foregroundStyle(.primary)
                     if let detail = place.detail {
                         Text(verbatim: detail).font(.footnote)
-                            .foregroundStyle(place.detailIsError ? WharfColor.error : Color.secondary)
+                            .foregroundStyle(place.detailIsError ? WharfColor.error : WharfColor.mutedForeground)
                     }
                 }
                 Spacer(minLength: 0)
@@ -495,7 +572,7 @@ struct LocationsView: View {
             .contentShape(Rectangle())
         }
         .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-        .listRowBackground(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        .listRowBackground(isSelected ? WharfColor.accent.opacity(0.12) : Color.clear)
         .tag(place.id)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: place.name))
@@ -513,7 +590,7 @@ struct LocationsView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showSettings = true } label: {
-                    Image(systemName: "gearshape")
+                    Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("Settings")
                 .accessibilityIdentifier("settings")
@@ -592,7 +669,11 @@ struct LocationsView: View {
             }
             Button("Cancel", role: .cancel) { pendingRemoval = nil }
         } message: {
-            Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
+            if let connection = pendingRemoval, model.hasCachedMusic(for: connection.id) {
+                Text("This also removes cached music for this connection. Files on the server and copies saved with Download… stay where they are.")
+            } else {
+                Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
+            }
         }
         .alert(
             pendingRemoval.map { "Remove “\($0.name)”?" } ?? "",
@@ -635,11 +716,28 @@ struct LocationsView: View {
             // keeping an unsaved draft leaves it on the original location.
             viewer.chooseLocation(location) { stack in
                 guard model.allowsFolderRoute(location) else { return }
-                leaveOfflinePlayback()
+                leaveAppDestination()
                 selected = .location(location)
                 padPath = stack
             }
         }
+    }
+}
+
+/// Home's toolbar and dock in a regular-width split view (spec §6.1, §6.13).
+enum HomeChrome {
+    /// The sidebar is at least 280 pt wide; a smaller leading inset is a
+    /// device safe area, not a sidebar.
+    static let sidebarMinimum: CGFloat = 100
+
+    /// True while the sidebar sits beside the detail column. Hidden
+    /// (`columnVisibility == .detailOnly`) or slid over the detail, the
+    /// detail starts at the window's edge, and Home shows its own gear and
+    /// field again. This reads the layout rather than the split view's
+    /// `columnVisibility`, which stays `.automatic` (equal to `.detailOnly`)
+    /// until someone uses the sidebar button, whatever is on screen.
+    static func sidebarBeside(regularWidth: Bool, detailLeading: CGFloat) -> Bool {
+        regularWidth && detailLeading >= sidebarMinimum
     }
 }
 
@@ -662,14 +760,17 @@ enum HomeView: String, CaseIterable, Identifiable {
 private struct HomePlaceIcon: View {
     let icon: PlaceIcon
     let kind: PlaceKind
-    let offline: Bool
+    let destination: HomeDestination
     let size: CGFloat
 
     var body: some View {
-        if offline {
+        switch destination {
+        case .media(let library):
+            SymbolSquare(fill: WharfColor.primaryAction, symbol: library.symbol, size: size)
+        case .offlinePlayback:
             SymbolSquare(fill: WharfColor.dynamic(light: 0x414A68, dark: 0x555E7A),
                          symbol: OfflinePlaybackView.symbol, size: size)
-        } else {
+        case .location:
             PlaceIconView(icon: icon, kind: kind, size: size)
         }
     }
@@ -680,7 +781,7 @@ private struct HomeListRow: View {
     let name: String
     let kind: PlaceKind
     let icon: PlaceIcon
-    let offline: Bool
+    let destination: HomeDestination
     let detail: String?
     let detailIsError: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -688,7 +789,7 @@ private struct HomeListRow: View {
     var body: some View {
         let large = dynamicTypeSize.isAccessibilitySize
         HStack(alignment: large ? .top : .center, spacing: 14) {
-            HomePlaceIcon(icon: icon, kind: kind, offline: offline, size: 32)
+            HomePlaceIcon(icon: icon, kind: kind, destination: destination, size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: name)
                     .font(.body)
@@ -697,7 +798,7 @@ private struct HomeListRow: View {
                 if let detail {
                     Text(verbatim: detail)
                         .font(.footnote)
-                        .foregroundStyle(detailIsError ? WharfColor.error : Color.secondary)
+                        .foregroundStyle(detailIsError ? WharfColor.error : WharfColor.mutedForeground)
                         .lineLimit(large ? nil : 1)
                 }
             }
@@ -716,35 +817,51 @@ private struct HomeListRow: View {
 }
 
 /// A Grid tile: card, 40 pt kind square, name at the bottom (design rev. 2 §4).
-private struct HomeGridTile: View {
+/// Every tile in a section gets the same `height` (spec §6.1).
+struct HomeGridTile: View {
     let name: String
     let kind: PlaceKind
     let icon: PlaceIcon
-    let offline: Bool
+    let destination: HomeDestination
     let detail: String?
     let detailIsError: Bool
+    let height: CGFloat
+    /// Reports the title-and-detail height this tile needs.
+    var onTextHeight: (CGFloat) -> Void = { _ in }
+
+    /// Padding, icon and gap around the title and detail.
+    static let chrome: CGFloat = 16 + 40 + 12 + 16
+
+    /// A section's tile height: room for its tallest text, never under `minimum`.
+    static func height(textHeight: CGFloat, minimum: CGFloat) -> CGFloat {
+        max(minimum, (chrome + textHeight).rounded(.up))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HomePlaceIcon(icon: icon, kind: kind, offline: offline, size: 40)
+            HomePlaceIcon(icon: icon, kind: kind, destination: destination, size: 40)
             Spacer(minLength: 12)
-            Text(verbatim: name)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-            if let detail {
-                Text(verbatim: detail)
-                    .font(.footnote)
-                    .foregroundStyle(detailIsError ? WharfColor.error : Color.secondary)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: name)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
                     .truncationMode(.tail)
-                    .padding(.top, 2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail {
+                    Text(verbatim: detail)
+                        .font(.footnote)
+                        .foregroundStyle(detailIsError ? WharfColor.error : WharfColor.mutedForeground)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { onTextHeight($0) }
         }
         .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 120, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: height, alignment: .topLeading)
         .wharfCard()
         .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
     }

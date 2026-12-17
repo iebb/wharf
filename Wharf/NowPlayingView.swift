@@ -1,4 +1,12 @@
 import SwiftUI
+import UIKit
+
+private enum LyricsInk {
+    static let past = Color(WharfColor.dynamicUIColor(light: 0x6D6E76, dark: 0x9A9BA3,
+                                                      increasedLight: 0x565963, increasedDark: 0xA8ABB2))
+    static let future = Color(WharfColor.dynamicUIColor(light: 0x51545E, dark: 0xC2C3CA,
+                                                        increasedLight: 0x36383F, increasedDark: 0xE3E3E8))
+}
 
 /// Adapted from Telisten 78b7506 LyricsPanel (Copyright (c) 2026 Kitta
 /// Ltd, BSD-3-Clause; full license in LyricsService.swift).
@@ -7,33 +15,147 @@ struct LyricsPanel: View {
     @ObservedObject var lyrics: LyricsCoordinator
     /// At tight sizes the player scrolls as one document, without an inner viewport.
     var sharesPlayerScroll = false
-    @EnvironmentObject private var playback: PlaybackController
     @ObservedObject private var preferences = LyricsPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var detailInk: Color {
+        contrast == .increased ? WharfColor.mutedForeground : NowPlayingPalette.detail(colorScheme)
+    }
+
+    var body: some View {
+        Group {
+            switch lyrics.state {
+            case .loaded(let value):
+                LoadedLyricsPanel(value: value, sharesPlayerScroll: sharesPlayerScroll)
+            default:
+                if sharesPlayerScroll {
+                    statusContent
+                } else {
+                    ScrollView { statusContent }
+                        .frame(maxHeight: .infinity)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var statusContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            switch lyrics.state {
+            case .idle, .loading:
+                findingLyrics
+            case .instrumental:
+                status("Instrumental", symbol: "music.note", detail: "This recording has no lyrics.")
+            case .unavailable:
+                status("No lyrics found", symbol: "quote.bubble", detail: preferences.lookUpOnline
+                       ? nil : "Wharf didn’t find lyrics in the song file or a matching lyrics file.")
+            case .failed:
+                status("Lyrics unavailable", symbol: "exclamationmark.triangle", detail: "Wharf couldn’t load the lyrics.")
+                Button { lyrics.retry() } label: {
+                    Text("Try Again").frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .tint(MediaColor.accent(colorScheme))
+                .accessibilityHint("Tries to load the lyrics again.")
+            case .loaded:
+                EmptyView()
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var findingLyrics: some View {
+        ProgressView {
+            Text("Finding lyrics…").foregroundStyle(detailInk)
+        }
+    }
+
+    private func status(_ title: LocalizedStringKey, symbol: String, detail: LocalizedStringKey?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: symbol).font(.subheadline.weight(.semibold))
+            if let detail {
+                Text(detail).font(.footnote).foregroundStyle(detailInk)
+            }
+        }
+    }
+
+    struct DocumentTools: View {
+        @ObservedObject var lyrics: LyricsCoordinator
+        let proxy: ScrollViewProxy
+        let scrollPhase: ScrollPhase
+        let paneHeight: CGFloat
+
+        var body: some View {
+            if case .loaded(let value) = lyrics.state {
+                LoadedLyricsPanel.DocumentTools(value: value, proxy: proxy, scrollPhase: scrollPhase, paneHeight: paneHeight)
+            }
+        }
+    }
+}
+
+/// A manual reading position belongs to one player item, not to a particular
+/// ScrollView. Never carry it into the next song or use it to seek the player.
+@MainActor @Observable final class LyricReadingPosition {
+    private var item: UUID?
+    private var line: Int?
+    func anchor(for token: UUID) -> LoadedLyricsPanel.Anchor? {
+        guard item == token, let line else { return nil }
+        return .line(line)
+    }
+    func remember(_ id: Int, for token: UUID) { item = token; line = id }
+    func follow() { item = nil; line = nil }
+}
+
+/// Renders already-loaded words only. The cached audio pilot can use this
+/// reader without observing the lookup coordinator or its preferences.
+struct LoadedLyricsPanel: View {
+    let value: TrackLyrics
+    let sharesPlayerScroll: Bool
+    @EnvironmentObject private var playback: PlaybackController
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(LyricReadingPosition.self) private var reading: LyricReadingPosition?
     @State private var following = true
     @State private var userScrolling = false
     @State private var viewportSize = CGSize.zero
+    @State private var backHeight: CGFloat = 0
     @State private var measuredCue: CueSize?
     @State private var lastFollowTarget: FollowTarget?
+
+    private var manualReveal: Bool { voiceOver || UIAccessibility.isSwitchControlRunning }
 
     private struct CueSize: Equatable {
         let id: Int
         let height: CGFloat
     }
 
+    private struct CueMeasurement: View {
+        let id: Int
+        @Binding var size: CueSize?
+
+        var body: some View {
+            Color.clear
+                .onGeometryChange(for: CueSize.self) { [id] geometry in
+                    CueSize(id: id, height: geometry.size.height)
+                } action: { size = $0 }
+                .accessibilityHidden(true)
+        }
+    }
+
     private struct FollowTarget: Equatable {
         let id: Int?
         let viewport: CGSize
-        let cueHeight: CGFloat?
-        let topWhenUnmeasured: Bool
+        let anchor: UnitPoint
 
-        var anchor: UnitPoint {
-            // Center cues that fit; show the start of oversized or unmeasured AX cues.
-            let alignTop = cueHeight.map { $0 > viewport.height } ?? topWhenUnmeasured
-            return alignTop ? .top : .center
+        func advances(from previous: FollowTarget?) -> Bool {
+            guard let previous, let id, viewport == previous.viewport else { return false }
+            return id == (previous.id ?? -1) + 1
         }
     }
 
@@ -48,7 +170,28 @@ struct LyricsPanel: View {
         }
         return true
     }
-    private enum Anchor: Hashable { case start, line(Int) }
+
+    enum Anchor: Hashable { case start, line(Int) }
+    private enum Emphasis {
+        case past, current, future
+
+        var ink: Color {
+            switch self {
+            case .past: LyricsInk.past
+            case .current: WharfColor.accent
+            case .future: LyricsInk.future
+            }
+        }
+
+        var weight: Font.Weight {
+            switch self {
+            case .past: .regular
+            case .current: .bold
+            case .future: .medium
+            }
+        }
+    }
+
     private enum FocusMarker {
         static let inset: CGFloat = 8
         static let width: CGFloat = 3
@@ -57,103 +200,48 @@ struct LyricsPanel: View {
     }
 
     var body: some View {
-        Group {
-            switch lyrics.state {
-            case .loaded(let value):
-                if sharesPlayerScroll {
-                    lyricRows(value, active: value.activeLine(at: playback.elapsed))
-                } else {
-                    lyricsViewport(value)
-                }
-            default:
-                if sharesPlayerScroll {
-                    statusContent
-                } else {
-                    ScrollView { statusContent }
-                        .frame(maxHeight: .infinity)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: lyrics.state) { _, _ in
-            following = true
-            userScrolling = false
-            lastFollowTarget = nil
+        let active = value.activeLine(at: playback.lyricPosition)
+        if sharesPlayerScroll {
+            lyricRows(active: active)
+        } else if value.isSynced {
+            lyricsViewport(active: active)
+        } else {
+            ScrollView { lyricRows(active: nil) }
         }
     }
 
-    private var statusContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            switch lyrics.state {
-            case .idle:
-                if playback.phase == .loading {
-                    Text("Lyrics will appear when the song is ready.")
-                        .foregroundStyle(NowPlayingPalette.detail(colorScheme))
-                } else {
-                    findingLyrics
-                }
-            case .loading:
-                findingLyrics
-            case .instrumental:
-                status("Instrumental", symbol: "music.note", detail: "This recording has no lyrics.")
-            case .unavailable:
-                status("No lyrics found", symbol: "quote.bubble", detail: preferences.lookUpOnline
-                       ? nil : "Wharf didn’t find lyrics in the song file or a matching lyrics file.")
-            case .failed:
-                status("Lyrics unavailable", symbol: "wifi.exclamationmark", detail: "The lyrics server couldn’t be reached. Try again later.")
-                Button { lyrics.retry() } label: {
-                    Text("Try Again").frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .tint(MediaColor.accent(colorScheme))
-            case .loaded:
-                EmptyView()
-            }
-        }
-        .multilineTextAlignment(.leading)
-        .padding(.vertical, 20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var findingLyrics: some View {
-        ProgressView {
-            Text("Finding lyrics…").foregroundStyle(NowPlayingPalette.detail(colorScheme))
-        }
-    }
-
-    private func status(_ title: LocalizedStringKey, symbol: String, detail: LocalizedStringKey?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: symbol).font(.subheadline.weight(.semibold))
-            if let detail {
-                Text(detail).font(.footnote).foregroundStyle(NowPlayingPalette.detail(colorScheme))
-            }
-        }
-    }
-
-    private func lyricsViewport(_ value: TrackLyrics) -> some View {
-        let active = value.activeLine(at: playback.elapsed)
-        let isAX = dynamicTypeSize.isAccessibilitySize
-        let measuresCue = value.isSynced && isAX && Self.canMeasureEagerly(value.lines)
-        let cueHeight = measuresCue && measuredCue?.id == active?.id ? measuredCue?.height : nil
-        let target = FollowTarget(id: active?.id, viewport: viewportSize, cueHeight: cueHeight,
-                                  topWhenUnmeasured: isAX)
-        let isLaidOut = viewportSize.height > 0 && (!measuresCue || active == nil || cueHeight != nil)
-        let requested = value.isSynced && isLaidOut && following && !userScrolling && !voiceOver ? target : nil
+    private func lyricsViewport(active: LyricLine?) -> some View {
+        let eager = Self.canMeasureEagerly(value.lines)
+        let cueHeight = measuredCue?.id == active?.id ? measuredCue?.height : nil
+        // A long cue should start at its first word. For a lazy, offscreen
+        // AX row, prefer the start until the actual wrapped height is known.
+        let visibleHeight = viewportSize.height - (manualReveal ? backHeight : 0)
+        let alignTop = cueHeight.map { $0 > visibleHeight } ?? dynamicTypeSize.isAccessibilitySize
+        let target = FollowTarget(id: active?.id, viewport: viewportSize, anchor: alignTop ? .top : .center)
+        let isLaidOut = viewportSize.height > 0 && (!eager || active == nil || cueHeight != nil)
+        // During a seek the scrubber may already show the proposed position;
+        // wait for the player’s lyric clock before moving to the new row.
+        let seeking = playback.elapsed != playback.lyricPosition
+        let requested = isLaidOut && following && reading?.anchor(for: playback.itemID) == nil && !seeking && !userScrolling && !manualReveal ? target : nil
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                ScrollView { lyricRows(value, active: active, measuresCue: measuresCue) }
-                    .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
+                ScrollView { lyricRows(active: active, eager: eager) }
+                    .onAppear {
+                        guard let anchor = reading?.anchor(for: playback.itemID), !manualReveal else { return }
+                        following = false
+                        proxy.scrollTo(anchor, anchor: .top)
+                    }
+                    .onChange(of: seeking) { _, pending in
+                        if pending { lastFollowTarget = nil }
+                    }
                     .onChange(of: requested, initial: true) { _, request in
                         guard let request else { return }
-                        let animate = lastFollowTarget.map {
-                            $0.id != request.id && $0.viewport == request.viewport
-                        } ?? false
+                        let animate = request.advances(from: lastFollowTarget)
                         lastFollowTarget = request
                         Self.scroll(proxy, to: request.id, anchor: request.anchor, animated: animate && !reduceMotion)
                     }
                     .onScrollPhaseChange { _, phase in
-                        guard value.isSynced else { return }
-                        if phase == .interacting {
+                        if phase == .interacting || phase == .decelerating {
                             following = false
                             userScrolling = true
                         } else if phase == .tracking {
@@ -162,56 +250,88 @@ struct LyricsPanel: View {
                             userScrolling = false
                         }
                     }
-                if value.isSynced && (!following || voiceOver) {
+                if !following || manualReveal {
                     BackToNow {
+                        userScrolling = false
+                        reading?.follow()
                         following = true
-                        if voiceOver {
-                            Self.scroll(proxy, to: target.id, anchor: isAX ? .top : .center, animated: false)
+                        if manualReveal {
+                            Self.scroll(proxy, to: target.id, anchor: target.anchor, animated: false)
                         }
                     }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { backHeight = $0 }
                 }
             }
             .frame(maxHeight: .infinity)
+            // Adding Back to Now must not change the leading spacer under
+            // the reader’s finger. Measure the whole slot, not just the scroll.
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
         }
     }
 
     /// Follow in the unified scroll only after an explicit request, since a
     /// cue jump can move the transport offscreen in a short window.
     struct DocumentTools: View {
-        @ObservedObject var lyrics: LyricsCoordinator
+        let value: TrackLyrics
         let proxy: ScrollViewProxy
         let scrollPhase: ScrollPhase
+        let paneHeight: CGFloat
         @EnvironmentObject private var playback: PlaybackController
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
         @State private var following = false
+        @State private var backSize = CGSize.zero
+        @State private var measuredCue: CueSize?
+        @State private var lastFollowTarget: FollowTarget?
+        private var manualReveal: Bool { voiceOver || UIAccessibility.isSwitchControlRunning }
 
         var body: some View {
-            if case .loaded(let value) = lyrics.state, value.isSynced {
-                let activeID = value.activeLine(at: playback.elapsed)?.id
+            if value.isSynced {
+                let active = value.activeLine(at: playback.lyricPosition)
+                let viewport = CGSize(width: backSize.width, height: max(0, paneHeight - backSize.height))
+                let height = measuredCue?.id == active?.id ? measuredCue?.height : nil
+                let top = height.map { $0 > viewport.height } ?? true
+                let target = FollowTarget(id: active?.id, viewport: viewport, anchor: top ? .top : .center)
+                let ready = active == nil || active?.text.isEmpty == true || height != nil
+                let seeking = playback.elapsed != playback.lyricPosition
+                let canMove = scrollPhase == .idle || scrollPhase == .animating
+                let requested = ready && canMove && following && !manualReveal && !seeking ? target : nil
                 BackToNow {
-                    following = !voiceOver
-                    reveal(activeID)
+                    if manualReveal || following {
+                        LoadedLyricsPanel.scroll(proxy, to: target.id, anchor: target.anchor, animated: false)
+                    }
+                    following = !manualReveal
                 }
                 .accessibilityIdentifier("nowPlaying.lyrics.document.backToNow")
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { backSize = $0 }
+                .background {
+                    // The document is lazy: the active row can be far offscreen.
+                    // Measure just that row at the same width, outside the layout.
+                    if let active, !active.text.isEmpty {
+                        LoadedLyricsPanel.timedText(active.text, emphasis: .current)
+                            .frame(maxWidth: 520)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .hidden().accessibilityHidden(true)
+                            .background { CueMeasurement(id: active.id, size: $measuredCue) }
+                    }
+                }
                 .background(NowPlayingPalette.surface(colorScheme))
-                .onChange(of: activeID) { _, id in
-                    guard following, !voiceOver, scrollPhase == .idle || scrollPhase == .animating else { return }
-                    reveal(id)
+                .onChange(of: seeking) { _, pending in
+                    if pending { lastFollowTarget = nil }
+                }
+                .onChange(of: requested) { _, request in
+                    guard let request else { return }
+                    let animate = request.advances(from: lastFollowTarget)
+                    lastFollowTarget = request
+                    LoadedLyricsPanel.scroll(proxy, to: request.id, anchor: request.anchor, animated: animate && !reduceMotion)
                 }
                 .onChange(of: scrollPhase) { _, phase in
                     if phase == .interacting || phase == .decelerating { following = false }
                 }
-                .onChange(of: voiceOver) { _, _ in following = false }
+                .onChange(of: manualReveal) { _, _ in following = false }
                 .onDisappear { following = false }
             }
-        }
-
-        private func reveal(_ id: Int?) {
-            // Cue height is unknown in this lazy document. Start at the first word
-            // even for a cue taller than the viewport, which remains scrollable.
-            LyricsPanel.scroll(proxy, to: id, anchor: .top, animated: !reduceMotion && !voiceOver)
         }
     }
 
@@ -230,53 +350,71 @@ struct LyricsPanel: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(MediaColor.accent(colorScheme))
+            .accessibilityHint("Shows the current line without changing playback.")
         }
     }
 
-    private func lyricRows(_ value: TrackLyrics, active: LyricLine?, measuresCue: Bool = false) -> some View {
-        VStack(spacing: 0) {
-            Color.clear.frame(height: 0).id(Anchor.start).accessibilityHidden(true)
+    private func lyricRows(active: LyricLine?, eager: Bool = false) -> some View {
+        // The first 20 pt and the attribution are part of the scroll range.
+        // Anchor an intro just above the words, *after* the centering space.
+        let edgeSpace = value.isSynced ? max(20, (viewportSize.height - 44) / 2) : 20
+        return VStack(spacing: 0) {
+            Color.clear.frame(height: 20).id(Anchor.start).accessibilityHidden(true)
             Group {
-                if measuresCue {
-                    // At AX sizes, measure real wrapped rows before scrolling
-                    // instead of depending on offscreen lazy height estimates.
+                if eager {
+                    // Use actual wrapped heights rather than offscreen estimates
+                    // for typical songs. Long documents stay lazy.
                     VStack(alignment: .leading, spacing: 12) {
-                        lyricContent(value, active: active, measuresCue: true)
+                        lyricContent(active: active)
                     }
                 } else {
                     LazyVStack(alignment: .leading, spacing: value.isSynced ? 12 : 10) {
-                        lyricContent(value, active: active, measuresCue: false)
+                        lyricContent(active: active)
                     }
                 }
             }
             .multilineTextAlignment(.leading)
             .padding(.leading, value.isSynced ? 0 : FocusMarker.textInset)
-            .padding(.vertical, 20)
+
+            ZStack(alignment: .topLeading) {
+                if sharesPlayerScroll && value.isSynced {
+                    // The controls already provide room above the first cue.
+                    Color.clear.containerRelativeFrame(.vertical) { height, _ in height / 2 }
+                        .accessibilityHidden(true)
+                }
+                Text("Lyrics · \(value.source)").font(.caption)
+                    .foregroundStyle(contrast == .increased ? WharfColor.mutedForeground : NowPlayingPalette.detail(colorScheme))
+                    .padding(.leading, FocusMarker.textInset)
+                    .padding(.top, value.isSynced ? 24 : 22)
+                    .padding(.bottom, 20)
+            }
+            .frame(maxWidth: .infinity, minHeight: edgeSpace, alignment: .topLeading)
         }
+        // Even a one-line song can start at the top before its first cue.
+        .frame(minHeight: viewportSize.height, alignment: .top)
+        .padding(.top, edgeSpace - 20)
     }
 
     @ViewBuilder
-    private func lyricContent(_ value: TrackLyrics, active: LyricLine?, measuresCue: Bool) -> some View {
+    private func lyricContent(active: LyricLine?) -> some View {
         ForEach(value.lines) { line in
-            let isActive = active?.id == line.id && !line.text.isEmpty
-            lyricLine(line, synced: value.isSynced, active: isActive)
+            let role = emphasis(for: line, active: active)
+            lyricLine(line, emphasis: role)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background {
-                    if measuresCue && active?.id == line.id {
-                        Color.clear
-                            .onGeometryChange(for: CueSize.self) {
-                                CueSize(id: line.id, height: $0.size.height)
-                            } action: { measuredCue = $0 }
-                            .accessibilityHidden(true)
+                    if !sharesPlayerScroll && active?.id == line.id {
+                        CueMeasurement(id: line.id, size: $measuredCue)
                     }
                 }
-                .accessibilityAddTraits(isActive ? [.isSelected] : [])
+                .onGeometryChange(for: Bool.self) { geometry in
+                    let rect = geometry.frame(in: .scrollView(axis: .vertical))
+                    return rect.minY <= 20 && rect.maxY > 20
+                } action: { atTop in
+                    if atTop, userScrolling, !following { reading?.remember(line.id, for: playback.itemID) }
+                }
+                .accessibilityAddTraits(role == .current ? [.isSelected] : [])
                 .id(Anchor.line(line.id))
         }
-        Text("Lyrics · \(value.source)").font(.caption)
-            .foregroundStyle(NowPlayingPalette.detail(colorScheme))
-            .padding(.leading, value.isSynced ? FocusMarker.textInset : 0)
-            .padding(.top, 12)
     }
 
     private static func scroll(_ proxy: ScrollViewProxy, to id: Int?, anchor: UnitPoint, animated: Bool) {
@@ -285,45 +423,65 @@ struct LyricsPanel: View {
         }
     }
 
-    @ViewBuilder private func lyricLine(_ line: LyricLine, synced: Bool, active: Bool) -> some View {
+    private func emphasis(for line: LyricLine, active: LyricLine?) -> Emphasis {
+        guard value.isSynced else { return .future }
+        if playback.lyricsAtEnd { return .past }
+        guard let active else { return .future }
+        if line.id == active.id && !line.text.isEmpty { return .current }
+        return line.id < active.id ? .past : .future
+    }
+
+    @ViewBuilder private func lyricLine(_ line: LyricLine, emphasis: Emphasis) -> some View {
         if line.text.isEmpty {
             Color.clear.frame(height: 12).accessibilityHidden(true)
-        } else if synced, let time = line.time, playback.seekable, playback.phase == .ready {
+        } else if !value.isSynced {
+            Text(verbatim: line.text).font(.body).textSelection(.enabled)
+        } else if let time = line.time, playback.seekable, playback.phase == .ready,
+                  time >= 0, time < Double(Int64.max), time <= (playback.duration ?? time) {
             Button {
+                if !sharesPlayerScroll {
+                    lastFollowTarget = nil
+                    userScrolling = false
+                    following = !manualReveal
+                }
                 playback.seek(to: time, exact: true)
-                following = !voiceOver
             } label: {
-                timedText(line.text, active: active)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
+                Self.timedText(line.text, emphasis: emphasis).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: line.text))
-            .accessibilityHint("Seek to \(PlaybackText.time(time))")
-        } else if synced {
-            timedText(line.text, active: active).textSelection(.enabled)
+            .accessibilityHint("Seeks to \(PlaybackSpeech.duration(time)).")
         } else {
-            Text(verbatim: line.text).font(.body).textSelection(.enabled)
+            Self.timedText(line.text, emphasis: emphasis).textSelection(.enabled)
         }
     }
 
-    private func timedText(_ line: String, active: Bool) -> some View {
-        let ink = active ? MediaColor.accent(colorScheme) : NowPlayingPalette.timedNeighbor(colorScheme)
+    private static func timedText(_ line: String, emphasis: Emphasis) -> some View {
         let text = Text(verbatim: line)
+        // Use the smaller neighbour face only when even the bold line fits
+        // unwrapped. A wrapping group keeps the title2 measure at every cue.
+        return ViewThatFits(in: .horizontal) {
+            lineBox(text, emphasis: emphasis, wraps: false)
+            lineBox(text, emphasis: emphasis, wraps: true)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.leading, FocusMarker.inset)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .foregroundStyle(emphasis.ink)
+    }
+
+    private static func lineBox(_ text: Text, emphasis: Emphasis, wraps: Bool) -> some View {
+        let face: Font = wraps || emphasis == .current ? .title2 : .title3
         return HStack(alignment: .firstTextBaseline, spacing: FocusMarker.gutter) {
             Capsule()
-                .fill(active ? ink : Color.clear)
+                .fill(emphasis == .current ? emphasis.ink : Color.clear)
                 .frame(width: FocusMarker.width, height: 20)
                 .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
                 .accessibilityHidden(true)
             ZStack(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) {
-                // Reserve the bold text's height so a wrap doesn't move the other rows.
                 text.font(.title2.bold()).hidden().accessibilityHidden(true)
-                text.font(.title2.weight(active ? .bold : .medium))
+                text.font(face.weight(emphasis.weight))
             }
-            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.leading, FocusMarker.inset)
-        .foregroundStyle(ink)
     }
 }
