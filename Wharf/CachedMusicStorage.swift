@@ -70,7 +70,7 @@ struct CachedMusicStorage: View {
             if placement != .list {
                 settingsHeader("Music Cache")
                 limitPicker
-                footnote("Wharf can keep temporary copies of tracks you stream from supported servers. It skips videos and tracks you haven’t played.")
+                footnote("Wharf can cache music you stream from WebDAV servers. If the copy is incomplete, Wharf may fetch the current track once more over Wi-Fi. It skips this extra transfer on cellular and in Low Data Mode.")
                 settingsSeparator()
             }
             usage

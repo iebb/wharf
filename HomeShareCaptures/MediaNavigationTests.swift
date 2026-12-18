@@ -347,6 +347,84 @@ final class MediaNavigationTests: XCTestCase {
 }
 
 extension MediaNavigationTests {
+    /// Fresh iPhone, empty Home. Use the actual Settings sheet and leave the cache limit and contents alone.
+    @MainActor
+    func testCachePlayedMusicStorage() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
+        XCUIDevice.shared.orientation = .portrait
+        let copy = "Wharf can cache music you stream from WebDAV servers. If the copy is incomplete, Wharf may fetch the current track once more over Wi-Fi. It skips this extra transfer on cellular and in Low Data Mode."
+        var normalHeight: CGFloat = 0
+        for largest in [false, true] {
+            let app = XCUIApplication()
+            app.launchEnvironment["WHARF_SAMPLE_HOME"] = "empty"
+            app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-appearance", "light"]
+            if largest {
+                app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+            }
+            app.launch()
+            defer { app.terminate() }
+            let elements = app.descendants(matching: .any)
+            let gear = elements["settings"].firstMatch
+            XCTAssertTrue(gear.waitForExistence(timeout: 12))
+            gear.tap()
+            let done = app.buttons["Done"].firstMatch
+            XCTAssertTrue(done.waitForExistence(timeout: 10))
+
+            // Keep text below the sheet toolbar and above the home indicator. Hold at
+            // the end of each drag so momentum cannot skip lines between captures.
+            let top = done.frame.maxY + 20
+            let bottom = app.frame.maxY - 44
+            let height = bottom - top
+            let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.midX, dy: bottom))
+            @MainActor func scrollUp(_ distance: CGFloat) {
+                let end = start.withOffset(CGVector(dx: 0, dy: -min(distance, height * 0.7)))
+                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.3)
+            }
+
+            let header = elements[largest ? "Music Cache" : "Storage"].firstMatch
+            for _ in 0..<7 {
+                let offset = header.exists ? header.frame.minY - top : height / 2
+                if offset < 48 { break }
+                scrollUp(offset - 16)
+            }
+            XCTAssertTrue(header.isHittable)
+            XCTAssertGreaterThanOrEqual(header.frame.minY, top)
+            let picker = elements["cache-played-music"].firstMatch
+            let note = app.staticTexts[copy].firstMatch
+            let usage = elements["music-cache-usage"].firstMatch
+            XCTAssertTrue(picker.isHittable)
+            XCTAssertEqual(picker.label, "Cache Played Music")
+            XCTAssertTrue(note.exists, "The complete note must be a separate accessibility element")
+            XCTAssertGreaterThanOrEqual(note.frame.minY, picker.frame.maxY)
+            XCTAssertLessThan(note.frame.minY, bottom)
+
+            var scene = largest ? "storage-ax5" : "storage-normal"
+            if largest {
+                XCTAssertGreaterThan(note.frame.height, normalHeight * 2, "Expected accessibility-sized wrapping")
+                if !usage.exists || usage.frame.maxY > bottom {
+                    let firstTop = note.frame.minY
+                    capture(scene)
+                    scene = "storage-ax5-usage"
+                    for _ in 0..<3 {
+                        let overflow = usage.exists ? usage.frame.maxY - bottom : height / 2
+                        if overflow <= 0 { break }
+                        scrollUp(overflow + 32)
+                    }
+                    XCTAssertLessThan(firstTop - note.frame.minY, height - 80, "The two views must overlap")
+                }
+            } else {
+                normalHeight = note.frame.height
+            }
+            XCTAssertTrue(usage.exists && usage.label.hasSuffix(" used"))
+            XCTAssertGreaterThanOrEqual(usage.frame.minY, note.frame.maxY)
+            XCTAssertGreaterThanOrEqual(usage.frame.minY, top)
+            XCTAssertLessThanOrEqual(usage.frame.maxY, bottom)
+            capture(scene)
+        }
+    }
+}
+
+extension MediaNavigationTests {
     @MainActor
     func testTabletFolderAndSidebar() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad only")
