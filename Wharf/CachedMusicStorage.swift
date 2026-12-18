@@ -183,14 +183,23 @@ struct CachedMusicStorage: View {
         .foregroundStyle(SettingsColor.value)
     }
 
+    // Bind the number to its unit only in the displayed quantity. Leave the
+    // formatter's grouping, precision, order and any nonbreaking spaces intact.
+    private func usageAmount(_ bytes: Int64) -> String {
+        PlaybackCacheLimit.formattedBytes(bytes).replacingOccurrences(
+            of: #"(?<=\p{Nd}) (?=\p{L})|(?<=\p{L}) (?=\p{Nd})"#,
+            with: "\u{00A0}", options: .regularExpression
+        )
+    }
+
     private var usage: some View {
         Group {
             if let bytes = store.usedBytes {
                 if store.limitBytes > 0 {
-                    Text("\(PlaybackCacheLimit.formattedBytes(bytes)) of \(PlaybackCacheLimit.formattedBytes(store.limitBytes)) used")
+                    Text("\(usageAmount(bytes)) of \(usageAmount(store.limitBytes)) used")
                         .accessibilityLabel("\(spoken(bytes)) of \(spoken(store.limitBytes)) used")
                 } else {
-                    Text("\(PlaybackCacheLimit.formattedBytes(bytes)) used")
+                    Text("\(usageAmount(bytes)) used")
                         .accessibilityLabel("\(spoken(bytes)) used")
                 }
             } else {
