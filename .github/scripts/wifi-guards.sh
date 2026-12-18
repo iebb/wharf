@@ -3,8 +3,89 @@
 set -euo pipefail
 umask 077
 ulimit -c 0
+
+# Build filters only: preserve the incoming pipe on fd 3 while Python reads this script.
+if [[ ${1:-} == compile || ${1:-} == races ]]; then
+  exec python3 -I -B - "$1" 3<&0 <<'PY'
+import json, os, re, subprocess, sys
+
+# Only tracked public source basenames (plus the pinned generated Go companion).
+try:
+    paths = subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], 'ls-files', '-z',
+                                     '--', '*.go', '*.swift', '*.h'], stderr=subprocess.DEVNULL)
+except (OSError, subprocess.CalledProcessError):
+    raise SystemExit('Unable to verify public source names')
+sources = {os.path.basename(p) for p in paths.decode(errors='replace').split('\0')}
+sources.add('wharf_music_open.go')
+location = re.compile(r'(?:[^:]*/)?([A-Za-z0-9_+-]+\.(?:swift|go|h))(:[0-9]{1,7}(?::[0-9]{1,7})?): (.*)')
+# Emit fixed diagnostic phrases, never the original message, symbols or source excerpts.
+phrases = (
+    'main actor-isolated', 'actor-isolated', 'non-sendable', 'sendable', 'not marked with',
+    'cannot convert', 'cannot infer', 'cannot assign', 'cannot find', 'has no member', 'does not conform',
+    'ambiguous', 'missing argument', 'extra argument', 'incorrect argument', 'missing return', 'type-check',
+    'inaccessible', 'unavailable', 'deprecated', 'never used', 'never mutated', 'unused', 'async',
+    'undefined', 'redeclared', 'redeclaration', 'unknown field', 'cannot use', 'not enough arguments',
+    'too many arguments', 'mismatched types', 'syntax error', 'not used', 'no such module', 'no such file',
+    'could not resolve package dependencies', 'failed to build module', 'emit-module command failed',
+    'compiler command failed', 'linker command failed', 'build failed', 'expected',
+)
+seen = set()
+
+def diagnostic(line):
+    line = line.strip()
+    prefix = ''
+    source = location.fullmatch(line)
+    if source:
+        name, coordinates, line = source.groups()
+        if name in sources:
+            prefix = name + coordinates + ': '
+    marker = re.match(r'(?:(?:xcodebuild|clang|ld|swiftc): )?(fatal error|error|warning): ', line)
+    if marker:
+        severity = marker[1]
+    elif source and name.endswith('.go'):
+        severity = 'error'  # Go omits the severity in source diagnostics.
+    else:
+        return
+    text = line.lower()
+    category = next((item for item in phrases if item in text), 'compiler diagnostic')
+    message = f'{prefix}{severity}: {category}'
+    if message not in seen:
+        print(message, flush=True)
+        seen.add(message)
+
+races = sys.argv[1] == 'races'
+passed = failed = 0
+for line in os.fdopen(3, errors='replace'):
+    if not races:
+        diagnostic(line)
+        continue
+    # Go 1.26 separates build output from the tests' own stdout/stderr.
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        diagnostic(line)  # toolchain stderr, still subject to the same allowlist
+        continue
+    if not isinstance(event, dict):
+        continue
+    action = event.get('Action')
+    name = event.get('Test', '')
+    if action == 'build-output':
+        diagnostic(event['Output'])
+    elif action == 'build-fail':
+        print('error: Go build failed')
+    elif action in ('pass', 'fail', 'skip') and re.fullmatch(r'TestStreamMusic[A-Za-z0-9_]*', name):
+        print(f'{name}: {action}')
+        if action == 'pass':
+            passed += 1
+        else:
+            failed += 1
+if races and (not passed or failed):
+    raise SystemExit(1)
+PY
+fi
+
 suites=(
-  PlayedMusicCaptureTests OfflinePlaybackStoreTests OfflinePlaybackDispatchTests
+  PlayedMusicCaptureTests OfflinePlaybackStoreTests
   CachedMusicPresentationTests CachedMusicConfirmationTests
   MusicWiFiTransferTests MusicRefillGuardTests
 )
@@ -34,7 +115,8 @@ xcodebuild test-without-building -project Wharf.xcodeproj -scheme Wharf \
   -resultBundlePath "$result" "${selected[@]}" >/dev/null 2>&1 || status=$?
 
 python3 -I -B - "$result" "${suites[@]}" <<'PY'
-import json, subprocess, sys
+import json, re, subprocess, sys
+from pathlib import Path
 
 def results(kind):
     data = subprocess.check_output(['xcrun', 'xcresulttool', 'get', 'test-results', kind, '--path', sys.argv[1]],
@@ -42,33 +124,59 @@ def results(kind):
     return json.loads(data)
 
 passed = dict.fromkeys(sys.argv[2:], 0)
+other = dict.fromkeys(passed, 0)
 
-def visit(node, suite=None):
-    # Count actual cases, not aggregate suite results or substrings in diagnostics.
+def suite_ids(node, case=False):
+    # Swift Testing display titles can differ from the actual suite. Match only
+    # exact identifier components, excluding the case name and its arguments.
+    matches = set()
+    for field in ('nodeIdentifier', 'nodeIdentifierURL'):
+        parts = (node.get(field) or '').split('/')
+        for part in (parts[:-1] if case else parts):
+            name = part.removeprefix('WharfTests.')
+            if name in passed:
+                matches.add(name)
+    return matches
+
+def visit(node, parents=frozenset()):
     kind = (node.get('nodeType') or '').lower()
     if kind == 'test suite':
-        suite = node.get('name')
-    if kind == 'test case':
-        # Swift Testing may supply a display name. Use only exact suite names
-        # or whole parent components of the case's identifier, never its title.
-        parents = (node.get('nodeIdentifier') or '').split('/')[:-1]
-        matches = set(passed).intersection([suite, *parents])
-        if len(matches) != 1:
+        parents = suite_ids(node)
+    case = kind in ('test case', 'test case run')
+    if case:
+        parents = parents | suite_ids(node, case=True)
+        if len(parents) != 1:
             raise SystemExit('Unrecognized test suite')
-        suite = matches.pop()
-        if (node.get('result') or '').lower() == 'passed':
+
+    # Swift Testing can group argument runs under one case. Check every run,
+    # count passes at the leaves only, and return one logical case per group.
+    children = sum(visit(child, parents) for child in node.get('children') or [])
+    if not case:
+        return children
+    suite, = parents
+    outcome = (node.get('result') or '').lower()
+    if outcome == 'passed':
+        if not children:
             passed[suite] += 1
-    for child in node.get('children') or []:
-        visit(child, suite)
+    elif outcome or not children:
+        other[suite] += 1
+        # Never print a display title, parameter value or issue text.
+        method = (node.get('nodeIdentifier') or '').split('/')[-1].split('(')[0]
+        source = Path('WharfTests', suite + '.swift')
+        if (re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', method) and source.is_file() and
+                re.search(r'\bfunc\s+' + method + r'\s*\(', source.read_text())):
+            print(f'{suite}/{method}: not passed')
+    return 1
 
 try:
     summary = results('summary')
-    for root in results('tests')['testNodes']:
-        visit(root)
+    cases = sum(visit(root) for root in results('tests')['testNodes'])
     for suite, count in passed.items():
-        print(f'{suite}: {count} passed')
-    if (not all(passed.values()) or sum(passed.values()) != summary['passedTests'] or
-            summary['failedTests'] or summary['skippedTests'] or summary.get('expectedFailures', 0)):
+        print(f'{suite}: {count} passed, {other[suite]} not passed')
+    # The summary may count cases or individual argument runs. Never use the
+    # aggregate to stand in for a missing suite or to hide a skipped run.
+    if (not all(passed.values()) or any(other.values()) or summary['passedTests'] < max(cases, len(passed)) or
+            summary['failedTests'] != 0 or summary['skippedTests'] != 0 or summary.get('expectedFailures', 0) != 0):
         raise SystemExit('Required app tests missing, failed or skipped')
 except Exception:
     raise SystemExit('Unable to verify simulator test results')

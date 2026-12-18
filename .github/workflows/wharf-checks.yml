@@ -89,10 +89,14 @@ jobs:
           cache-dependency-path: Engine/go.sum
       - name: Build and verify the pinned file engine
         id: engine
+        shell: bash # Keep pipefail for the Wi-Fi diagnostic filters.
         run: |
-          if [[ '${{ matrix.lane }}' == wifi ]]; then exec >/dev/null 2>&1; fi
           xcodebuild -version
-          bash Engine/build-library.sh
+          if [[ '${{ matrix.lane }}' == wifi ]]; then
+            bash Engine/build-library.sh 2>&1 | bash .github/scripts/wifi-guards.sh compile
+          else
+            bash Engine/build-library.sh
+          fi
       - name: Test the engine with local fixtures
         if: matrix.lane == 'files'
         working-directory: Engine/src/rclone
@@ -107,13 +111,8 @@ jobs:
         working-directory: Engine/src/rclone
         shell: bash
         run: |
-          go test -mod=readonly -race -count=1 -timeout 5m -run '^TestStreamMusic' -v ./wharfbridge/engine 2>&1 |
-            LC_ALL=C awk '
-              /^--- (PASS|FAIL|SKIP): TestStreamMusic[A-Za-z0-9_]* \([0-9.]+s\)$/ {
-                print $2, $3
-                if ($2 == "PASS:") passed++; else bad = 1
-              }
-              END { exit (!passed || bad) }'
+          go test -mod=readonly -race -count=1 -timeout 5m -run '^TestStreamMusic' -json ./wharfbridge/engine 2>&1 |
+            bash "$GITHUB_WORKSPACE/.github/scripts/wifi-guards.sh" races
       - name: Build Wharf and its tests for Simulator
         id: build
         if: >-
@@ -121,11 +120,18 @@ jobs:
           (matrix.lane != 'wifi' || steps.wifi_races.outcome == 'success')
         env:
           SCHEME: ${{ (matrix.lane == 'phone' || matrix.lane == 'video') && 'HomeShareCaptures' || 'Wharf' }}
+        shell: bash
         run: |
-          if [[ '${{ matrix.lane }}' == wifi ]]; then exec >/dev/null 2>&1; fi
-          xcodebuild build-for-testing -quiet -jobs 3 -project Wharf.xcodeproj -scheme "$SCHEME" \
-            -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
-            -onlyUsePackageVersionsFromResolvedFile
+          build() {
+            xcodebuild build-for-testing -quiet -jobs 3 -project Wharf.xcodeproj -scheme "$SCHEME" \
+              -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
+              -onlyUsePackageVersionsFromResolvedFile
+          }
+          if [[ '${{ matrix.lane }}' == wifi ]]; then
+            build 2>&1 | bash .github/scripts/wifi-guards.sh compile
+          else
+            build
+          fi
       - name: Verify Wi-Fi saving guards in one iPhone app host
         id: wifi_guards
         if: matrix.lane == 'wifi' && steps.build.outcome == 'success'
