@@ -424,7 +424,17 @@ struct NowPlayingView: View {
                     viewer.surface = nil
                 }
                 .accessibilityHint(playback.closePlayerHint)
-            } label: { Image(systemName: "ellipsis.circle") }
+            } label: {
+                if inColumn {
+                    // The native iPad bar draws a 36 pt capsule. Keep the
+                    // symbol at its system size, with a full menu hit area.
+                    Image(systemName: "ellipsis.circle")
+                        .frame(width: 44, height: 44)
+                        .contentShape(.interaction, Rectangle())
+                } else {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
             .accessibilityLabel("Player Options")
         } content: {
             playerBody

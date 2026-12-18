@@ -458,8 +458,11 @@ extension MediaNavigationTests {
         openMusicFolder("Harbour Music", in: app, device: "On My iPad")
         let track = "Lantern Row, The Moorings"
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", track)).firstMatch
-        visible(row, "Tagged Lantern Row in Harbour Music")
-        visible(app.buttons["Play All"].firstMatch, "Play All in Harbour Music").tap()
+        // Play All is the control being tapped. Resolve the row as text,
+        // then verify the exact playing track again on the paused surface.
+        let play = visible(app.buttons["Play All"].firstMatch, "Play All in Harbour Music")
+        XCTAssertTrue(row.waitForExistence(timeout: 12), "Tagged Lantern Row in Harbour Music")
+        play.tap()
         visible(app.buttons["Pause Lantern Row"].firstMatch, "Pause before toolbar check").tap()
         visible(app.buttons["Play Lantern Row"].firstMatch, "Paused on Lantern Row")
         let paused = app.descendants(matching: .any).matching(NSPredicate(
@@ -471,7 +474,7 @@ extension MediaNavigationTests {
         let done = visible(bar.buttons["Done"].firstMatch, "Done in the native toolbar")
         let share = visible(bar.buttons["Share"].firstMatch, "Share in the native toolbar")
         let more = visible(bar.descendants(matching: .any)["Player Options"].firstMatch, "Player Options in the native toolbar")
-        let info = app.buttons["Get Info"].firstMatch
+        let info = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Get Info'")).firstMatch
         let shared = app.descendants(matching: .any).matching(NSPredicate(
             format: "label IN %@", ["01 Lantern Row", "01 Lantern Row.m4a"]
         )).firstMatch
@@ -505,7 +508,10 @@ extension MediaNavigationTests {
         let opened: Bool
         switch action {
         case .more:
-            opened = info.waitForExistence(timeout: 8) && info.isHittable && !activity.exists && !shared.exists
+            let showedInfo = info.waitForExistence(timeout: 8) && info.isHittable
+            let closedPlayerAction = app.descendants(matching: .any)["Close Player"].firstMatch.exists
+            print("WHARF_TABLET_MENU edge=\(edge) info=\(showedInfo) close=\(closedPlayerAction)")
+            opened = showedInfo && !activity.exists && !shared.exists
         case .share:
             let sheetOpened = activity.waitForExistence(timeout: 12)
             let filenameVisible = shared.waitForExistence(timeout: 4)

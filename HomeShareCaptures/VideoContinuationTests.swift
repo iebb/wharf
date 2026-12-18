@@ -232,12 +232,14 @@ final class TabletVideoTests: XCTestCase {
         }
         assertFolder()
         tile.tap()
+        // Sample the first moving frames before any live toolbar queries.
+        // A slow accessibility request can consume the entire 65 s clip.
+        try await captureAdvancingMovie()
         let viewer = app.navigationBars[title].firstMatch
         let done = visible(viewer.buttons["Done"].firstMatch)
         visible(viewer.buttons["Share"].firstMatch)
         visible(viewer.descendants(matching: .any)["More"].firstMatch)
         check(visible(videos).isSelected, "Expected Videos selected beside the movie")
-        try await captureAdvancingMovie()
 
         done.tap()
         check(viewer.waitForNonExistence(timeout: 10), "Done should close the movie")
