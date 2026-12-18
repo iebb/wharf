@@ -281,11 +281,26 @@ jobs:
           (steps.iphone.outcome == 'success' || steps.iphone.outcome == 'failure')
         with:
           name: wharf-media-${{ matrix.lane }}
-          # Only allowlisted, numbered views of the real Music Cache at largest text.
+          # Only validated Music Cache views and its native limit picker at largest text.
           path: |
             ${{ runner.temp }}/WharfScreens/phone/storage-ax5-[1-6].png
             ${{ runner.temp }}/WharfScreens/phone/storage-ax5-[1-6].jpg
             ${{ runner.temp }}/WharfScreens/phone/storage-ax5-[1-6].jpeg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-picker.png
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-picker.jpg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-picker.jpeg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-off.png
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-off.jpg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-off.jpeg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-off-usage.png
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-off-usage.jpg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-off-usage.jpeg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-reopened.png
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-reopened.jpg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-reopened.jpeg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-reopened-usage.png
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-reopened-usage.jpg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-reopened-usage.jpeg
           if-no-files-found: error
           retention-days: 2
       - name: Export only named simulator screens of synthetic samples

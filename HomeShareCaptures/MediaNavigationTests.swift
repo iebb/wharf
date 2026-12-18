@@ -351,7 +351,7 @@ extension MediaNavigationTests {
         "Wharf can cache music you stream from WebDAV servers. If the copy is incomplete, Wharf may fetch the current track once more over Wi-Fi. It skips this extra transfer on cellular and in Low Data Mode."
     }
 
-    /// Fresh iPhone, empty Home. Open the real sheet without changing the cache limit or contents.
+    /// No cache or preference override. The second launch must read the same installation.
     @MainActor
     private func openCacheSettings(size: UIContentSizeCategory) -> XCUIApplication {
         XCUIDevice.shared.orientation = .portrait
@@ -359,13 +359,18 @@ extension MediaNavigationTests {
         app.launchEnvironment["WHARF_SAMPLE_HOME"] = "empty"
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-appearance", "light",
                                "-UIPreferredContentSizeCategoryName", size.rawValue]
+        launchAndOpenSettings(app)
+        return app
+    }
+
+    @MainActor
+    private func launchAndOpenSettings(_ app: XCUIApplication) {
         app.launch()
         let gear = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier == 'settings' OR label == 'Settings'")
         ).firstMatch
         XCTAssertTrue(gear.waitForExistence(timeout: 12), "Settings control on Home")
         gear.tap()
-        return app
     }
 
     @MainActor
@@ -469,8 +474,17 @@ extension MediaNavigationTests {
         var captures = 0
         var reachedThumbnails = false, reachedAbout = false
         var pickerInView = false, pickerHit = false, pickerValue = false
+        var opened = false, dismissed = false, unchanged = false
+        @MainActor func fourGB(_ picker: XCUIElement) -> Bool {
+            guard let value = picker.value as? String else { return false }
+            let normalized = value.lowercased().filter { !$0.isWhitespace }
+            return normalized == "4gb" || normalized == "4gigabytes"
+        }
+        let one = elements.matching(NSPredicate(format: "label MATCHES %@", #"1\s*GB"#)).firstMatch
+        let eight = elements.matching(NSPredicate(format: "label MATCHES %@", #"8\s*GB"#)).firstMatch
+        let off = elements.matching(NSPredicate(format: "label == 'Off'")).firstMatch
         var noteHeight: CGFloat = 0, covered: CGFloat = 0
-        var usageInView = false, linkInView = false, linkHit = false
+        var usageInView = false, linkInView = false, linkHit = false, empty = false
 
         for step in 0...16 {
             // Read positions together, including partial rows. Offscreen elements can exist
@@ -497,6 +511,8 @@ extension MediaNavigationTests {
                     if id == "music-cache-usage" || (label.contains(" of ") && label.hasSuffix(" used")) {
                         visible[.usage] = frame
                         usageAnnounced = label.hasSuffix(" used")
+                        let amount = label.lowercased().filter { !$0.isWhitespace }
+                        empty = amount == "0bytesof4gigabytesused" || amount == "0bytesof4gbused"
                     }
                     if id == "manage-cached-music" || label == "Cached Music" { visible[.link] = frame }
                 }
@@ -509,13 +525,28 @@ extension MediaNavigationTests {
                 capture("storage-ax5-\(captures)")
                 previous = visible
 
-                if let frame = visible[.picker], viewport.contains(frame) {
+                if !pickerHit, let frame = visible[.picker], viewport.contains(frame) {
                     pickerInView = true
                     let picker = control("Cache Played Music", id: "cache-played-music")
                     if picker.exists, picker.elementType != .staticText, picker.label == "Cache Played Music",
                        picker.isEnabled, picker.isHittable {
                         pickerHit = true
-                        if !(picker.value as? String ?? "").isEmpty { pickerValue = true }
+                        pickerValue = fourGB(picker)
+                        // Use a real tap, not a programmatic selection. Require both
+                        // alternative amounts to distinguish the menu from its label.
+                        picker.tap()
+                        opened = one.waitForExistence(timeout: 6) && eight.exists && off.exists
+                        let outside = elements["Dismiss context menu"].firstMatch
+                        if opened || outside.exists { capture("storage-ax5-picker") }
+                        if outside.exists && outside.isHittable {
+                            outside.tap()
+                        } else if opened {
+                            app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.15)).tap()
+                        }
+                        dismissed = opened && one.waitForNonExistence(timeout: 6) && !eight.exists
+                        if dismissed, picker.waitForExistence(timeout: 5) {
+                            unchanged = picker.label == "Cache Played Music" && fourGB(picker)
+                        }
                     }
                 }
                 if let frame = visible[.note], exactNote {
@@ -538,9 +569,20 @@ extension MediaNavigationTests {
             }
             if captures == 6 || step == 16 || (reachedAbout && visible.isEmpty) { break }
 
-            // Leave a substantial overlap and hold before release to suppress momentum.
-            // Bring a newly exposed heading near the top, then continue through the link.
-            var distance = viewport.height * 0.62
+            // The first pass put the bottom of the picker below the safe area.
+            // Re-measure after a short drag starting above the picker, before a
+            // full gesture can carry it past the navigation bar.
+            if !pickerInView, let frame = visible[.picker], frame.maxY > bottom {
+                let lift = max(106, min(150, frame.maxY - bottom + 96))
+                let origin = app.coordinate(withNormalizedOffset: .zero).withOffset(
+                    CGVector(dx: screen.width / 2, dy: max(top + 180, frame.minY - 30) - screen.minY)
+                )
+                origin.press(forDuration: 0.05, thenDragTo: origin.withOffset(CGVector(dx: 0, dy: -lift)),
+                             withVelocity: .slow, thenHoldForDuration: 0.45)
+                continue
+            }
+            // Preserve overlap through the full note, usage and disclosure row.
+            var distance = viewport.height * (visible.isEmpty ? 0.62 : 0.48)
             if let first = visible[.heading] ?? visible[.picker], first.minY > top + viewport.height * 0.35 {
                 distance = min(distance, first.minY - top - 16)
             } else if let link = visible[.link], link.maxY > bottom {
@@ -558,13 +600,86 @@ extension MediaNavigationTests {
         continueAfterFailure = true
         XCTAssertTrue(pickerInView, "Cache Played Music row fully visible")
         XCTAssertTrue(pickerHit, "Cache Played Music control enabled and hittable")
-        XCTAssertTrue(pickerValue, "Cache Played Music announces its limit")
+        XCTAssertTrue(pickerValue, "Cache Played Music exposes 4 GB")
+        XCTAssertTrue(opened, "One tap opened the limit menu")
+        XCTAssertTrue(dismissed, "Dismissed the menu without selecting another limit")
+        XCTAssertTrue(unchanged, "The same picker still exposes 4 GB")
         XCTAssertTrue(noteHeight > 0, "Exact note is a separate text element")
         XCTAssertTrue(noteHeight > 160, "Expected accessibility-sized wrapping")
         XCTAssertTrue(covered >= noteHeight - 1, "Overlapping captures must cover the whole note")
         XCTAssertTrue(usageInView, "Complete cache usage line announcing space used")
         XCTAssertTrue(linkInView, "Cached Music link fully visible")
         XCTAssertTrue(linkHit, "Cached Music link enabled and hittable")
+
+        // Do not select Off on a populated or unmeasurable cache. Never accept a clear prompt.
+        let clear = elements.matching(NSPredicate(format:
+            "identifier == 'clear-music-cache' OR label IN %@",
+            ["Clear Music Cache", "Clearing cached music…", "Couldn’t Load Cached Music"] as NSArray
+        )).firstMatch
+        guard empty, usageInView, linkHit, !clear.exists else { return XCTFail("Expected 0 bytes of 4 GB") }
+        guard dismissed, unchanged else { return XCTFail("Expected original limit after dismissal") }
+        let picker = control("Cache Played Music", id: "cache-played-music")
+        guard position(picker, in: app, viewport: viewport, above: true), fourGB(picker) else {
+            return XCTFail("Return to the 4 GB limit")
+        }
+        picker.tap()
+        guard one.waitForExistence(timeout: 6), eight.exists, off.exists, off.isHittable else {
+            return XCTFail("Off action in the open menu")
+        }
+        off.tap()
+        guard one.waitForNonExistence(timeout: 6), !eight.exists, !app.alerts.firstMatch.exists else {
+            return XCTFail("No confirmation expected for an empty cache")
+        }
+        verifyOff(in: app, viewport: viewport, name: "storage-ax5-off")
+        app.terminate()
+        guard app.wait(for: .notRunning, timeout: 8) else { return XCTFail("Wharf did not terminate") }
+        launchAndOpenSettings(app)
+        verifyOff(in: app, viewport: viewport, name: "storage-ax5-reopened")
+    }
+
+    /// Move both ways. A button may exist offscreen, so measure it again after each drag.
+    @MainActor
+    private func position(_ row: XCUIElement, in app: XCUIApplication, viewport: CGRect,
+                          above: Bool = false, readOnly: Bool = false) -> Bool {
+        let root = app.coordinate(withNormalizedOffset: .zero)
+        for _ in 0..<16 {
+            let frame = row.exists ? row.frame : .zero
+            if !frame.isEmpty, viewport.contains(frame), readOnly || row.isHittable { return true }
+            let limit = viewport.height * 0.55
+            let offset = frame.isEmpty ? (above ? -limit : limit) : frame.midY - viewport.midY
+            let distance = min(limit, max(-limit, offset))
+            let y = distance > 0 ? viewport.maxY - 24 : viewport.minY + 48
+            let from = root.withOffset(CGVector(dx: viewport.midX, dy: y))
+            let to = from.withOffset(CGVector(dx: 0, dy: -distance))
+            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.4)
+        }
+        return false
+    }
+
+    @MainActor
+    private func verifyOff(in app: XCUIApplication, viewport: CGRect, name: String) {
+        let elements = app.descendants(matching: .any)
+        let sheet = elements.matching(NSPredicate(format: "identifier == 'settings-sheet' OR label IN %@",
+                                                 ["Appearance", "Look Up Lyrics Online", "Done"] as NSArray)).firstMatch
+        guard sheet.waitForExistence(timeout: 10) else { return XCTFail("Settings did not open") }
+        let picker = elements.matching(NSPredicate(format:
+            "identifier == 'cache-played-music' OR label == 'Cache Played Music'"
+        )).firstMatch
+        guard position(picker, in: app, viewport: viewport) else { return XCTFail("Off picker not in view") }
+        capture(name)
+        XCTAssertEqual(picker.label, "Cache Played Music")
+        XCTAssertTrue(picker.isEnabled && picker.isHittable)
+        XCTAssertEqual(picker.value as? String, "Off")
+        let used = elements.matching(NSPredicate(format:
+            "identifier == 'music-cache-usage' OR label MATCHES %@", #"0\s*bytes used"#
+        )).firstMatch
+        guard position(used, in: app, viewport: viewport, readOnly: true) else { return XCTFail("Off usage not in view") }
+        XCTAssertEqual(used.label.filter { !$0.isWhitespace }, "0bytesused")
+        XCTAssertFalse(elements.matching(NSPredicate(format:
+            "identifier == 'manage-cached-music' OR label == 'Cached Music'"
+        )).firstMatch.exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        capture(name + "-usage")
     }
 }
 
