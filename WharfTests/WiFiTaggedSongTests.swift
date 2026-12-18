@@ -138,8 +138,8 @@ struct WiFiTaggedSongTests {
         let player = playback.player
         let deadline = ContinuousClock.now + .seconds(live ? 145 : 15)
         var first: Double?
-        var segment: (wall: Double, media: Double)?
-        var last: (wall: Double, media: Double)?
+        var finishing = false
+        var last: (uptime: Double, media: Double)?
         var previous = Date().timeIntervalSince1970
         while ContinuousClock.now < deadline {
             if case .failed = playback.phase { throw Failure.stream }
@@ -148,28 +148,36 @@ struct WiFiTaggedSongTests {
             let time = player.currentTime().seconds
             let ready = playback.phase == .ready && player.currentItem?.status == .readyToPlay
             let playing = ready && playback.isPlaying && !playback.isBuffering && player.timeControlStatus == .playing && player.rate > 0
-            if playing, time.isFinite, (0...seconds + 1).contains(time) {
-                if first == nil { first = time }
-                if segment == nil { segment = (max(previous, now - min(time, 0.02)), time) }
-                if let segment, now - segment.wall >= 3, time - segment.media >= 3 {
-                    report.playing = segment.wall
-                    report.until = now
+            if first == nil, playing, time.isFinite, (0...seconds + 1).contains(time) {
+                first = time
+                report.playing = max(previous, now - min(time, 0.02))
+            }
+            if let first {
+                // One continuous trial from the first playing sample. The final
+                // pause may precede delivery of the natural EOF notification.
+                let ending = live && ready && player.timeControlStatus == .paused && player.rate == 0 && abs(time - seconds) < 0.1
+                guard time.isFinite, (0...seconds + 1).contains(time), !playback.isBuffering,
+                      ending || (playing && !finishing) else { throw Failure.clock }
+                finishing = ending
+                let uptime = ProcessInfo.processInfo.systemUptime
+                if let last {
+                    let gap = uptime - last.uptime
+                    guard (0...1).contains(gap), time >= last.media else { throw Failure.clock }
+                    report.gapMS = max(report.gapMS, Int(gap * 1000))
                 }
-            } else { segment = nil }
-            if let first, time.isFinite, (0...seconds + 1).contains(time) {
-                if let last { report.gapMS = max(report.gapMS, Int((now - last.wall) * 1000)) }
-                if time > (last?.media ?? -1) { last = (now, time) }
+                if time > (last?.media ?? -1) { last = (uptime, time) }
                 report.progress = time - first
                 report.end = time
+                if playing, report.progress >= 3, now - report.playing >= 3 { report.until = now }
                 if !live, playing, report.progress >= 0.75 { return }
-                if live, playback.lyricsAtEnd, player.timeControlStatus == .paused, player.rate == 0 {
+                if ending, playback.lyricsAtEnd {
                     print("WHARF_REPLAY_CLOCK \(Int(time * 1000)) \(report.gapMS)")
-                    guard ready, first < 1, report.playing > 0, abs(time - seconds) < 0.1 else { throw Failure.clock }
+                    guard first < 1, report.until > 0 else { throw Failure.clock }
                     return
                 }
             }
             previous = now
-            try await Task.sleep(for: .milliseconds(report.playing == 0 ? 10 : 50))
+            try await Task.sleep(for: .milliseconds(report.until == 0 ? 10 : 50))
         }
         throw Failure.clock
     }

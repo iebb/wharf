@@ -95,7 +95,7 @@ def song(root):
 def play(root, env, phase):
     report = replay.launch_test(root, env, phase, 'WiFiTaggedSongTests/play()', lambda out: wifi.diagnostics(out, {}))
     replay.require(report['phase'] == phase and report['id'] and 0.75 <= report['progress'] < 105 and
-                   type(report['gapMS']) is int and 0 <= report['gapMS'] <= 145000, 'Missing playback')
+                   type(report['gapMS']) is int and 0 <= report['gapMS'] <= 1000, 'Missing playback')
     print(f"Tagged M4A: AV progressMs={int(1000 * report['progress'])} maxGapMs={report['gapMS']}", flush=True)
     return report
 
@@ -123,8 +123,9 @@ def verify(server, live, size):
                    extra.sent == extra.expected == size and
                    any(0 < r.interrupted < extra.at and r.sent < r.expected for r in media) and
                    live['playing'] + 3 <= extra.at <= live['until'], 'Unproved interrupted refill')
-    before = sum(r.sent for r in media if r.at < extra.at)
-    print(f'Tagged M4A: pre-refill media bytes={before} abandoned writes={outstanding} '
+    earlier_request_bytes = sum(r.sent for r in media if r.at < extra.at)
+    print(f'Tagged M4A: final bytes for media requests started before refill={earlier_request_bytes} '
+          f'abandoned writes={outstanding} '
           f'whole If-Match GETs=1 extra bytes={size} afterMs={int((extra.at - live["playing"]) * 1000)}', flush=True)
 
 
