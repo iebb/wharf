@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import Testing
@@ -20,6 +21,48 @@ struct MusicRefillGuardTests {
     private func open(_ store: OfflinePlaybackStore, _ ticket: OfflinePlaybackReservation) throws -> FileHandle {
         FileHandle(fileDescriptor: try store.openCaptureFile(ticket), closeOnDealloc: true)
     }
+
+    #if DEBUG
+    @Test func retryAfterPlaybackFailurePreservesPlayingAndPausedIntent() async throws {
+        @MainActor func until(_ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(8)
+            while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+            try #require(ready())
+        }
+
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let file = FileRef(location: .local, directory: "", name: "Track.m4a", size: nil)
+        try await DebugMediaFixtures.writeAudio(to: model.localRoot.appending(path: file.name), seconds: 9,
+                                                frequency: 440, tags: [])
+        let playback = PlaybackController(model: model)
+        playback.player.isMuted = true
+        do {
+            defer { playback.close() }
+            try #require(playback.start([file], at: 0))
+            try await until { playback.player.timeControlStatus == .playing && playback.elapsed > 0.1 }
+            for paused in [false, true] {
+                if paused { playback.pause() }
+                let item = try #require(playback.player.currentItem)
+                let id = playback.itemID
+                NotificationCenter.default.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: item)
+                try await until { playback.phase == .failed(.read(code: "other")) }
+                let position = playback.elapsed
+                playback.retry()
+                try await until { playback.phase == .ready && playback.player.currentItem?.status == .readyToPlay }
+                #expect(playback.itemID != id && playback.current == file)
+                #expect(playback.player.currentItem !== item)
+                if paused {
+                    #expect(playback.player.timeControlStatus == .paused)
+                    #expect(abs(playback.player.currentTime().seconds - position) < 0.05)
+                } else {
+                    try await until { playback.player.timeControlStatus == .playing && playback.elapsed > position + 0.1 }
+                }
+            }
+        }
+        await model.mediaHistory.waitForPersistence()
+    }
+    #endif
 
     enum Fence: CaseIterable, Sendable {
         case pauseOrSkip, clear, disable, reduce, removeSameTrack, invalidateOwner
