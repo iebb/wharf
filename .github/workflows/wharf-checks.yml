@@ -19,6 +19,8 @@ concurrency:
 
 env:
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  FOCUSED_CONTROLS: >-
+    ${{ startsWith(github.event.head_commit.message, 'Player checks: targeted') }}
   QUEUE_ONLY: >-
     ${{ startsWith(github.event.head_commit.message, 'Player checks: first tap') ||
         startsWith(github.event.head_commit.message, 'Player checks: queue only') }}

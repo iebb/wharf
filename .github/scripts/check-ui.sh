@@ -32,7 +32,12 @@ case "$lane" in
       )
       minimum=9
     fi
-    if [[ "${QUEUE_ONLY:-false}" == true ]]; then
+    if [[ "${FOCUSED_CONTROLS:-false}" == true && "$lane" == tablet ]]; then
+      cases=(MediaNavigationTests/testTabletToolbarShareTop MediaNavigationTests/testTabletToolbarShareBottom
+             MediaNavigationTests/testTabletToolbarMoreTop MediaNavigationTests/testTabletToolbarMoreBottom
+             MediaNavigationTests/testTabletToolbarMoreCenter TabletVideoTests/testDarkTideTurningAndStatusArea)
+      minimum=6
+    elif [[ "${QUEUE_ONLY:-false}" == true || "${FOCUSED_CONTROLS:-false}" == true ]]; then
       # A scoped result proves only this flow. Keep default lanes unchanged.
       cases=(MediaNavigationTests/testLocalMusicPlaybackAndQueue)
       minimum=1

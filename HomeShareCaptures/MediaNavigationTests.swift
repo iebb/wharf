@@ -334,7 +334,8 @@ final class MediaNavigationTests: XCTestCase {
     @MainActor
     private func capture(_ state: String) {
         // The toolbar probes reuse picker helpers, but never capture their failure screens.
-        if name.contains("testTabletToolbar"), state != "tablet-header" { return }
+        if name.contains("testTabletToolbar"), state != "tablet-header",
+           !["more-top", "more-bottom", "more-center"].contains(state) { return }
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = "WharfMedia-\(state)"
         attachment.lifetime = .keepAlways
@@ -421,7 +422,12 @@ extension MediaNavigationTests {
 
 extension MediaNavigationTests {
     private enum ToolbarAction { case share, more }
-    private enum ToolbarEdge { case top, bottom }
+    private enum ToolbarEdge { case top, bottom, center }
+
+    @MainActor
+    func testTabletToolbarMoreCenter() throws {
+        try checkTabletToolbar(.more, edge: .center)
+    }
 
     @MainActor
     func testTabletToolbarShareTop() throws {
@@ -495,7 +501,8 @@ extension MediaNavigationTests {
         // Native AX frames can be only 36 pt tall. Touch 1 pt inside a 44 pt target in app coordinates.
         let bounds = app.frame
         let target = action == .share ? first : second
-        let point = CGPoint(x: target.midX, y: target.midY + (edge == .top ? -21 : 21))
+        let offset: CGFloat = edge == .center ? 0 : (edge == .top ? -21 : 21)
+        let point = CGPoint(x: target.midX, y: target.midY + offset)
         print("WHARF_TABLET_BAR action=\(action) edge=\(edge) done=\(left) share=\(first) options=\(second) point=\(point)")
         guard bounds.width > bounds.height, !target.isEmpty, bounds.contains(point) else {
             return XCTFail("Expected an on-screen landscape toolbar target")
@@ -504,14 +511,16 @@ extension MediaNavigationTests {
             dx: (point.x - bounds.minX) / bounds.width, dy: (point.y - bounds.minY) / bounds.height
         )).tap()
 
-        // No capture helpers, target taps or fallback taps after the probe. Close before reporting a miss.
+        // No additional taps. Capture only the synthetic player's menu, never a Share surface.
         let opened: Bool
         switch action {
         case .more:
             let showedInfo = info.waitForExistence(timeout: 8) && info.isHittable
             let closedPlayerAction = app.descendants(matching: .any)["Close Player"].firstMatch.exists
             print("WHARF_TABLET_MENU edge=\(edge) info=\(showedInfo) close=\(closedPlayerAction)")
-            opened = showedInfo && !activity.exists && !shared.exists
+            let notSharing = !activity.exists && !shared.exists
+            if notSharing { capture("more-\(edge)") }
+            opened = showedInfo && notSharing
         case .share:
             let sheetOpened = activity.waitForExistence(timeout: 12)
             let filenameVisible = shared.waitForExistence(timeout: 4)
@@ -519,7 +528,7 @@ extension MediaNavigationTests {
             opened = sheetOpened && filenameVisible && !info.exists
         }
         app.terminate()
-        guard opened else { return XCTFail("One \(edge) edge tap must open the \(action) surface") }
+        guard opened else { return XCTFail("One \(edge) tap must open the \(action) surface") }
         print("WHARF_TABLET_BAR_HIT action=\(action) edge=\(edge)")
     }
 }
