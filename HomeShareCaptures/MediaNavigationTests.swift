@@ -333,9 +333,12 @@ final class MediaNavigationTests: XCTestCase {
 
     @MainActor
     private func capture(_ state: String) {
-        // The toolbar probes reuse picker helpers, but never capture their failure screens.
-        if name.contains("testTabletToolbar"), state != "tablet-header",
-           !["more-top", "more-bottom", "more-center"].contains(state) { return }
+        // No Share probe or picker failure may produce a toolbar attachment.
+        if name.contains("testTabletToolbar") {
+            guard name.contains("testTabletToolbarMore"),
+                  ["tablet-header", "more-top", "more-bottom", "more-center", "tablet-dismissed"].contains(state)
+            else { return }
+        }
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = "WharfMedia-\(state)"
         attachment.lifetime = .keepAlways
@@ -430,8 +433,13 @@ extension MediaNavigationTests {
     }
 
     @MainActor
+    func testTabletToolbarShareCenter() throws {
+        try checkTabletToolbar(.share, edge: .center)
+    }
+
+    @MainActor
     func testTabletToolbarShareTop() throws {
-        try checkTabletToolbar(.share, edge: .top, captureHeader: true)
+        try checkTabletToolbar(.share, edge: .top)
     }
 
     @MainActor
@@ -449,9 +457,57 @@ extension MediaNavigationTests {
         try checkTabletToolbar(.more, edge: .bottom)
     }
 
-    /// Each probe launches independently. Never dismiss or select anything on the resulting surface.
+    /// Read the player, its native bar and all three button frames in one AX pass.
+    /// The sidebar has its own navigation bar. Never use its controls as player targets.
     @MainActor
-    private func checkTabletToolbar(_ action: ToolbarAction, edge: ToolbarEdge, captureHeader: Bool = false) throws {
+    private struct ToolbarPlayer {
+        let bounds, bar, done, share, options, queueTab: CGRect
+        let position: String
+
+        init?(_ root: any XCUIElementSnapshot) {
+            let screen = root.frame
+            var bars: [CGRect] = []
+            var buttons: [String: [CGRect]] = [:]
+            var paused = false, cover = false
+            var clock: String?, queue: CGRect?
+            @MainActor func visit(_ node: any XCUIElementSnapshot, inBar: Bool) {
+                let frame = node.frame
+                let visible = !frame.isEmpty && screen.contains(CGPoint(x: frame.midX, y: frame.midY))
+                let playerBar = visible && node.elementType == .navigationBar &&
+                    (node.identifier == "Now Playing" || node.label == "Now Playing")
+                if playerBar { bars.append(frame) }
+                if visible {
+                    if node.label == "Lantern Row, The Moorings, From On My iPad", node.value as? String == "Paused" {
+                        paused = true
+                    }
+                    if node.label == "Playback Position" { clock = node.value as? String }
+                    if node.elementType == .button, node.isEnabled {
+                        if inBar { buttons[node.label, default: []].append(frame) }
+                        if node.label == "Cover", node.isSelected { cover = true }
+                        if node.label == "Up Next", !node.isSelected { queue = frame }
+                    }
+                }
+                for child in node.children { visit(child, inBar: inBar || playerBar) }
+            }
+            visit(root, inBar: false)
+            guard paused, cover, let clock, !clock.isEmpty, let queue,
+                  bars.count == 1, let bar = bars.first,
+                  let done = buttons["Done"], done.count == 1,
+                  let share = buttons["Share"], share.count == 1,
+                  let options = buttons["Player Options"], options.count == 1 else { return nil }
+            bounds = screen
+            self.bar = bar
+            self.done = done[0]
+            self.share = share[0]
+            self.options = options[0]
+            queueTab = queue
+            position = clock
+        }
+    }
+
+    /// One launch and one toolbar touch. Only More center follows an action into Get Info.
+    @MainActor
+    private func checkTabletToolbar(_ action: ToolbarAction, edge: ToolbarEdge) throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad only")
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -462,73 +518,114 @@ extension MediaNavigationTests {
         app.launch()
         visible(app.buttons["media-music"].firstMatch, "Music on iPad").tap()
         openMusicFolder("Harbour Music", in: app, device: "On My iPad")
-        let track = "Lantern Row, The Moorings"
-        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", track)).firstMatch
-        // Play All is the control being tapped. Resolve the row as text,
-        // then verify the exact playing track again on the paused surface.
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Lantern Row, The Moorings'")).firstMatch
         let play = visible(app.buttons["Play All"].firstMatch, "Play All in Harbour Music")
         XCTAssertTrue(row.waitForExistence(timeout: 12), "Tagged Lantern Row in Harbour Music")
+        let pause = app.buttons["Pause Lantern Row"].firstMatch
+        let resume = app.buttons["Play Lantern Row"].firstMatch
         play.tap()
-        visible(app.buttons["Pause Lantern Row"].firstMatch, "Pause before toolbar check").tap()
-        visible(app.buttons["Play Lantern Row"].firstMatch, "Paused on Lantern Row")
-        let paused = app.descendants(matching: .any).matching(NSPredicate(
-            format: "label == %@ AND value == 'Paused'", "\(track), From On My iPad"
-        )).firstMatch
-        XCTAssertTrue(paused.waitForExistence(timeout: 12), "Paused local fixture")
+        // While the recording is advancing, make only one readiness check before pausing.
+        XCTAssertTrue(pause.wait(for: \.isHittable, toEqual: true, timeout: 12), "Pause Lantern Row")
+        pause.tap()
+        XCTAssertTrue(resume.wait(for: \.isHittable, toEqual: true, timeout: 12), "Paused on Lantern Row")
 
+        let all = app.descendants(matching: .any)
+        let activity = NSPredicate(format:
+            "identifier == 'ActivityListView' OR identifier BEGINSWITH 'com.apple.UIKit.activity.' OR label == 'Save to Files'"
+        )
+        let filename = NSPredicate(format: "label IN %@", ["01 Lantern Row", "01 Lantern Row.m4a"])
+        let sharing = NSCompoundPredicate(orPredicateWithSubpredicates: [activity, filename])
+        let copyLabels = ["Copy To…", "Copy To...", "Copy To"]
+        let menu = NSPredicate(format: "label IN %@", ["Get Info", "Close Player"] + copyLabels)
+        let eitherSurface = all.matching(NSCompoundPredicate(orPredicateWithSubpredicates: [menu, sharing])).firstMatch
         let bar = app.navigationBars["Now Playing"].firstMatch
-        let done = visible(bar.buttons["Done"].firstMatch, "Done in the native toolbar")
-        let share = visible(bar.buttons["Share"].firstMatch, "Share in the native toolbar")
-        let more = visible(bar.descendants(matching: .any)["Player Options"].firstMatch, "Player Options in the native toolbar")
-        let info = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Get Info'")).firstMatch
-        let shared = app.descendants(matching: .any).matching(NSPredicate(
-            format: "label IN %@", ["01 Lantern Row", "01 Lantern Row.m4a"]
-        )).firstMatch
-        // Require new system activity UI as well as the exact filename, not the player's Share button.
-        let activity = app.descendants(matching: .any).matching(NSPredicate(
-            format: "identifier == 'ActivityListView' OR identifier BEGINSWITH 'com.apple.UIKit.activity.' OR label == 'Save to Files'"
-        )).firstMatch
-        guard !info.exists, !shared.exists, !activity.exists else {
-            return XCTFail("Expected only the paused player before tapping")
-        }
-        if captureHeader { capture("tablet-header") }
-
-        let left = done.frame, first = share.frame, second = more.frame
+        // Hittability isn't part of XCUIElementSnapshot. Check it once per control while paused.
+        XCTAssertTrue(bar.buttons["Done"].firstMatch.isHittable, "Done in the native toolbar")
+        XCTAssertTrue(bar.buttons["Share"].firstMatch.isHittable, "Share in the native toolbar")
+        XCTAssertTrue(bar.buttons["Player Options"].firstMatch.isHittable, "Player Options in the native toolbar")
+        guard !eitherSurface.exists else { return XCTFail("Expected only the paused player before tapping") }
+        let initial = try app.snapshot()
+        let player = try XCTUnwrap(ToolbarPlayer(initial),
+            "Expected paused Lantern Row on Cover and one Now Playing bar with independent Done, Share and Player Options")
+        let bounds = player.bounds, left = player.done, first = player.share, second = player.options
         XCTAssertLessThanOrEqual(abs(first.midY - left.midY), 2)
         XCTAssertLessThanOrEqual(abs(second.midY - left.midY), 2)
         XCTAssertGreaterThanOrEqual(second.midX - first.midX, 44)
 
-        // Native AX frames can be only 36 pt tall. Touch 1 pt inside a 44 pt target in app coordinates.
-        let bounds = app.frame
+        // Native AX frames can be only 36 pt tall. Never clamp the ±21 pt probes to that frame.
         let target = action == .share ? first : second
         let offset: CGFloat = edge == .center ? 0 : (edge == .top ? -21 : 21)
         let point = CGPoint(x: target.midX, y: target.midY + offset)
-        print("WHARF_TABLET_BAR action=\(action) edge=\(edge) done=\(left) share=\(first) options=\(second) point=\(point)")
+        print("WHARF_TABLET_BAR action=\(action) edge=\(edge) done=\(left) share=\(first) options=\(second) point=\(point) bar=\(player.bar) app=\(bounds)")
         guard bounds.width > bounds.height, !target.isEmpty, bounds.contains(point) else {
             return XCTFail("Expected an on-screen landscape toolbar target")
         }
+        let moreCenter = action == .more && edge == .center
+        if moreCenter { capture("tablet-header") }
         app.coordinate(withNormalizedOffset: CGVector(
             dx: (point.x - bounds.minX) / bounds.width, dy: (point.y - bounds.minY) / bounds.height
         )).tap()
 
-        // No additional taps. Capture only the synthetic player's menu, never a Share surface.
+        // Don't dump an AX hierarchy or attach an image on an unexpected surface.
+        let info = all.matching(NSPredicate(format: "label == 'Get Info'")).firstMatch
         let opened: Bool
         switch action {
         case .more:
-            let showedInfo = info.waitForExistence(timeout: 8) && info.isHittable
-            let closedPlayerAction = app.descendants(matching: .any)["Close Player"].firstMatch.exists
-            print("WHARF_TABLET_MENU edge=\(edge) info=\(showedInfo) close=\(closedPlayerAction)")
-            let notSharing = !activity.exists && !shared.exists
-            if notSharing { capture("more-\(edge)") }
-            opened = showedInfo && notSharing
+            let showedInfo = info.wait(for: \.isHittable, toEqual: true, timeout: 8)
+            let close = all["Close Player"].firstMatch.isHittable
+            let copy = all.matching(NSPredicate(format: "label IN %@", copyLabels)).firstMatch.isHittable
+            // The permanent Up Next segment below the transport is not a menu action.
+            let next = all.matching(NSPredicate(format: "label == 'Up Next'")).allElementsBoundByIndex.contains {
+                !$0.frame.intersects(player.queueTab) && $0.isHittable
+            }
+            print("WHARF_TABLET_MENU edge=\(edge) info=\(showedInfo) close=\(close) copy=\(copy) next=\(next)")
+            opened = showedInfo && close && copy && next && !all.matching(sharing).firstMatch.exists
         case .share:
-            let sheetOpened = activity.waitForExistence(timeout: 12)
-            let filenameVisible = shared.waitForExistence(timeout: 4)
+            let sheetOpened = all.matching(activity).firstMatch.waitForExistence(timeout: 12)
+            let filenameVisible = all.matching(filename).firstMatch.waitForExistence(timeout: 4)
             print("WHARF_TABLET_SHARE edge=\(edge) sheet=\(sheetOpened) filename=\(filenameVisible)")
-            opened = sheetOpened && filenameVisible && !info.exists
+            opened = sheetOpened && filenameVisible && !all.matching(menu).firstMatch.exists
         }
+        guard opened else {
+            app.terminate()
+            return XCTFail("One \(edge) tap must open only the \(action) surface")
+        }
+        if action == .more { capture("more-\(edge)") }
+
+        if moreCenter {
+            info.tap()
+            let infoBar = app.navigationBars["Get Info"].firstMatch
+            let done = infoBar.buttons["Done"].firstMatch
+            guard done.wait(for: \.isHittable, toEqual: true, timeout: 8) else {
+                app.terminate()
+                return XCTFail("Get Info must open the file details sheet")
+            }
+            // LabeledContent can expose a combined label or a label/value pair.
+            for (key, value) in [("Name", "01 Lantern Row.m4a"), ("Location", "On My iPad")] {
+                let field = NSPredicate(format: "label == %@ OR (label == %@ AND value == %@)", "\(key), \(value)", key, value)
+                guard all.matching(field).firstMatch.exists else {
+                    app.terminate()
+                    return XCTFail("Get Info must show the local recording's exact \(key)")
+                }
+            }
+            done.tap()
+            guard infoBar.waitForNonExistence(timeout: 8) else {
+                app.terminate()
+                return XCTFail("Done must dismiss Get Info")
+            }
+        } else {
+            // Blank lower sidebar, outside both the trailing popover and the centered system sheet.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.8)).tap()
+        }
+        guard eitherSurface.waitForNonExistence(timeout: 8), resume.isHittable else {
+            app.terminate()
+            return XCTFail("Dismissing \(action) must return to paused Lantern Row")
+        }
+        let final = try app.snapshot()
+        let restored = try XCTUnwrap(ToolbarPlayer(final), "Lantern Row must still be paused on Cover")
+        XCTAssertTrue(restored.position == player.position, "Dismissing \(action) must not move the playback clock")
+        if moreCenter { capture("tablet-dismissed") }
         app.terminate()
-        guard opened else { return XCTFail("One \(edge) tap must open the \(action) surface") }
         print("WHARF_TABLET_BAR_HIT action=\(action) edge=\(edge)")
     }
 }
