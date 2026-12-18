@@ -1,6 +1,7 @@
 """Disposable, runner-local WebDAV proof. Never write media, keys or results to the checkout."""
 import array
 import base64
+from contextlib import contextmanager
 import hashlib
 import hmac
 import http.server
@@ -74,7 +75,7 @@ def report_checkpoint(output):
         print(f'Observed AV endMs={int(end)} maxAdvanceGapMs={int(gap)}', flush=True)
 
 
-def command(*args, **kwargs):
+def command(*args, checkpoint=report_checkpoint, **kwargs):
     # No command takes a private key value, password or authorization header as an argument.
     remaining = DEADLINE - time.monotonic()
     require(remaining > 0, 'Replay deadline reached')
@@ -83,11 +84,11 @@ def command(*args, **kwargs):
     try:
         result = subprocess.run(args, capture_output=True, timeout=remaining, **kwargs)
     except subprocess.TimeoutExpired as exc:
-        report_checkpoint((exc.stdout or b'') + (exc.stderr or b''))
+        checkpoint((exc.stdout or b'') + (exc.stderr or b''))
         raise RuntimeError(f'{Path(args[0]).name} {args[1]} reached replay deadline') from None
     tagged_phase = TAGGED and args[:2] == ('xcodebuild', 'test-without-building')
     if result.returncode or tagged_phase:
-        report_checkpoint(result.stdout + result.stderr)
+        checkpoint(result.stdout + result.stderr)
     if result.returncode:
         # Only emitted after both baseline EOFs and the cache-off policy checks.
         if tagged_phase and re.search(rb'WHARF_REPLAY_STEP baselinecounters\b', result.stdout + result.stderr):
@@ -199,7 +200,10 @@ class DAV(http.server.BaseHTTPRequestHandler):
             self.send_header(name.replace('_', '-'), value)
         self.end_headers()
         if self.command != 'HEAD':
-            self.wfile.write(data)
+            self.write_payload(data)
+
+    def write_payload(self, data):
+        self.wfile.write(data)
 
     def prop(self, path):
         audio = self.server.files.get(path)
@@ -277,7 +281,7 @@ class DAV(http.server.BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_PROPFIND = serve
 
 
-def phase(root, env, name):
+def launch_test(root, env, name, selector, checkpoint=report_checkpoint):
     device = env['DEVICE']
     result = root / (name + '.xcresult')
     print('Replay phase:', name, flush=True)
@@ -290,11 +294,15 @@ def phase(root, env, name):
             '-derivedDataPath', Path(os.environ['RUNNER_TEMP']) / 'WharfDD', '-destination', f'platform=iOS Simulator,id={device}',
             '-disableAutomaticPackageResolution', '-onlyUsePackageVersionsFromResolvedFile', '-skipPackageUpdates',
             '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics', 'never', '-resultBundlePath', result,
-            '-only-testing:WharfTests/WebDAVReplayTests', env=launch)
+            '-only-testing:WharfTests/' + selector, env=launch, checkpoint=checkpoint)
     summary = json.loads(command('xcrun', 'xcresulttool', 'get', 'test-results', 'summary', '--path', result))
     require(summary['passedTests'] == 1 and summary['failedTests'] == summary['skippedTests'] == 0, 'Test missing or skipped')
     home = Path(command(*SIM, 'get_app_container', device, 'ad.neko.wharf', 'data'))
-    report = json.loads((home / 'Library' / 'Caches' / f"Replay-{env['RUN']}-{name}.json").read_text())
+    return json.loads((home / 'Library' / 'Caches' / f"Replay-{env['RUN']}-{name}.json").read_text())
+
+
+def phase(root, env, name):
+    report = launch_test(root, env, name, 'WebDAVReplayTests')
     require(report['phase'] == name and set(report['songs']) == {'East', 'West'}, 'Incomplete native report')
     if name != 'baseline':
         if TAGGED:
@@ -312,7 +320,7 @@ def phase(root, env, name):
     return report
 
 
-def offline(root, env, address):
+def offline(root, env, address, play=phase):
     # The HTTP server (including all handlers) is gone. A separate TCP tripwire
     # watches the old port continuously, serving no protocol, media, or TLS.
     with socket.socket() as wire:
@@ -332,7 +340,7 @@ def offline(root, env, address):
         observer.start()
         require(ready.wait(1), 'Provider detector did not start')
         try:
-            report = phase(root, env, 'offline')
+            report = play(root, env, 'offline')
         finally:
             stop.set()
             observer.join(1)
@@ -344,16 +352,12 @@ def offline(root, env, address):
         return report
 
 
-def run(root, device, nonce, files, baseline):
-    if SHORT_CONTROL:
-        # Distinguish rejection after an interrupted range from failure on
-        # clean streams small enough for one 32 KiB read. This is NOT a retry
-        # or a substitute for the ordinary M4As, which remain a blocking test.
-        print('Diagnostic only: two short AAC clips below 32 KiB', flush=True)
-        files = {'/East/Track.m4a': tone(root, 'East', 330, 2), '/West/Track.m4a': tone(root, 'West', 550, 3)}
-        require(all(0 < len(data) < 32768 for data in files.values()), 'Short control outside its size class')
-    elif not TAGGED:
-        files = {'/East/Track.m4a': tone(root, 'East', 330, 12), '/West/Track.m4a': tone(root, 'West', 550, 17)}
+def ordinary(root):
+    return {'/East/Track.m4a': tone(root, 'East', 330, 12), '/West/Track.m4a': tone(root, 'West', 550, 17)}
+
+
+@contextmanager
+def fixture(root, device, nonce, files, handler=DAV):
     context = tls(root, device)
     password = secrets.token_hex(16)
     (root / 'auth').write_text(password)
@@ -362,7 +366,7 @@ def run(root, device, nonce, files, baseline):
         env['TAGGED'] = '1'
     if SHORT_CONTROL:
         env['SHORT_CONTROL'] = '1'
-    with Origin((HOST, 0), DAV) as server:
+    with Origin((HOST, 0), handler) as server:
         server.filename, server.mime = ('Track.flac', 'audio/flac') if TAGGED else ('Track.m4a', 'audio/mp4')
         server.context = context
         address = server.server_address
@@ -375,16 +379,35 @@ def run(root, device, nonce, files, baseline):
             env[path.split('/')[1].upper()] = digest
             server.spans[path] = []
         server.auth = 'Basic ' + base64.b64encode(('fixture:' + password).encode()).decode()
-        tagged_media = {}
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            captured = phase(root, env, 'baseline' if baseline else 'capture')
+            yield server, env
         finally:
             server.shutdown()
             worker.join()
             server.server_close()
             (root / 'auth').unlink()
+
+
+def run(root, device, nonce, files, baseline):
+    if SHORT_CONTROL:
+        # Distinguish rejection after an interrupted range from failure on
+        # clean streams small enough for one 32 KiB read. This is NOT a retry
+        # or a substitute for the ordinary M4As, which remain a blocking test.
+        print('Diagnostic only: two short AAC clips below 32 KiB', flush=True)
+        files = {'/East/Track.m4a': tone(root, 'East', 330, 2), '/West/Track.m4a': tone(root, 'West', 550, 3)}
+        require(all(0 < len(data) < 32768 for data in files.values()), 'Short control outside its size class')
+    elif not TAGGED:
+        files = ordinary(root)
+    tagged_media = {}
+    server = None
+    try:
+        with fixture(root, device, nonce, files) as (server, env):
+            address = server.server_address
+            captured = phase(root, env, 'baseline' if baseline else 'capture')
+    finally:
+        if server is not None:
             print(f'DAV requests={len(server.calls)} PROPFIND={server.calls.count("PROPFIND")} GET={server.calls.count("GET")} failures={len(server.errors)}', flush=True)
             for path, spans in server.spans.items():
                 if TAGGED:
@@ -460,7 +483,7 @@ def run(root, device, nonce, files, baseline):
     return measurements
 
 
-def fresh(temp, files=None, baseline=False):
+def fresh(temp, files=None, baseline=False, *, perform=run):
     model, runtime = DESTINATIONS[os.getenv('DESTINATION', 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2')]
     nonce = str(uuid.uuid4())
     with tempfile.TemporaryDirectory(prefix='wharf-replay-', dir=temp) as root:
@@ -471,7 +494,7 @@ def fresh(temp, files=None, baseline=False):
             print('Preparing disposable simulator', flush=True)
             command(*SIM, 'bootstatus', device, '-b')
             print('Simulator booted; creating local media and disposable TLS identity', flush=True)
-            return run(Path(root), device, nonce, files, baseline)
+            return perform(Path(root), device, nonce, files, baseline)
         finally:
             for action in ['shutdown', 'delete']:
                 try:
@@ -482,12 +505,17 @@ def fresh(temp, files=None, baseline=False):
                         raise
 
 
-def main():
-    require(not sys.argv[1:] or TAGGED or SHORT_CONTROL, 'Unexpected replay arguments')
+def runner_temp():
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     temp = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
     require(Path.cwd() not in (temp, *temp.parents), 'Runner temp must be outside checkout')
+    return temp
+
+
+def main():
+    require(not sys.argv[1:] or TAGGED or SHORT_CONTROL, 'Unexpected replay arguments')
+    temp = runner_temp()
     if not TAGGED:
         return fresh(temp)
 
