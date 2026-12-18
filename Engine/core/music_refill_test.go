@@ -82,6 +82,9 @@ func TestStreamMusicRefillCanceledRange(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s, opens := musicFixtureFor(t, "a b.m4a", sample, func(r *http.Response) {
+		r.Request.Header.Set("Depth", "0")
+		r.Request.Header.Set("Referer", "https://dav.invalid/dav/")
+		r.Request.Header.Set("User-Agent", "rclone/test")
 		if r.ContentLength == int64(len(sample)) {
 			r.Body = musicCutBody(sample[:49152], cancel)
 		}
@@ -257,7 +260,8 @@ type musicTruncated struct{}
 func (musicTruncated) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 func TestStreamMusicRefillOnlyProvenInterruptions(t *testing.T) {
-	for _, mode := range []string{"whole", "mp3", "upstream cancellation", "truncated", "clean short", "no EOF", "closed badly", "trailer", "invalid auth", "weak", "no-store", "disk", "open", "write"} {
+	for _, mode := range []string{"whole", "mp3", "upstream cancellation", "truncated", "clean short", "no EOF", "closed badly", "trailer", "invalid auth", "invalid depth",
+		"foreign referer", "rewritten referer", "credential referer", "weak", "no-store", "disk", "open", "write"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -285,6 +289,14 @@ func TestStreamMusicRefillOnlyProvenInterruptions(t *testing.T) {
 					r.Trailer = http.Header{"X-Test": {"invalid"}}
 				case "invalid auth":
 					r.Request.SetBasicAuth("wrong", "test")
+				case "invalid depth":
+					r.Request.Header.Set("Depth", "1")
+				case "foreign referer":
+					r.Request.Header.Set("Referer", "https://other.invalid/dav/")
+				case "rewritten referer":
+					r.Request.Header.Set("Referer", "https://dav.invalid/dav/music/")
+				case "credential referer":
+					r.Request.Header.Set("Referer", "https://user:test@dav.invalid/dav/")
 				case "weak":
 					r.Header.Set("ETag", `W/"v1"`)
 				case "no-store":
