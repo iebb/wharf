@@ -43,83 +43,90 @@ final class MediaNavigationTests: XCTestCase {
         capture("music-folder")
         playAll.tap()
 
-        let pause = visible(app.buttons["Pause Lantern Row"].firstMatch, "Playing Lantern Row")
-        if pad {
-            XCTAssertTrue(visible(music, "Music beside Now Playing").isSelected)
-            visible(app.buttons["Done"].firstMatch, "Minimize from the iPad detail pane")
-        }
-        let cover = app.buttons["Cover"].firstMatch
-        XCTAssertTrue(visible(cover, "Cover segment").isSelected)
-        // Pause can also appear while buffering. Require the actual media clock
-        // to advance, without depending on the system's duration formatting.
-        let position = app.descendants(matching: .any)["Playback Position"].firstMatch
-        XCTAssertTrue(position.waitForExistence(timeout: 10), "Player position")
-        func secondsPlayed() throws -> Int {
-            let text = try XCTUnwrap(position.value as? String)
-            let pieces = text.components(separatedBy: " of ")
-            XCTAssertEqual(pieces.count, 2)
-            let units = pieces[0].split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-            let first = try XCTUnwrap(units.first)
-            return pieces[0].contains("minute") ? 60 * first + (units.dropFirst().first ?? 0) : first
-        }
-        // Compare real clock readings. An XCTest predicate can remain queued
-        // on a busy runner even after a value has changed. Keep the 8s bound.
-        func subsequentReading(after previous: Int) throws -> Int {
-            let deadline = Date().addingTimeInterval(8)
-            var current = try secondsPlayed()
-            while current == previous && Date() < deadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.25))
-                current = try secondsPlayed()
+        // A separate live query for every attribute can outlast this recording.
+        // Keep the clock, spoken identity, selection and target in one AX tree.
+        typealias Reading = (seconds: Int, bounds: CGRect, cover: CGRect, pause: CGRect, tab: CGRect)
+        let track = "Lantern Row, The Moorings, From \(device)"
+        @MainActor func player(_ root: any XCUIElementSnapshot, queue: Bool) -> Reading? {
+            let bounds = root.frame
+            var nodes: [any XCUIElementSnapshot] = []
+            @MainActor func collect(_ node: any XCUIElementSnapshot) {
+                let frame = node.frame
+                if !frame.isEmpty, bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) {
+                    nodes.append(node)
+                }
+                for child in node.children { collect(child) }
             }
-            if current <= previous { capture("clock-stopped") }
-            XCTAssertGreaterThan(current, previous, "The player clock must advance on the same recording")
+            collect(root)
+            let buttons = nodes.filter { $0.elementType == .button && $0.isEnabled }
+            guard nodes.contains(where: { $0.label == track && $0.value as? String == "Playing" }),
+                  let text = nodes.first(where: { $0.label == "Playback Position" })?.value as? String,
+                  let pause = buttons.first(where: { $0.label == "Pause Lantern Row" }),
+                  let cover = buttons.first(where: { $0.label == "Cover" && $0.isSelected == !queue }),
+                  let tab = buttons.first(where: {
+                      $0.label == "Up Next" && $0.isSelected == queue &&
+                      abs(cover.frame.midY - $0.frame.midY) < 2 && cover.frame.maxX < $0.frame.midX &&
+                      $0.frame.minY > pause.frame.midY
+                  }) else { return nil }
+            if queue {
+                guard buttons.contains(where: { $0.label == "Edit Up Next" }),
+                      buttons.contains(where: {
+                          $0.label.contains("Mudflats") && ($0.value as? String)?.hasPrefix("1 of ") == true
+                      }) else { return nil }
+            } else if pad {
+                guard buttons.contains(where: { $0.identifier == "media-music" && $0.isSelected }),
+                      buttons.contains(where: { $0.label == "Done" }) else { return nil }
+            }
+            let pieces = text.components(separatedBy: " of ")
+            guard pieces.count == 2 else { return nil }
+            let units = pieces[0].split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            guard let first = units.first else { return nil }
+            let seconds = pieces[0].contains("minute") ? 60 * first + (units.dropFirst().first ?? 0) : first
+            return (seconds, bounds, cover.frame, pause.frame, tab.frame)
+        }
+
+        @MainActor func reading(queue: Bool, after previous: Int? = nil) throws -> Reading {
+            let deadline = Date().addingTimeInterval(previous != nil ? 8 : (queue ? 6 : 10))
+            var sample: Reading?
+            repeat {
+                do { sample = player(try app.snapshot(), queue: queue) }
+                catch { capture("player-snapshot"); throw error }
+                if let sample, sample.seconds != previous { break }
+                RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.25)))
+            } while Date() < deadline
+            if sample == nil { capture(queue ? "unselected-queue" : "wrong-queue-target") }
+            let current = try XCTUnwrap(sample, queue
+                ? "One tap must select Up Next with Mudflats first and Lantern Row still playing"
+                : "Expected Lantern Row playing on Cover with Up Next below the transport")
+            if let previous {
+                if current.seconds <= previous { capture("clock-stopped") }
+                XCTAssertGreaterThan(current.seconds, previous, "The clock must advance on the same recording")
+            }
             return current
         }
-        let start = try secondsPlayed()
-        capture("cover")
-        // Read all bounds in the same app coordinate space. screenPoint may
-        // instead be in the physical display's portrait space on a rotated pad.
-        let upNext = visible(app.buttons["Up Next"].firstMatch, "Up Next segment")
-        // The current-track summary is spoken text, not a button. Match both
-        // the exact identity and state. Only actions need a touch point.
-        let playing = app.descendants(matching: .any).matching(NSPredicate(
-            format: "label == %@ AND value == 'Playing'", "Lantern Row, The Moorings, From \(device)"
-        )).firstMatch
-        XCTAssertTrue(playing.waitForExistence(timeout: 12), "Playing Lantern Row before the tab tap")
-        let before = try subsequentReading(after: start)
-        let coverFrame = cover.frame
-        let pauseFrame = pause.frame
-        let bounds = app.frame
-        let tab = upNext.frame
-        let center = CGPoint(x: tab.midX, y: tab.midY)
-        print("WHARF_QUEUE_TARGET cover=\(coverFrame) pause=\(pauseFrame) tab=\(tab) app=\(bounds)")
-        guard cover.isSelected, !tab.isEmpty, bounds.contains(center),
-              abs(coverFrame.midY - center.y) < 2, coverFrame.maxX < center.x,
-              tab.minY > pauseFrame.midY, upNext.isHittable else {
-            capture("wrong-queue-target")
-            return XCTFail("Up Next must be the visible segment below the playing controls")
-        }
-        // Exactly one native touch, anchored at the current segment's center.
-        upNext.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        guard upNext.wait(for: \.isSelected, toEqual: true, timeout: 6) else {
-            capture("unselected-queue")
-            return XCTFail("One tap on Up Next while playing must select the queue")
-        }
-        visible(app.buttons["Edit Up Next"].firstMatch, "Nonempty queue")
-        let firstQueued = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS 'Mudflats' AND value BEGINSWITH '1 of '")
-        ).firstMatch
-        visible(firstQueued, "Mudflats first in Up Next")
-        XCTAssertTrue(upNext.isSelected)
-        capture("up-next")
-        XCTAssertTrue(playing.waitForExistence(timeout: 12), "The same recording is playing in Up Next")
-        let onQueue = try secondsPlayed()
-        XCTAssertGreaterThanOrEqual(onQueue, before, "The tab must not restart the recording")
-        let after = try subsequentReading(after: onQueue)
-        XCTAssertTrue(playing.exists)
-        print("WHARF_QUEUE_ONE_TAP \(before) \(onQueue) \(after)")
 
-        visible(pause, "Pause Lantern Row in Up Next").tap()
+        let start = try reading(queue: false)
+        capture("cover")
+        let before = try reading(queue: false, after: start.seconds)
+        let bounds = before.bounds, tab = before.tab
+        print("WHARF_QUEUE_TARGET cover=\(before.cover) pause=\(before.pause) tab=\(tab) app=\(bounds)")
+        // One touch from the advancing sample, in app space even on a rotated iPad.
+        app.coordinate(withNormalizedOffset: CGVector(
+            dx: (tab.midX - bounds.minX) / bounds.width, dy: (tab.midY - bounds.minY) / bounds.height
+        )).tap()
+        let onQueue = try reading(queue: true)
+        capture("up-next")
+        XCTAssertGreaterThanOrEqual(onQueue.seconds, before.seconds, "The tab must not restart the recording")
+        let after = try reading(queue: true, after: onQueue.seconds)
+        print("WHARF_QUEUE_ONE_TAP \(before.seconds) \(onQueue.seconds) \(after.seconds)")
+
+        let cover = app.buttons["Cover"].firstMatch
+        let pause = app.buttons["Pause Lantern Row"].firstMatch
+        guard pause.isHittable else {
+            capture("queue-pause")
+            return XCTFail("Pause Lantern Row must be hittable in Up Next")
+        }
+        pause.tap()
         visible(app.buttons["Play Lantern Row"].firstMatch, "Paused Lantern Row")
         visible(app.buttons["Next"].firstMatch, "Next track").tap()
         // During loading the Play button is disabled. Wait until the new
