@@ -45,23 +45,133 @@ enum MusicWiFiTransfer {
         if !Task.isCancelled, allowed(), (1...8_000_000_000).contains(expected), stage(descriptor, size: 0),
            request.isSingleGET, let required = request.requiredInterface(loopbackTestPort: loopbackTestPort),
            let port = NWEndpoint.Port(rawValue: request.port) {
-            let transfer = Transfer(host: request.host, port: port, required: required, expected: expected,
-                                    descriptor: descriptor, allowed: allowed, validateHeaders: validateHeaders,
-                                    validateChunk: validateChunk, report: report)
-            defer { withExtendedLifetime(transfer) {} }
+            // Arm cancellation before even creating a TLS connection. Socket
+            // setup and final privacy cleanup are not part of the file lease.
+            let attempt = Attempt()
+            let queue = DispatchQueue(label: "ad.neko.wharf.music.wifi", qos: .utility)
+            let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            watchdog.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+            watchdog.setEventHandler {
+                if !attempt.live || !allowed() { attempt.finish(nil) }
+            }
+            watchdog.activate()
+            defer { watchdog.cancel() }
+            trace("enter", required)
             digest = await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
-                    transfer.queue.async { transfer.start(request.request, continuation) }
+                    guard attempt.install(continuation) else { return }
+                    queue.async {
+                        guard attempt.live, allowed() else { return attempt.finish(nil) }
+                        trace("setup", required)
+                        let transfer = Transfer(host: request.host, port: port, required: required, expected: expected,
+                                                descriptor: descriptor, allowed: allowed, validateHeaders: validateHeaders,
+                                                validateChunk: validateChunk, report: report, attempt: attempt)
+                        trace("built", required)
+                        transfer.start(request.request, queue: queue)
+                    }
                 }
             } onCancel: {
-                transfer.cancel()
+                attempt.finish(nil)
+                trace("cancel", required)
             }
+            trace("returned", required)
         } else {
             digest = nil
         }
-        // The queue relinquishes the only writer before resuming the continuation.
+        // No file operation is running or can start after the continuation resumes.
         guard Darwin.close(descriptor) == 0, let digest, !Task.isCancelled, allowed() else { return nil }
         return digest
+    }
+
+    private static func trace(_ event: StaticString, _ required: NWInterface.InterfaceType) {
+        #if DEBUG && targetEnvironment(simulator)
+        if required == .loopback { print("WHARF_WIFI_WIRE \(event)") }
+        #endif
+    }
+
+    /// The only shared state. Never hold the lock across a system call,
+    /// continuation resume, or callback. Cancellation can therefore retire a
+    /// ticket even while Network is still setting up or tearing down TLS.
+    final class Attempt: Sendable {
+        typealias Completion = CheckedContinuation<String?, Never>
+        typealias Cleanup = @Sendable (Bool) -> Void
+        private struct State: Sendable {
+            var pending: Completion?
+            var cleanup: Cleanup?
+            var open = true
+            var inUse = false
+            var idle = ContinuousClock.now + .seconds(20)
+        }
+        private let state = Mutex(State())
+        private let deadline = ContinuousClock.now + .seconds(300)
+
+        var live: Bool {
+            state.withLock { $0.open && ContinuousClock.now < min(deadline, $0.idle) }
+        }
+
+        func extend(seconds: Int) {
+            state.withLock { $0.idle = ContinuousClock.now + .seconds(seconds) }
+        }
+
+        func install(_ continuation: Completion) -> Bool {
+            let admitted = state.withLock { value in
+                guard value.open, value.pending == nil else { return false }
+                value.pending = continuation
+                return true
+            }
+            if !admitted { continuation.resume(returning: nil) }
+            return admitted
+        }
+
+        func retainDriver(untilDone cleanup: @escaping Cleanup) -> Bool {
+            state.withLock { value in
+                guard value.open, value.cleanup == nil else { return false }
+                value.cleanup = cleanup
+                return true
+            }
+        }
+
+        // Lease just a single synchronous operation. Never wait for a network
+        // event, response or cancellation callback. A late callback cannot use
+        // a recycled descriptor or submit a request after the owner returns.
+        func perform(_ operation: () -> Bool) -> Bool {
+            let admitted = state.withLock { value in
+                guard value.open, !value.inUse, value.pending != nil,
+                      ContinuousClock.now < min(deadline, value.idle) else { return false }
+                value.inUse = true
+                return true
+            }
+            guard admitted else { return false }
+            let result = operation()
+            let cancelled = state.withLock { value in
+                value.inUse = false
+                return !value.open
+            }
+            if cancelled { drain(nil) }
+            return !cancelled && result
+        }
+
+        func finish(_ digest: String?) {
+            let unoccupied = state.withLock { value in
+                guard value.open else { return false }
+                value.open = false
+                return !value.inUse
+            }
+            // Exactly one owner drains: either this terminal event, or the
+            // returning operation if cancellation won while it held the lease.
+            if unoccupied { drain(digest) }
+        }
+
+        private func drain(_ digest: String?) {
+            let (pending, cleanup) = state.withLock { value -> (Completion?, Cleanup?) in
+                defer { value.pending = nil; value.cleanup = nil }
+                return (value.pending, value.cleanup)
+            }
+            if let cleanup {
+                DispatchQueue.global(qos: .utility).async { cleanup(digest != nil) }
+            }
+            pending?.resume(returning: digest)
+        }
     }
 
     private static func stage(_ fd: Int32, size: Int64) -> Bool {
@@ -132,11 +242,10 @@ enum MusicWiFiTransfer {
         }
     }
 
-    /// All connection callbacks, the deadline source and the sole writer run on
-    /// `queue`. Only the cancellation flag is shared with the awaiting task.
+    /// Mutable response state is confined to the connection's serial queue.
+    /// The separate teardown touches only immutable Network handles.
     private final class Transfer: @unchecked Sendable {
-        let queue = DispatchQueue(label: "ad.neko.wharf.music.wifi", qos: .background)
-        private let cancelled = Mutex(false)
+        private let attempt: Attempt
         private let connection: NWConnection
         private let privacy: NWParameters.PrivacyContext
         private let required: NWInterface.InterfaceType
@@ -145,10 +254,7 @@ enum MusicWiFiTransfer {
         private let validateHeaders: @Sendable (Data) -> Bool
         private let validateChunk: @Sendable (Data) -> Bool
         private let report: @Sendable (Int64) -> Void
-        private let deadline = ContinuousClock.now + .seconds(300)
-        private var idle = ContinuousClock.now + .seconds(20)
-        private var timer: (any DispatchSourceTimer)?
-        private var pending: CheckedContinuation<String?, Never>?
+        private var pathTimer: (any DispatchSourceTimer)?
         private var pathGate = PathGate()
         private var sent = false
         private var response: Response
@@ -157,7 +263,8 @@ enum MusicWiFiTransfer {
         init(host: String, port: NWEndpoint.Port, required: NWInterface.InterfaceType, expected: Int64,
              descriptor: Int32, allowed: @escaping @Sendable () -> Bool,
              validateHeaders: @escaping @Sendable (Data) -> Bool, validateChunk: @escaping @Sendable (Data) -> Bool,
-             report: @escaping @Sendable (Int64) -> Void) {
+             report: @escaping @Sendable (Int64) -> Void, attempt: Attempt) {
+            self.attempt = attempt
             let tls = NWProtocolTLS.Options()
             let options = tls.securityProtocolOptions
             sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)
@@ -194,22 +301,13 @@ enum MusicWiFiTransfer {
             self.response = Response(expected: expected)
         }
 
-        func cancel() {
-            cancelled.withLock { $0 = true }
-            if connection.state != .setup { connection.forceCancel() }
-            queue.async { self.finish() }
-        }
-
-        private var active: Bool {
-            pending != nil && !cancelled.withLock { $0 } && ContinuousClock.now < min(deadline, idle) && allowed()
-        }
+        private var active: Bool { attempt.live && allowed() }
 
         private var usable: Bool {
             active && connection.state == .ready && pathGate.allows(connection.currentPath, required: required)
         }
 
-        func start(_ bytes: Data, _ continuation: CheckedContinuation<String?, Never>) {
-            pending = continuation
+        func start(_ bytes: Data, queue: DispatchQueue) {
             guard active else { return finish() }
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
@@ -217,21 +315,26 @@ enum MusicWiFiTransfer {
                 guard let self else { return }
                 if !(self.sent ? self.usable : self.active) { self.finish() }
             }
-            self.timer = timer
+            pathTimer = timer
             timer.activate()
             connection.pathUpdateHandler = { [weak self] path in
                 guard let self else { return }
                 guard self.pathGate.allows(path, required: self.required), self.sent ? self.usable : self.active else {
+                    MusicWiFiTransfer.trace("pathDenied", self.required)
                     return self.finish()
                 }
             }
             connection.viabilityUpdateHandler = { [weak self] viable in
-                if !viable { self?.finish() }
+                if !viable, let self {
+                    MusicWiFiTransfer.trace("notViable", self.required)
+                    self.finish()
+                }
             }
             connection.stateUpdateHandler = { [weak self] state in
-                guard let self, self.pending != nil else { return }
+                guard let self, self.attempt.live else { return }
                 switch state {
                 case .setup, .preparing:
+                    MusicWiFiTransfer.trace("preparing", self.required)
                     if self.sent { self.finish() }
                 case .ready:
                     #if DEBUG && targetEnvironment(simulator)
@@ -239,10 +342,24 @@ enum MusicWiFiTransfer {
                     #endif
                     self.send(bytes)
                 default: // Including .waiting: never wait for another path or restart.
+                    MusicWiFiTransfer.trace("unavailable", self.required)
                     self.finish()
                 }
             }
-            connection.start(queue: queue)
+            guard active, attempt.retainDriver(untilDone: { [self] success in
+                // A revoked receiver cannot send, write or publish. Releasing
+                // the writer doesn't depend on this framework cleanup returning.
+                pathTimer?.cancel()
+                if success { connection.cancel() } else { connection.forceCancel() }
+                privacy.flushCache()
+                MusicWiFiTransfer.trace("flushed", required)
+            }) else { return finish() }
+            guard active, attempt.perform({
+                guard self.active else { return false }
+                MusicWiFiTransfer.trace("starting", required)
+                connection.start(queue: queue)
+                return true
+            }) else { return finish() }
         }
 
         private func send(_ bytes: Data) {
@@ -251,16 +368,17 @@ enum MusicWiFiTransfer {
             }
             if let alpn = sec_protocol_metadata_get_negotiated_protocol(tls.securityProtocolMetadata),
                String(cString: alpn) != "http/1.1" { return finish() }
-            guard usable else { return finish() }
-            sent = true
-            connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
-                guard let self else { return }
-                guard error == nil else { return self.finish() }
-                #if DEBUG && targetEnvironment(simulator)
-                if self.required == .loopback { print("WHARF_WIFI_WIRE sent") }
-                #endif
-                self.read()
-            })
+            guard usable, attempt.perform({
+                guard self.usable else { return false }
+                sent = true
+                connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    guard error == nil else { return self.finish() }
+                    MusicWiFiTransfer.trace("sent", self.required)
+                    self.read()
+                })
+                return true
+            }) else { return finish() }
         }
 
         private func read() {
@@ -280,11 +398,12 @@ enum MusicWiFiTransfer {
                 }
                 #endif
                 if eof {
-                    guard self.response.exact, self.usable, Darwin.fsync(self.descriptor) == 0,
-                          MusicWiFiTransfer.stage(self.descriptor, size: self.response.received), self.usable else { return self.finish() }
+                    guard self.response.exact, self.usable, self.attempt.perform({
+                        Darwin.fsync(self.descriptor) == 0 && MusicWiFiTransfer.stage(self.descriptor, size: self.response.received)
+                    }), self.usable else { return self.finish() }
                     self.finish(self.hash.finalize().map { String(format: "%02x", $0) }.joined())
                 } else {
-                    self.idle = ContinuousClock.now + .seconds(self.response.exact ? 5 : 20)
+                    self.attempt.extend(seconds: self.response.exact ? 5 : 20)
                     self.read()
                 }
             }
@@ -296,27 +415,28 @@ enum MusicWiFiTransfer {
                 var offset = 0
                 while offset < buffer.count {
                     guard usable else { return false }
-                    let n = Darwin.pwrite(descriptor, buffer.baseAddress!.advanced(by: offset),
-                                          buffer.count - offset, start + Int64(offset))
-                    if n < 0, errno == EINTR { continue }
-                    guard n > 0 else { return false }
-                    offset += n
+                    guard attempt.perform({
+                        let n = Darwin.pwrite(descriptor, buffer.baseAddress!.advanced(by: offset),
+                                              buffer.count - offset, start + Int64(offset))
+                        if n < 0, errno == EINTR { return true }
+                        guard n > 0 else { return false }
+                        offset += n
+                        return true
+                    }) else { return false }
                 }
                 return true
             }
             guard written else { return false }
             hash.update(data: body)
-            report(response.received)
-            return true
+            return attempt.perform {
+                guard self.active else { return false }
+                report(response.received)
+                return true
+            }
         }
 
         private func finish(_ digest: String? = nil) {
-            guard let pending else { return }
-            self.pending = nil
-            timer?.cancel()
-            if digest == nil { connection.forceCancel() } else { connection.cancel() }
-            privacy.flushCache()
-            pending.resume(returning: digest)
+            attempt.finish(digest)
         }
     }
 }

@@ -115,6 +115,79 @@ struct MusicWiFiTransferTests {
         #expect(exact.maximumLength == 64 * 1024)
     }
 
+    @Test func cancellationWinsEvenBeforeSetupStarts() async {
+        let attempt = MusicWiFiTransfer.Attempt()
+        attempt.finish(nil)
+        let result: String? = await withCheckedContinuation { waiter in
+            let accepted = attempt.install(waiter)
+            #expect(!accepted)
+        }
+        #expect(result == nil)
+        let setup = attempt.retainDriver { _ in Issue.record("No driver registered") }
+        #expect(!setup)
+        #expect(!attempt.live)
+    }
+
+    @Test func terminalHandoffWaitsOnlyForBorrowedFile() async {
+        let attempt = MusicWiFiTransfer.Attempt()
+        let result: String? = await withCheckedContinuation { waiter in
+            let installed = attempt.install(waiter)
+            #expect(installed)
+            var writes = 0
+            let accepted = attempt.perform {
+                writes += 1
+                attempt.finish(nil) // interruption while pwrite owns the descriptor
+                attempt.finish("late")
+                let nested = attempt.perform { writes += 1; return true }
+                #expect(!nested)
+                return true
+            }
+            #expect(!accepted)
+            #expect(writes == 1)
+        }
+        #expect(result == nil)
+        let late = attempt.perform { Issue.record("The fd may have been reused"); return true }
+        #expect(!late)
+    }
+
+    @Test func networkCleanupCannotHoldTheNextWriter() async {
+        let attempt = MusicWiFiTransfer.Attempt()
+        let cleanup = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let result: String? = await withCheckedContinuation { waiter in
+            let installed = attempt.install(waiter)
+            #expect(installed)
+            let retained = attempt.retainDriver { success in
+                #expect(!success)
+                // Bound this simulated delay even if the implementation regresses.
+                let signal = cleanup.wait(timeout: .now() + 3)
+                #expect(signal == .success)
+                done.signal()
+            }
+            #expect(retained)
+            attempt.finish(nil)
+            attempt.finish("late")
+        }
+        #expect(result == nil)
+        let next = MusicWiFiTransfer.Attempt()
+        let digest: String? = await withCheckedContinuation { waiter in
+            let installed = next.install(waiter)
+            #expect(installed)
+            let wrote = next.perform { true }
+            #expect(wrote)
+            next.finish("verified")
+            next.finish(nil)
+        }
+        #expect(digest == "verified")
+        cleanup.signal()
+        let finished: Bool = await withCheckedContinuation { waiter in
+            DispatchQueue.global(qos: .utility).async {
+                waiter.resume(returning: done.wait(timeout: .now() + 3) == .success)
+            }
+        }
+        #expect(finished)
+    }
+
     @Test(arguments: [false, true]) func deniedAndPrecancelledAttemptsConsumeStage(preCancelled: Bool) async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let fd = Darwin.open(url.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0o600)
