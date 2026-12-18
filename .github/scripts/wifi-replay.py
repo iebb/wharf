@@ -1,6 +1,7 @@
 """Opt-in ordinary M4A evidence, after build-for-testing. No shared simulator or external origin."""
 from dataclasses import dataclass
 import importlib.util
+import json
 import math
 from pathlib import Path
 import re
@@ -26,6 +27,15 @@ WIRE = set(b'''enter setup built starting preparing unavailable ready sent heade
 NOTES = set(b'''reserved reserveBusy reserveMissed reserveFailed attached attachFailed interrupted claimed
                 claimFailed cancelled stopped bridgeEnd released wireFailed stored noProof noVersion rejected
                 duplicate inspectFailed digestFailed commitFailed storeFailed'''.split())
+ELIGIBILITY = {code.decode() for code in NOTES} | set('''
+    assetEnter assetExit claimAttempt receiveEnter receiveExit
+    closed ineligible didPlay pending sample ready busy artwork passiveNoPlay passiveArtwork
+    noPlay noProgress transport epoch disabled invalid gap rate stall drift jump
+    reserveFence ownerFailed sizeChanged attachFence ownerRevoked pollInvalid pollFence ownerChanged
+    currentClosed currentEpoch currentMissing currentCapture currentRevision currentTicket
+    currentScope currentOwner currentProgress currentInvalid alreadyClaimed noOwner
+    noAsset protectionLoad protected tracksLoad noAudio noSpec policyOrWorker newTicket
+    noWindow dispatchDenied stageOpen grantLost publishFence passiveCommitFailed'''.split())
 FAILURES = set(b'''environment policy storage credentials listing stream player clock counters commit
                    identity local pair operation'''.split())
 
@@ -195,6 +205,54 @@ def diagnostics(output, starts):
             print('Native test failed:', code.decode(), flush=True)
 
 
+def eligibility(env, starts):
+    # xcodebuild can drop stdout, especially on failure. Read the separate
+    # per-play diagnostics even if the native pair was never published. Never
+    # substitute them for the success report, origin accounting or wire proof.
+    home = Path(replay.command(*replay.SIM, 'get_app_container', env['DEVICE'], 'ad.neko.wharf', 'data'))
+    path = home / 'Library' / 'Caches' / f"Replay-{env['RUN']}-eligibility.json"
+    with path.open('rb') as source:
+        data = source.read(32769)
+    report = json.loads(data) if len(data) <= 32768 else None
+    if type(report) is not dict or type(report.get('songs')) is not dict or type(report.get('assertions')) is not dict:
+        raise ValueError
+    for label in LIVE:
+        row = report['songs'].get(label)
+        if type(row) is not dict or type(row.get('events')) is not dict:
+            continue
+        events = {}
+        for code, item in row['events'].items():
+            if code not in ELIGIBILITY or type(item) is not dict:
+                continue
+            n, ms, order, losses = (item.get(k) for k in ('count', 'firstMS', 'order', 'losses'))
+            if (all(type(v) is int for v in (n, ms, order, losses)) and 1 <= n <= 4096 and
+                    0 <= ms <= 240000 and 0 <= order < len(ELIGIBILITY) and 0 <= losses <= n):
+                events[code] = (n, ms, order, losses)
+        start, wall, media = row.get('startMS'), row.get('wallMS'), row.get('mediaMS')
+        if type(start) is int and 10**12 <= start < 10**13:
+            starts.setdefault(label, start / 1000)
+        if not all(type(v) is int and 0 <= v <= 240000 for v in (wall, media)):
+            continue
+
+        def reason(key):
+            value = row.get(key)
+            return value if type(value) is str and value in events else 'none'
+
+        def count(code):
+            return events[code][0] if code in events else 0
+
+        assertion = report['assertions'].get(label)
+        failure = assertion if type(assertion) is str and assertion.encode() in FAILURES else 'none'
+        ordered = sorted(events.items(), key=lambda pair: pair[1][2])
+        lost = ' '.join(f'{code}={losses}' for code, (_, _, _, losses) in ordered if losses)
+        print(f"{label}: eligibility samples={count('sample')} longestWallMs={wall} mediaMs={media} "
+              f"ready={count('ready')} busyWait={count('busy')} artworkWait={count('artwork')} "
+              f"assertion={failure} firstMiss={reason('firstMiss')} firstLoss={reason('firstLoss')} "
+              f"lostWindows: {lost or 'none'}", flush=True)
+        marks = ' '.join(f'{code}={n}@+{ms}' for code, (n, ms, _, _) in ordered)
+        print(f'{label}: eligibility count@firstMs {marks or "none"}', flush=True)
+
+
 def launch(root, env, phase, starts):
     # replay.command checkpoints failures and timeouts only. Inspect captured
     # test stdout on success too, before summary or report validation can fail.
@@ -214,6 +272,12 @@ def launch(root, env, phase, starts):
         return replay.launch_test(root, env, phase, SELECTOR, checkpoint=checkpoint)
     finally:
         replay.command = command
+        if phase == 'capture':
+            try:
+                eligibility(env, starts)
+            except Exception:
+                # Diagnostics cannot change the result or expose a tool error.
+                print('Wi-Fi eligibility evidence unavailable', flush=True)
 
 
 def play(root, env, phase, starts=None):
@@ -304,8 +368,9 @@ def verify(server, groups, songs):
             request = extra[0]
             require(request.path == path and request.matched and request.notified and request.status == 200 and
                     request.sent == request.expected == size, 'Not one exact complete recording')
-            require(any(r.status == 206 and r.sent > 0 and 0 < r.interrupted < request.at for r in media),
-                    'No peer-interrupted live range before extra request')
+            require(sample['interrupted'] is True and
+                    any(r.status == 206 and r.sent > 0 and 0 < r.interrupted < request.at for r in media),
+                    'Missing native interruption or peer-interrupted live range before extra request')
             delay = request.at - sample['playing']
             print(f'{label}: observed authenticated whole If-Match GET after interruption, sampled playing={delay:.3f}s; '
                   f'extraBytes={request.sent} sizeBytes={size}', flush=True)
