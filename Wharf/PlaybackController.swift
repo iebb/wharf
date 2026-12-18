@@ -634,6 +634,8 @@ final class PlaybackController: ObservableObject {
     }
 
     func setRate(_ value: Float) {
+        // Even two speed changes between polls invalidate the listening span.
+        if value != rate { capture?.interruptRefill() }
         rate = value
         player.defaultRate = value
         if transportIntent.playing && canPause { player.rate = value }
