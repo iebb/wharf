@@ -3,6 +3,7 @@ name: Wharf checks
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
   ${{ startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && 'Wi-Fi saving: guards, isolated transfer, matched M4A playback and offline replay' ||
+      startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi follow-up') && 'Wi-Fi follow-up: retry, stops, tagged M4A and iPhone Storage' ||
       startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && 'Artwork startup and playback (iPhone app tests only)' ||
       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') && 'Wi-Fi handoff: transfer, refill and store guards on iPhone' ||
       startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'Isolated iPad rotation and second video' ||
@@ -52,17 +53,19 @@ jobs:
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
       (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') || github.run_attempt == '1') &&
+      (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi follow-up') || github.run_attempt == '1') &&
       !startsWith(github.event.head_commit.message, 'Player checks: tablet') &&
       !startsWith(github.event.head_commit.message, 'Store upgrade:') &&
       (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') || github.run_attempt == '1')
     runs-on: xcode-27
-    timeout-minutes: ${{ matrix.lane == 'wifi' && 145 || 85 }}
+    timeout-minutes: ${{ matrix.lane == 'wifi-follow-up' && 180 || matrix.lane == 'wifi' && 145 || 85 }}
     strategy:
       fail-fast: false
       matrix:
         # Only the explicit Wi-Fi prefix opts into the new proof. Keep old replays off.
         lane: >-
           ${{ fromJSON(startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && '["wifi"]' ||
+                       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi follow-up') && '["wifi-follow-up","wifi-storage"]' ||
                        startsWith(github.event.head_commit.message, 'Safety checks:') && '["safety"]' ||
                        startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && '["artwork"]' ||
                        startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') && '["wifi-handoff"]' ||
@@ -79,7 +82,12 @@ jobs:
           import json, os
           with open(os.environ['GITHUB_EVENT_PATH']) as event:
               message = json.load(event)['head_commit']['message']
-          prefix = {'wifi': 'Player checks: Wi-Fi saving', 'wifi-handoff': 'Player checks: Wi-Fi handoff'}['${{ matrix.lane }}']
+          prefix = {
+              'wifi': 'Player checks: Wi-Fi saving',
+              'wifi-handoff': 'Player checks: Wi-Fi handoff',
+              'wifi-follow-up': 'Player checks: Wi-Fi follow-up',
+              'wifi-storage': 'Player checks: Wi-Fi follow-up',
+          }['${{ matrix.lane }}']
           if os.environ['GITHUB_RUN_ATTEMPT'] != '1' or not message.startswith(prefix):
               raise SystemExit('Expected the initial push with the exact Wi-Fi prefix')
           PY
@@ -124,13 +132,22 @@ jobs:
             go test -mod=readonly -race -count=1 -timeout 5m -run '^TestStreamMusic' -json ./wharfbridge/engine 2>&1 |
               bash "$GITHUB_WORKSPACE/.github/scripts/wifi-guards.sh" races
           fi
+      - name: Check all streaming races including the interrupted 2 MiB buffered stream
+        id: large_proof
+        if: success() && !cancelled() && matrix.lane == 'wifi-follow-up' && steps.engine.outcome == 'success'
+        working-directory: Engine/src/rclone
+        shell: bash
+        run: |
+          go test -mod=readonly -race -count=1 -timeout 5m -run '^TestStreamMusic' -json ./wharfbridge/engine 2>&1 |
+            bash "$GITHUB_WORKSPACE/.github/scripts/wifi-guards.sh" buffered
       - name: Build Wharf and its tests for Simulator
         id: build
         if: >-
           !cancelled() && steps.engine.outcome == 'success' &&
-          (matrix.lane != 'wifi' || steps.wifi_races.outcome == 'success')
+          (matrix.lane != 'wifi' || steps.wifi_races.outcome == 'success') &&
+          (matrix.lane != 'wifi-follow-up' || steps.large_proof.outcome == 'success')
         env:
-          SCHEME: ${{ (matrix.lane == 'phone' || matrix.lane == 'video') && 'HomeShareCaptures' || 'Wharf' }}
+          SCHEME: ${{ (matrix.lane == 'phone' || matrix.lane == 'video' || matrix.lane == 'wifi-storage') && 'HomeShareCaptures' || 'Wharf' }}
         shell: bash
         run: |
           build() {
@@ -175,6 +192,34 @@ jobs:
           umask 077
           ulimit -c 0
           python3 -I -B .github/scripts/wifi-replay.py
+      - name: Verify refill guards and retry while playing or paused
+        id: retry_proof
+        if: >-
+          success() && !cancelled() && matrix.lane == 'wifi-follow-up' &&
+          steps.large_proof.outcome == 'success' && steps.build.outcome == 'success'
+        timeout-minutes: 25
+        run: exec bash .github/scripts/wifi-guards.sh retry
+      # The ordinary pair passed in job 155037298265 (d6499f2). Do not rerun it here.
+      - name: Check live Wi-Fi stops on a fresh iPhone
+        id: stops_proof
+        if: success() && !cancelled() && matrix.lane == 'wifi-follow-up' && steps.retry_proof.outcome == 'success'
+        timeout-minutes: 50
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          WHARF_WIFI_PROOF_GREEN=1 exec python3 -I -B .github/scripts/wifi-stops.py
+      - name: Verify the distinct tagged M4A and offline replay on another fresh iPhone
+        if: >-
+          success() && !cancelled() && matrix.lane == 'wifi-follow-up' &&
+          steps.large_proof.outcome == 'success' && steps.build.outcome == 'success' &&
+          steps.retry_proof.outcome == 'success' && steps.stops_proof.outcome == 'success'
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          exec python3 -I -B .github/scripts/wifi-tagged.py --after-wifi-pair
       - name: Verify 267 app checks including send retry, download identity and video exit in one test host
         if: "!cancelled() && steps.build.outcome == 'success' && (matrix.lane == 'files' || matrix.lane == 'safety')"
         timeout-minutes: 20
@@ -187,14 +232,38 @@ jobs:
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
         timeout-minutes: 44
         run: bash .github/scripts/check-ui.sh grid
-      - name: Exercise selected player controls on iPhone
-        if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'phone'"
+      - name: Exercise selected iPhone UI
+        id: iphone
+        if: "!cancelled() && steps.build.outcome == 'success' && (matrix.lane == 'phone' || matrix.lane == 'wifi-storage')"
+        env:
+          STORAGE_ONLY: ${{ matrix.lane == 'wifi-storage' }}
         timeout-minutes: 27
         run: bash .github/scripts/check-ui.sh phone
       - name: Play Tide Turning and check resume and Start Over after relaunch
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'video'"
         timeout-minutes: 27
         run: bash .github/scripts/check-ui.sh video
+      - name: Export only named Storage screenshots, including on UI assertion failure
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: >-
+          !cancelled() && matrix.lane == 'wifi-storage' && steps.build.outcome == 'success' &&
+          steps.iphone.outputs.storage_ready == 'true' &&
+          (steps.iphone.outcome == 'success' || steps.iphone.outcome == 'failure')
+        with:
+          name: wharf-media-${{ matrix.lane }}
+          # Only the strict exporter's pair and optional scrolled usage view.
+          path: |
+            ${{ runner.temp }}/WharfScreens/phone/storage-normal.png
+            ${{ runner.temp }}/WharfScreens/phone/storage-normal.jpg
+            ${{ runner.temp }}/WharfScreens/phone/storage-normal.jpeg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5.png
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5.jpg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5.jpeg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-usage.png
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-usage.jpg
+            ${{ runner.temp }}/WharfScreens/phone/storage-ax5-usage.jpeg
+          if-no-files-found: error
+          retention-days: 2
       - name: Export only named simulator screens of synthetic samples
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: "!cancelled() && steps.build.outcome == 'success' && (matrix.lane == 'phone' || matrix.lane == 'video' || matrix.lane == 'files')"
@@ -213,6 +282,7 @@ jobs:
       !startsWith(github.event.head_commit.message, 'Safety checks:') &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') &&
+      !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi follow-up') &&
       !startsWith(github.event.head_commit.message, 'Player checks: artwork startup') &&
       !startsWith(github.event.head_commit.message, 'Player checks: first tap') &&
       !startsWith(github.event.head_commit.message, 'Store upgrade:')
@@ -262,6 +332,7 @@ jobs:
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') &&
+      !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi follow-up') &&
       !startsWith(github.event.head_commit.message, 'Player checks: artwork startup') &&
       (startsWith(github.event.head_commit.message, 'Store upgrade:') ||
        (startsWith(github.event.head_commit.message, 'Player checks:') && contains(github.event.head_commit.message, '[store]')))
