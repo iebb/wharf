@@ -5,9 +5,10 @@ umask 077
 ulimit -c 0
 
 # Build filters only: preserve the incoming pipe on fd 3 while Python reads this script.
-if [[ ${1:-} == compile || ${1:-} == races ]]; then
+if [[ ${1:-} == compile || ${1:-} == races || ${1:-} == buffered ]]; then
   exec python3 -I -B - "$1" 3<&0 <<'PY'
 import json, os, re, subprocess, sys
+from pathlib import Path
 
 # Only tracked public source basenames (plus the pinned generated Go companion).
 try:
@@ -82,7 +83,21 @@ def diagnostic(line):
         print(message, flush=True)
         seen.add(message)
 
-races = sys.argv[1] == 'races'
+buffered = sys.argv[1] == 'buffered'
+races = sys.argv[1] == 'races' or buffered
+required = set()
+if buffered:
+    # Require every checked-in streaming test, not just a minimum number of passes.
+    for source in (Path(os.environ['GITHUB_WORKSPACE']) / 'Engine/core').glob('*_test.go'):
+        required.update(re.findall(r'^func\s+(TestStreamMusic\w*)\s*\(', source.read_text(), re.M))
+    body = 'TestStreamMusicRefillLargeBufferedBody'
+    policy = 'TestStreamMusicRefillLargeBufferedTailPolicy'
+    if not {body, policy} <= required:
+        raise SystemExit('Missing the large buffered proof')
+    # Go replaces spaces in subtest names with underscores.
+    required.update(body + '/' + case for case in ('matching', 'near_start', 'inside_overlap',
+                                                  'digest-only_interior', 'near_end'))
+    required.update({policy + '/ETag', policy + '/Cache-Control'})
 passed = failed = 0
 for line in os.fdopen(3, errors='replace'):
     if not races:
@@ -98,16 +113,26 @@ for line in os.fdopen(3, errors='replace'):
         continue
     action = event.get('Action')
     name = event.get('Test', '')
+    if buffered and action == 'run':
+        required.add(name)  # Include every started subtest.
+    elif buffered and action == 'pass':
+        required.discard(name)
     if action == 'build-output':
         diagnostic(event['Output'])
     elif action == 'build-fail':
         print('error: Go build failed')
+        if buffered:
+            failed += 1
     elif action in ('pass', 'fail', 'skip') and re.fullmatch(r'TestStreamMusic[A-Za-z0-9_]*', name):
         print(f'{name}: {action}')
         if action == 'pass':
             passed += 1
         else:
             failed += 1
+    elif buffered and action in ('skip', 'fail'):
+        failed += 1  # Includes subtests and package-level failures.
+if required:
+    raise SystemExit(f'Missing {len(required)} required streaming test passes')
 if races and (not passed or failed):
     raise SystemExit(1)
 PY
@@ -122,6 +147,9 @@ selected=()
 if [[ ${1:-} == handoff ]]; then
   # Select whole suites so added handoff cases and all argument runs are included.
   suites=(MusicWiFiTransferTests MusicRefillGuardTests OfflinePlaybackStoreTests)
+elif [[ ${1:-} == retry ]]; then
+  suites=(MusicRefillGuardTests)
+  trap 'exit 1' INT TERM
 fi
 for suite in "${suites[@]}"; do selected+=("-only-testing:WharfTests/$suite"); done
 
@@ -158,6 +186,9 @@ def results(kind):
 
 passed = dict.fromkeys(sys.argv[2:], 0)
 other = dict.fromkeys(passed, 0)
+retry_only = sys.argv[2:] == ['MusicRefillGuardTests']
+retry_test = 'retryAfterPlaybackFailurePreservesPlayingAndPausedIntent'
+required = {retry_test} if retry_only else set()
 
 def suite_ids(node, case=False):
     # Swift Testing display titles can differ from the actual suite. Match only
@@ -189,6 +220,9 @@ def visit(node, parents=frozenset()):
     suite, = parents
     outcome = (node.get('result') or '').lower()
     if outcome == 'passed':
+        if required:
+            for field in ('nodeIdentifier', 'nodeIdentifierURL'):
+                required.discard((node.get(field) or '').split('/')[-1].removesuffix('()'))
         if not children:
             passed[suite] += 1
     elif outcome or not children:
@@ -211,6 +245,10 @@ try:
     if (not all(passed.values()) or any(other.values()) or summary['passedTests'] < max(cases, len(passed)) or
             summary['failedTests'] != 0 or summary['skippedTests'] != 0 or summary.get('expectedFailures', 0) != 0):
         raise SystemExit('Required app tests missing, failed or skipped')
+    if required:
+        raise SystemExit(f'Missing passing case: MusicRefillGuardTests/{retry_test}')
+    if retry_only:
+        print(f'MusicRefillGuardTests/{retry_test}: passed')
 except Exception:
     raise SystemExit('Unable to verify simulator test results')
 PY
