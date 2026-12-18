@@ -869,7 +869,7 @@ final class PlaybackController: ObservableObject {
                 player.replaceCurrentItem(with: item)
                 if let capture, let opened, visual?.isEmpty == true, assetDuration != nil {
                     let streamID = opened.id
-                    capture.bindRefill(asset: asset) { [weak self, weak item, weak capture] in
+                    capture.bindRefill(asset: asset, player: player) { [weak self, weak item, weak capture] in
                         guard let self, let item, let capture, self.capture === capture, self.itemID == id,
                               self.session?.id == streamID, self.player.currentItem === item,
                               self.phase == .ready, item.status == .readyToPlay,

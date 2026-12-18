@@ -178,6 +178,9 @@ final class PlayedMusicCapture {
     private var observed: SongMetadata?
     private var awaitingArtwork = false
     private var clock = MusicRefillClock()
+    private let epoch = MusicPlaybackEpoch()
+    private var window: UUID?
+    private var playObservation: NSKeyValueObservation?
     private var refillDisabled = false
     private var interrupted = false
     private var claimed = false
@@ -195,13 +198,17 @@ final class PlayedMusicCapture {
         #endif
     }
 
-    func bindRefill(asset: AVURLAsset, sample: @escaping @MainActor () -> (Double, Double)?) {
+    func bindRefill(asset: AVURLAsset, player: AVPlayer, sample: @escaping @MainActor () -> (Double, Double)?) {
         guard !stopped, !refillDisabled else { return }
         liveAsset = asset
+        playObservation = player.observe(\.timeControlStatus, options: [.new]) { [epoch] _, change in
+            if change.newValue != .playing { epoch.interrupt() }
+        }
         progress = sample
     }
 
     func interruptRefill() {
+        epoch.interrupt()
         clock.reset()
         if claimed { stop() }
     }
@@ -352,6 +359,7 @@ final class PlayedMusicCapture {
         stopped = true
         progress = nil
         liveAsset = nil
+        playObservation = nil
         observed = nil
         if model?.musicCapture === self { model?.musicCapture = nil }
         if let descriptor { Darwin.close(descriptor); self.descriptor = nil }
@@ -378,6 +386,8 @@ final class PlayedMusicCapture {
                    (recording.name as NSString).pathExtension.lowercased() == "m4a" {
                     if !interrupted { event("interrupted") }
                     interrupted = true
+                    let latest = epoch.current
+                    if window != latest { clock.reset(); window = latest }
                     guard didPlay, let (elapsed, rate) = self.progress?() else { clock.reset(); continue }
                     let ready = clock.sample(uptime: ProcessInfo.processInfo.systemUptime, elapsed: elapsed, rate: rate)
                     guard ready, progress.busy != true, !awaitingArtwork else { continue }
@@ -411,7 +421,7 @@ final class PlayedMusicCapture {
     }
 
     private func current(_ ticket: OfflinePlaybackReservation, refresh: Bool = false) -> Bool {
-        guard !stopped, !refillDisabled, !Task.isCancelled, let model, let owner,
+        guard !stopped, !refillDisabled, !Task.isCancelled, window == epoch.current, let model, let owner,
               model.musicCapture === self, model.placeRevisions[recording.location] == revision,
               store.captureGeneration == generation, store.isAdmitted(ticket.id),
               model.acceptsMusicScope(recording.musicScope, at: recording.location),
@@ -445,7 +455,7 @@ final class PlayedMusicCapture {
         reservation = nil
         guard !store.loadFailed, let ticket = try? makeTicket(owner: owner) else { event("rejected"); return nil }
         reservation = ticket
-        guard current(ticket, refresh: true),
+        guard let window, current(ticket, refresh: true),
               ticket.dispatch.claimDispatch(cancel: { worker.cancel() }),
               let fd = try? store.openCaptureFile(ticket) else { event("rejected"); return nil }
         guard let request = MusicCaptureBridge.claim(session: session, spec: spec) else {
@@ -472,7 +482,7 @@ final class PlayedMusicCapture {
         }
         defer { check.cancel() }
         let digest = await MusicWiFiTransfer.receive(request, expected: expected, descriptor: fd, loopbackTestPort: port,
-            allowed: { ticket.dispatch.allowsWorkerDispatch && MusicCaptureBridge.valid(session) },
+            allowed: { [epoch] in epoch.current == window && ticket.dispatch.allowsWorkerDispatch && MusicCaptureBridge.valid(session) },
             validateHeaders: { MusicCaptureBridge.validate($0, session: session) },
             validateChunk: { MusicCaptureBridge.checkChunk($0, session: session) },
             report: { count in written.bytes.withLock { $0 = count } })
