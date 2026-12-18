@@ -284,6 +284,26 @@ struct MediaPlayerIntegrationTests {
         }
     }
 
+    // Construct and consume the mutable tags off the main actor. Only
+    // immutable PNG bytes cross from the renderer to the fixture writer.
+    nonisolated private static func writeTrack(to url: URL, number n: Int, picture: Data?) async throws {
+        let title = AVMutableMetadataItem()
+        title.identifier = .commonIdentifierTitle
+        title.value = (n == 1 ? "Lantern Row" : "Heron") as NSString
+        let artist = AVMutableMetadataItem()
+        artist.identifier = .commonIdentifierArtist
+        artist.value = (n == 1 ? "The Moorings" : "Saltmarsh") as NSString
+        var tags: [AVMetadataItem] = [title, artist]
+        if let picture {
+            let art = AVMutableMetadataItem()
+            art.identifier = .iTunesMetadataCoverArt
+            art.dataType = kCMMetadataBaseDataType_PNG as String
+            art.value = picture as NSData
+            tags.append(art)
+        }
+        try await DebugMediaFixtures.writeAudio(to: url, seconds: 9, frequency: 220 * Double(n), tags: tags)
+    }
+
     private func playArtworkTracks(heldBy gate: ArtworkGate? = nil, includeNext: Bool = false,
                                    check: @MainActor (PlaybackController, [FileRef]) async throws -> Void) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -293,26 +313,16 @@ struct MediaPlayerIntegrationTests {
         for n in 1...(includeNext ? 2 : 1) {
             let name = "Song-\(n).m4a"
             let url = model.localRoot.appending(path: name)
-            let title = AVMutableMetadataItem()
-            title.identifier = .commonIdentifierTitle
-            title.value = (n == 1 ? "Lantern Row" : "Heron") as NSString
-            let artist = AVMutableMetadataItem()
-            artist.identifier = .commonIdentifierArtist
-            artist.value = (n == 1 ? "The Moorings" : "Saltmarsh") as NSString
-            var tags: [AVMetadataItem] = [title, artist]
+            var picture: Data?
             if n == 1 {
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = 1
-                let art = AVMutableMetadataItem()
-                art.identifier = .iTunesMetadataCoverArt
-                art.dataType = kCMMetadataBaseDataType_PNG as String
-                art.value = UIGraphicsImageRenderer(size: pictureSize, format: format).pngData { context in
+                picture = UIGraphicsImageRenderer(size: pictureSize, format: format).pngData { context in
                     UIColor.orange.setFill()
                     context.fill(CGRect(origin: .zero, size: pictureSize))
-                } as NSData
-                tags.append(art)
+                }
             }
-            try await DebugMediaFixtures.writeAudio(to: url, seconds: 9, frequency: 220 * Double(n), tags: tags)
+            try await Self.writeTrack(to: url, number: n, picture: picture)
             // Resolve lyrics locally even if online lookup is enabled.
             try Data("[00:01]Invented line".utf8).write(to: url.deletingPathExtension().appendingPathExtension("lrc"))
             tracks.append(FileRef(location: .local, directory: "", name: name, size: nil))

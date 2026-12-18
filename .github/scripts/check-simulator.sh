@@ -40,7 +40,13 @@ run_tests() {
 status=0
 if [[ "$lane" == artwork ]]; then
   # Keep app output private; still report test results if xcodebuild failed.
-  run_tests 2>&1 | LC_ALL=C awk 'length <= 80 && (/^WHARF_ART_(CLOCK|SKIP) [0-9]+ [0-9]+ [0-9]+$/ || /^WHARF_ART_ORDINARY [0-9]+ [0-9]+$/)' || status=$?
+  run_tests 2>&1 | LC_ALL=C awk '
+    match($0, /WHARF_ART_(CLOCK|SKIP) [0-9]+ [0-9]+ [0-9]+$/) || match($0, /WHARF_ART_ORDINARY [0-9]+ [0-9]+$/) {
+      if (RLENGTH <= 80) print substr($0, RSTART, RLENGTH)
+    }
+    /[Ee]rror:|recorded an issue|[Ee]xpectation failed|[Rr]equirement failed/ && match($0, /MediaPlayerIntegrationTests.swift:[0-9]+/) {
+      print "Fixture check location:", substr($0, RSTART, RLENGTH)
+    }' || status=$?
 else
   run_tests
 fi
@@ -76,14 +82,20 @@ def passed_nodes(node, parents=''):
         yield from passed_nodes(child, path)
 
 nodes = [n for root in json.load(open(sys.argv[2]))['testNodes'] for n in passed_nodes(root)]
+missing = []
 for suite, names in required.items():
+    count = 0
     for name in names:
         confirmed = any(suite in path and name in path for path in nodes)
         if artwork:
             print(f"{suite}/{name}: {'passed' if confirmed else 'not passed'}")
-        if not confirmed:
-            raise SystemExit(f'Missing passing case: {suite}/{name}')
-    print(f'Confirmed required cases: {suite} ({len(names)})')
+        if confirmed:
+            count += 1
+        else:
+            missing.append(f'{suite}/{name}')
+    print(f'Confirmed required cases: {suite} ({count}/{len(names)})')
+if missing:
+    raise SystemExit('Missing passing cases: ' + ', '.join(missing))
 # Seven selected cases plus 4 queue, 9 Telegram cover and 4 cached presentation tests.
 minimum = 24 if artwork else 267
 if passed < minimum or summary['failedTests'] or summary['skippedTests']:
