@@ -1,0 +1,201 @@
+import CryptoKit
+import Foundation
+import Testing
+@testable import Wharf
+
+@MainActor
+struct MusicRefillGuardTests {
+    private let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    private let suite = "wharf.refill.\(UUID())"
+    private let bytes = Data("test".utf8)
+    private var count: Int64 { Int64(bytes.count) }
+    private var digest: String { SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined() }
+
+    private func reserve(_ store: OfflinePlaybackStore, scope: String) throws -> OfflinePlaybackReservation {
+        try store.begin(name: "Track.mp3", mediaKind: .audio, scope: scope,
+                        revision: PlayedMusicPolicy.fingerprint([UUID().uuidString]),
+                        expectedBytes: count, stageExtension: "mp3")
+    }
+
+    private func open(_ store: OfflinePlaybackStore, _ ticket: OfflinePlaybackReservation) throws -> FileHandle {
+        FileHandle(fileDescriptor: try store.openCaptureFile(ticket), closeOnDealloc: true)
+    }
+
+    enum Fence: CaseIterable, Sendable {
+        case pauseOrSkip, clear, disable, reduce, removeSameTrack, invalidateOwner
+    }
+
+    @Test(arguments: Fence.allCases)
+    func claimedRefillCannotPublishAfterFence(_ fence: Fence) async throws {
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let id = UUID()
+        model.connections = [Connection(id: id, name: "Archive", service: .webdav, address: "https://music.invalid/",
+                                        port: nil, user: "test", share: "", startFolder: "", guest: false,
+                                        usesPrivateKey: false, hostKey: "", fingerprint: "")]
+        let cache = root.appending(path: "Store", directoryHint: .isDirectory)
+        let store = OfflinePlaybackStore(root: cache, defaults: defaults, capacity: { _ in 1024 })
+        model.offlinePlayback = store
+        store.setLimit(32)
+        let owner = try #require(model.musicOwner(id, create: true))
+        let track = FileRef(location: .connection(id), directory: "Album", name: "Track.mp3", size: count)
+        let scope = PlayedMusicPolicy.scope(owner: owner, file: track)
+
+        // A real published snapshot makes removal and owner invalidation target this exact scope.
+        let seed = try reserve(store, scope: scope)
+        let seedFile = try open(store, seed)
+        try seedFile.write(contentsOf: bytes)
+        try seedFile.close()
+        let saved = try store.finish(seed.id, verifiedBytes: count, contentDigest: digest)
+        try #require(model.musicConnection(for: saved.scope) == id)
+
+        let generation = store.captureGeneration
+        let capture = try reserve(store, scope: scope)
+        let original = try open(store, capture)
+        #expect(throws: OfflinePlaybackStoreError.busy) { try reserve(store, scope: scope) }
+        try original.close()
+        store.abort(capture.id)
+        #expect(!capture.dispatch.claimDispatch(cancel: {}))
+        #expect(store.captureGeneration == generation)
+
+        let writer = try reserve(store, scope: scope)
+        let output = try open(store, writer)
+        // Keep the terminal callback queued on this actor until after the synchronous fence.
+        let worker = Task { @MainActor in
+            try output.close()
+            return Task.isCancelled
+        }
+        defer { worker.cancel() }
+        try #require(writer.dispatch.claimDispatch(cancel: { worker.cancel() }))
+        #expect(!writer.dispatch.claimDispatch(cancel: {}))
+        #expect(throws: OfflinePlaybackStoreError.cancelled) {
+            try store.finish(capture.id, verifiedBytes: count, contentDigest: digest)
+        }
+        #expect(store.isAdmitted(writer.id))
+        #expect(writer.dispatch.allowsWorkerDispatch)
+        #expect(!worker.isCancelled)
+        try output.write(contentsOf: bytes)
+        store.reportWritten(count, for: writer.id)
+
+        switch fence {
+        case .pauseOrSkip: store.cancel(writer.id)
+        case .clear: store.clear()
+        case .disable: store.setLimit(0)
+        case .reduce: store.setLimit(16) // Still enough room for both files.
+        case .removeSameTrack: store.remove(saved.id)
+        case .invalidateOwner:
+            try model.invalidateCachedMusic(id)
+            #expect(model.musicOwner(id) == nil)
+            #expect(model.musicOwners.generation(id, refresh: true) == nil)
+            #expect(model.musicConnection(for: scope) == nil)
+        }
+        if fence != .pauseOrSkip { #expect(store.captureGeneration != generation) }
+        #expect(worker.isCancelled)
+        #expect(!writer.dispatch.allowsWorkerDispatch)
+        #expect(!writer.dispatch.claimDispatch(cancel: {}))
+        #expect(!store.isAdmitted(writer.id))
+        #expect(store.pendingRemoval)
+        #expect(FileManager.default.fileExists(atPath: writer.file.path))
+        #expect(throws: OfflinePlaybackStoreError.busy) { try reserve(store, scope: scope) }
+
+        let sawCancellation = try await worker.value
+        #expect(sawCancellation)
+        #expect(throws: OfflinePlaybackStoreError.cancelled) {
+            try store.finish(writer.id, verifiedBytes: count, contentDigest: digest)
+        }
+        #expect(!store.pendingRemoval)
+        #expect(!FileManager.default.fileExists(atPath: writer.directory.path))
+        let expected = fence == .pauseOrSkip || fence == .reduce ? [saved] : []
+        #expect(store.entries == expected)
+        let reopened = OfflinePlaybackStore(root: cache, defaults: defaults)
+        #expect(!reopened.loadFailed)
+        #expect(reopened.entries == expected)
+    }
+
+    @Test(arguments: [false, true])
+    func limitReductionInvalidatesPendingHandoff(alreadyReserved: Bool) throws {
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        let store = OfflinePlaybackStore(root: root, defaults: defaults, capacity: { _ in 1024 })
+        store.setLimit(32)
+        let generation = store.captureGeneration
+        let capture = try reserve(store, scope: "music1-track")
+        let file = try open(store, capture)
+        try file.close()
+        store.abort(capture.id)
+        #expect(store.captureGeneration == generation)
+        #expect(!store.hasAdmittedWriter)
+        let pending = alreadyReserved ? try reserve(store, scope: "music1-track") : nil
+        store.setLimit(16)
+        #expect(store.captureGeneration != generation)
+        store.setLimit(32)
+        #expect(store.captureGeneration != generation)
+        if let pending {
+            #expect(!pending.dispatch.claimDispatch(cancel: {}))
+            #expect(throws: OfflinePlaybackStoreError.cancelled) { try open(store, pending).close() }
+            store.abort(pending.id)
+        }
+        #expect(!capture.dispatch.claimDispatch(cancel: {}))
+        #expect(throws: OfflinePlaybackStoreError.cancelled) {
+            try store.finish(capture.id, verifiedBytes: count, contentDigest: digest)
+        }
+        #expect(store.entries.isEmpty)
+    }
+
+    // Twelve observations span only eleven quarter-second intervals.
+    private func expectNotReady(_ clock: inout MusicRefillClock, uptime: Double = 10,
+                                elapsed: Double = 20, rate: Double = 1) {
+        for tick in 0..<12 {
+            let delta = Double(tick) * 0.25
+            let ready = clock.sample(uptime: uptime + delta, elapsed: elapsed + rate * delta, rate: rate)
+            #expect(!ready, "Unexpected refill at uptime \(uptime + delta), elapsed \(elapsed + rate * delta)")
+        }
+    }
+
+    @Test(arguments: [1.0, 2.0])
+    func needsThreeWallSecondsEvenAtDoubleSpeed(_ rate: Double) {
+        var clock = MusicRefillClock()
+        expectNotReady(&clock, rate: rate)
+        var almost = clock
+        let early = almost.sample(uptime: 12.99, elapsed: 20 + 2.99 * rate, rate: rate)
+        #expect(!early)
+        let eligible = clock.sample(uptime: 13, elapsed: 20 + 3 * rate, rate: rate)
+        #expect(eligible)
+    }
+
+    @Test func pauseResetDiscardsProgressEvenWhenSamplesLineUp() {
+        var clock = MusicRefillClock()
+        expectNotReady(&clock)
+        clock.reset()
+        expectNotReady(&clock, uptime: 13, elapsed: 23)
+        let eligible = clock.sample(uptime: 16, elapsed: 26, rate: 1)
+        #expect(eligible)
+    }
+
+    @Test func seekStallOrClockDiscontinuityBreaksTheWindow() {
+        // Last good sample: uptime 12.75, elapsed 22.75.
+        for (uptime, elapsed) in [(13.0, 90.0), (13.0, 22.5), (13.0, 22.75),
+                                  (12.5, 23.0), (13.76, 23.76)] {
+            var clock = MusicRefillClock()
+            expectNotReady(&clock)
+            expectNotReady(&clock, uptime: uptime, elapsed: elapsed)
+        }
+    }
+
+    @Test func invalidSamplesCannotCompleteOrBridgeTheWindow() {
+        let invalid: [(Double, Double, Double)] = [
+            (.nan, 23, 1), (.infinity, 23, 1), (-1, 23, 1),
+            (13, .nan, 1), (13, .infinity, 1), (13, -1, 1),
+            (13, 23, .nan), (13, 23, .infinity), (13, 23, -1), (13, 23, 0)
+        ]
+        for (uptime, elapsed, rate) in invalid {
+            var clock = MusicRefillClock()
+            expectNotReady(&clock)
+            let bad = clock.sample(uptime: uptime, elapsed: elapsed, rate: rate)
+            #expect(!bad, "Accepted \(uptime), \(elapsed), \(rate)")
+            let next = clock.sample(uptime: 13.25, elapsed: 23.25, rate: 1)
+            #expect(!next, "Retained credit across \(uptime), \(elapsed), \(rate)")
+        }
+    }
+}
