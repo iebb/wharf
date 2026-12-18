@@ -760,7 +760,6 @@ struct TrackRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let filename: String
     let details: MediaDetails?
     let active: EngineAudioMetadata?
@@ -823,9 +822,7 @@ struct TrackRow: View {
         if nowPlaying {
             Group {
                 if buffering { ProgressView().controlSize(.small) }
-                else if playing && !reduceMotion {
-                    Image(systemName: "waveform").symbolEffect(.variableColor.iterative)
-                } else {
+                else {
                     Image(systemName: playing ? "waveform" : "speaker.wave.2.fill")
                 }
             }
