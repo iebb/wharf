@@ -35,7 +35,7 @@ func (b musicLargeTailBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func musicLargeBuffered(t *testing.T, sample, field, value string) *musicCapture {
+func musicLargeBuffered(t *testing.T, sample, abandoned, field, value string) *musicCapture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -45,7 +45,7 @@ func musicLargeBuffered(t *testing.T, sample, field, value string) *musicCapture
 	s, opens := musicFixtureFor(t, "Track.m4a", sample, func(r *http.Response) {
 		switch r.ContentLength {
 		case int64(len(sample)):
-			r.Body = musicCutBody(sample[:49152], cancel)
+			r.Body = musicCutBody(abandoned, cancel)
 		case int64(len(tail)):
 			if field != "" {
 				r.Header.Set(field, value)
@@ -60,7 +60,7 @@ func musicLargeBuffered(t *testing.T, sample, field, value string) *musicCapture
 	})
 	c, _, _ = attachMusic(t, s)
 	checkMusicGET(t, s, "bytes=0-1", sample[:2])
-	checkMusicCutGET(t, s, ctx, "bytes=0-", sample[:49152])
+	checkMusicCutGET(t, s, ctx, "bytes=0-", abandoned)
 	status := checkMusicPayloadStatus(t, c, "failed", sample)
 	if !status.Interrupted || status.Busy || MusicCaptureCommit(c.id) {
 		t.Fatal("player cancellation did not retire the interrupted writer")
@@ -89,7 +89,7 @@ func TestStreamMusicRefillLargeBufferedBody(t *testing.T) {
 		{"digest-only interior", len(sample)/2 + 5}, {"near end", len(sample) - 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := musicLargeBuffered(t, sample, "", "")
+			c := musicLargeBuffered(t, sample, sample[:49152], "", "")
 			status := checkMusicPayloadStatus(t, c, "failed", sample)
 			if !status.Interrupted || status.Busy || MusicVersion(c.id) != version || MusicCaptureCommit(c.id) {
 				t.Fatal("lost interrupted version after clean tail")
@@ -124,13 +124,23 @@ func TestStreamMusicRefillLargeBufferedBody(t *testing.T) {
 	}
 }
 
+// The tag and the final object match, but a prior range gave the listener
+// a different byte in the overlap. No fresh request may be authorized.
+func TestStreamMusicRefillLargeBufferedPlaybackConflict(t *testing.T) {
+	sample := musicLargeSample()
+	abandoned := []byte(sample[:49152])
+	abandoned[40961] ^= 1
+	c := musicLargeBuffered(t, sample, string(abandoned), "", "")
+	checkMusicNoRefill(t, c)
+}
+
 func TestStreamMusicRefillLargeBufferedTailPolicy(t *testing.T) {
 	sample := musicLargeSample()
 	for _, tc := range []struct{ field, value string }{
 		{"ETag", `"v2"`}, {"Cache-Control", "no-store"},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
-			c := musicLargeBuffered(t, sample, tc.field, tc.value)
+			c := musicLargeBuffered(t, sample, sample[:49152], tc.field, tc.value)
 			checkMusicNoRefill(t, c)
 		})
 	}

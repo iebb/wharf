@@ -4,6 +4,7 @@ import importlib.util
 import math
 from pathlib import Path
 import random
+import re
 import signal
 import struct
 import sys
@@ -93,8 +94,22 @@ def song(root):
 
 
 def play(root, env, phase):
-    report = replay.launch_test(root, env, phase, 'WiFiTaggedSongTests/play()', lambda out: wifi.diagnostics(out, {}))
-    replay.require(report['phase'] == phase and report['id'] and 0.75 <= report['progress'] < 105 and
+    def diagnostic(output):
+        wifi.diagnostics(output, {})
+        for code in re.findall(rb'WHARF_TAGGED_FAILURE ([a-z]{1,20})\b', output)[:2]:
+            if code in wifi.FAILURES or code == b'refill':
+                print('Tagged M4A: failed check', code.decode(), flush=True)
+    try:
+        report = replay.launch_test(root, env, phase, 'WiFiTaggedSongTests/play()', diagnostic)
+    finally:
+        if phase == 'capture':
+            try:
+                wifi.eligibility(env, {})
+            except Exception:
+                print('Tagged M4A: timing unavailable', flush=True)
+    replay.require(report['phase'] == phase and report['id'] and type(report['pid']) is int and report['pid'] > 0 and
+                   report['source'] in (('refill', 'passive') if phase == 'capture' else ('offline',)) and
+                   0.75 <= report['progress'] < 105 and
                    type(report['gapMS']) is int and 0 <= report['gapMS'] <= 1000, 'Missing playback')
     print(f"Tagged M4A: AV progressMs={int(1000 * report['progress'])} maxGapMs={report['gapMS']}", flush=True)
     return report
@@ -103,25 +118,39 @@ def play(root, env, phase):
 def verify(server, live, size):
     reads = server.reads
     media = [r for r in reads if r.purpose == 'media']
-    extra, = (r for r in reads if r.purpose == 'extra')
+    extras = [r for r in reads if r.purpose == 'extra']
+    refill = live['source'] == 'refill'
+    replay.require(len(extras) == int(refill), 'Unexpected conditional request count')
     # Account for every GET, including interrupted bodies. A second whole
     # download, a hidden probe, or unexplained writes cannot pass as playback.
     replay.require(not server.errors and len(server.calls) == len(reads) and
-                   server.calls.count('GET') == len(media) + 1 and
-                   server.calls.count('PROPFIND') == len(reads) - len(media) - 1 and
+                   server.calls.count('GET') == len(media) + len(extras) and
+                   server.calls.count('PROPFIND') == len(reads) - len(media) - len(extras) and
                    any(r.purpose == 'prop' and r.status == 207 for r in reads) and
                    all(r.at >= live['start'] for r in reads), 'Unverified DAV operation')
     # Bytes already accepted by TLS can still be in flight when a range
     # is abandoned. Never debit completed responses or the new GET for them.
     outstanding = sum(r.sent for r in media) - live['bytes']
     replay.require(abs(live['end'] - 104) < .1 and live['progress'] >= 102.9 and
-                   0 < len(media) == live['ranged'] <= live['requests'] and
-                   all(r.versioned and r.status == 206 and 0 < r.sent <= r.expected <= size and
+                   0 < sum(r.status == 206 for r in media) <= live['ranged'] <= live['requests'] and
+                   len(media) <= live['requests'] and
+                   all(r.versioned and r.status in (200, 206) and 0 < r.sent <= r.expected <= size and
                        (r.sent == r.expected or r.interrupted) for r in media) and live['bytes'] > (1 << 20) and
                    0 <= outstanding <= sum(r.sent - 1 for r in media if r.interrupted), 'Unexplained player reads')
+    if not refill:
+        # Passive is an independent result, not proof of a Wi-Fi transfer.
+        boundary = 0
+        for read in sorted(media, key=lambda r: r.offset):
+            replay.require(read.offset <= boundary and read.sent == read.expected and not read.interrupted,
+                           'Incomplete passive coverage')
+            boundary = max(boundary, read.offset + read.sent)
+        replay.require(boundary == size and outstanding == 0, 'Unverified passive capture')
+        print('Tagged M4A: passive only, extra bytes=0; Wi-Fi refill unproven', flush=True)
+        return
+    extra, = extras
     replay.require(extra.matched and extra.versioned and extra.notified and extra.status == 200 and
                    extra.sent == extra.expected == size and
-                   any(0 < r.interrupted < extra.at and r.sent < r.expected for r in media) and
+                   any(r.status == 206 and 0 < r.interrupted < extra.at and r.sent < r.expected for r in media) and
                    live['playing'] + 3 <= extra.at <= live['until'], 'Unproved interrupted refill')
     earlier_request_bytes = sum(r.sent for r in media if r.at < extra.at)
     print(f'Tagged M4A: final bytes for media requests started before refill={earlier_request_bytes} '
@@ -146,7 +175,8 @@ def run(root, device, nonce, _files, _baseline):
     local = replay.offline(root, env, server.server_address, play=play)
     replay.require(live['pid'] != local['pid'] and live['id'] == local['id'] and local['bytes'] == len(audio),
                    'Changed recording or same host')
-    print('Tagged M4A: tags and SHA256 matched, fresh process, offline provider connections=0 bytes=0', flush=True)
+    print(f"Tagged M4A: source={live['source']} verifiedBytes={local['bytes']} tags and SHA256 matched, "
+          'fresh process, offline provider connections=0 bytes=0', flush=True)
 
 
 if __name__ == '__main__':

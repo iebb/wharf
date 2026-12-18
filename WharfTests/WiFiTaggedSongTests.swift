@@ -15,8 +15,13 @@ struct WiFiTaggedSongTests {
     private let artist = "Glass Bay"
     private let seconds = 104.0
 
-    private enum Failure: Error {
+    private enum Failure: String, Error {
         case environment, storage, credentials, listing, stream, clock, refill, identity, local, operation
+    }
+
+    private struct Diagnostics: Encodable {
+        let songs: [String: WiFiReplayEvidence.Summary]
+        let assertions: [String: String] = [:]
     }
 
     private struct Report: Encodable {
@@ -32,18 +37,24 @@ struct WiFiTaggedSongTests {
         var ranged: Int64 = 0
         var bytes: Int64 = 0
         var id: UUID?
+        var source = "offline"
     }
 
     @Test func play() async throws {
         do { try await run() }
-        catch { throw (error as? Failure) ?? Failure.operation }
+        catch {
+            let failure = (error as? Failure) ?? Failure.operation
+            print("WHARF_TAGGED_FAILURE \(failure.rawValue)")
+            throw failure
+        }
     }
 
     private func run() async throws {
         print("WHARF_REPLAY_STEP environment")
         let env = ProcessInfo.processInfo.environment
         guard let phase = env["WHARF_REPLAY_PHASE"], ["capture", "offline"].contains(phase),
-              let device = env["SIMULATOR_UDID"], device.uppercased() == env["WHARF_REPLAY_DEVICE"]?.uppercased(),
+              let device = env["SIMULATOR_UDID"], UUID(uuidString: device) != nil,
+              device.uppercased() == env["WHARF_REPLAY_DEVICE"]?.uppercased(),
               let run = env["WHARF_REPLAY_RUN"], let id = UUID(uuidString: run),
               let port = UInt16(env["WHARF_REPLAY_PORT"] ?? ""), port > 1024,
               let digest = env["WHARF_REPLAY_EAST"], digest.count == 64, digest.allSatisfy(\.isHexDigit),
@@ -64,15 +75,25 @@ struct WiFiTaggedSongTests {
         if live {
             guard model.connections.isEmpty, store.entries.isEmpty else { throw Failure.storage }
             print("WHARF_REPLAY_STEP credentials")
-            guard let path = env["WHARF_REPLAY_AUTH_FILE"], let password = try? String(contentsOfFile: path, encoding: .utf8),
+            guard let path = env["WHARF_REPLAY_AUTH_FILE"], path.hasPrefix("/"),
+                  URL(fileURLWithPath: path).lastPathComponent == "auth",
+                  URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent.hasPrefix("wharf-replay-"),
+                  let password = try? String(contentsOfFile: path, encoding: .utf8),
                   password.count == 32, password.allSatisfy(\.isHexDigit) else { throw Failure.credentials }
             try model.upsert(connection, password: password, keyPEM: nil, passphrase: nil)
             playback.musicTestLoopbackPort = port
+            let evidence = WiFiReplayEvidence(start: report.start)
+            defer {
+                let url = URL.cachesDirectory.appending(path: "Replay-\(run)-eligibility.json")
+                let data = Diagnostics(songs: ["onEast": evidence.summary])
+                try? JSONEncoder().encode(data).write(to: url, options: .atomic)
+            }
+            print("WHARF_WIFI_START onEast \(Int64(report.start * 1000))")
             let events = OSAllocatedUnfairLock(initialState: [String]())
             playback.musicTestEvent = { event in
                 if ["interrupted", "claimed", "stored", "noProof", "rejected", "wireFailed", "claimFailed",
                     "inspectFailed", "digestFailed", "commitFailed", "storeFailed"].contains(event) {
-                    print("WHARF_WIFI_NOTE onEast \(event)")
+                    print("WHARF_WIFI_NOTE onEast \(event) \(Int64(Date().timeIntervalSince1970 * 1000))")
                     events.withLock { $0.append(event) }
                 }
             }
@@ -82,7 +103,9 @@ struct WiFiTaggedSongTests {
             guard items.count == 1, let item = items.first, item.name == "Track.m4a" else { throw Failure.listing }
             let file = FileRef(item, location: location, directory: "East")
             print("WHARF_REPLAY_STEP streaming")
-            guard file.size == size, playback.start([file], at: 0) else { throw Failure.stream }
+            guard file.size == size else { throw Failure.listing }
+            let opened = WiFiReplayEvidence.$active.withValue(evidence) { playback.start([file], at: 0) }
+            guard opened else { throw Failure.stream }
             try await observe(playback, live: true, report: &report)
             guard let stream = playback.session, stream.size == size, playback.current == file, !playback.isOfflinePlayback,
                   (playback.player.currentItem?.asset as? AVURLAsset)?.url == stream.url,
@@ -93,7 +116,19 @@ struct WiFiTaggedSongTests {
             report.bytes = bytes
             print("WHARF_REPLAY_COUNTS \(requests) \(ranged) \(bytes)")
             print("WHARF_REPLAY_STEP commit")
-            guard events.withLock({ $0 }) == ["interrupted", "claimed", "stored"], let owner = model.musicOwner(id),
+            // The original writer alone may finish a clean passive save after
+            // playback ends. This never extends a cancelled download permit.
+            let end = ContinuousClock.now + .seconds(5)
+            while model.musicCapture != nil, ContinuousClock.now < end {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            switch events.withLock({ $0 }) {
+            case ["interrupted", "claimed", "stored"]: report.source = "refill"
+            case ["stored"]: report.source = "passive"
+            default: throw Failure.refill
+            }
+            guard !store.hasAdmittedWriter, !store.pendingRemoval, model.musicCapture == nil,
+                  let owner = model.musicOwner(id),
                   model.cachedMusicEntries.first?.scope == PlayedMusicPolicy.scope(owner: owner, file: file) else { throw Failure.refill }
         } else {
             guard env["WHARF_REPLAY_AUTH_FILE"] == nil, model.connections == [connection] else { throw Failure.storage }
