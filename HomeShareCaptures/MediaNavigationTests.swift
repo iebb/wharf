@@ -351,90 +351,105 @@ extension MediaNavigationTests {
     @MainActor
     func testCachePlayedMusicStorage() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
+        try checkMusicCache(largest: false)
+    }
+
+    @MainActor
+    func testMusicCacheLargestText() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
+        try checkMusicCache(largest: true)
+    }
+
+    @MainActor
+    private func checkMusicCache(largest: Bool) throws {
         XCUIDevice.shared.orientation = .portrait
         let copy = "Wharf can cache music you stream from WebDAV servers. If the copy is incomplete, Wharf may fetch the current track once more over Wi-Fi. It skips this extra transfer on cellular and in Low Data Mode."
-        var normalHeight: CGFloat = 0
-        for largest in [false, true] {
-            let app = XCUIApplication()
-            app.launchEnvironment["WHARF_SAMPLE_HOME"] = "empty"
-            let size: UIContentSizeCategory = largest ? .accessibilityExtraExtraExtraLarge : .large
-            app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-appearance", "light",
-                                   "-UIPreferredContentSizeCategoryName", size.rawValue]
-            app.launch()
-            defer { app.terminate() }
-            let elements = app.descendants(matching: .any)
-            let gear = elements["settings"].firstMatch
-            XCTAssertTrue(gear.waitForExistence(timeout: 12))
-            gear.tap()
-            let done = app.buttons["Done"].firstMatch
-            XCTAssertTrue(done.waitForExistence(timeout: 10))
+        let app = XCUIApplication()
+        app.launchEnvironment["WHARF_SAMPLE_HOME"] = "empty"
+        let size: UIContentSizeCategory = largest ? .accessibilityExtraExtraExtraLarge : .large
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-appearance", "light",
+                               "-UIPreferredContentSizeCategoryName", size.rawValue]
+        app.launch()
+        defer { app.terminate() }
+        let elements = app.descendants(matching: .any)
+        let gear = elements["settings"].firstMatch
+        XCTAssertTrue(gear.waitForExistence(timeout: 12))
+        gear.tap()
+        let done = app.buttons["Done"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 10))
 
-            // Keep text below the sheet toolbar and above the home indicator. Hold at
-            // the end of each drag so momentum cannot skip lines between captures.
-            let top = done.frame.maxY + 20
-            let bottom = app.frame.maxY - 44
-            let height = bottom - top
-            let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.midX, dy: bottom))
-            @MainActor func scrollUp(_ distance: CGFloat) {
-                let end = start.withOffset(CGVector(dx: 0, dy: -min(distance, height * 0.7)))
-                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.3)
-            }
+        let screen = app.frame
+        let top = done.frame.maxY + 18
+        let bottom = screen.maxY - 44
+        let height = bottom - top
+        let viewport = CGRect(x: screen.minX, y: top, width: screen.width, height: height)
+        let picker = elements["cache-played-music"].firstMatch
+        let note = app.staticTexts[copy].firstMatch
+        let usage = elements["music-cache-usage"].firstMatch
+        let manage = elements["manage-cached-music"].firstMatch
+        let header = app.staticTexts["Music Cache"].firstMatch
 
-            // Preserve evidence before a layout assertion stops the test, but never
-            // name a screenshot unless Settings and the requested section are visible.
-            @MainActor func captureStorage(_ scene: String, _ anchors: XCUIElement...) {
-                let viewport = CGRect(x: app.frame.minX, y: top, width: app.frame.width, height: height)
-                guard done.isHittable, anchors.contains(where: { $0.exists && viewport.intersects($0.frame) }) else {
-                    return XCTFail("No visible Storage section for \(scene)")
-                }
-                capture(scene)
-            }
-
-            let header = elements[largest ? "Music Cache" : "Storage"].firstMatch
-            for _ in 0..<7 {
-                let offset = header.exists ? header.frame.minY - top : height / 2
-                if offset < 48 { break }
-                scrollUp(offset - 16)
-            }
-            let picker = elements["cache-played-music"].firstMatch
-            captureStorage(largest ? "storage-ax5" : "storage-normal", header, picker)
-            XCTAssertTrue(header.isHittable)
-            XCTAssertGreaterThanOrEqual(header.frame.minY, top)
-            let note = app.staticTexts[copy].firstMatch
-            let usage = elements["music-cache-usage"].firstMatch
-            let manage = elements["manage-cached-music"].firstMatch
-            XCTAssertTrue(picker.isEnabled && picker.isHittable)
-            XCTAssertEqual(picker.label, "Cache Played Music")
-            XCTAssertFalse((picker.value as? String ?? "").isEmpty, "The cache limit must be announced")
-            XCTAssertTrue(note.exists, "The complete note must be a separate accessibility element")
+        // Measure the new position after each drag. A fast swipe can go past
+        // the target, so correct in either direction before taking a picture.
+        @MainActor func scroll(_ amount: CGFloat) {
+            let distance = max(-height * 0.65, min(amount, height * 0.65))
+            let point = CGVector(dx: screen.midX, dy: amount > 0 ? bottom - 20 : top + 20)
+            let start = app.coordinate(withNormalizedOffset: .zero).withOffset(point)
+            let end = start.withOffset(CGVector(dx: 0, dy: -distance))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.4)
+        }
+        for _ in 0..<10 {
+            guard picker.exists, !picker.frame.isEmpty else { scroll(height / 2); continue }
+            let offset = picker.frame.minY - top
+            if offset >= 0 && offset <= (largest ? 130 : 230) { break }
+            let heading = header.exists ? header.frame.height : 52
+            scroll(offset - min(96, max(56, heading + 20)))
+        }
+        // These controls are the subject. The Storage heading precedes the
+        // entire thumbnails section and need not fit on the same screen.
+        guard done.isHittable, picker.exists, viewport.intersects(picker.frame) else {
+            return XCTFail("Music Cache picker not in view")
+        }
+        capture(largest ? "storage-ax5" : "storage-normal")
+        // Record both views even if a label or position assertion fails.
+        continueAfterFailure = true
+        XCTAssertTrue(picker.isEnabled && picker.isHittable)
+        XCTAssertEqual(picker.label, "Cache Played Music")
+        XCTAssertFalse((picker.value as? String ?? "").isEmpty, "The cache limit must be announced")
+        XCTAssertGreaterThanOrEqual(picker.frame.minY, top)
+        XCTAssertLessThanOrEqual(picker.frame.maxY, bottom)
+        XCTAssertTrue(note.exists, "The complete note must be a separate accessibility element")
+        if note.exists {
             XCTAssertGreaterThanOrEqual(note.frame.minY, picker.frame.maxY)
             XCTAssertLessThan(note.frame.minY, bottom)
-
-            if largest {
-                XCTAssertGreaterThan(note.frame.height, normalHeight * 2, "Expected accessibility-sized wrapping")
-                // Include the navigation control below usage, without opening it or changing the cache.
-                if !manage.exists || manage.frame.maxY > bottom {
-                    let firstTop = note.frame.minY
-                    for _ in 0..<3 {
-                        let overflow = manage.exists ? manage.frame.maxY - bottom : height / 2
-                        if overflow <= 0 { break }
-                        scrollUp(overflow + 32)
-                    }
-                    captureStorage("storage-ax5-usage", usage, manage)
-                    XCTAssertLessThan(firstTop - note.frame.minY, height - 80, "The two views must overlap")
-                }
-            } else {
-                normalHeight = note.frame.height
-            }
-            XCTAssertTrue(usage.exists && usage.label.hasSuffix(" used"))
-            XCTAssertGreaterThanOrEqual(usage.frame.minY, note.frame.maxY)
-            XCTAssertGreaterThanOrEqual(usage.frame.minY, top)
-            XCTAssertLessThanOrEqual(usage.frame.maxY, bottom)
-            XCTAssertTrue(manage.isEnabled && manage.isHittable)
-            XCTAssertEqual(manage.label, "Cached Music")
-            XCTAssertGreaterThanOrEqual(manage.frame.minY, usage.frame.maxY)
-            XCTAssertLessThanOrEqual(manage.frame.maxY, bottom)
+            // The inspected four-line normal note is about 72 pt at this width.
+            if largest { XCTAssertGreaterThan(note.frame.height, 160, "Expected accessibility-sized wrapping") }
         }
+        if largest && (!manage.exists || manage.frame.maxY > bottom) {
+            let firstTop = note.exists ? note.frame.minY : picker.frame.minY
+            for _ in 0..<4 {
+                let overflow = manage.exists ? manage.frame.maxY - bottom : height / 2
+                if overflow <= 0 { break }
+                scroll(min(overflow + 42, height - 110))
+            }
+            guard done.isHittable, usage.exists, viewport.intersects(usage.frame) else {
+                return XCTFail("No visible usage line")
+            }
+            capture("storage-ax5-usage")
+            if note.exists {
+                let moved = firstTop - note.frame.minY
+                XCTAssertGreaterThan(moved, 0)
+                XCTAssertLessThan(moved, height - 80, "The two views must overlap")
+            }
+        }
+        XCTAssertTrue(usage.exists && usage.label.hasSuffix(" used"))
+        if note.exists { XCTAssertGreaterThanOrEqual(usage.frame.minY, note.frame.maxY) }
+        XCTAssertGreaterThanOrEqual(usage.frame.minY, top)
+        XCTAssertLessThanOrEqual(usage.frame.maxY, bottom)
+        XCTAssertTrue(manage.isEnabled && manage.isHittable)
+        XCTAssertEqual(manage.label, "Cached Music")
+        XCTAssertGreaterThanOrEqual(manage.frame.minY, usage.frame.maxY)
+        XCTAssertLessThanOrEqual(manage.frame.maxY, bottom)
     }
 }
 

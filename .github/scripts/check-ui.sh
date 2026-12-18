@@ -38,8 +38,13 @@ case "$lane" in
     if [[ "$storage" == true ]]; then
       umask 077
       ulimit -c 0
-      cases=(MediaNavigationTests/testCachePlayedMusicStorage)
-      minimum=1
+      if [[ "${STORAGE_AX5_ONLY:-false}" == true ]]; then
+        cases=(MediaNavigationTests/testMusicCacheLargestText)
+        minimum=1
+      else
+        cases=(MediaNavigationTests/testCachePlayedMusicStorage MediaNavigationTests/testMusicCacheLargestText)
+        minimum=2
+      fi
     elif [[ "$lane" == tablet && "${TABLET_FOCUS:-}" == rotation ]]; then
       cases=(TabletVideoTests/testDarkRotationThenSecondVideo)
       minimum=1
@@ -101,7 +106,23 @@ run_ui() {
 }
 if [[ "$storage" == true ]]; then
   # A failed assertion can still leave useful, explicitly named Storage views.
-  run_ui >/dev/null 2>&1 || { status=$?; echo 'testCachePlayedMusicStorage failed'; }
+  run_ui >/dev/null 2>&1 || {
+    status=$?
+    echo 'Storage UI check failed'
+    # No screenshot paths, XCTest issue text, accessibility trees or console output.
+    python3 -I -B - "$result" <<'PY'
+import re, subprocess, sys
+try:
+    data = subprocess.check_output(['xcrun', 'xcresulttool', 'get', 'test-results', 'tests', '--path', sys.argv[1]],
+                                   stderr=subprocess.DEVNULL, timeout=30)
+    lines = {int(line) for line in re.findall(rb'MediaNavigationTests\.swift:(\d{1,4})\b', data)}
+    for line in sorted(lines):
+        if 350 <= line <= 463:
+            print(f'Storage UI check line {line}')
+except Exception:
+    pass
+PY
+  }
 elif [[ "${TABLET_FOCUS:-}" == rotation ]]; then
   run_ui >"$RUNNER_TEMP/wharf-rotation.log" 2>&1 || status=$?
 else
@@ -118,21 +139,24 @@ if [[ "$storage" == true ]]; then
   # Narrow the disposable manifest before the shared exporter validates paths and image bytes.
   [[ -f "$out/manifest.json" ]] || { echo 'No Storage attachment manifest'; exit 1; }
   mkdir "$RUNNER_TEMP/WharfScreens"
-  python3 -I -B - "$out/manifest.json" "$status" <<'PY'
+  python3 -I -B - "$out/manifest.json" "$status" "${STORAGE_AX5_ONLY:-false}" <<'PY'
 import json, re, sys
 from pathlib import Path
 manifest = Path(sys.argv[1])
 selected, seen = [], set()
+ax5_only = sys.argv[3] == 'true'
+required = {'storage-ax5'} if ax5_only else {'storage-ax5', 'storage-normal'}
 for test in json.loads(manifest.read_text()):
-    if not re.search(r'\bMediaNavigationTests\b.*\btestCachePlayedMusicStorage\b', test['testIdentifier']):
+    large = bool(re.search(r'\bMediaNavigationTests\b.*\btestMusicCacheLargestText\b', test['testIdentifier']))
+    if not large and (ax5_only or not re.search(r'\bMediaNavigationTests\b.*\btestCachePlayedMusicStorage\b', test['testIdentifier'])):
         continue
     for item in test['attachments']:
         match = re.fullmatch(r'WharfMedia-(storage-normal|storage-ax5(?:-usage)?)(?:_[0-9]+_[A-Fa-f0-9-]+)?\.(?:png|jpe?g)',
                              item.get('suggestedHumanReadableName', ''))
-        if match and match[1] not in seen:
+        if match and match[1] not in seen and match[1].startswith('storage-ax5') == large:
             selected.append({'testIdentifier': test['testIdentifier'], 'attachments': [item]})
             seen.add(match[1])
-if not selected or (sys.argv[2] == '0' and not {'storage-normal', 'storage-ax5'} <= seen):
+if not selected or (sys.argv[2] == '0' and not required <= seen):
     raise SystemExit('Missing required Storage screenshots')
 manifest.write_text(json.dumps(selected))
 PY
@@ -147,8 +171,8 @@ import json, os, sys
 summary = json.load(sys.stdin)
 if summary["passedTests"] < int(sys.argv[2]) or summary["failedTests"] or summary["skippedTests"]:
     raise SystemExit("Required UI tests did not all run successfully")
-if sys.argv[3] == "true" and summary["passedTests"] != 1:
-    raise SystemExit("Expected only testCachePlayedMusicStorage")
+if sys.argv[3] == "true" and summary["passedTests"] != int(sys.argv[2]):
+    raise SystemExit("Expected only selected Storage tests")
 with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
     print(sys.argv[1], summary["passedTests"], "UI checks passed", file=out)
 ' "$lane" "$minimum" "$storage"
