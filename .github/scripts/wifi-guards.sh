@@ -119,6 +119,10 @@ suites=(
   MusicWiFiTransferTests MusicRefillGuardTests
 )
 selected=()
+if [[ ${1:-} == handoff ]]; then
+  # Select whole suites so added handoff cases and all argument runs are included.
+  suites=(MusicWiFiTransferTests MusicRefillGuardTests OfflinePlaybackStoreTests)
+fi
 for suite in "${suites[@]}"; do selected+=("-only-testing:WharfTests/$suite"); done
 
 lab=$(mktemp -d "$RUNNER_TEMP/WharfWiFi.XXXXXX")
