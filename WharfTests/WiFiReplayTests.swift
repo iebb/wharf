@@ -12,7 +12,14 @@ import Testing
 @MainActor
 struct WiFiReplayTests {
     private enum Failure: String, Error {
-        case environment, policy, storage, credentials, listing, stream, player, clock, counters, commit, identity, local, pair
+        case environment, policy, storage, credentials, listing, stream, player, clock, counters, commit, identity, local, pair, operation
+    }
+
+    private enum CaptureEvent: String {
+        case reserved, reserveBusy, reserveMissed, reserveFailed, attached, attachFailed
+        case interrupted, claimed, claimFailed, cancelled, stopped, bridgeEnd, released
+        case wireFailed, stored, noProof, noVersion, rejected, duplicate
+        case inspectFailed, digestFailed, commitFailed, storeFailed
     }
 
     private struct Song: Sendable {
@@ -35,11 +42,13 @@ struct WiFiReplayTests {
         var until = 0.0
         var progress = 0.0
         var end = 0.0
+        var duration = 0.0
         var gapMS = 0
         var requests: Int64 = 0
         var ranged: Int64 = 0
         var bytes: Int64 = 0
         var interrupted = false
+        var hashVerified = false
         var id: UUID?
     }
 
@@ -50,6 +59,15 @@ struct WiFiReplayTests {
     }
 
     @Test func play() async throws {
+        do { try await replay() }
+        catch {
+            let failure = (error as? Failure) ?? .operation
+            print("WHARF_WIFI_FAILURE \(failure.rawValue)")
+            throw failure
+        }
+    }
+
+    private func replay() async throws {
         print("WHARF_REPLAY_STEP environment")
         let env = ProcessInfo.processInfo.environment
         guard let phase = env["WHARF_REPLAY_PHASE"], ["capture", "offline"].contains(phase),
@@ -104,17 +122,21 @@ struct WiFiReplayTests {
                 print("WHARF_WIFI_START \(label) \(Int64(sample.start * 1000))")
                 defer {
                     playback.close()
-                    print("WHARF_WIFI_OBS \(label) \(Int(sample.progress * 1000)) \(sample.gapMS) \(sample.requests) \(sample.ranged) \(sample.bytes) \(model.cachedMusicEntries.count)")
+                    // Observations survive a later assertion; only the complete pair earns a report.
+                    let closed = Int64(Date().timeIntervalSince1970 * 1000)
+                    print("WHARF_WIFI_OBS", label, Int(sample.progress * 1000), sample.gapMS,
+                          sample.requests, sample.ranged, sample.bytes, model.cachedMusicEntries.count,
+                          Int(sample.duration * 1000), Int(sample.end * 1000),
+                          Int64(sample.playing * 1000), Int64(sample.until * 1000), closed)
                 }
                 do {
                     if online {
                         let signal = OSAllocatedUnfairLock(initialState: false)
-                        playback.musicTestEvent = { event in
-                            if event == "interrupted" { signal.withLock { $0 = true } }
-                            if ["interrupted", "claimed", "wireFailed", "stored", "duplicate", "rejected", "noVersion",
-                                "claimFailed", "stopped", "noProof", "commitFailed", "inspectFailed", "storeFailed", "digestFailed"].contains(event) {
-                                print("WHARF_WIFI_NOTE \(label) \(event)")
-                            }
+                        // The capture retains this label even if its bridge releases after close().
+                        playback.musicTestEvent = { name in
+                            guard let event = CaptureEvent(rawValue: name) else { return }
+                            if event == .interrupted { signal.withLock { $0 = true } }
+                            print("WHARF_WIFI_NOTE \(label) \(event.rawValue) \(Int64(Date().timeIntervalSince1970 * 1000))")
                         }
                         try await live(song, off: leg == "off", model: model, id: id, playback: playback, sample: &sample)
                         sample.interrupted = signal.withLock { $0 }
@@ -124,13 +146,13 @@ struct WiFiReplayTests {
                     report.songs[label] = sample
                 } catch {
                     try Task.checkCancellation()
+                    let failure = (error as? Failure) ?? .operation
+                    print("WHARF_WIFI_ASSERT \(label) \(failure.rawValue) \(Int64(Date().timeIntervalSince1970 * 1000))")
                     if sample.requests == 0, let stats = await playback.session?.stats() {
                         sample.requests = stats.requests ?? 0
                         sample.ranged = stats.ranged ?? 0
                         sample.bytes = stats.bytes ?? 0
                     }
-                    let code = (error as? Failure)?.rawValue ?? "operation"
-                    print("WHARF_WIFI_NOTE \(label) \(code)")
                     failed = true // Still measure the other recording. Never accept a partial pair.
                 }
             }
@@ -193,6 +215,7 @@ struct WiFiReplayTests {
               asset.url.deletingLastPathComponent().lastPathComponent == row.id.uuidString else { throw Failure.local }
         // Hash the actual AV file independently of both the index and the app's verification.
         sample.bytes = try await song.verifiedCount(asset.url)
+        sample.hashVerified = true
         sample.id = row.id
     }
 
@@ -226,10 +249,14 @@ struct WiFiReplayTests {
                 if time > (last?.media ?? -1) { last = (now, time) }
                 sample.progress = time - first
                 sample.end = time
-                if !live, playing, sample.progress >= 0.75, playback.duration?.rounded() == seconds { return }
+                if !live, playing, sample.progress >= 0.75, let duration = playback.duration, duration.rounded() == seconds {
+                    sample.duration = duration
+                    return
+                }
                 if live, playback.lyricsAtEnd, player.timeControlStatus == .paused, player.rate == 0 {
                     guard ready, first < 1, sample.playing > 0, abs(time - seconds) < 0.1,
-                          playback.duration?.rounded() == seconds else { throw Failure.clock }
+                          let duration = playback.duration, duration.rounded() == seconds else { throw Failure.clock }
+                    sample.duration = duration
                     return
                 }
             }
