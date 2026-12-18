@@ -1,7 +1,10 @@
 name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
-run-name: ${{ startsWith(github.event.head_commit.message, 'Player checks:') && 'Player controls only (iPhone and iPad)' || 'Wharf checks (no offline replay)' }}
+run-name: >-
+  ${{ startsWith(github.event.head_commit.message, 'Player checks: first tap') && 'One tap on Up Next (iPhone only)' ||
+      startsWith(github.event.head_commit.message, 'Player checks: queue only') && 'One tap on Up Next (iPhone and iPad only)' ||
+      startsWith(github.event.head_commit.message, 'Player checks:') && 'Player controls only (iPhone and iPad)' || 'Wharf checks (no offline replay)' }}
 on:
   push:
     branches: ['ci/wharf-public-6463']
@@ -14,6 +17,9 @@ concurrency:
 
 env:
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  QUEUE_ONLY: >-
+    ${{ startsWith(github.event.head_commit.message, 'Player checks: first tap') ||
+        startsWith(github.event.head_commit.message, 'Player checks: queue only') }}
 
 jobs:
   accounts:
@@ -81,7 +87,7 @@ jobs:
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
         timeout-minutes: 44
         run: bash .github/scripts/check-ui.sh grid
-      - name: Exercise Music and Lyrics on iPhone
+      - name: Exercise selected player controls on iPhone
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'phone'"
         timeout-minutes: 27
         run: bash .github/scripts/check-ui.sh phone
@@ -100,7 +106,9 @@ jobs:
 
   tablet:
     name: iPad controls and sidebar
-    if: github.repository == 'iebb/wharf' && github.event.repository.private == false
+    if: >-
+      github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Player checks: first tap')
     runs-on: xcode-27
     timeout-minutes: 65
     env:
@@ -125,7 +133,7 @@ jobs:
           xcodebuild build-for-testing -quiet -jobs 3 -project Wharf.xcodeproj -scheme HomeShareCaptures \
             -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
             -onlyUsePackageVersionsFromResolvedFile
-      - name: Verify Music, Lyrics, sidebar and video controls on iPad
+      - name: Exercise selected player controls on iPad
         timeout-minutes: 40
         run: bash .github/scripts/check-ui.sh tablet
       - name: Export only named simulator screens of synthetic samples

@@ -31,6 +31,11 @@ case "$lane" in
         TabletVideoTests
       )
       minimum=9
+    fi
+    if [[ "${QUEUE_ONLY:-false}" == true ]]; then
+      # A scoped result proves only this flow. Keep default lanes unchanged.
+      cases=(MediaNavigationTests/testLocalMusicPlaybackAndQueue)
+      minimum=1
     fi ;;
   *) exit 2 ;;
 esac
@@ -54,8 +59,8 @@ xcrun simctl boot "$uuid"
 xcrun simctl bootstatus "$uuid" -b >/dev/null
 suite_args=()
 for suite in "${cases[@]}"; do suite_args+=("-only-testing:HomeShareCaptures/$suite"); done
-# Avoid long Xcode 27 diagnostic collection on each independent tablet miss.
-if [[ "$lane" == tablet ]]; then suite_args+=(-collect-test-diagnostics never); fi
+# Avoid long Xcode 27 diagnostic collection on a miss; explicit test assertions and screenshots remain.
+if [[ "$lane" == tablet || "$lane" == phone ]]; then suite_args+=(-collect-test-diagnostics never); fi
 result="$RUNNER_TEMP/Wharf-$lane.xcresult"
 status=0
 # The walkthrough job built this scheme once. Grid runs with the file tests,
