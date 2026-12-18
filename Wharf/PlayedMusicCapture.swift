@@ -170,6 +170,7 @@ final class PlayedMusicCapture {
     private let expected: Int64
     private let generation: UUID
     private var owner: String?
+    private var awaitingReservation = true
     private var reservation: OfflinePlaybackReservation?
     private var descriptor: Int32?
     private var worker: Task<Void, Never>?
@@ -268,30 +269,30 @@ final class PlayedMusicCapture {
         self.generation = model.offlinePlayback.captureGeneration
         model.musicCapture?.stop()
         model.musicCapture = self
-        Task(priority: .utility) { [weak self] in
-            for attempt in 0...2 {
-                guard let self, !self.stopped else { return }
-                if self.reserve() { return }
-                if attempt < 2 { try? await Task.sleep(for: .milliseconds(35)) }
-            }
-        }
+        Task(priority: .utility) { [weak self] in self?.reserve() }
     }
 
-    private func reserve() -> Bool {
-        guard !stopped, generation == store.captureGeneration, let model, model.musicCapture === self,
-              model.placeRevisions[recording.location] == revision else { ReplayStep.fenced.report(); return true }
+    // Stream open, prior writer teardown and attach share this main-actor
+    // gate. Only a busy store leaves the initial reservation pending.
+    private func reserve() {
+        guard !stopped, awaitingReservation else { return }
+        awaitingReservation = false
+        guard generation == store.captureGeneration, let model, model.musicCapture === self,
+              model.placeRevisions[recording.location] == revision else { ReplayStep.fenced.report(); return }
         guard let prefix = model.musicOwner(connection, create: true, refresh: true) else {
             ReplayStep.ownerFailed.report()
-            return true
+            return
         }
         do {
             let ticket = try makeTicket(owner: prefix)
             reservation = ticket
             owner = prefix
             descriptor = try store.openCaptureFile(ticket)
-            return true
-        } catch OfflinePlaybackStoreError.busy { return false }
-        catch { ReplayStep.reserveFailed.report(); stop(); return true }
+            event("reserved")
+        } catch OfflinePlaybackStoreError.busy where reservation == nil {
+            awaitingReservation = true
+            event("reserveBusy")
+        } catch { ReplayStep.reserveFailed.report(); stop() }
     }
 
     private func makeTicket(owner: String) throws -> OfflinePlaybackReservation {
@@ -304,9 +305,16 @@ final class PlayedMusicCapture {
     }
 
     func attach(_ stream: StreamSession) {
-        guard !stopped else { stop(); return }
-        guard let ticket = reservation, let fd = descriptor else { ReplayStep.reserveMissed.report(); stop(); return }
+        guard !stopped, worker == nil else { return }
         guard stream.size == expected else { ReplayStep.sizeChanged.report(); stop(); return }
+        // Last chance before the player can start GETs. Never wait for a writer.
+        reserve()
+        guard let ticket = reservation, let fd = descriptor else {
+            event("reserveMissed")
+            ReplayStep.reserveMissed.report()
+            stop()
+            return
+        }
         guard store.isAdmitted(ticket.id), model?.musicCapture === self else { ReplayStep.fenced.report(); stop(); return }
         descriptor = nil
         guard MusicCaptureBridge.attach(session: stream.id, fd: fd, size: expected) else {
@@ -322,12 +330,17 @@ final class PlayedMusicCapture {
             if let digest, let current = reservation, !Task.isCancelled {
                 await publish(digest, ticket: current, session: stream.id)
             }
+            event("bridgeEnd")
             await MusicCaptureBridge.end(session: stream.id)
             if let current = reservation { store.abort(current.id) }
             worker = nil
             reservation = nil
             stop()
+            event("released")
+            // A replacement may still be opening its stream. Don't retain it.
+            model?.musicCapture?.reserve()
         }
+        event("attached")
     }
 
     func observe(_ metadata: SongMetadata, awaitingArtwork: Bool) {
@@ -354,9 +367,11 @@ final class PlayedMusicCapture {
     }
 
     func stop() {
-        if !stopped, worker != nil { ReplayStep.cancelled.report() }
-        if !stopped { event("stopped") }
-        stopped = true
+        if !stopped {
+            stopped = true
+            if worker != nil { ReplayStep.cancelled.report(); event("cancelled") }
+            event("stopped")
+        }
         progress = nil
         liveAsset = nil
         playObservation = nil
