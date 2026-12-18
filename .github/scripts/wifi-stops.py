@@ -1,6 +1,8 @@
 """After a green ordinary proof only: WHARF_WIFI_PROOF_GREEN=1 python3 -I -B .github/scripts/wifi-stops.py"""
+import array
 import hashlib
 import importlib.util
+import math
 import os
 from pathlib import Path
 import re
@@ -11,6 +13,7 @@ import ssl
 import sys
 import threading
 import time
+import wave
 
 if __name__ == '__main__' and (sys.argv[1:] or os.environ.get('WHARF_WIFI_PROOF_GREEN') != '1'):
     sys.exit('Wi-Fi stops disabled: requires the ordinary green proof first')
@@ -30,7 +33,7 @@ except Exception:
 CONTROLS = ('rapid', 'skip', 'pause', 'clear', 'changed', 'restricted', 'off')
 TARGETS = ('rapidNext', 'skipNext')
 ABORTS = ('skip', 'pause', 'clear', 'off')
-NAMES = CONTROLS + TARGETS
+NAMES = CONTROLS + TARGETS + ('clean',)
 PATHS = {name: '/East/' + name + '.m4a' for name in NAMES}
 
 
@@ -90,7 +93,7 @@ class StopsDAV(wifi.MeasuredDAV):
 
 
 def checkpoint(output):
-    allowed = set(CONTROLS) | set('environment storage credentials listing player clock counters '
+    allowed = set(CONTROLS) | set('clean environment storage credentials listing player clock counters '
                                   'interruption partial terminal operation'.split())
     for token in re.findall(rb'WHARF_STOP_(?:STEP|FAILURE) ([A-Za-z]{1,16})\b', output)[:12]:
         if token.decode() in allowed:
@@ -114,12 +117,21 @@ def summary(server):
 
 def verify(server, report):
     require = replay.require
-    require(not server.errors and len(server.calls) == len(server.reads) and set(report) == set(CONTROLS) and
+    require(not server.errors and len(server.calls) == len(server.reads) and set(report['stops']) == set(CONTROLS) and
             any(r.purpose == 'prop' and r.status == 207 for r in server.reads), 'Origin or report')
     for name in NAMES:
         live, extra = reads_for(server, name)
+        if name == 'clean':
+            sample = report['clean']
+            size = len(server.files[PATHS[name]])
+            require(not extra and 3.5 <= sample['advance'] <= 4.1 and 0 < len(live) <= sample['requests'] and
+                    0 < sum(r.status == 206 for r in live) <= sample['ranged'] and
+                    all(r.status in (200, 206) and r.versioned and not r.interrupted and r.sent == r.expected for r in live) and
+                    size <= sample['bytes'] == sum(r.sent for r in live), 'Not a clean passive capture')
+            print(f"clean: AV advanceMs={int(sample['advance'] * 1000)} verifiedBytes={size} cleared=1", flush=True)
+            continue
         target = name in TARGETS
-        leg = report[name.removesuffix('Next')]
+        leg = report['stops'][name.removesuffix('Next')]
         before, action, after = leg['before'], leg['action'], leg['after']
         for sample in (before, after):
             require(0 < sample['advance'] <= 40 and all(type(sample[k]) is int and 0 <= sample[k] < 10**12
@@ -157,8 +169,8 @@ def verify(server, report):
 def perform(root, device, nonce, _files, _baseline):
     # Independent of ordinary(): new AAC encodes, pitches, durations and paths.
     pitch = 240 + secrets.randbelow(40)
-    durations = {name: 18 + i for i, name in enumerate(NAMES)}
-    files = {PATHS[name]: replay.tone(root, name, pitch + i * 47, durations[name]) for i, name in enumerate(NAMES)}
+    durations = {name: 18 + i for i, name in enumerate(CONTROLS + TARGETS)}
+    files = {PATHS[name]: replay.tone(root, name, pitch + i * 47, seconds) for i, (name, seconds) in enumerate(durations.items())}
     replaced = PATHS['changed']
     replacement = replay.tone(root, 'alternate', pitch + 530, durations['changed'])
     size = max(len(files[replaced]), len(replacement)) + 8
@@ -171,12 +183,21 @@ def perform(root, device, nonce, _files, _baseline):
     files[replaced], replacement = pad(files[replaced]), pad(replacement)
     replay.require(files[replaced] != replacement and len(files[replaced]) == len(replacement) and
                    all(65536 < len(data) <= 1 << 20 for data in files.values()), 'Invalid stop media')
+    # A separate real AAC longer than grace but small enough for one 32 KiB write.
+    durations['clean'] = 4
+    pcm = array.array('h', (int(4000 * math.sin(math.tau * (pitch + 600) * i / 44100)) for i in range(44100)))
+    with wave.open(str(root / 'clean.wav'), 'wb') as audio:
+        audio.setparams((1, 2, 44100, 0, 'NONE', ''))
+        audio.writeframes(pcm.tobytes() * durations['clean'])
+    replay.command('/usr/bin/afconvert', '-f', 'm4af', '-d', 'aac', '-b', '32000', root / 'clean.wav', root / 'clean.m4a')
+    clean = files[PATHS['clean']] = (root / 'clean.m4a').read_bytes()
+    replay.require(0 < len(clean) < 32768, 'Invalid passive control')
     server = None
     try:
         with replay.fixture(root, device, nonce, files, handler=StopsDAV) as (server, env):
             server.reads, server.lock, server.claimed = [], threading.Lock(), set()
             server.first_write, server.replacement = {}, replacement
-            env.update(WIFI_STOPS='1', AUTH_FILE=str(root / 'auth'))
+            env.update(WIFI_STOPS='1', AUTH_FILE=str(root / 'auth'), CLEAN_DIGEST=hashlib.sha256(clean).hexdigest())
             for name in NAMES:
                 env[name.upper() + '_SIZE'] = str(len(files[PATHS[name]]))
                 env[name.upper() + '_SECONDS'] = str(durations[name])

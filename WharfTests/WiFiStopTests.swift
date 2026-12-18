@@ -41,6 +41,11 @@ struct WiFiStopTests {
         let after: Sample
     }
 
+    private struct Report: Encodable {
+        let stops: [String: Result]
+        let clean: Sample
+    }
+
     // The controller copies this observer into each capture. Keep the outgoing
     // item's late worker callback separate from the next item's observations.
     @MainActor private final class Events {
@@ -80,11 +85,12 @@ struct WiFiStopTests {
         try model.upsert(connection, password: password, keyPEM: nil, passphrase: nil)
         let location = LocationRef.connection(id)
         let items = try await model.list(location: location, path: "East")
-        guard items.count == Control.allCases.count + 2 else { throw Failure.listing }
+        guard items.count == Control.allCases.count + 3 else { throw Failure.listing }
         @MainActor func track(_ name: String) throws -> Track {
             let key = "WHARF_REPLAY_" + name.uppercased()
-            guard let size = Int64(env[key + "_SIZE"] ?? ""), (65537...1048576).contains(size),
-                  let seconds = Double(env[key + "_SECONDS"] ?? ""), (15...40).contains(seconds),
+            guard let size = Int64(env[key + "_SIZE"] ?? ""), let seconds = Double(env[key + "_SECONDS"] ?? ""),
+                  (name == "clean" ? (1..<32768).contains(size) && seconds == 4 :
+                      (65537...1048576).contains(size) && (15...40).contains(seconds)),
                   let item = items.first(where: { $0.name == name + ".m4a" }) else { throw Failure.listing }
             let file = FileRef(item, location: location, directory: "East")
             guard file.size == size else { throw Failure.listing }
@@ -138,17 +144,68 @@ struct WiFiStopTests {
             try requireEmpty(model)
             report[name] = Result(before: before, action: action, after: after)
         }
+        print("WHARF_STOP_STEP clean")
+        store.setLimit(OfflinePlaybackStore.defaultLimit)
+        try requireEmpty(model)
+        guard let digest = env["WHARF_REPLAY_CLEAN_DIGEST"], digest.count == 64 else { throw Failure.environment }
+        let clean = try await passive(track("clean"), playback, model, id: id, digest: digest)
+        store.clear()
+        try requireEmpty(model)
         let url = URL.cachesDirectory.appending(path: "Replay-\(run)-stops.json")
-        try JSONEncoder().encode(report).write(to: url, options: .withoutOverwriting)
+        try JSONEncoder().encode(Report(stops: report, clean: clean)).write(to: url, options: .withoutOverwriting)
+    }
+
+    private func passive(_ song: Track, _ playback: PlaybackController, _ model: AppModel,
+                         id: UUID, digest: String) async throws -> Sample {
+        let events = Events()
+        playback.musicTestEvent = { events.values.append($0) }
+        let store = model.offlinePlayback
+        guard store.limitBytes == OfflinePlaybackStore.defaultLimit, playback.start([song.file], at: 0) else { throw Failure.player }
+        defer { playback.close() }
+        let item = playback.itemID
+        let player = playback.player
+        let deadline = ContinuousClock.now + .seconds(20)
+        var first: (wall: Double, media: Double)?
+        while ContinuousClock.now < deadline {
+            if case .failed = playback.phase { throw Failure.player }
+            guard playback.itemID == item, playback.current == song.file, !playback.isOfflinePlayback else { throw Failure.player }
+            if first == nil, playback.phase == .ready, player.currentItem?.status == .readyToPlay,
+               player.timeControlStatus == .playing, player.rate == 1 {
+                first = (Date().timeIntervalSince1970, player.currentTime().seconds)
+            }
+            if playback.lyricsAtEnd, model.musicCapture == nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let end = player.currentTime().seconds
+        guard let first, first.media >= 0, end - first.media >= 3.5, abs(end - song.seconds) < 0.1,
+              playback.lyricsAtEnd, player.timeControlStatus == .paused, player.rate == 0,
+              let stream = playback.session, stream.size == song.size,
+              (player.currentItem?.asset as? AVURLAsset)?.url == stream.url else { throw Failure.clock }
+        guard let stats = await stream.stats(), let requests = stats.requests, let ranged = stats.ranged,
+              let bytes = stats.bytes, bytes >= song.size, requests >= ranged, ranged > 0,
+              stats.code?.isEmpty != false else { throw Failure.counters }
+        guard events.values == ["stored", "stopped"], model.musicCapture == nil, !store.hasAdmittedWriter,
+              !store.pendingRemoval, !store.loadFailed, store.entries.count == 1, store.usedBytes == song.size,
+              let entry = model.cachedMusicEntries.first, let owner = model.musicOwner(id, refresh: true),
+              entry.scope == PlayedMusicPolicy.scope(owner: owner, file: song.file), entry.revision == digest,
+              entry.byteCount == song.size, !LyricsPreferences.shared.lookUpOnline else { throw Failure.storage }
+        try requireEmptyFolders([".staging"]) // acquire() reconciles; check for leftovers first.
+        let lease = try store.acquire(entry.id)
+        defer { lease.release() }
+        guard await MusicPayload.matches(url: try lease.validatedURL(), size: song.size, digest: digest) else { throw Failure.storage }
+        return Sample(playing: first.wall, advance: end - first.media, requests: requests, ranged: ranged, bytes: bytes, partial: 0)
     }
 
     private func requireEmpty(_ model: AppModel) throws {
         let store = model.offlinePlayback
         guard !store.loadFailed, store.entries.isEmpty, model.cachedMusicEntries.isEmpty, store.usedBytes == 0,
               model.musicCapture == nil, !store.hasAdmittedWriter, !store.pendingRemoval else { throw Failure.storage }
-        // Look before teardown, with no store refresh that could sweep an orphan.
+        try requireEmptyFolders([".staging", "entries"])
+    }
+
+    private func requireEmptyFolders(_ folders: [String]) throws {
         let root = URL.cachesDirectory.appending(path: "Wharf/OfflinePlayback")
-        for folder in [".staging", "entries"] {
+        for folder in folders {
             let url = root.appending(path: folder)
             guard (try? FileManager.default.contentsOfDirectory(atPath: url.path))?.isEmpty == true else { throw Failure.storage }
         }
