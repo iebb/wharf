@@ -28,6 +28,17 @@ char *WharfMusicCapturePoll(const char *id);
 int32_t WharfMusicCaptureCommit(const char *id);
 void WharfMusicCaptureEnd(const char *id);
 
+// Native only. Free both returned strings with WharfFree. Claim consumes the
+// single opportunity; its JSON contains an authenticated request. Never log
+// or persist it. Pass the entire response head, including the final CRLF CRLF.
+char *WharfMusicVersion(const char *id);
+char *WharfMusicRefillClaim(const char *id, const char *authorization);
+int32_t WharfMusicRefillValid(const char *id);
+int32_t WharfMusicRefillHeaders(const char *id, const void *bytes, int32_t count);
+// Supply every body byte in order (nonempty chunks <= 1 MiB), without framing.
+int32_t WharfMusicRefillChunk(const char *id, const void *bytes, int32_t count);
+int32_t WharfMusicRefillCommit(const char *id);
+
 // Only the controlled fixture start uses this bridge. The callback must be
 // thread-safe and return immediately; the worker can ask after the call returns.
 typedef int32_t (*WharfCachePermit)(uint64_t job);

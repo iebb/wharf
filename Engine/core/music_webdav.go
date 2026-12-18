@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rclone/rclone/backend/webdav"
 	"github.com/rclone/rclone/fs"
@@ -22,10 +25,11 @@ import (
 // A per-object expectation, never a transport hook or another HTTP client.
 // Swift supplies the saved-account and play eligibility gates before Begin.
 type musicSource struct {
-	open func(context.Context, func(*http.Response), ...fs.OpenOption) (io.ReadCloser, error)
-	url  string
-	auth [sha256.Size]byte
-	ext  string
+	open      func(context.Context, func(*http.Response), ...fs.OpenOption) (io.ReadCloser, error)
+	url       string
+	auth      [sha256.Size]byte
+	ext       string
+	canonical bool
 }
 
 func musicSourceFor(s spec, remote string, obj fs.Object) *musicSource {
@@ -53,11 +57,116 @@ func musicSourceFor(s spec, remote string, obj fs.Object) *musicSource {
 		endpoint += "/"
 	}
 	return &musicSource{
-		open: o.WharfMusicOpen,
-		url:  endpoint + rest.URLPathEscapeAll(path.Join(root, remote)),
-		auth: sha256.Sum256([]byte("Basic " + base64.StdEncoding.EncodeToString([]byte(s.User+":"+s.Pass)))),
-		ext:  ext,
+		open:      o.WharfMusicOpen,
+		url:       endpoint + rest.URLPathEscapeAll(path.Join(root, remote)),
+		auth:      sha256.Sum256([]byte("Basic " + base64.StdEncoding.EncodeToString([]byte(s.User+":"+s.Pass)))),
+		ext:       ext,
+		canonical: s.URL == u.String() && path.Clean(remote) == remote && !strings.HasPrefix(remote, "/"),
 	}
+}
+
+// For native TLS only admit unambiguous ASCII DNS names and canonical IPv4.
+// In particular, never pass a numeric shorthand, zone, escaped name, empty
+// label or implicit search-domain name to a different resolver.
+func musicRefillHost(host string) bool {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Is4() && addr.String() == host
+	}
+	if len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, b := range label {
+			if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') {
+				return false
+			}
+		}
+	}
+	return labels[len(labels)-1][0] >= 'a'
+}
+
+func (s *musicSource) refillTarget() *musicRefill {
+	if !s.canonical || s.ext != ".m4a" || len(s.url) > 8192 {
+		return nil
+	}
+	u, err := url.Parse(s.url)
+	if err != nil || u.Scheme != "https" || u.User != nil || !musicRefillHost(u.Hostname()) ||
+		u.Opaque != "" || u.RawPath != "" || u.String() != s.url || strings.ContainsAny(s.url, "?#") ||
+		!strings.HasPrefix(u.Path, "/") || path.Clean(u.Path) != u.Path || !utf8.ValidString(u.Path) ||
+		strings.ContainsAny(u.Path, "\\%?#") || strings.IndexFunc(u.Path, unicode.IsControl) != -1 {
+		return nil
+	}
+	r := &musicRefill{host: u.Hostname(), authority: u.Host, target: u.EscapedPath(), port: 443}
+	if u.Port() != "" {
+		port, err := strconv.ParseUint(u.Port(), 10, 16)
+		if err != nil || port == 0 || u.Host != r.host+":"+strconv.FormatUint(port, 10) {
+			return nil
+		}
+		r.port = int(port)
+	} else if u.Host != r.host {
+		return nil
+	}
+	return r
+}
+
+func musicASCII(value string) bool {
+	for _, c := range value {
+		if c < ' ' || c > '~' {
+			return false
+		}
+	}
+	return value != ""
+}
+
+// The optional fresh request has narrower admission than ordinary passive
+// playback. Decline unknown fields, duplicate lines and ambiguous framing.
+func musicRefillFields(h http.Header, request bool) bool {
+	remaining := MusicRefillHeaderLimit
+	for key, values := range h {
+		if len(values) != 1 || len(values[0]) > remaining || !musicASCII(values[0]) {
+			return false
+		}
+		remaining -= len(values[0])
+		if request {
+			switch key {
+			case "Authorization", "Range", "User-Agent", "Accept":
+			case "Accept-Encoding":
+				if !strings.EqualFold(values[0], "identity") {
+					return false
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		switch key {
+		case "Content-Type", "Content-Length", "Content-Range", "Etag", "Cache-Control", "Vary",
+			"Content-Encoding", "Date", "Server", "Last-Modified":
+		case "Accept-Ranges":
+			if values[0] != "bytes" {
+				return false
+			}
+		case "Connection":
+			if !strings.EqualFold(values[0], "close") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Called only after validator has proved the actual TLS exchange and auth.
+func musicRefillExchange(resp *http.Response, tag string) bool {
+	req := resp.Request
+	return !strings.ContainsAny(tag, "\\,") && req.URL.Opaque == "" && req.URL.User == nil && req.URL.Host != "" &&
+		req.RequestURI == "" && req.ContentLength == 0 && len(req.TransferEncoding) == 0 && len(req.Trailer) == 0 &&
+		musicRefillFields(req.Header, true) && musicRefillFields(resp.Header, false)
 }
 
 func musicHeader(h http.Header, name, want string) bool {
