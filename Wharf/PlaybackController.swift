@@ -564,7 +564,9 @@ final class PlaybackController: ObservableObject {
                 close()
                 return
             }
-            load(index, resumeAt: elapsed, startPlaying: transportIntent.playing)
+            // Try Again replaces the stream, not the listen. Keep passive capture
+            // without granting another download, even if nothing was saved.
+            load(index, resumeAt: elapsed, startPlaying: transportIntent.playing, allowMusicRefill: false)
         }
     }
 
@@ -699,14 +701,15 @@ final class PlaybackController: ObservableObject {
         publishNowPlaying()
     }
 
-    private func load(_ position: Int, resumeAt: Double = 0, startPlaying: Bool = true) {
+    private func load(_ position: Int, resumeAt: Double = 0, startPlaying: Bool = true, allowMusicRefill: Bool = true) {
         guard queue.indices.contains(position) else { return }
         let file = queue[position]
         guard isAvailable(file) else { discardUnavailable(at: position); return }
-        load(.file(file), at: position, resumeAt: resumeAt, startPlaying: startPlaying)
+        load(.file(file), at: position, resumeAt: resumeAt, startPlaying: startPlaying, allowMusicRefill: allowMusicRefill)
     }
 
-    private func load(_ source: Source, at position: Int?, resumeAt: Double = 0, startPlaying: Bool = true) {
+    private func load(_ source: Source, at position: Int?, resumeAt: Double = 0, startPlaying: Bool = true,
+                      allowMusicRefill: Bool = true) {
         transportIntent.setPlaying(startPlaying)
         // Only a known, eligible outgoing song can pass on the session. Two
         // rapid skips must not bypass an unresolved, possibly untimed song.
@@ -803,6 +806,7 @@ final class PlaybackController: ObservableObject {
                         } else {
                             if scenePhase == .active, !isRoutedVideo, transportIntent.playing {
                                 capture = PlayedMusicCapture(model: model, file: file, spec: spec)
+                                if !allowMusicRefill { capture?.disableRefill() }
                                 #if DEBUG && targetEnvironment(simulator)
                                 capture?.musicTestLoopbackPort = musicTestLoopbackPort
                                 capture?.musicTestEvent = musicTestEvent
