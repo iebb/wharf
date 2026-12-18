@@ -106,23 +106,24 @@ run_ui() {
 }
 if [[ "$storage" == true ]]; then
   # A failed assertion can still leave useful, explicitly named Storage views.
-  run_ui >/dev/null 2>&1 || {
+  ui_log=$(mktemp "$RUNNER_TEMP/wharf-storage.XXXXXX")
+  run_ui >"$ui_log" 2>&1 || {
     status=$?
     echo 'Storage UI check failed'
     # No screenshot paths, XCTest issue text, accessibility trees or console output.
-    python3 -I -B - "$result" <<'PY'
-import re, subprocess, sys
-try:
-    data = subprocess.check_output(['xcrun', 'xcresulttool', 'get', 'test-results', 'tests', '--path', sys.argv[1]],
-                                   stderr=subprocess.DEVNULL, timeout=30)
-    lines = {int(line) for line in re.findall(rb'MediaNavigationTests\.swift:(\d{1,4})\b', data)}
-    for line in sorted(lines):
-        if 350 <= line <= 463:
-            print(f'Storage UI check line {line}')
-except Exception:
-    pass
+    python3 -I -B - "$ui_log" <<'PY'
+import re, sys
+lines = set()
+with open(sys.argv[1], 'rb') as stream:
+    for data in stream:
+        hit = re.search(rb'MediaNavigationTests\.swift:(\d{1,4})\b', data)
+        if hit and 350 <= int(hit[1]) <= 640:
+            lines.add(int(hit[1]))
+for line in sorted(lines)[:16]:
+    print(f'Storage UI check line {line}')
 PY
   }
+  rm -f "$ui_log"
 elif [[ "${TABLET_FOCUS:-}" == rotation ]]; then
   run_ui >"$RUNNER_TEMP/wharf-rotation.log" 2>&1 || status=$?
 else
@@ -145,13 +146,13 @@ from pathlib import Path
 manifest = Path(sys.argv[1])
 selected, seen = [], set()
 ax5_only = sys.argv[3] == 'true'
-required = {'storage-ax5'} if ax5_only else {'storage-ax5', 'storage-normal'}
+required = {'storage-ax5-1'} if ax5_only else {'storage-ax5-1', 'storage-normal'}
 for test in json.loads(manifest.read_text()):
     large = bool(re.search(r'\bMediaNavigationTests\b.*\btestMusicCacheLargestText\b', test['testIdentifier']))
     if not large and (ax5_only or not re.search(r'\bMediaNavigationTests\b.*\btestCachePlayedMusicStorage\b', test['testIdentifier'])):
         continue
     for item in test['attachments']:
-        match = re.fullmatch(r'WharfMedia-(storage-normal|storage-ax5(?:-usage)?)(?:_[0-9]+_[A-Fa-f0-9-]+)?\.(?:png|jpe?g)',
+        match = re.fullmatch(r'WharfMedia-(storage-normal|storage-ax5-[1-6])(?:_[0-9]+_[A-Fa-f0-9-]+)?\.(?:png|jpe?g)',
                              item.get('suggestedHumanReadableName', ''))
         if match and match[1] not in seen and match[1].startswith('storage-ax5') == large:
             selected.append({'testIdentifier': test['testIdentifier'], 'attachments': [item]})
