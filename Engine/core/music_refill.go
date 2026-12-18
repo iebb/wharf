@@ -6,20 +6,23 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"hash"
 	"net/http"
 	"slices"
 	"strconv"
 )
 
 // Attached only to a direct signed-in M4A. Retain neither credentials nor
-// fresh response bytes; transport and the new descriptor belong to Swift.
+// fresh response buffers; transport and the new descriptor belong to Swift.
 type musicRefill struct {
 	host, authority, target string
 	port                    int
 	invalid                 bool
 	snapshot                []byte
 	blocks                  []musicBlock
-	bytes                   int
+	runs                    []*musicProofRun // large songs only, sorted and disjoint
+	verified                int
+	fresh                   hash.Hash
 	received                int64
 }
 
@@ -38,36 +41,17 @@ func (r *musicRefill) matches(b musicBlock) bool {
 }
 
 // Small songs use the existing passive snapshot with disjoint coverage
-// intervals. For larger objects keep only a bounded set of immutable transit
-// blocks; exceeding that budget rules out refill but not passive capture.
+// intervals. Larger songs never retain a queue buffer.
 func (r *musicRefill) observe(b musicBlock, size int64) bool {
 	lo, hi := b.offset, b.offset+int64(len(b.data))
-	if lo < 0 || hi < lo || hi > size || !r.matches(b) {
+	if lo < 0 || hi < lo || hi > size {
 		return false
 	}
 	if size > musicSnapshotLimit {
-		// Keep sparse blocks in offset order. Repeated seeks entirely
-		// covered by one or several matching blocks cost no extra space.
-		pos, covered := 0, lo
-		for _, old := range r.blocks {
-			if old.offset > covered {
-				break
-			}
-			if old.offset <= lo {
-				pos++
-			}
-			covered = max(covered, old.offset+int64(len(old.data)))
-			if covered >= hi {
-				return true
-			}
-		}
-		if len(r.blocks) >= 256 || r.bytes+cap(b.data) > musicSnapshotLimit {
-			r.invalid = true
-			return true
-		}
-		r.blocks = slices.Insert(r.blocks, pos, b)
-		r.bytes += cap(b.data)
-		return true
+		return r.observeLarge(b)
+	}
+	if !r.matches(b) {
+		return false
 	}
 	if r.snapshot == nil {
 		r.snapshot = make([]byte, size)
@@ -89,6 +73,124 @@ func (r *musicRefill) observe(b musicBlock, size int64) bool {
 	return true
 }
 
+// At most 512 KiB of edge bytes, eight live SHA-256 states and one fresh
+// state. Keep the first window for repeated probes and the most recent one
+// for a seek that overlaps an abandoned range. The digest covers the entire
+// run, including the middle that no longer has a byte-for-byte witness.
+const (
+	musicProofWindow = 32 << 10
+	musicProofRuns   = 8
+)
+
+type musicProofRun struct {
+	lo, hi     int64 // absolute [lo, hi), append only
+	live       hash.Hash
+	head, tail [musicProofWindow]byte
+}
+
+func (s *musicProofRun) extend(data []byte) {
+	off := s.hi - s.lo
+	s.live.Write(data)
+	s.hi += int64(len(data))
+	if off < musicProofWindow {
+		copy(s.head[off:], data)
+	}
+	for len(data) > 0 {
+		n := copy(s.tail[off%musicProofWindow:], data)
+		off += int64(n)
+		data = data[n:]
+	}
+}
+
+// Return a contiguous piece of known bytes at pos, or nil if only a hash
+// remains. A partial repeat of a hashed interior cannot be authenticated.
+func (s *musicProofRun) edge(pos int64) []byte {
+	off := pos - s.lo
+	if off < musicProofWindow {
+		return s.head[off:]
+	}
+	if pos >= s.hi-musicProofWindow {
+		return s.tail[off%musicProofWindow:]
+	}
+	return nil
+}
+
+// Serialize under c.mu just like small-song overlap checks. Compare every
+// duplicate before a claim is possible. Hash each new byte once, extending
+// the preceding run only up to the next observed offset. Ambiguous repeats
+// or exhausted metadata disable only the refill; the ordinary passive writer
+// still has its own overlap checks. A known mismatch vetoes both.
+func (r *musicRefill) observeLarge(b musicBlock) bool {
+	end := b.offset + int64(len(b.data))
+	i := 0
+	for pos := b.offset; pos < end; {
+		for i < len(r.runs) && r.runs[i].hi <= pos {
+			i++
+		}
+		limit := end
+		if i < len(r.runs) {
+			s := r.runs[i]
+			if s.lo <= pos {
+				old := s.edge(pos)
+				if len(old) == 0 {
+					r.invalid = true
+					return true
+				}
+				limit = min(end, s.hi, pos+int64(len(old)))
+				if !bytes.Equal(old[:limit-pos], b.data[pos-b.offset:limit-b.offset]) {
+					return false
+				}
+				pos = limit
+				continue
+			}
+			limit = min(limit, s.lo)
+		}
+		if i == 0 || r.runs[i-1].hi != pos {
+			if len(r.runs) >= musicProofRuns {
+				r.invalid = true
+				return true
+			}
+			r.runs = slices.Insert(r.runs, i, &musicProofRun{lo: pos, hi: pos, live: sha256.New()})
+			i++
+		}
+		r.runs[i-1].extend(b.data[pos-b.offset : limit-b.offset])
+		pos = limit
+	}
+	return true
+}
+
+// No GET can add evidence after claim. Walk the frozen runs once in order,
+// skipping only gaps, regardless of how Swift split the whole response.
+func (r *musicRefill) verifyChunk(chunk []byte) bool {
+	if len(r.runs) == 0 {
+		return r.matches(musicBlock{r.received, chunk})
+	}
+	end := r.received + int64(len(chunk))
+	for r.verified < len(r.runs) {
+		s := r.runs[r.verified]
+		if end <= s.lo {
+			break
+		}
+		lo, hi := max(r.received, s.lo), min(end, s.hi)
+		if lo >= hi {
+			return false
+		}
+		if r.fresh == nil {
+			r.fresh = sha256.New()
+		}
+		r.fresh.Write(chunk[lo-r.received : hi-r.received])
+		if hi < s.hi {
+			break
+		}
+		if !bytes.Equal(r.fresh.Sum(nil), s.live.Sum(nil)) {
+			return false
+		}
+		r.verified++
+		r.fresh.Reset()
+	}
+	return true
+}
+
 // Retire only the interrupted GET. Other active and future GETs still have
 // to prove their responses, including clean close or their own interruption.
 func (c *musicCapture) interrupt(reason musicRefusal) {
@@ -106,7 +208,8 @@ func (c *musicCapture) interrupt(reason musicRefusal) {
 
 // Caller holds c.mu and has observed the writer's done fence.
 func (c *musicCapture) interrupted() bool {
-	return c.interruptions > 0 && c.refill != nil && !c.refill.invalid && !c.sealed && !c.veto.Load() && c.session.ctx.Err() == nil
+	return c.interruptions > 0 && c.refill != nil && !c.refill.invalid && !c.sealed && !c.veto.Load() &&
+		c.session.ctx.Err() == nil && (c.size <= musicSnapshotLimit || len(c.refill.runs) != 0)
 }
 
 // MusicVersion exposes only a hash of the exact quoted strong ETag. The
@@ -193,7 +296,7 @@ func MusicRefillChunk(id string, chunk []byte) bool {
 		}
 		r := c.refill
 		if !c.headers || len(chunk) == 0 || len(chunk) > MusicRefillChunkLimit || int64(len(chunk)) > c.size-r.received ||
-			!r.matches(musicBlock{r.received, chunk}) {
+			!r.verifyChunk(chunk) {
 			c.reject(proofDigest)
 			return false
 		}
@@ -206,7 +309,8 @@ func MusicRefillChunk(id string, chunk []byte) bool {
 // file. It cannot authorize publication of the interrupted stage.
 func MusicRefillCommit(id string) bool {
 	return withFinishedMusic(id, func(c *musicCapture) bool {
-		if !c.claimed || !c.headers || !c.interrupted() || c.refill.received != c.size {
+		if !c.claimed || !c.headers || !c.interrupted() || c.refill.received != c.size ||
+			c.refill.verified != len(c.refill.runs) {
 			return false
 		}
 		musicSlot = nil
