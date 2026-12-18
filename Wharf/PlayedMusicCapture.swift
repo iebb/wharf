@@ -157,6 +157,87 @@ private final class MusicTransferProgress: Sendable {
     let bytes = Mutex<Int64>(0)
 }
 
+#if DEBUG && targetEnvironment(simulator)
+/// Only WiFiReplayTests binds this around a live fixture play. The load task
+/// inherits it; the capture keeps that same observer across KVO and teardown.
+@MainActor
+final class WiFiReplayEvidence {
+    @TaskLocal static var active: WiFiReplayEvidence?
+
+    struct Occurrence: Encodable {
+        let firstMS: Int
+        let order: Int // Break ties between stages in the same millisecond.
+        var count = 0
+        var losses = 0
+    }
+
+    struct Summary: Encodable {
+        let startMS: Int64
+        var firstMiss: String?
+        var firstLoss: String?
+        var events: [String: Occurrence] = [:]
+        var wallMS = 0
+        var mediaMS = 0
+    }
+
+    private let origin = ProcessInfo.processInfo.systemUptime
+    private var best = 0.0
+    private var hasCredit = false
+    private(set) var summary: Summary
+
+    init(start: Double) { summary = Summary(startMS: Int64(start * 1000)) }
+
+    private func ms(_ seconds: Double) -> Int {
+        seconds.isFinite ? Int(min(240_000, max(0, seconds * 1000))) : 0
+    }
+
+    // One counter and one timestamp per fixed category, never a sample log.
+    func mark(_ name: StaticString) {
+        let key = name.description
+        var item = summary.events[key] ?? Occurrence(firstMS: ms(ProcessInfo.processInfo.systemUptime - origin),
+                                                     order: summary.events.count)
+        item.count = min(item.count + 1, 4096)
+        summary.events[key] = item
+    }
+
+    func miss(_ reason: StaticString, reset: Bool = false) {
+        mark(reason)
+        if summary.firstMiss == nil { summary.firstMiss = reason.description }
+        // Count a lost window only once. A transport reset can also surface
+        // as an epoch change and be followed by many missing-progress polls.
+        if reset, hasCredit {
+            if summary.firstLoss == nil { summary.firstLoss = reason.description }
+            summary.events[reason.description]?.losses += 1
+            hasCredit = false
+        }
+    }
+
+    func sample(_ clock: MusicRefillClock, ready: Bool, busy: Bool, artwork: Bool) {
+        mark("sample")
+        switch clock.lastReset {
+        case "invalid": miss("invalid", reset: true)
+        case "gap": miss("gap", reset: true)
+        case "rate": miss("rate", reset: true)
+        case "stall": miss("stall", reset: true)
+        case "drift": miss("drift", reset: true)
+        case "jump": miss("jump", reset: true)
+        default: break
+        }
+        hasCredit = clock.creditedSeconds > 0
+        if clock.creditedSeconds > best {
+            best = clock.creditedSeconds
+            summary.wallMS = ms(best)
+            summary.mediaMS = ms(clock.mediaSeconds)
+        }
+        if ready {
+            mark("ready")
+            if busy { miss("busy") }
+            if artwork { miss("artwork") }
+        }
+    }
+}
+#endif
+
 /// One opportunity to keep a recording. Reservation races normal stream-open:
 /// an unready stage loses. Only an authenticated interruption can become a
 /// single extra transfer; the player never waits for it.
@@ -191,11 +272,26 @@ final class PlayedMusicCapture {
     #if DEBUG && targetEnvironment(simulator)
     var musicTestLoopbackPort: UInt16?
     var musicTestEvent: ((String) -> Void)?
+    private let evidence = WiFiReplayEvidence.active
     #endif
 
-    private func event(_ name: String) {
+    private func event(_ name: StaticString, rejected: Bool = false) {
         #if DEBUG && targetEnvironment(simulator)
-        musicTestEvent?(name)
+        if rejected { evidence?.miss(name) } else { evidence?.mark(name) }
+        musicTestEvent?(name.description)
+        #endif
+    }
+
+    // No per-poll logging or injected callbacks between the permission checks.
+    private func mark(_ name: StaticString) {
+        #if DEBUG && targetEnvironment(simulator)
+        evidence?.mark(name)
+        #endif
+    }
+
+    private func miss(_ reason: StaticString) {
+        #if DEBUG && targetEnvironment(simulator)
+        evidence?.miss(reason)
         #endif
     }
 
@@ -210,11 +306,15 @@ final class PlayedMusicCapture {
 
     func interruptRefill() {
         epoch.interrupt()
+        #if DEBUG && targetEnvironment(simulator)
+        if !stopped, window != nil { evidence?.miss("transport", reset: true) }
+        #endif
         clock.reset()
         if claimed { stop() }
     }
 
     func disableRefill() {
+        if !stopped { miss("disabled") }
         refillDisabled = true
         interruptRefill()
         if interrupted && !stopped { stop() }
@@ -259,7 +359,12 @@ final class PlayedMusicCapture {
         guard PlayedMusicPolicy.available, PlayedMusicPolicy.accepts(file, spec),
               let bytes = file.size, case .connection(let id) = file.location,
               model.connections.contains(where: { $0.id == id && $0.service == .webdav }),
-              model.offlinePlayback.limitBytes >= bytes else { ReplayStep.ineligible.report(); return nil }
+              model.offlinePlayback.limitBytes >= bytes else {
+            #if DEBUG && targetEnvironment(simulator)
+            WiFiReplayEvidence.active?.mark("ineligible")
+            #endif
+            ReplayStep.ineligible.report(); return nil
+        }
         self.model = model
         self.store = model.offlinePlayback
         self.connection = id
@@ -278,8 +383,9 @@ final class PlayedMusicCapture {
         guard !stopped, awaitingReservation else { return }
         awaitingReservation = false
         guard generation == store.captureGeneration, let model, model.musicCapture === self,
-              model.placeRevisions[recording.location] == revision else { ReplayStep.fenced.report(); return }
+              model.placeRevisions[recording.location] == revision else { miss("reserveFence"); ReplayStep.fenced.report(); return }
         guard let prefix = model.musicOwner(connection, create: true, refresh: true) else {
+            miss("ownerFailed")
             ReplayStep.ownerFailed.report()
             return
         }
@@ -292,7 +398,7 @@ final class PlayedMusicCapture {
         } catch OfflinePlaybackStoreError.busy where reservation == nil {
             awaitingReservation = true
             event("reserveBusy")
-        } catch { ReplayStep.reserveFailed.report(); stop() }
+        } catch { miss("reserveFailed"); ReplayStep.reserveFailed.report(); stop() }
     }
 
     private func makeTicket(owner: String) throws -> OfflinePlaybackReservation {
@@ -306,18 +412,19 @@ final class PlayedMusicCapture {
 
     func attach(_ stream: StreamSession) {
         guard !stopped, worker == nil else { return }
-        guard stream.size == expected else { ReplayStep.sizeChanged.report(); stop(); return }
+        guard stream.size == expected else { miss("sizeChanged"); ReplayStep.sizeChanged.report(); stop(); return }
         // Last chance before the player can start GETs. Never wait for a writer.
         reserve()
         guard let ticket = reservation, let fd = descriptor else {
-            event("reserveMissed")
+            event("reserveMissed", rejected: true)
             ReplayStep.reserveMissed.report()
             stop()
             return
         }
-        guard store.isAdmitted(ticket.id), model?.musicCapture === self else { ReplayStep.fenced.report(); stop(); return }
+        guard store.isAdmitted(ticket.id), model?.musicCapture === self else { miss("attachFence"); ReplayStep.fenced.report(); stop(); return }
         descriptor = nil
         guard MusicCaptureBridge.attach(session: stream.id, fd: fd, size: expected) else {
+            miss("attachFailed")
             ReplayStep.attachFailed.report()
             stop()
             return
@@ -358,18 +465,18 @@ final class PlayedMusicCapture {
     }
 
     func playing() {
-        if !stopped, !didPlay { ReplayStep.played.report() }
+        if !stopped, !didPlay { mark("didPlay"); ReplayStep.played.report() }
         didPlay = true
     }
 
     func checkAuthorization(_ owners: Set<String>) {
-        if let owner, !owners.contains(owner) { stop() }
+        if let owner, !owners.contains(owner) { miss("ownerRevoked"); stop() }
     }
 
     func stop() {
         if !stopped {
             stopped = true
-            if worker != nil { ReplayStep.cancelled.report(); event("cancelled") }
+            if worker != nil { ReplayStep.cancelled.report(); event("cancelled", rejected: true) }
             event("stopped")
         }
         progress = nil
@@ -391,9 +498,9 @@ final class PlayedMusicCapture {
     private func collect(_ session: String, ticket: OfflinePlaybackReservation) async -> String? {
         while !Task.isCancelled, !stopped, store.isAdmitted(ticket.id) {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return nil }
-            guard let progress = await MusicCaptureBridge.poll(session: session) else { ReplayStep.pollInvalid.report(); return nil }
-            guard !Task.isCancelled, store.isAdmitted(ticket.id) else { ReplayStep.fenced.report(); return nil }
-            guard (0...expected).contains(progress.bytes) else { ReplayStep.pollInvalid.report(); return nil }
+            guard let progress = await MusicCaptureBridge.poll(session: session) else { miss("pollInvalid"); ReplayStep.pollInvalid.report(); return nil }
+            guard !Task.isCancelled, store.isAdmitted(ticket.id) else { miss("pollFence"); ReplayStep.fenced.report(); return nil }
+            guard (0...expected).contains(progress.bytes) else { miss("pollInvalid"); ReplayStep.pollInvalid.report(); return nil }
             store.reportWritten(progress.bytes, for: ticket.id)
             switch progress.state {
             case .failed:
@@ -402,25 +509,43 @@ final class PlayedMusicCapture {
                     if !interrupted { event("interrupted") }
                     interrupted = true
                     let latest = epoch.current
-                    if window != latest { clock.reset(); window = latest }
-                    guard didPlay, let (elapsed, rate) = self.progress?() else { clock.reset(); continue }
+                    if window != latest {
+                        #if DEBUG && targetEnvironment(simulator)
+                        // Establishing the first epoch is not a lost window.
+                        if window != nil { evidence?.miss("epoch", reset: true) }
+                        #endif
+                        clock.reset(); window = latest
+                    }
+                    guard didPlay, let (elapsed, rate) = self.progress?() else {
+                        #if DEBUG && targetEnvironment(simulator)
+                        evidence?.miss(didPlay ? "noProgress" : "noPlay", reset: true)
+                        #endif
+                        clock.reset(); continue
+                    }
                     let ready = clock.sample(uptime: ProcessInfo.processInfo.systemUptime, elapsed: elapsed, rate: rate)
+                    #if DEBUG && targetEnvironment(simulator)
+                    evidence?.sample(clock, ready: ready, busy: progress.busy == true, artwork: awaitingArtwork)
+                    #endif
                     guard ready, progress.busy != true, !awaitingArtwork else { continue }
                     return await refill(session, replacing: ticket)
                 }
-                event("noProof")
+                event("noProof", rejected: true)
                 ReplayStep.pollFailed.report()
                 #if DEBUG && targetEnvironment(simulator)
                 progress.reportRejection(connection: connection)
                 #endif
                 return nil
-            case .pending: continue
+            case .pending: mark("pending"); continue
             case .complete:
-                guard progress.bytes == expected, let digest = progress.digest else { ReplayStep.pollInvalid.report(); return nil }
+                guard progress.bytes == expected, let digest = progress.digest else { miss("pollInvalid"); ReplayStep.pollInvalid.report(); return nil }
                 // Startup probes may have opened or buffered the entire song.
                 // Nothing is admitted until this very item actually played.
                 // The writer alone waits for the existing thumbnail fallback;
                 // playback never waits for this writer or issues a second read.
+                #if DEBUG && targetEnvironment(simulator)
+                if !didPlay { evidence?.miss("passiveNoPlay") }
+                if awaitingArtwork { evidence?.miss("passiveArtwork") }
+                #endif
                 if didPlay && !awaitingArtwork {
                     if let owner {
                         version = MusicCaptureBridge.version(session: session, scope: PlayedMusicPolicy.scope(owner: owner, file: recording),
@@ -431,50 +556,70 @@ final class PlayedMusicCapture {
                 }
             }
         }
+        miss("pollFence")
         ReplayStep.fenced.report()
         return nil
     }
 
     private func current(_ ticket: OfflinePlaybackReservation, refresh: Bool = false) -> Bool {
-        guard !stopped, !refillDisabled, !Task.isCancelled, window == epoch.current, let model, let owner,
-              model.musicCapture === self, model.placeRevisions[recording.location] == revision,
-              store.captureGeneration == generation, store.isAdmitted(ticket.id),
-              model.acceptsMusicScope(recording.musicScope, at: recording.location),
-              model.musicOwner(connection, refresh: refresh) == owner, let (elapsed, rate) = progress?(),
-              elapsed.isFinite, elapsed >= 0, rate.isFinite, rate > 0 else { return false }
+        // Keep the checks in order; never repeat an owner refresh or AV read for evidence.
+        guard !stopped, !refillDisabled, !Task.isCancelled else { miss("currentClosed"); return false }
+        guard window == epoch.current else { miss("currentEpoch"); return false }
+        guard let model, let owner else { miss("currentMissing"); return false }
+        guard model.musicCapture === self else { miss("currentCapture"); return false }
+        guard model.placeRevisions[recording.location] == revision else { miss("currentRevision"); return false }
+        guard store.captureGeneration == generation, store.isAdmitted(ticket.id) else { miss("currentTicket"); return false }
+        guard model.acceptsMusicScope(recording.musicScope, at: recording.location) else { miss("currentScope"); return false }
+        guard model.musicOwner(connection, refresh: refresh) == owner else { miss("currentOwner"); return false }
+        guard let (elapsed, rate) = progress?() else { miss("currentProgress"); return false }
+        guard elapsed.isFinite, elapsed >= 0, rate.isFinite, rate > 0 else { miss("currentInvalid"); return false }
         return true
     }
 
     private func refill(_ session: String, replacing old: OfflinePlaybackReservation) async -> String? {
-        guard !claimed, let owner, current(old, refresh: true) else { return nil }
+        guard !claimed else { miss("alreadyClaimed"); return nil }
+        guard let owner else { miss("noOwner"); return nil }
+        guard current(old, refresh: true) else { return nil }
         let scope = PlayedMusicPolicy.scope(owner: owner, file: recording)
         guard let version = MusicCaptureBridge.version(session: session, scope: scope, expected: expected) else {
-            event("noVersion"); return nil
+            event("noVersion", rejected: true); return nil
         }
         guard !store.entries.contains(where: {
             $0.scope == scope && ($0.musicInfo?.sourceVersion == nil || $0.musicInfo?.sourceVersion == version)
-        }) else { event("duplicate"); return nil }
+        }) else { event("duplicate", rejected: true); return nil }
         // Inspect only the asset the listener already has open, off the
         // playback startup path. Unknown or protected never qualifies.
-        claimed = true
-        guard let asset = liveAsset, (try? await asset.load(.hasProtectedContent)) == false,
-              let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty,
-              current(old, refresh: true), let model,
-              let spec = try? model.spec(for: recording.location, directory: recording.directory),
-              PlayedMusicPolicy.accepts(recording, spec), let worker else { event("rejected"); return nil }
+        claimed = true // Cancellation fence, not a grant from the bridge.
+        @MainActor func reject(_ reason: StaticString) -> String? {
+            miss(reason); event("rejected"); return nil
+        }
+        do {
+            mark("assetEnter")
+            defer { mark("assetExit") }
+            guard let asset = liveAsset else { return reject("noAsset") }
+            guard let protected = try? await asset.load(.hasProtectedContent) else { return reject("protectionLoad") }
+            guard !protected else { return reject("protected") }
+            guard let tracks = try? await asset.loadTracks(withMediaType: .audio) else { return reject("tracksLoad") }
+            guard !tracks.isEmpty else { return reject("noAudio") }
+        }
+        guard current(old, refresh: true) else { event("rejected"); return nil }
+        guard let model, let spec = try? model.spec(for: recording.location, directory: recording.directory) else { return reject("noSpec") }
+        guard PlayedMusicPolicy.accepts(recording, spec), let worker else { return reject("policyOrWorker") }
 
         // Poll reports the interrupted state only AFTER the old fd closes.
         // Retire it and reserve from scratch without suspension, preserving
         // the original owner's generation and all intervening Clear/Off fences.
         store.abort(old.id)
         reservation = nil
-        guard !store.loadFailed, let ticket = try? makeTicket(owner: owner) else { event("rejected"); return nil }
+        guard !store.loadFailed, let ticket = try? makeTicket(owner: owner) else { return reject("newTicket") }
         reservation = ticket
-        guard let window, current(ticket, refresh: true),
-              ticket.dispatch.claimDispatch(cancel: { worker.cancel() }),
-              let fd = try? store.openCaptureFile(ticket) else { event("rejected"); return nil }
+        guard let window else { return reject("noWindow") }
+        guard current(ticket, refresh: true) else { event("rejected"); return nil }
+        guard ticket.dispatch.claimDispatch(cancel: { worker.cancel() }) else { return reject("dispatchDenied") }
+        guard let fd = try? store.openCaptureFile(ticket) else { return reject("stageOpen") }
+        mark("claimAttempt")
         guard let request = MusicCaptureBridge.claim(session: session, spec: spec) else {
-            Darwin.close(fd); event("claimFailed"); return nil
+            Darwin.close(fd); event("claimFailed", rejected: true); return nil
         }
         self.version = version
         event("claimed")
@@ -491,46 +636,50 @@ final class PlayedMusicCapture {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
                 guard let self else { return }
-                guard self.current(ticket), MusicCaptureBridge.valid(session) else { self.stop(); return }
+                guard self.current(ticket) else { self.stop(); return }
+                guard MusicCaptureBridge.valid(session) else { self.miss("grantLost"); self.stop(); return }
                 self.store.reportWritten(written.bytes.withLock { $0 }, for: ticket.id)
             }
         }
         defer { check.cancel() }
+        mark("receiveEnter")
         let digest = await MusicWiFiTransfer.receive(request, expected: expected, descriptor: fd, loopbackTestPort: port,
             allowed: { [epoch] in epoch.current == window && ticket.dispatch.allowsWorkerDispatch && MusicCaptureBridge.valid(session) },
             validateHeaders: { MusicCaptureBridge.validate($0, session: session) },
             validateChunk: { MusicCaptureBridge.checkChunk($0, session: session) },
             report: { count in written.bytes.withLock { $0 = count } })
-        guard let digest, current(ticket), MusicCaptureBridge.valid(session) else { event("wireFailed"); return nil }
+        mark("receiveExit")
+        guard let digest, current(ticket) else { event("wireFailed", rejected: true); return nil }
+        guard MusicCaptureBridge.valid(session) else { miss("grantLost"); event("wireFailed"); return nil }
         store.reportWritten(expected, for: ticket.id)
         return digest
     }
 
     private func publish(_ digest: String, ticket: OfflinePlaybackReservation, session: String) async {
-        guard store.isAdmitted(ticket.id), didPlay, !stopped else { ReplayStep.fenced.report(); return }
+        guard store.isAdmitted(ticket.id), didPlay, !stopped else { miss("publishFence"); ReplayStep.fenced.report(); return }
         guard var info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed) else {
-            event("inspectFailed")
+            event("inspectFailed", rejected: true)
             ReplayStep.inspectFailed.report()
             return
         }
         guard await MusicPayload.matches(url: ticket.file, size: expected, digest: digest) else {
-            event("digestFailed")
+            event("digestFailed", rejected: true)
             ReplayStep.digestFailed.report()
             return
         }
-        guard !Task.isCancelled, !stopped, store.isAdmitted(ticket.id) else { ReplayStep.fenced.report(); return }
+        guard !Task.isCancelled, !stopped, store.isAdmitted(ticket.id) else { miss("publishFence"); ReplayStep.fenced.report(); return }
         if !claimed {
-            guard await MusicCaptureBridge.commit(session: session) else { ReplayStep.commitFailed.report(); return }
+            guard await MusicCaptureBridge.commit(session: session) else { miss("passiveCommitFailed"); ReplayStep.commitFailed.report(); return }
         }
-        guard !Task.isCancelled, !stopped, store.isAdmitted(ticket.id) else { ReplayStep.fenced.report(); return }
+        guard !Task.isCancelled, !stopped, store.isAdmitted(ticket.id) else { miss("publishFence"); ReplayStep.fenced.report(); return }
         guard let model, model.musicCapture === self, let owner,
               model.placeRevisions[recording.location] == revision,
-              model.musicOwner(connection, refresh: true) == owner else { ReplayStep.ownerChanged.report(); return }
+              model.musicOwner(connection, refresh: true) == owner else { miss("ownerChanged"); ReplayStep.ownerChanged.report(); return }
         info.sourceVersion = version
         // No actor suspension between the last transport/session check,
         // irrevocably consuming this permit, and atomic local publication.
         if claimed && (!current(ticket) || version == nil || !MusicCaptureBridge.commitRefill(session)) {
-            event("commitFailed"); return
+            event("commitFailed", rejected: true); return
         }
         // The store accounts for superseded snapshots before selecting LRU
         // victims, even if a prior index claims the same digest.
@@ -538,6 +687,6 @@ final class PlayedMusicCapture {
             _ = try store.finish(ticket.id, verifiedBytes: expected, contentDigest: digest, musicInfo: info)
             event("stored")
             ReplayStep.stored.report()
-        } catch { event("storeFailed"); ReplayStep.storeFailed.report() }
+        } catch { event("storeFailed", rejected: true); ReplayStep.storeFailed.report() }
     }
 }

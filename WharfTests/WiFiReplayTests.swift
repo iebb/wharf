@@ -11,7 +11,7 @@ import Testing
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["WHARF_REPLAY_WIFI"] == "1"), .timeLimit(.minutes(4)))
 @MainActor
 struct WiFiReplayTests {
-    private enum Failure: String, Error {
+    private enum Failure: String, Error, Encodable {
         case environment, policy, storage, credentials, listing, stream, player, clock, counters, commit, identity, local, pair, operation
     }
 
@@ -50,6 +50,11 @@ struct WiFiReplayTests {
         var interrupted = false
         var hashVerified = false
         var id: UUID?
+    }
+
+    private struct Diagnostics: Encodable {
+        let songs: [String: WiFiReplayEvidence.Summary]
+        let assertions: [String: Failure]
     }
 
     private struct Report: Encodable {
@@ -107,6 +112,18 @@ struct WiFiReplayTests {
             guard env["WHARF_REPLAY_AUTH_FILE"] == nil, model.connections == [connection] else { throw Failure.storage }
         }
 
+        // Separate, best-effort diagnostics: never satisfy the success report
+        // or weaken the pair requirement. Flush closed plays even on failure,
+        // then include late callbacks from earlier captures on the final pass.
+        var traces: [String: WiFiReplayEvidence] = [:]
+        var assertions: [String: Failure] = [:]
+        @MainActor func checkpoint() {
+            guard !traces.isEmpty else { return }
+            let diagnostics = Diagnostics(songs: traces.mapValues { $0.summary }, assertions: assertions)
+            let url = URL.cachesDirectory.appending(path: "Replay-\(run)-eligibility.json")
+            try? JSONEncoder().encode(diagnostics).write(to: url, options: .atomic)
+        }
+        defer { checkpoint() }
         var report = Report(phase: phase)
         var failed = false
         for leg in (online ? ["off", "on", "repeat"] : ["offline"]) {
@@ -119,6 +136,7 @@ struct WiFiReplayTests {
             for song in songs where leg != "repeat" || song.folder == "East" {
                 let label = leg + song.folder
                 var sample = Observation()
+                if online { traces[label] = WiFiReplayEvidence(start: sample.start) }
                 print("WHARF_WIFI_START \(label) \(Int64(sample.start * 1000))")
                 defer {
                     playback.close()
@@ -128,6 +146,8 @@ struct WiFiReplayTests {
                           sample.requests, sample.ranged, sample.bytes, model.cachedMusicEntries.count,
                           Int(sample.duration * 1000), Int(sample.end * 1000),
                           Int64(sample.playing * 1000), Int64(sample.until * 1000), closed)
+                    traces[label]?.mark("closed")
+                    checkpoint()
                 }
                 do {
                     if online {
@@ -138,7 +158,9 @@ struct WiFiReplayTests {
                             if event == .interrupted { signal.withLock { $0 = true } }
                             print("WHARF_WIFI_NOTE \(label) \(event.rawValue) \(Int64(Date().timeIntervalSince1970 * 1000))")
                         }
-                        try await live(song, off: leg == "off", model: model, id: id, playback: playback, sample: &sample)
+                        try await WiFiReplayEvidence.$active.withValue(traces[label]) {
+                            try await live(song, off: leg == "off", model: model, id: id, playback: playback, sample: &sample)
+                        }
                         sample.interrupted = signal.withLock { $0 }
                     } else {
                         try await local(song, model: model, playback: playback, sample: &sample)
@@ -147,6 +169,7 @@ struct WiFiReplayTests {
                 } catch {
                     try Task.checkCancellation()
                     let failure = (error as? Failure) ?? .operation
+                    assertions[label] = failure
                     print("WHARF_WIFI_ASSERT \(label) \(failure.rawValue) \(Int64(Date().timeIntervalSince1970 * 1000))")
                     if sample.requests == 0, let stats = await playback.session?.stats() {
                         sample.requests = stats.requests ?? 0
