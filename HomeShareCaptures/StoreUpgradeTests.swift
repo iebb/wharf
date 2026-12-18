@@ -20,9 +20,17 @@ final class StoreUpgradeTests: XCTestCase {
             }, "Expected visible \(name)")
         }
 
-        let guest = try visible(elements.matching(identifier: "connection-Harbour Guest"), "saved connection")
+        let guests = elements.matching(identifier: "connection-Harbour Guest")
+        XCTAssertTrue(guests.firstMatch.waitForExistence(timeout: 15))
+        if !guests.firstMatch.isHittable {
+            // Home has three Grid sections. The last one can extend below Search.
+            app.swipeUp()
+        }
+        let guest = try visible(guests, "saved connection")
         XCTAssertEqual(guest.label, "Harbour Guest")
-        let local = try visible(elements.matching(identifier: "on-my-device"), "local storage")
+        let locals = elements.matching(identifier: "on-my-device")
+        if !locals.firstMatch.isHittable { app.swipeDown() }
+        let local = try visible(locals, "local storage")
         XCTAssertEqual(local.label, "On My iPhone")
         XCTAssertFalse(app.alerts.firstMatch.exists)
         local.tap()
