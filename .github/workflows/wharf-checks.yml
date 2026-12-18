@@ -2,7 +2,9 @@ name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
-  ${{ startsWith(github.event.head_commit.message, 'Safety checks:') && 'One app build: retry, download replacement, video exit and existing checks' ||
+  ${{ startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'Isolated iPad rotation and second video' ||
+      startsWith(github.event.head_commit.message, 'Player checks: tablet buttons') && 'iPad Share and More: center and both edges' ||
+      startsWith(github.event.head_commit.message, 'Safety checks:') && 'One app build: retry, download replacement, video exit and existing checks' ||
       startsWith(github.event.head_commit.message, 'Store upgrade:') && 'Upgrade from original App Store source only' ||
       (startsWith(github.event.head_commit.message, 'Player checks:') && contains(github.event.head_commit.message, '[store]')) && 'Original store upgrade and focused player checks' ||
       startsWith(github.event.head_commit.message, 'Player checks: first tap') && 'One tap on Up Next (iPhone only)' ||
@@ -46,6 +48,7 @@ jobs:
     name: ${{ matrix.lane }}
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Player checks: tablet') &&
       !startsWith(github.event.head_commit.message, 'Store upgrade:')
     runs-on: xcode-27
     timeout-minutes: 85
@@ -116,7 +119,9 @@ jobs:
           retention-days: 2
 
   tablet:
-    name: iPad controls and sidebar
+    name: >-
+      ${{ startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'Rotate after Done and open another movie' ||
+          startsWith(github.event.head_commit.message, 'Player checks: tablet buttons') && 'Native iPad toolbar hit areas' || 'iPad controls and sidebar' }}
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
       !startsWith(github.event.head_commit.message, 'Safety checks:') &&
@@ -147,6 +152,10 @@ jobs:
             -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
             -onlyUsePackageVersionsFromResolvedFile
       - name: Exercise selected player controls on iPad
+        env:
+          TABLET_FOCUS: >-
+            ${{ startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'rotation' ||
+                startsWith(github.event.head_commit.message, 'Player checks: tablet buttons') && 'buttons' || 'standard' }}
         timeout-minutes: 40
         run: bash .github/scripts/check-ui.sh tablet
       - name: Export only named simulator screens of synthetic samples
