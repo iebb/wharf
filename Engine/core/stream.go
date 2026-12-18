@@ -459,7 +459,7 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			tag := s.music.validator(resp, span, ranged, s.size)
-			if tap.accept(tag, tag != "" && s.music.ext == ".m4a" && musicRefillExchange(resp, tag)) {
+			if tap.accept(tag, tag != "" && s.music.ext == ".m4a" && s.music.refillExchange(resp, tag)) {
 				proof = resp
 			}
 		}, options...)

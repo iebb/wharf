@@ -27,6 +27,7 @@ import (
 type musicSource struct {
 	open      func(context.Context, func(*http.Response), ...fs.OpenOption) (io.ReadCloser, error)
 	url       string
+	endpoint  string // expected WebDAV Referer, without root/object
 	auth      [sha256.Size]byte
 	ext       string
 	canonical bool
@@ -59,6 +60,7 @@ func musicSourceFor(s spec, remote string, obj fs.Object) *musicSource {
 	return &musicSource{
 		open:      o.WharfMusicOpen,
 		url:       endpoint + rest.URLPathEscapeAll(path.Join(root, remote)),
+		endpoint:  endpoint,
 		auth:      sha256.Sum256([]byte("Basic " + base64.StdEncoding.EncodeToString([]byte(s.User+":"+s.Pass)))),
 		ext:       ext,
 		canonical: s.URL == u.String() && path.Clean(remote) == remote && !strings.HasPrefix(remote, "/"),
@@ -124,16 +126,25 @@ func musicASCII(value string) bool {
 
 // The optional fresh request has narrower admission than ordinary passive
 // playback. Decline unknown fields, duplicate lines and ambiguous framing.
-func musicRefillFields(h http.Header, request bool) bool {
+// A non-nil source identifies the original WebDAV request; nil is a response.
+func musicRefillFields(h http.Header, source *musicSource) bool {
 	remaining := MusicRefillHeaderLimit
 	for key, values := range h {
 		if len(values) != 1 || len(values[0]) > remaining || !musicASCII(values[0]) {
 			return false
 		}
 		remaining -= len(values[0])
-		if request {
+		if source != nil {
 			switch key {
 			case "Authorization", "Range", "User-Agent", "Accept":
+			case "Depth": // pinned WebDAV Object.Open GET, never forwarded
+				if values[0] != "0" {
+					return false
+				}
+			case "Referer":
+				if values[0] != source.endpoint {
+					return false
+				}
 			case "Accept-Encoding":
 				if !strings.EqualFold(values[0], "identity") {
 					return false
@@ -162,11 +173,11 @@ func musicRefillFields(h http.Header, request bool) bool {
 }
 
 // Called only after validator has proved the actual TLS exchange and auth.
-func musicRefillExchange(resp *http.Response, tag string) bool {
+func (s *musicSource) refillExchange(resp *http.Response, tag string) bool {
 	req := resp.Request
 	return !strings.ContainsAny(tag, "\\,") && req.URL.Opaque == "" && req.URL.User == nil && req.URL.Host != "" &&
 		req.RequestURI == "" && req.ContentLength == 0 && len(req.TransferEncoding) == 0 && len(req.Trailer) == 0 &&
-		musicRefillFields(req.Header, true) && musicRefillFields(resp.Header, false)
+		musicRefillFields(req.Header, s) && musicRefillFields(resp.Header, nil)
 }
 
 func musicHeader(h http.Header, name, want string) bool {

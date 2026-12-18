@@ -235,7 +235,7 @@ func musicResponseHead(head []byte) http.Header {
 		}
 		h[key] = []string{string(bytes.Trim(value, " "))}
 	}
-	if !musicRefillFields(h, false) {
+	if !musicRefillFields(h, nil) {
 		return nil
 	}
 	return h
