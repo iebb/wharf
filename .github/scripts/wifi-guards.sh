@@ -148,7 +148,7 @@ if [[ ${1:-} == handoff ]]; then
   # Select whole suites so added handoff cases and all argument runs are included.
   suites=(MusicWiFiTransferTests MusicRefillGuardTests OfflinePlaybackStoreTests)
 elif [[ ${1:-} == retry ]]; then
-  suites=(MusicRefillGuardTests)
+  suites=(MusicRetryTests)
   trap 'exit 1' INT TERM
 fi
 for suite in "${suites[@]}"; do selected+=("-only-testing:WharfTests/$suite"); done
@@ -175,20 +175,76 @@ xcodebuild test-without-building -project Wharf.xcodeproj -scheme Wharf \
   -test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 120 \
   -resultBundlePath "$result" "${selected[@]}" >/dev/null 2>&1 || status=$?
 
-python3 -I -B - "$result" "${suites[@]}" <<'PY'
-import json, re, subprocess, sys
+python3 -I -B - "$result" "$device" "${suites[@]}" <<'PY'
+import json, re, stat, subprocess, sys
 from pathlib import Path
+from urllib.parse import unquote
+
+# Only the two local fixtures write these files. Reject duplicate keys and never
+# forward a path, exception, test title or unvalidated field to the public log.
+def unique_object(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+def retry_fields(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError
+    with path.open('rb') as source:
+        raw = source.read(4097)
+    if len(raw) > 4096:
+        raise ValueError
+    data = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
+    choices = {
+        'stage': ('fixture', 'start', 'initial', 'pause', 'failed', 'reload', 'ready',
+                  'identity', 'intent', 'position', 'advance', 'finished'),
+        'phase': ('empty', 'loading', 'ready', 'failed', 'idle', 'other'),
+        'state': ('playing', 'waiting', 'paused', 'other'),
+    }
+    times = ('beforeMS', 'afterMS', 'finalMS', 'targetMS')
+    flags = ('changed', 'sameFile')
+    fields = (*choices, *times, *flags, 'line')
+    if (not isinstance(data, dict) or data.keys() != set(fields) or
+            any(data[k] not in values for k, values in choices.items()) or
+            any(type(data[k]) is not int or not -1 <= data[k] <= 60000 for k in times) or
+            any(type(data[k]) is not bool for k in flags) or
+            type(data['line']) is not int or not 0 <= data['line'] <= 1000):
+        raise ValueError
+    return ' '.join(f'{k}={str(data[k]).lower()}' for k in fields)
+
+def retry_diagnostics(device):
+    try:
+        home = Path(subprocess.check_output(['xcrun', 'simctl', 'get_app_container', device, 'ad.neko.wharf', 'data'],
+                                            text=True, stderr=subprocess.DEVNULL, timeout=30).strip())
+        cache = home / 'Library/Caches'
+        if not home.is_absolute() or cache.resolve() != home.resolve() / 'Library/Caches':
+            raise ValueError
+    except Exception:
+        print('Retry diagnostics: app container unavailable')
+        return False
+    complete = True
+    for label in ('playing', 'paused'):
+        try:
+            fields = retry_fields(cache / f'MusicRetry-{label}.json')
+        except Exception:
+            fields = 'diagnostic missing or invalid'
+            complete = False
+        print(f'Retry {label}: {fields}', flush=True)
+    return complete
 
 def results(kind):
     data = subprocess.check_output(['xcrun', 'xcresulttool', 'get', 'test-results', kind, '--path', sys.argv[1]],
                                    stderr=subprocess.DEVNULL)
     return json.loads(data)
 
-passed = dict.fromkeys(sys.argv[2:], 0)
+passed = dict.fromkeys(sys.argv[3:], 0)
 other = dict.fromkeys(passed, 0)
-retry_only = sys.argv[2:] == ['MusicRefillGuardTests']
-retry_test = 'retryAfterPlaybackFailurePreservesPlayingAndPausedIntent'
-required = {retry_test} if retry_only else set()
+retry_only = sys.argv[3:] == ['MusicRetryTests']
+retry_cases = ('retryWhilePlaying', 'retryWhilePaused')
+retry_passes = set()
+# Recover each case even if xcodebuild failed or produced no usable xcresult.
+diagnostics_ok = not retry_only or retry_diagnostics(sys.argv[2])
 
 def suite_ids(node, case=False):
     # Swift Testing display titles can differ from the actual suite. Match only
@@ -219,14 +275,27 @@ def visit(node, parents=frozenset()):
         return children
     suite, = parents
     outcome = (node.get('result') or '').lower()
+    # Two separate, non-parameterized tests, never two runs of one case.
+    if retry_only and children:
+        raise SystemExit('Unexpected retry test runs')
     if outcome == 'passed':
-        if required:
+        if retry_only:
+            methods = set()
             for field in ('nodeIdentifier', 'nodeIdentifierURL'):
-                required.discard((node.get(field) or '').split('/')[-1].removesuffix('()'))
+                if node.get(field):
+                    parts = unquote(node[field]).split('/')
+                    if len(parts) > 1 and parts[-2].removeprefix('WharfTests.') != suite:
+                        raise SystemExit('Unexpected retry suite')
+                    methods.add(parts[-1].removesuffix('()'))
+            if len(methods) != 1 or not methods.issubset(retry_cases):
+                raise SystemExit('Unexpected retry test identifier')
+            retry_passes.update(methods)
         if not children:
             passed[suite] += 1
     elif outcome or not children:
         other[suite] += 1
+        if retry_only:
+            return 1  # Report both cases by their fixed names below.
         # Never print a display title, parameter value or issue text.
         method = (node.get('nodeIdentifier') or '').split('/')[-1].split('(')[0]
         source = Path('WharfTests', suite + '.swift')
@@ -240,15 +309,17 @@ try:
     cases = sum(visit(root) for root in results('tests')['testNodes'])
     for suite, count in passed.items():
         print(f'{suite}: {count} passed, {other[suite]} not passed')
+    if retry_only:
+        for method in retry_cases:
+            print(f"MusicRetryTests/{method}: {'passed' if method in retry_passes else 'not passed'}")
+        if (not diagnostics_ok or cases != 2 or retry_passes != set(retry_cases) or
+                summary['passedTests'] != 2 or summary['totalTestCount'] != 2):
+            raise SystemExit('Expected both retry passes and diagnostics, and no other app tests')
     # The summary may count cases or individual argument runs. Never use the
     # aggregate to stand in for a missing suite or to hide a skipped run.
     if (not all(passed.values()) or any(other.values()) or summary['passedTests'] < max(cases, len(passed)) or
             summary['failedTests'] != 0 or summary['skippedTests'] != 0 or summary.get('expectedFailures', 0) != 0):
         raise SystemExit('Required app tests missing, failed or skipped')
-    if required:
-        raise SystemExit(f'Missing passing case: MusicRefillGuardTests/{retry_test}')
-    if retry_only:
-        print(f'MusicRefillGuardTests/{retry_test}: passed')
 except Exception:
     raise SystemExit('Unable to verify simulator test results')
 PY
