@@ -127,6 +127,7 @@ final class PlayedMusicCapture {
     private var stopped = false
     private var didPlay = false
     private var observed: SongMetadata?
+    private var awaitingArtwork = false
 
     // The replay harness can report only fixed markers. Never log a session,
     // URL, owner, payload, digest or error, even on a disposable simulator.
@@ -233,9 +234,18 @@ final class PlayedMusicCapture {
         }
     }
 
-    func observe(_ metadata: SongMetadata) {
-        guard !stopped, !didPlay else { return }
+    func observe(_ metadata: SongMetadata, awaitingArtwork: Bool) {
+        guard !stopped, !didPlay, observed == nil else { return }
         observed = metadata
+        self.awaitingArtwork = awaitingArtwork
+    }
+
+    // Only the original item's single native read can fill this slot.
+    // A failed read resolves it too. Never change the frozen text tags.
+    func finishObservedArtwork(_ data: Data?) {
+        guard !stopped, awaitingArtwork else { return }
+        observed?.artwork = data
+        awaitingArtwork = false
     }
 
     func playing() {
@@ -282,7 +292,9 @@ final class PlayedMusicCapture {
                 guard progress.bytes == expected, let digest = progress.digest else { ReplayStep.pollInvalid.report(); return nil }
                 // Startup probes may have opened or buffered the entire song.
                 // Nothing is admitted until this very item actually played.
-                if didPlay { ReplayStep.collected.report(); return digest }
+                // The writer alone waits for the existing thumbnail fallback;
+                // playback never waits for this writer or issues a second read.
+                if didPlay && !awaitingArtwork { ReplayStep.collected.report(); return digest }
             }
         }
         ReplayStep.fenced.report()

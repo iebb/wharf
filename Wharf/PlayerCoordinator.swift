@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import Synchronization
 
 @MainActor
 final class LyricsPreferences: ObservableObject {
@@ -208,8 +209,27 @@ struct SongMetadata: Sendable {
     var album: String?
     var artwork: Data?
 
-    nonisolated static func load(from asset: AVURLAsset) async -> SongMetadata {
-        guard let items = try? await asset.load(.commonMetadata) else { return SongMetadata() }
+    // Keep AVFoundation's lazy item out of SongMetadata and never copy or
+    // reload it. Only one consumer can take it, with no lock held over I/O.
+    final class EmbeddedArtwork: Sendable {
+        private let pending: Mutex<AVMetadataItem?>
+
+        init(_ item: sending AVMetadataItem) { pending = Mutex(item) }
+
+        nonisolated func read() async -> Data? {
+            let item: AVMetadataItem? = pending.withLock { stored in
+                let value = stored
+                stored = nil
+                return value
+            }
+            guard let item, !Task.isCancelled, let data = try? await item.load(.dataValue),
+                  !Task.isCancelled, !data.isEmpty, data.count <= MusicArtwork.inputLimit else { return nil }
+            return data
+        }
+    }
+
+    nonisolated static func prepare(from asset: AVURLAsset) async -> (SongMetadata, EmbeddedArtwork?) {
+        guard let items = try? await asset.load(.commonMetadata) else { return (SongMetadata(), nil) }
         func text(_ identifier: AVMetadataIdentifier) async -> String? {
             guard let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: identifier).first,
                   let value = try? await item.load(.stringValue) else { return nil }
@@ -220,12 +240,16 @@ struct SongMetadata: Sendable {
         result.title = await text(.commonIdentifierTitle)
         result.artist = await text(.commonIdentifierArtist)
         result.album = await text(.commonIdentifierAlbumName)
-        // This is also on the playback startup path. Don't load more items,
-        // inspect other formats or decode here; enrichment runs after play().
-        if !Task.isCancelled, let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first,
-           let data = try? await item.load(.dataValue), !Task.isCancelled, !data.isEmpty, data.count <= MusicArtwork.inputLimit {
-            result.artwork = data
-        }
+        guard !Task.isCancelled, let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first
+        else { return (result, nil) }
+        return (result, EmbeddedArtwork(item))
+    }
+
+    // The catalog still needs both values before constructing its row.
+    nonisolated static func load(from asset: AVURLAsset) async -> SongMetadata {
+        let (tags, picture) = await prepare(from: asset)
+        var result = tags
+        result.artwork = await picture?.read()
         return result
     }
 
