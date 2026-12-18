@@ -56,6 +56,57 @@ func WharfMusicCaptureEnd(id *C.char) {
 	engine.MusicCaptureEnd(C.GoString(id))
 }
 
+//export WharfMusicVersion
+func WharfMusicVersion(id *C.char) *C.char {
+	return C.CString(engine.MusicVersion(C.GoString(id)))
+}
+
+//export WharfMusicRefillClaim
+func WharfMusicRefillClaim(id *C.char, authorization *C.char) *C.char {
+	return C.CString(engine.MusicRefillClaim(C.GoString(id), C.GoString(authorization)))
+}
+
+//export WharfMusicRefillValid
+func WharfMusicRefillValid(id *C.char) C.int32_t {
+	if engine.MusicRefillValid(C.GoString(id)) {
+		return 1
+	}
+	return 0
+}
+
+//export WharfMusicRefillHeaders
+func WharfMusicRefillHeaders(id *C.char, bytes unsafe.Pointer, count C.int32_t) C.int32_t {
+	var head []byte
+	if bytes != nil && count > 0 && count <= engine.MusicRefillHeaderLimit {
+		head = C.GoBytes(bytes, C.int(count))
+	}
+	if engine.MusicRefillHeaders(C.GoString(id), head) {
+		return 1
+	}
+	return 0
+}
+
+//export WharfMusicRefillChunk
+func WharfMusicRefillChunk(id *C.char, bytes unsafe.Pointer, count C.int32_t) C.int32_t {
+	var chunk []byte
+	if bytes != nil && count > 0 && count <= engine.MusicRefillChunkLimit {
+		// Borrow only for the synchronous overlap check; never retain or copy.
+		chunk = unsafe.Slice((*byte)(bytes), int(count))
+	}
+	if engine.MusicRefillChunk(C.GoString(id), chunk) {
+		return 1
+	}
+	return 0
+}
+
+//export WharfMusicRefillCommit
+func WharfMusicRefillCommit(id *C.char) C.int32_t {
+	if engine.MusicRefillCommit(C.GoString(id)) {
+		return 1
+	}
+	return 0
+}
+
 //export WharfFree
 func WharfFree(value *C.char) {
 	C.free(unsafe.Pointer(value))

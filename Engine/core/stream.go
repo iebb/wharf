@@ -335,6 +335,10 @@ func lookupStreamRequest(token, method string) (*streamSession, *musicCapture) {
 		}
 	}
 	var tap *musicCapture
+	if found != nil && method != "" && musicSlot != nil && musicSlot.session == found && musicSlot.claimed {
+		// Even a HEAD or invalid range after the handoff revokes publication.
+		musicSlot.reject(proofAbort)
+	}
 	if found != nil && (method == http.MethodGet || method == http.MethodHead) {
 		found.requests.Add(1)
 		if method == http.MethodGet {
@@ -450,7 +454,12 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 			span = byteRange{0, length - 1}
 		}
 		rc, err = s.music.open(ctx, func(resp *http.Response) {
-			if tap.accept(s.music.validator(resp, span, ranged, s.size)) {
+			if proof != nil {
+				tap.reject(proofOpen)
+				return
+			}
+			tag := s.music.validator(resp, span, ranged, s.size)
+			if tap.accept(tag, tag != "" && s.music.ext == ".m4a" && musicRefillExchange(resp, tag)) {
 				proof = resp
 			}
 		}, options...)
@@ -470,7 +479,7 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "", http.StatusBadGateway)
 		return
 	}
-	served := false
+	served, interrupted := false, false
 	unserved := proofAbort
 	defer func() {
 		closeErr := rc.Close()
@@ -478,6 +487,8 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 			// Never count an aborted seek, short/error write, late trailer,
 			// or a response whose body didn't close successfully.
 			switch {
+			case interrupted && closeErr == nil && len(proof.Trailer) == 0 && s.ctx.Err() == nil:
+				tap.interrupt(unserved)
 			case !served:
 				tap.reject(unserved)
 			case closeErr != nil:
@@ -501,7 +512,18 @@ func serveStream(w http.ResponseWriter, r *http.Request) {
 	// LimitReader may synthesize EOF. Require the underlying transport's
 	// own EOF alongside the last byte; never issue a probe or wait for it.
 	served = copyErr == nil && counter.err == nil && counter.eof && written == length
-	if !served && tap != nil && tap.replay != nil {
+	if !served && tap != nil {
+		// Only a failed delivery of a validated 206 can interrupt capture.
+		// Reject clean short bodies and an exact count without a real EOF,
+		// even if the player also happened to cancel the request.
+		read := counter.offset - span.start
+		// A remote error alone (including a truncated or corrupt TLS body)
+		// is not evidence that AVPlayer abandoned this range.
+		playerCanceled := r.Context().Err() == context.Canceled &&
+			(errors.Is(counter.err, context.Canceled) || errors.Is(counter.err, net.ErrClosed))
+		writeFailed := counter.err == nil && copyErr != nil
+		interrupted = ranged && (playerCanceled || writeFailed) && read > 0 && written < length &&
+			((read < length && !counter.eof) || (read == length && counter.eof))
 		switch {
 		case counter.err != nil || (copyErr == nil && written != length):
 			unserved = proofBody

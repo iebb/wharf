@@ -88,10 +88,20 @@ func (s *musicStage) store(block musicBlock, size int64) bool {
 }
 
 func (s *musicStage) verify(ctx context.Context) string {
+	return s.readback(ctx, false)
+}
+
+// On interruption, verify even sparse extents for damage before discarding
+// the stage. Its digest is never published and its bytes never fill a hole.
+func (s *musicStage) readback(ctx context.Context, partial bool) string {
 	if ctx.Err() != nil {
 		return ""
 	}
-	if !musicFileOK(s.fd, s.covered) || unix.Fsync(s.fd) != nil {
+	size := s.covered
+	if partial && len(s.extents) != 0 {
+		size = s.extents[len(s.extents)-1].hi
+	}
+	if !musicFileOK(s.fd, size) || unix.Fsync(s.fd) != nil {
 		s.replay.note(proofDisk)
 		return ""
 	}
@@ -111,6 +121,9 @@ func (s *musicStage) verify(ctx context.Context) string {
 	whole := sha256.New()
 	var pos int64
 	for _, e := range s.extents {
+		if partial {
+			pos = e.lo
+		}
 		if e.lo != pos {
 			s.replay.note(proofDigest)
 			return ""
@@ -140,7 +153,7 @@ func (s *musicStage) verify(ctx context.Context) string {
 			return ""
 		}
 	}
-	if pos != s.covered {
+	if pos != size {
 		s.replay.note(proofDigest)
 		return ""
 	}

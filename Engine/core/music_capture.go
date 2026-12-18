@@ -52,7 +52,10 @@ func (r *musicReplay) note(reason musicRefusal) {
 	}
 }
 
+// Close and End must be able to veto without waiting for c.mu. Cancelling
+// the writer alone is not a veto: one verified range may have been cut off.
 func (c *musicCapture) reject(reason musicRefusal) {
+	c.veto.Store(true)
 	c.replay.note(reason)
 	c.cancel()
 }
@@ -68,6 +71,7 @@ type musicCapture struct {
 	bytes   atomic.Int64
 	digest  string // published only via done, after closing the stage
 	replay  *musicReplay
+	veto    atomic.Bool
 
 	// Never hold this mutex over disk, network, blocking sends, or a join.
 	mu       sync.Mutex
@@ -77,6 +81,11 @@ type musicCapture struct {
 	inflight int // includes all markers not yet consumed by the worker
 	sealed   bool
 	snapshot []byte // immutable from seal through Commit/End, or nil for large files
+
+	refill        *musicRefill // only for a canonical signed-in M4A
+	interruptions int
+	claimed       bool // writes also hold streamMu
+	headers       bool
 }
 
 type musicBlock struct {
@@ -118,7 +127,8 @@ func MusicCaptureBegin(id string, fd int, size int64) bool {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &musicCapture{
 		session: s, id: id, size: size, ctx: ctx, cancel: cancel, replay: replay,
-		queue: make(chan musicBlock, musicQueueSize), done: make(chan struct{}),
+		refill: s.music.refillTarget(),
+		queue:  make(chan musicBlock, musicQueueSize), done: make(chan struct{}),
 	}
 	s.musicUsed = true
 	musicSlot = c
@@ -136,10 +146,9 @@ func musicForID(id string) *musicCapture {
 	return nil
 }
 
-// MusicCaptureCommit is the publication fence. GET registration, close and
-// abort all take streamMu, so no new reader can slip between check and detach.
-// Never wait for the writer here; an unsuccessful caller must abort with End.
-func MusicCaptureCommit(id string) bool {
+// GET registration, close and abort all take streamMu. No new reader can
+// slip between a check and detach. Never wait for the writer here.
+func withFinishedMusic(id string, action func(*musicCapture) bool) bool {
 	streamMu.Lock()
 	defer streamMu.Unlock()
 	c := musicSlot
@@ -153,13 +162,24 @@ func MusicCaptureCommit(id string) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.sealed || c.requests == 0 || c.active != 0 || c.inflight != 0 || c.tag == "" ||
-		c.ctx.Err() != nil || c.digest == "" || c.bytes.Load() != c.size {
-		return false
-	}
-	musicSlot = nil
-	c.cancel()
-	return true
+	return !c.veto.Load() && c.requests > 0 && c.active == 0 && c.tag != "" && action(c)
+}
+
+func (c *musicCapture) complete() bool {
+	return c.sealed && c.inflight == 0 && c.ctx.Err() == nil && c.digest != "" && c.bytes.Load() == c.size
+}
+
+// MusicCaptureCommit is the passive publication fence. An unsuccessful
+// caller must abort with End, which joins the writer even after failure.
+func MusicCaptureCommit(id string) bool {
+	return withFinishedMusic(id, func(c *musicCapture) bool {
+		if !c.complete() {
+			return false
+		}
+		musicSlot = nil
+		c.cancel()
+		return true
+	})
 }
 
 func MusicCaptureEnd(id string) {
@@ -180,6 +200,7 @@ func (c *musicCapture) join() {
 	<-c.done
 	c.mu.Lock()
 	c.snapshot = nil
+	c.refill = nil
 	c.mu.Unlock()
 	streamMu.Lock()
 	if musicSlot == c {
@@ -195,10 +216,12 @@ type musicRejection struct {
 }
 
 type musicStatus struct {
-	State     string          `json:"state"`
-	Bytes     int64           `json:"bytes"`
-	Digest    string          `json:"digest"`
-	Rejection *musicRejection `json:"rejection,omitempty"`
+	State       string          `json:"state"`
+	Bytes       int64           `json:"bytes"`
+	Digest      string          `json:"digest"`
+	Interrupted bool            `json:"interrupted,omitempty"`
+	Busy        bool            `json:"busy,omitempty"`
+	Rejection   *musicRejection `json:"rejection,omitempty"`
 }
 
 func MusicCapturePoll(id string) string {
@@ -208,6 +231,10 @@ func MusicCapturePoll(id string) string {
 		select {
 		case <-c.done:
 			c.mu.Lock()
+			if c.interrupted() && !c.claimed {
+				status.Interrupted = true
+				status.Busy = c.active != 0
+			}
 			if c.digest != "" && c.ctx.Err() == nil {
 				if c.inflight == 0 {
 					status = musicStatus{State: "complete", Bytes: c.size, Digest: c.digest}
@@ -216,8 +243,7 @@ func MusicCapturePoll(id string) string {
 				}
 			} else if c.replay != nil {
 				if reason := c.replay.first.Load(); reason != nil {
-					// active retires only on acceptance of a clean close marker.
-					status.Rejection = &musicRejection{*reason, c.requests, c.requests - c.active}
+					status.Rejection = &musicRejection{*reason, c.requests, c.requests - c.active - c.interruptions}
 				}
 			}
 			c.mu.Unlock()
@@ -241,8 +267,7 @@ func (s *streamSession) startMusicReadLocked() *musicCapture {
 	// AVPlayer can re-request the tail after buffering the whole song. A
 	// sealed stage cannot be reopened: require independent overlap evidence
 	// or abandon just the fill. Register before opening even for duplicates.
-	if c.ctx.Err() != nil {
-		c.cancel()
+	if c.veto.Load() || (c.ctx.Err() != nil && c.interruptions == 0) {
 		return nil
 	}
 	if c.requests >= 4096 || c.active >= 8 {
@@ -259,16 +284,22 @@ func (s *streamSession) startMusicReadLocked() *musicCapture {
 	return c
 }
 
-func (c *musicCapture) accept(tag string) bool {
+func (c *musicCapture) accept(tag string, refillOK bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if tag == "" || (c.tag != "" && tag != c.tag) {
 		c.reject(proofValidator)
 		return false
 	}
-	if c.ctx.Err() != nil {
-		c.cancel()
+	if c.veto.Load() {
 		return false
+	}
+	if c.refill != nil && !refillOK {
+		c.refill.invalid = true
+		if c.interruptions != 0 {
+			c.reject(proofValidator)
+			return false
+		}
 	}
 	c.tag = tag
 	return true
@@ -279,6 +310,28 @@ func (c *musicCapture) accept(tag string) bool {
 func (c *musicCapture) offer(block musicBlock) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.veto.Load() {
+		return false
+	}
+	if r := c.refill; r != nil && block.data != nil {
+		if !r.observe(block, c.size) {
+			c.reject(proofDigest)
+			return false
+		}
+		if r.invalid && (c.interruptions != 0 || c.size > musicSnapshotLimit) {
+			c.refill = nil
+			if c.interruptions != 0 {
+				c.reject(proofPressure)
+				return false
+			}
+		}
+	}
+	if c.interruptions != 0 {
+		if block.data == nil {
+			c.active--
+		}
+		return true // validate only, never write to the failed stage
+	}
 	if c.ctx.Err() != nil {
 		return false
 	}
@@ -311,7 +364,7 @@ func (c *musicCapture) offer(block musicBlock) bool {
 }
 
 func (c *musicCapture) capture(offset int64, p []byte) {
-	for len(p) > 0 && c.ctx.Err() == nil {
+	for len(p) > 0 && !c.veto.Load() {
 		n := min(len(p), musicBlockSize)
 		if !c.offer(musicBlock{offset: offset, data: append([]byte(nil), p[:n]...)}) {
 			return
@@ -324,12 +377,19 @@ func (c *musicCapture) capture(offset int64, p []byte) {
 func (c *musicCapture) run(fd int) {
 	defer close(c.done)
 	stage := musicStage{fd: fd, scratch: make([]byte, musicBlockSize), replay: c.replay}
-	if c.size <= musicSnapshotLimit {
+	// A refill candidate builds the same bounded snapshot from transit in
+	// offer, not a second copy on the disk worker. It freezes at seal.
+	c.mu.Lock()
+	if c.size <= musicSnapshotLimit && c.refill == nil {
 		stage.snapshot = make([]byte, c.size)
 	}
+	c.mu.Unlock()
 	defer func() {
-		if stage.fd >= 0 {
-			_ = unix.Close(stage.fd)
+		if stage.fd >= 0 && !c.veto.Load() && c.ctx.Err() != nil && stage.readback(c.session.ctx, true) == "" {
+			c.reject(proofDisk)
+		}
+		if stage.fd >= 0 && unix.Close(stage.fd) != nil {
+			c.reject(proofDisk)
 		}
 		if c.digest == "" {
 			c.cancel()
@@ -345,6 +405,7 @@ func (c *musicCapture) run(fd int) {
 		case block := <-c.queue:
 			if block.data != nil {
 				if !stage.store(block, c.size) {
+					c.reject(proofDisk)
 					return
 				}
 				c.bytes.Store(stage.covered)
@@ -355,7 +416,11 @@ func (c *musicCapture) run(fd int) {
 			seal := c.inflight == 0 && stage.covered == c.size
 			if seal {
 				c.sealed = true
+				if c.refill != nil {
+					stage.snapshot = c.refill.snapshot
+				}
 				c.snapshot = stage.snapshot
+				c.refill = nil
 			}
 			c.mu.Unlock()
 			if seal {
