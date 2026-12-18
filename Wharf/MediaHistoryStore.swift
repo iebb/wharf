@@ -289,6 +289,9 @@ final class MediaHistoryStore {
         }
     }
 
+    /// Remove and Clear retire even an in-flight first cover for this play.
+    func hasSession(_ id: UUID) -> Bool { session?.id == id }
+
     func end(_ id: UUID) {
         if session?.id == id { session = nil }
     }

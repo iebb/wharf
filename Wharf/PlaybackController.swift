@@ -195,6 +195,11 @@ final class PlaybackController: ObservableObject {
     private var continuingThroughBuffering = false
     private var loadTask: Task<Void, Never>?
     private var enrichmentTask: Task<Void, Never>?
+    #if DEBUG && targetEnvironment(simulator)
+    var beforeEmbeddedArtworkRead: (@MainActor () async -> Void)?
+    var holdEmbeddedArtworkResult: (@MainActor () async -> Void)?
+    var pendingArtworkUpdate: Task<Void, Never>? { enrichmentTask }
+    #endif
     typealias TelegramOpen = @Sendable (EngineSpec, String, TelegramBrowseSession, EngineAudioMetadata?) async throws -> StreamSession
     private let telegramOpen: TelegramOpen
     private let telegramCoverFetch: AppModel.TelegramMusicFetch
@@ -827,7 +832,7 @@ final class PlaybackController: ObservableObject {
                     return
                 }
                 let visual = (try? await asset.loadTracks(withMediaCharacteristic: .visual)) ?? []
-                let metadata = await SongMetadata.load(from: asset)
+                let (metadata, picture) = await SongMetadata.prepare(from: asset)
                 guard id == itemID, !Task.isCancelled else { return }
                 // AV property loading suspended above. Recheck the same lease
                 // before installing the item and letting AVPlayer reopen it.
@@ -841,7 +846,7 @@ final class PlaybackController: ObservableObject {
                 }
                 hasVideo = !visual.isEmpty
                 if hasVideo { capture?.stop(); capture = nil; liveLyrics.stop() }
-                else { capture?.observe(metadata) }
+                else { capture?.observe(metadata, awaitingArtwork: picture != nil) }
                 let assetDuration = time.isNumeric && time.seconds > 0 ? time.seconds : nil
                 guard verifiedLogin() else { close(); return }
                 duration = assetDuration ?? verifiedAudio?.duration
@@ -879,15 +884,15 @@ final class PlaybackController: ObservableObject {
                 publishNowPlaying()
                 guard let (file, spec) = folderSource else {
                     if case .offline(let lease) = source {
-                        enrichOffline(asset: asset, metadata: metadata, lease: lease, id: id)
+                        enrichOffline(asset: asset, picture: picture, lease: lease, id: id, item: item)
                     }
                     return
                 }
                 let isVideo = hasVideo
                 if verifiedAudio != nil { useAvailableMusicCover(for: file) }
-                // Decode off the playback startup path. The remote fallback
-                // is only for this opened track, not other files in its folder.
-                if !hasVideo || metadata.artwork != nil {
+                // Read the single lazy value only here, after the transport
+                // decision. No early fallback pass or second asset open.
+                if !hasVideo || picture != nil {
                     let webDAVFLAC = isVideo ? nil : opened.flatMap {
                         MusicArtwork.WebDAVFLAC.forPlayback(spec: spec, file: file, size: $0.size)
                     }
@@ -898,26 +903,54 @@ final class PlaybackController: ObservableObject {
                     else if let replay { cacheKey = replay.sleeveKey }
                     else if file.location == .local || file.modTime?.isEmpty != false { cacheKey = nil }
                     else { cacheKey = file.musicCacheKey }
-                    let remoteOnline: @MainActor @Sendable () -> Bool = { [weak model = self.model] in model?.offline == false }
-                    enrichmentTask = Task { [weak self = self] in
-                        let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork, from: url, cacheKey: cacheKey,
+                    let authorized: @MainActor @Sendable () -> Bool = { [weak self] in
+                        guard let self, self.acceptsArtwork(id: id, item: item), self.current?.id == file.id,
+                              file.musicScope?.isCurrent != false, self.session?.openedAudio == verifiedAudio else { return false }
+                        if let login = self.telegramLogin {
+                            guard login == self.model.telegramBrowseSession(file.location),
+                                  verifiedAudio?.matches(session: login, directory: file.directory, handle: file.openPath) != false
+                            else { return false }
+                        }
+                        if let version = self.localVersion {
+                            guard HistoryFile.version(file, root: self.model.localRoot) == version else { return false }
+                            if unprotected, self.history?.hasSession(id) != true { return false }
+                        }
+                        return true
+                    }
+                    let remoteOnline: @MainActor @Sendable () -> Bool = { [weak model = self.model] in
+                        authorized() && model?.offline == false
+                    }
+                    enrichmentTask = Task { [weak self, weak capture = self.capture] in
+                        guard authorized() else { capture?.stop(); return }
+                        #if DEBUG && targetEnvironment(simulator)
+                        if picture != nil, let hold = self?.beforeEmbeddedArtworkRead {
+                            await hold()
+                            guard authorized() else { capture?.stop(); return }
+                        }
+                        #endif
+                        let bytes = await picture?.read()
+                        #if DEBUG && targetEnvironment(simulator)
+                        if bytes != nil { await self?.holdEmbeddedArtworkResult?() }
+                        #endif
+                        guard authorized() else { capture?.stop(); return }
+                        capture?.finishObservedArtwork(bytes)
+                        let cover = await MusicArtwork.forPlayback(embedded: bytes, from: url, cacheKey: cacheKey,
                                                                   allowHeaderFallback: !isVideo && email == nil && spec.kind != "telegram" && (replay == nil || file.location == .local),
                                                                   webDAVFLAC: webDAVFLAC,
                                                                   remoteOnline: remoteOnline)
-                        guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready,
-                              file.musicScope?.isCurrent != false else { return }
+                        guard let self, authorized() else { return }
                         if let login = self.telegramLogin {
-                            guard login == self.model.telegramBrowseSession(file.location),
-                                  verifiedAudio?.matches(session: login, directory: file.directory, handle: file.openPath) != false else { return }
+                            guard self.telegramImageGeneration == self.model.telegramCache.musicImageGeneration else { return }
                             if cover == nil {
                                 if !isVideo, let verifiedAudio {
                                     await self.loadOpenedTelegramCover(file: file, audio: verifiedAudio, login: login, id: id)
                                 }
                                 return
                             }
+                            if let existing = self.artwork?.cgImage, let candidate = cover?.cgImage,
+                               max(existing.width, existing.height) > max(candidate.width, candidate.height) { return }
                             self.usingTelegramThumbnail = false
                         }
-                        if let version = self.localVersion, HistoryFile.version(file, root: self.model.localRoot) != version { return }
                         self.artwork = cover
                         self.history?.rememberCover(cover, id: id)
                         self.publishNowPlaying()
@@ -947,7 +980,7 @@ final class PlaybackController: ObservableObject {
     /// for this open song only; this never asks the asset/stream for bytes.
     private func loadOpenedTelegramCover(file: FileRef, audio: EngineAudioMetadata, login: TelegramBrowseSession, id: UUID) async {
         @MainActor func currentSong() -> Bool {
-            !Task.isCancelled && id == itemID && phase == .ready && artwork == nil
+            !Task.isCancelled && id == itemID && phase == .ready && player.currentItem?.status != .failed && artwork == nil
                 && telegramImageGeneration == model.telegramCache.musicImageGeneration
                 && login == model.telegramBrowseSession(file.location) && session?.openedAudio == audio
                 && audio.matches(session: login, directory: file.directory, handle: file.openPath)
@@ -995,25 +1028,36 @@ final class PlaybackController: ObservableObject {
         history = nil
     }
 
-    private func enrichOffline(asset: AVURLAsset, metadata: SongMetadata, lease: OfflinePlaybackLease, id: UUID) {
+    private func acceptsArtwork(id: UUID, item: AVPlayerItem) -> Bool {
+        !Task.isCancelled && id == itemID && phase == .ready && player.currentItem === item && item.status != .failed
+    }
+
+    private func enrichOffline(asset: AVURLAsset, picture: SongMetadata.EmbeddedArtwork?, lease: OfflinePlaybackLease,
+                               id: UUID, item: AVPlayerItem) {
         let readLyrics = !isRoutedVideo && !hasVideo
         enrichmentTask = Task { [weak self] in
             // Keep the pin until in-flight reads of this asset finish, including after cancellation.
             defer { withExtendedLifetime(lease) {} }
-            let cover = await MusicArtwork.forPlayback(embedded: metadata.artwork ?? lease.entry.musicInfo?.thumbnail, from: asset.url, cacheKey: nil,
-                                                       allowHeaderFallback: false)
-            guard let self, !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
-            self.artwork = cover
-            self.publishNowPlaying()
-            guard readLyrics else { return }
+            guard self?.acceptsArtwork(id: id, item: item) == true else { return }
+            let bytes = await picture?.read()
+            guard self?.acceptsArtwork(id: id, item: item) == true else { return }
+            let cover = await MusicArtwork.forPlayback(embedded: bytes ?? lease.entry.musicInfo?.thumbnail, from: asset.url,
+                                                       cacheKey: nil, allowHeaderFallback: false)
+            guard let self, self.acceptsArtwork(id: id, item: item), self.offlineLease === lease else { return }
             do {
                 _ = try lease.validatedURL()
             } catch {
                 await self.fail(error, id: id)
                 return
             }
-            guard let text = await EmbeddedLyricsReader.read(from: asset),
-                  !Task.isCancelled, id == self.itemID, self.phase == .ready else { return }
+            // Clear may retire the row while the authorized lease keeps
+            // playing. Do not bring its cover back after that removal.
+            if self.model.offlinePlayback.entries.contains(where: { $0.id == lease.id }) {
+                self.artwork = cover
+                self.publishNowPlaying()
+            }
+            guard readLyrics, let text = await EmbeddedLyricsReader.read(from: asset),
+                  self.acceptsArtwork(id: id, item: item) else { return }
             self.offlineLyrics = TrackLyrics(contents: text, source: String(localized: "Song file"))
             self.lyricsChanged()
         }
@@ -1023,6 +1067,8 @@ final class PlaybackController: ObservableObject {
         guard id == itemID else { return }
         capture?.stop()
         capture = nil
+        // A failed session can suspend while fetching its error code.
+        enrichmentTask?.cancel()
         endHistory()
         liveLyrics.stop()
         resetCueObservation()
