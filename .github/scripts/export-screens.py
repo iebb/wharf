@@ -1,5 +1,6 @@
 """Only explicitly named scenes from synthetic test data may leave the disposable runner."""
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -29,6 +30,15 @@ for test in json.loads((source / 'manifest.json').read_text()):
             if not handle.read(8).startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff')):
                 raise ValueError('Expected a screenshot')
         name, ext = match.groups()
+        if os.environ.get('TABLET_FOCUS') == 'buttons' and name not in {
+            'tablet-header', 'tablet-dismissed', 'more-center', 'more-top', 'more-bottom'
+        }:
+            continue
+        if os.environ.get('TABLET_FOCUS') == 'rotation' and name not in {
+            'dark-tablet-movie', 'dark-tablet-after-done', 'dark-tablet-portrait-folder',
+            'dark-tablet-portrait-movie', 'dark-tablet-portrait-done'
+        }:
+            continue
         shutil.copyfile(image, output / f'{name}.{ext}')
         print(f'Exported {output.name}/{name}.{ext}')
 if not any(output.iterdir()):

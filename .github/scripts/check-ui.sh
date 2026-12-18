@@ -28,11 +28,20 @@ case "$lane" in
         MediaNavigationTests/testTabletToolbarShareBottom
         MediaNavigationTests/testTabletToolbarMoreTop
         MediaNavigationTests/testTabletToolbarMoreBottom
-        TabletVideoTests
+        TabletVideoTests/testDarkTideTurningAndStatusArea
+        TabletVideoTests/testTideTurningPlaysAndReturnsToHarbourVideos
       )
       minimum=9
     fi
-    if [[ "${FOCUSED_CONTROLS:-false}" == true && "$lane" == tablet ]]; then
+    if [[ "$lane" == tablet && "${TABLET_FOCUS:-}" == rotation ]]; then
+      cases=(TabletVideoTests/testDarkRotationThenSecondVideo)
+      minimum=1
+    elif [[ "$lane" == tablet && "${TABLET_FOCUS:-}" == buttons ]]; then
+      cases=(MediaNavigationTests/testTabletToolbarMoreCenter MediaNavigationTests/testTabletToolbarMoreTop
+             MediaNavigationTests/testTabletToolbarMoreBottom MediaNavigationTests/testTabletToolbarShareCenter
+             MediaNavigationTests/testTabletToolbarShareTop MediaNavigationTests/testTabletToolbarShareBottom)
+      minimum=6
+    elif [[ "${FOCUSED_CONTROLS:-false}" == true && "$lane" == tablet ]]; then
       cases=(MediaNavigationTests/testTabletToolbarShareTop MediaNavigationTests/testTabletToolbarShareBottom
              MediaNavigationTests/testTabletToolbarMoreTop MediaNavigationTests/testTabletToolbarMoreBottom
              MediaNavigationTests/testTabletToolbarMoreCenter TabletVideoTests/testDarkTideTurningAndStatusArea)
@@ -72,13 +81,30 @@ status=0
 # so that job must also build the UI runner before launching it.
 action=test-without-building
 if [[ "$lane" == grid ]]; then action=test; fi
-xcodebuild "$action" -jobs 3 -project Wharf.xcodeproj -scheme HomeShareCaptures \
-  -destination "platform=iOS Simulator,id=$uuid" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
-  -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
-  -resultBundlePath "$result" "${suite_args[@]}" || status=$?
+# A fresh runner can produce a crash during teardown. Keep the full log and
+# any incident reports local to this disposable job; print only fixed reasons.
+if [[ "${TABLET_FOCUS:-}" == rotation ]]; then
+  touch "$RUNNER_TEMP/wharf-rotation-start"
+fi
+run_ui() {
+  xcodebuild "$action" -jobs 3 -project Wharf.xcodeproj -scheme HomeShareCaptures \
+    -destination "platform=iOS Simulator,id=$uuid" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
+    -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
+    -resultBundlePath "$result" "${suite_args[@]}"
+}
+if [[ "${TABLET_FOCUS:-}" == rotation ]]; then
+  run_ui >"$RUNNER_TEMP/wharf-rotation.log" 2>&1 || status=$?
+else
+  run_ui || status=$?
+fi
+out="$RUNNER_TEMP/$lane-attachments"
 if [[ -d "$result" ]]; then
-  out="$RUNNER_TEMP/$lane-attachments"
-  xcrun xcresulttool export attachments --path "$result" --output-path "$out"
+  xcrun xcresulttool export attachments --path "$result" --output-path "$out" >"$RUNNER_TEMP/wharf-export.log" 2>&1 || status=1
+fi
+if [[ "${TABLET_FOCUS:-}" == rotation ]]; then
+  python3 .github/scripts/rotation-outcome.py "$RUNNER_TEMP" "$uuid" "$out" || status=1
+fi
+if [[ -d "$out" ]]; then
   python3 .github/scripts/export-screens.py "$out" "$RUNNER_TEMP/WharfScreens/$lane"
 fi
 if [[ $status != 0 ]]; then exit "$status"; fi
