@@ -198,4 +198,60 @@ struct MusicRefillGuardTests {
             #expect(!next, "Retained credit across \(uptime), \(elapsed), \(rate)")
         }
     }
+
+    @Test func briefStallBetweenPlayingPollsPermanentlyRetiresTheEpoch() {
+        let epoch = MusicPlaybackEpoch()
+        let original = epoch.current
+        var pollsOnly = MusicRefillClock()
+        expectNotReady(&pollsOnly)
+        #expect(epoch.current == original)
+
+        // A wait and recovery both happen before the next .playing poll. Position and
+        // rate alone would credit the full three seconds to the original writer.
+        epoch.interrupt()
+        let recovered = epoch.current
+        let appearsContinuous = pollsOnly.sample(uptime: 13, elapsed: 23, rate: 1)
+        #expect(appearsContinuous)
+        #expect(recovered != original)
+        #expect(epoch.current == recovered)
+
+        epoch.interrupt()
+        #expect(epoch.current != recovered)
+        #expect(epoch.current != original)
+    }
+
+    private func roundTrip(_ info: CachedMusicInfo) throws -> CachedMusicInfo {
+        let data = try JSONEncoder().encode(info)
+        return try JSONDecoder().decode(CachedMusicInfo.self, from: data)
+    }
+
+    @Test func legacyAndVersionedMusicInfoRoundTrip() throws {
+        let json = Data(#"{"title":"Track","artist":"Archive","duration":60}"#.utf8)
+        let legacy = try JSONDecoder().decode(CachedMusicInfo.self, from: json)
+        var info = CachedMusicInfo(title: "Track", artist: "Archive", duration: 60, thumbnail: nil)
+        #expect(legacy == info)
+        #expect(legacy.sourceVersion == nil)
+        #expect(legacy.isValid)
+        let restored = try roundTrip(legacy)
+        #expect(restored == legacy)
+
+        let version = String(repeating: "0123456789abcdef", count: 4)
+        info.sourceVersion = version
+        let versioned = try roundTrip(info)
+        #expect(versioned.sourceVersion == version)
+        #expect(versioned.isValid)
+    }
+
+    @Test func malformedSourceVersionsInvalidateMusicInfo() throws {
+        var info = CachedMusicInfo(title: "Track", artist: nil, duration: 60, thumbnail: nil)
+        let short = String(repeating: "a", count: 63)
+        // Exercise both 64 characters with extra UTF-8 bytes and 64 bytes of non-ASCII text.
+        for version in ["", short, short + "00", short + "A", short + "g", short + " ",
+                        short + "\n", short + "０", String(repeating: "é", count: 32)] {
+            info.sourceVersion = version
+            let restored = try roundTrip(info)
+            #expect(restored.sourceVersion == version)
+            #expect(!restored.isValid, "Accepted malformed version: \(version)")
+        }
+    }
 }
