@@ -347,34 +347,33 @@ final class MediaNavigationTests: XCTestCase {
 }
 
 extension MediaNavigationTests {
-    /// Fresh iPhone, empty Home. Use the actual Settings sheet and leave the cache limit and contents alone.
-    @MainActor
-    func testCachePlayedMusicStorage() throws {
-        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
-        try checkMusicCache(largest: false)
+    private var musicCacheNote: String {
+        "Wharf can cache music you stream from WebDAV servers. If the copy is incomplete, Wharf may fetch the current track once more over Wi-Fi. It skips this extra transfer on cellular and in Low Data Mode."
     }
 
+    /// Fresh iPhone, empty Home. Open the real sheet without changing the cache limit or contents.
     @MainActor
-    func testMusicCacheLargestText() throws {
-        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
-        try checkMusicCache(largest: true)
-    }
-
-    @MainActor
-    private func checkMusicCache(largest: Bool) throws {
+    private func openCacheSettings(size: UIContentSizeCategory) -> XCUIApplication {
         XCUIDevice.shared.orientation = .portrait
-        let copy = "Wharf can cache music you stream from WebDAV servers. If the copy is incomplete, Wharf may fetch the current track once more over Wi-Fi. It skips this extra transfer on cellular and in Low Data Mode."
         let app = XCUIApplication()
         app.launchEnvironment["WHARF_SAMPLE_HOME"] = "empty"
-        let size: UIContentSizeCategory = largest ? .accessibilityExtraExtraExtraLarge : .large
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-appearance", "light",
                                "-UIPreferredContentSizeCategoryName", size.rawValue]
         app.launch()
+        let gear = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier == 'settings' OR label == 'Settings'")
+        ).firstMatch
+        XCTAssertTrue(gear.waitForExistence(timeout: 12), "Settings control on Home")
+        gear.tap()
+        return app
+    }
+
+    @MainActor
+    func testCachePlayedMusicStorage() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
+        let app = openCacheSettings(size: .large)
         defer { app.terminate() }
         let elements = app.descendants(matching: .any)
-        let gear = elements["settings"].firstMatch
-        XCTAssertTrue(gear.waitForExistence(timeout: 12))
-        gear.tap()
         let done = app.buttons["Done"].firstMatch
         XCTAssertTrue(done.waitForExistence(timeout: 10))
 
@@ -384,7 +383,7 @@ extension MediaNavigationTests {
         let height = bottom - top
         let viewport = CGRect(x: screen.minX, y: top, width: screen.width, height: height)
         let picker = elements["cache-played-music"].firstMatch
-        let note = app.staticTexts[copy].firstMatch
+        let note = app.staticTexts[musicCacheNote].firstMatch
         let usage = elements["music-cache-usage"].firstMatch
         let manage = elements["manage-cached-music"].firstMatch
         let header = app.staticTexts["Music Cache"].firstMatch
@@ -401,7 +400,7 @@ extension MediaNavigationTests {
         for _ in 0..<10 {
             guard picker.exists, !picker.frame.isEmpty else { scroll(height / 2); continue }
             let offset = picker.frame.minY - top
-            if offset >= 0 && offset <= (largest ? 130 : 230) { break }
+            if offset >= 0 && offset <= 230 { break }
             let heading = header.exists ? header.frame.height : 52
             scroll(offset - min(96, max(56, heading + 20)))
         }
@@ -410,8 +409,7 @@ extension MediaNavigationTests {
         guard done.isHittable, picker.exists, viewport.intersects(picker.frame) else {
             return XCTFail("Music Cache picker not in view")
         }
-        capture(largest ? "storage-ax5" : "storage-normal")
-        // Record both views even if a label or position assertion fails.
+        capture("storage-normal")
         continueAfterFailure = true
         XCTAssertTrue(picker.isEnabled && picker.isHittable)
         XCTAssertEqual(picker.label, "Cache Played Music")
@@ -422,25 +420,6 @@ extension MediaNavigationTests {
         if note.exists {
             XCTAssertGreaterThanOrEqual(note.frame.minY, picker.frame.maxY)
             XCTAssertLessThan(note.frame.minY, bottom)
-            // The inspected four-line normal note is about 72 pt at this width.
-            if largest { XCTAssertGreaterThan(note.frame.height, 160, "Expected accessibility-sized wrapping") }
-        }
-        if largest && (!manage.exists || manage.frame.maxY > bottom) {
-            let firstTop = note.exists ? note.frame.minY : picker.frame.minY
-            for _ in 0..<4 {
-                let overflow = manage.exists ? manage.frame.maxY - bottom : height / 2
-                if overflow <= 0 { break }
-                scroll(min(overflow + 42, height - 110))
-            }
-            guard done.isHittable, usage.exists, viewport.intersects(usage.frame) else {
-                return XCTFail("No visible usage line")
-            }
-            capture("storage-ax5-usage")
-            if note.exists {
-                let moved = firstTop - note.frame.minY
-                XCTAssertGreaterThan(moved, 0)
-                XCTAssertLessThan(moved, height - 80, "The two views must overlap")
-            }
         }
         XCTAssertTrue(usage.exists && usage.label.hasSuffix(" used"))
         if note.exists { XCTAssertGreaterThanOrEqual(usage.frame.minY, note.frame.maxY) }
@@ -450,6 +429,142 @@ extension MediaNavigationTests {
         XCTAssertEqual(manage.label, "Cached Music")
         XCTAssertGreaterThanOrEqual(manage.frame.minY, usage.frame.maxY)
         XCTAssertLessThanOrEqual(manage.frame.maxY, bottom)
+    }
+
+    @MainActor
+    func testMusicCacheLargestText() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
+        let app = openCacheSettings(size: .accessibilityExtraExtraExtraLarge)
+        defer { app.terminate() }
+        let elements = app.descendants(matching: .any)
+        let sheet = elements.matching(NSPredicate(format:
+            "identifier == 'settings-sheet' OR identifier == 'appearance-light' OR label IN %@",
+            ["Appearance", "Look Up Lyrics Online", "Done"] as NSArray
+        )).firstMatch
+        guard sheet.waitForExistence(timeout: 10) else {
+            return XCTFail("AX5 Settings sheet did not open")
+        }
+
+        let screen = app.frame
+        let bar = app.navigationBars["Settings"].firstMatch
+        let done = app.buttons["Done"].firstMatch
+        let toolbarBottom = bar.exists ? bar.frame.maxY : (done.exists ? done.frame.maxY : screen.minY + 112)
+        let top = toolbarBottom + 12, bottom = screen.maxY - 44
+        let viewport = CGRect(x: screen.minX, y: top, width: screen.width, height: bottom - top)
+        let start = app.coordinate(withNormalizedOffset: .zero).withOffset(
+            CGVector(dx: screen.width / 2, dy: bottom - screen.minY - 20)
+        )
+
+        // SwiftUI can expose the Menu as a labelled button without forwarding its identifier.
+        // Query live controls only for hit testing; their availability never gates a picture.
+        @MainActor func control(_ label: String, id: String) -> XCUIElement {
+            let button = app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch
+            if button.exists { return button }
+            return elements.matching(NSPredicate(format: "identifier == %@ OR label == %@", id, label)).firstMatch
+        }
+
+        enum Anchor: Hashable { case heading, picker, note, usage, link }
+        let copy = musicCacheNote
+        var previous: [Anchor: CGRect] = [:]
+        var captures = 0
+        var reachedThumbnails = false, reachedAbout = false
+        var pickerInView = false, pickerHit = false, pickerValue = false
+        var noteHeight: CGFloat = 0, covered: CGFloat = 0
+        var usageInView = false, linkInView = false, linkHit = false
+
+        for step in 0...16 {
+            // Read positions together, including partial rows. Offscreen elements can exist
+            // throughout the scroll, so only intersecting frames qualify for an attachment.
+            guard let root = try? app.snapshot() else {
+                return XCTFail("AX5 Settings snapshot unavailable")
+            }
+            var visible: [Anchor: CGRect] = [:]
+            var exactNote = false, usageAnnounced = false
+            @MainActor func visit(_ node: any XCUIElementSnapshot) {
+                let frame = node.frame
+                if !frame.isEmpty, viewport.intersects(frame) {
+                    let label = node.label, id = node.identifier
+                    if id == "clear-thumbnails" || label == "Clear Thumbnails" { reachedThumbnails = true }
+                    if id == "open-source-licences" || label == "About" { reachedAbout = true }
+                    if label == "Music Cache" { visible[.heading] = frame }
+                    if id == "cache-played-music" || label.hasPrefix("Cache Played Music") {
+                        if visible[.picker] == nil || node.elementType == .button { visible[.picker] = frame }
+                    }
+                    if label.hasPrefix("Wharf can cache music") {
+                        visible[.note] = frame
+                        exactNote = label == copy && node.elementType == .staticText
+                    }
+                    if id == "music-cache-usage" || (label.contains(" of ") && label.hasSuffix(" used")) {
+                        visible[.usage] = frame
+                        usageAnnounced = label.hasSuffix(" used")
+                    }
+                    if id == "manage-cached-music" || label == "Cached Music" { visible[.link] = frame }
+                }
+                for child in node.children { visit(child) }
+            }
+            visit(root)
+
+            if !visible.isEmpty, visible != previous {
+                captures += 1
+                capture("storage-ax5-\(captures)")
+                previous = visible
+
+                if let frame = visible[.picker], viewport.contains(frame) {
+                    pickerInView = true
+                    let picker = control("Cache Played Music", id: "cache-played-music")
+                    if picker.exists, picker.elementType != .staticText, picker.label == "Cache Played Music",
+                       picker.isEnabled, picker.isHittable {
+                        pickerHit = true
+                        if !(picker.value as? String ?? "").isEmpty { pickerValue = true }
+                    }
+                }
+                if let frame = visible[.note], exactNote {
+                    // Track the continuous range covered from the first line of the exact note.
+                    // The AX5 paragraph itself may be taller than the available viewport.
+                    noteHeight = max(noteHeight, frame.height)
+                    let slice = viewport.intersection(frame)
+                    if slice.minY - frame.minY <= covered + 1 {
+                        covered = max(covered, slice.maxY - frame.minY)
+                    }
+                }
+                if let frame = visible[.usage], viewport.contains(frame), usageAnnounced { usageInView = true }
+                if let frame = visible[.link], viewport.contains(frame) {
+                    linkInView = true
+                    let link = control("Cached Music", id: "manage-cached-music")
+                    linkHit = link.exists && (link.elementType == .button || link.elementType == .link) &&
+                        link.label == "Cached Music" && link.isEnabled && link.isHittable
+                    break
+                }
+            }
+            if captures == 6 || step == 16 || (reachedAbout && visible.isEmpty) { break }
+
+            // Leave a substantial overlap and hold before release to suppress momentum.
+            // Bring a newly exposed heading near the top, then continue through the link.
+            var distance = viewport.height * 0.62
+            if let first = visible[.heading] ?? visible[.picker], first.minY > top + viewport.height * 0.35 {
+                distance = min(distance, first.minY - top - 16)
+            } else if let link = visible[.link], link.maxY > bottom {
+                distance = min(distance, link.maxY - bottom + 50)
+            }
+            let end = start.withOffset(CGVector(dx: 0, dy: -distance))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.4)
+        }
+
+        guard captures > 0 else {
+            if reachedAbout { return XCTFail("Reached About without a visible Music Cache subject") }
+            if reachedThumbnails { return XCTFail("Reached thumbnails but not Music Cache") }
+            return XCTFail("Did not reach thumbnails or Music Cache in AX5 Settings")
+        }
+        continueAfterFailure = true
+        XCTAssertTrue(pickerInView, "Cache Played Music row fully visible")
+        XCTAssertTrue(pickerHit, "Cache Played Music control enabled and hittable")
+        XCTAssertTrue(pickerValue, "Cache Played Music announces its limit")
+        XCTAssertTrue(noteHeight > 0, "Exact note is a separate text element")
+        XCTAssertTrue(noteHeight > 160, "Expected accessibility-sized wrapping")
+        XCTAssertTrue(covered >= noteHeight - 1, "Overlapping captures must cover the whole note")
+        XCTAssertTrue(usageInView, "Complete cache usage line announcing space used")
+        XCTAssertTrue(linkInView, "Cached Music link fully visible")
+        XCTAssertTrue(linkHit, "Cached Music link enabled and hittable")
     }
 }
 
