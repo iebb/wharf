@@ -1,4 +1,7 @@
 name: Wharf checks
+# Name narrow follow-ups explicitly. A successful controls run is not a
+# full-suite result and cannot clear an interrupted offline-playback check.
+run-name: ${{ startsWith(github.event.head_commit.message, 'Player checks:') && 'Player controls only (iPhone and iPad)' || 'Wharf checks (no offline replay)' }}
 on:
   push:
     branches: ['ci/wharf-public-6463']
@@ -15,7 +18,7 @@ env:
 jobs:
   accounts:
     name: Synthetic account changes
-    if: github.repository == 'iebb/wharf' && github.event.repository.private == false
+    if: github.repository == 'iebb/wharf' && github.event.repository.private == false && !startsWith(github.event.head_commit.message, 'Player checks:')
     runs-on: xcode-27
     timeout-minutes: 15
     steps:
@@ -33,7 +36,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [files, playback, phone, video]
+        # Offline replay remains a separate investigation. Never run either
+        # remote-playback experiment automatically on a branch update.
+        lane: >-
+          ${{ fromJSON(startsWith(github.event.head_commit.message, 'Player checks:') && '["phone"]' || '["files","phone","video"]') }}
     env:
       GOTOOLCHAIN: local
       DESTINATION: platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2
@@ -71,10 +77,6 @@ jobs:
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
         timeout-minutes: 20
         run: bash .github/scripts/check-simulator.sh
-      - name: Play two recordings, stop the local WebDAV server and replay in a new process
-        if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'playback'"
-        timeout-minutes: 17
-        run: bash .github/scripts/replay.sh
       - name: Exercise Grid, Photos and selection controls
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
         timeout-minutes: 44
@@ -101,8 +103,6 @@ jobs:
     if: github.repository == 'iebb/wharf' && github.event.repository.private == false
     runs-on: xcode-27
     timeout-minutes: 65
-    outputs:
-      controls: ${{ steps.controls.outcome }}
     env:
       GOTOOLCHAIN: local
       DESTINATION: platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2
@@ -126,7 +126,6 @@ jobs:
             -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
             -onlyUsePackageVersionsFromResolvedFile
       - name: Verify Music, Lyrics, sidebar and video controls on iPad
-        id: controls
         timeout-minutes: 40
         run: bash .github/scripts/check-ui.sh tablet
       - name: Export only named simulator screens of synthetic samples
@@ -137,41 +136,3 @@ jobs:
           path: ${{ runner.temp }}/WharfScreens/
           if-no-files-found: error
           retention-days: 2
-
-  tagged:
-    name: One independent tagged FLAC comparison
-    needs: tablet
-    # Deliberate one-time observation after the iPad controls have run.
-    # A failed M4A run remains red regardless of this result. Never rerun
-    # this job automatically after a failed comparison or on unrelated pushes.
-    if: >-
-      !cancelled() && github.repository == 'iebb/wharf' && github.event.repository.private == false &&
-      github.sha == 'f01b0dbf13c887212f00ab5a15f66a405eef73b5' && github.run_attempt == '1' &&
-      (needs.tablet.outputs.controls == 'success' || needs.tablet.outputs.controls == 'failure')
-    runs-on: xcode-27
-    timeout-minutes: 70
-    env:
-      GOTOOLCHAIN: local
-      DESTINATION: platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version: '1.26.x'
-          cache-dependency-path: Engine/go.sum
-      - name: Build and verify the pinned file engine
-        id: engine
-        run: |
-          xcodebuild -version
-          bash Engine/build-library.sh
-      - name: Build Wharf and its tests for Simulator
-        id: build
-        run: |
-          xcodebuild build-for-testing -quiet -jobs 3 -project Wharf.xcodeproj -scheme Wharf \
-            -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
-            -onlyUsePackageVersionsFromResolvedFile
-      - name: Compare complete FLAC listens with saving off and on, then try server-off replay
-        timeout-minutes: 44
-        run: python3 -I -B .github/scripts/replay.py --tagged
