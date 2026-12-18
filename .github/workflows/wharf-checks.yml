@@ -2,7 +2,8 @@ name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
-  ${{ startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && 'Artwork startup and playback (iPhone app tests only)' ||
+  ${{ startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && 'Wi-Fi saving: guards, matched M4A playback and offline replay' ||
+      startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && 'Artwork startup and playback (iPhone app tests only)' ||
       startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'Isolated iPad rotation and second video' ||
       startsWith(github.event.head_commit.message, 'Player checks: tablet buttons') && 'iPad Share and More: center and both edges' ||
       startsWith(github.event.head_commit.message, 'Safety checks:') && 'One app build: retry, download replacement, video exit and existing checks' ||
@@ -50,32 +51,46 @@ jobs:
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
       !startsWith(github.event.head_commit.message, 'Player checks: tablet') &&
-      !startsWith(github.event.head_commit.message, 'Store upgrade:')
+      !startsWith(github.event.head_commit.message, 'Store upgrade:') &&
+      (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') || github.run_attempt == '1')
     runs-on: xcode-27
-    timeout-minutes: 85
+    timeout-minutes: ${{ matrix.lane == 'wifi' && 110 || 85 }}
     strategy:
       fail-fast: false
       matrix:
-        # Offline replay remains a separate investigation. Never run either
-        # remote-playback experiment automatically on a branch update.
+        # Only the explicit Wi-Fi prefix opts into the new proof. Keep old replays off.
         lane: >-
-          ${{ fromJSON(startsWith(github.event.head_commit.message, 'Safety checks:') && '["safety"]' ||
+          ${{ fromJSON(startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && '["wifi"]' ||
+                       startsWith(github.event.head_commit.message, 'Safety checks:') && '["safety"]' ||
                        startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && '["artwork"]' ||
                        startsWith(github.event.head_commit.message, 'Player checks:') && '["phone"]' || '["files","phone","video"]') }}
     env:
       GOTOOLCHAIN: local
       DESTINATION: platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2
     steps:
+      # Actions startsWith is case-insensitive. Check the literal prefix before checkout.
+      - name: Require the exact Wi-Fi saving opt-in
+        if: matrix.lane == 'wifi'
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os
+          with open(os.environ['GITHUB_EVENT_PATH']) as event:
+              message = json.load(event)['head_commit']['message']
+          if os.environ['GITHUB_RUN_ATTEMPT'] != '1' or not message.startswith('Player checks: Wi-Fi saving'):
+              raise SystemExit('Expected the initial push with the exact Wi-Fi saving prefix')
+          PY
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.26.x'
+          cache: ${{ matrix.lane != 'wifi' }}
           cache-dependency-path: Engine/go.sum
       - name: Build and verify the pinned file engine
         id: engine
         run: |
+          if [[ '${{ matrix.lane }}' == wifi ]]; then exec >/dev/null 2>&1; fi
           xcodebuild -version
           bash Engine/build-library.sh
       - name: Test the engine with local fixtures
@@ -86,15 +101,43 @@ jobs:
         if: "!cancelled() && steps.engine.outcome == 'success' && matrix.lane == 'files'"
         working-directory: Engine/src/rclone
         run: go test -mod=readonly -race -count=3 -timeout 5m -run '^Test(Local|Transfer|StreamMusic)' ./wharfbridge/engine
+      - name: Check music streaming races once
+        id: wifi_races
+        if: matrix.lane == 'wifi'
+        working-directory: Engine/src/rclone
+        shell: bash
+        run: |
+          go test -mod=readonly -race -count=1 -timeout 5m -run '^TestStreamMusic' -v ./wharfbridge/engine 2>&1 |
+            LC_ALL=C awk '
+              /^--- (PASS|FAIL|SKIP): TestStreamMusic[A-Za-z0-9_]* \([0-9.]+s\)$/ {
+                print $2, $3
+                if ($2 == "PASS:") passed++; else bad = 1
+              }
+              END { exit (!passed || bad) }'
       - name: Build Wharf and its tests for Simulator
         id: build
-        if: "!cancelled() && steps.engine.outcome == 'success'"
+        if: >-
+          !cancelled() && steps.engine.outcome == 'success' &&
+          (matrix.lane != 'wifi' || steps.wifi_races.outcome == 'success')
         env:
           SCHEME: ${{ (matrix.lane == 'phone' || matrix.lane == 'video') && 'HomeShareCaptures' || 'Wharf' }}
         run: |
+          if [[ '${{ matrix.lane }}' == wifi ]]; then exec >/dev/null 2>&1; fi
           xcodebuild build-for-testing -quiet -jobs 3 -project Wharf.xcodeproj -scheme "$SCHEME" \
             -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
             -onlyUsePackageVersionsFromResolvedFile
+      - name: Verify Wi-Fi saving guards in one iPhone app host
+        id: wifi_guards
+        if: matrix.lane == 'wifi' && steps.build.outcome == 'success'
+        timeout-minutes: 20
+        run: bash .github/scripts/wifi-guards.sh
+      - name: Compare two ordinary M4As before and after saving and verify offline playback
+        if: matrix.lane == 'wifi' && steps.wifi_guards.outcome == 'success'
+        timeout-minutes: 50
+        run: |
+          umask 077
+          ulimit -c 0
+          python3 -I -B .github/scripts/wifi-replay.py
       - name: Verify 267 app checks including send retry, download identity and video exit in one test host
         if: "!cancelled() && steps.build.outcome == 'success' && (matrix.lane == 'files' || matrix.lane == 'safety')"
         timeout-minutes: 20
@@ -131,6 +174,7 @@ jobs:
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
       !startsWith(github.event.head_commit.message, 'Safety checks:') &&
+      !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') &&
       !startsWith(github.event.head_commit.message, 'Player checks: artwork startup') &&
       !startsWith(github.event.head_commit.message, 'Player checks: first tap') &&
       !startsWith(github.event.head_commit.message, 'Store upgrade:')
@@ -178,6 +222,7 @@ jobs:
     name: In-place upgrade from the original store source
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') &&
       !startsWith(github.event.head_commit.message, 'Player checks: artwork startup') &&
       (startsWith(github.event.head_commit.message, 'Store upgrade:') ||
        (startsWith(github.event.head_commit.message, 'Player checks:') && contains(github.event.head_commit.message, '[store]')))
