@@ -2,6 +2,8 @@
 # Run one native UI lane on a fresh, disposable GitHub-hosted Simulator.
 set -euo pipefail
 lane=${1:?specify grid, phone, tablet, or video}
+storage=false
+if [[ "$lane" == phone && "${STORAGE_ONLY:-false}" == true ]]; then storage=true; fi
 case "$DESTINATION" in
   'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2') phone='iPhone 18 Pro'; runtime='com.apple.CoreSimulator.SimRuntime.iOS-27-2' ;;
   'platform=iOS Simulator,name=iPhone 17 Pro,OS=26.5') phone='iPhone 17 Pro'; runtime='com.apple.CoreSimulator.SimRuntime.iOS-26-5' ;;
@@ -33,7 +35,12 @@ case "$lane" in
       )
       minimum=9
     fi
-    if [[ "$lane" == tablet && "${TABLET_FOCUS:-}" == rotation ]]; then
+    if [[ "$storage" == true ]]; then
+      umask 077
+      ulimit -c 0
+      cases=(MediaNavigationTests/testCachePlayedMusicStorage)
+      minimum=1
+    elif [[ "$lane" == tablet && "${TABLET_FOCUS:-}" == rotation ]]; then
       cases=(TabletVideoTests/testDarkRotationThenSecondVideo)
       minimum=1
     elif [[ "$lane" == tablet && "${TABLET_FOCUS:-}" == buttons ]]; then
@@ -92,7 +99,9 @@ run_ui() {
     -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
     -resultBundlePath "$result" "${suite_args[@]}"
 }
-if [[ "${TABLET_FOCUS:-}" == rotation ]]; then
+if [[ "$storage" == true ]]; then
+  run_ui >/dev/null 2>&1 || { echo 'testCachePlayedMusicStorage failed'; exit 1; }
+elif [[ "${TABLET_FOCUS:-}" == rotation ]]; then
   run_ui >"$RUNNER_TEMP/wharf-rotation.log" 2>&1 || status=$?
 else
   run_ui || status=$?
@@ -104,6 +113,28 @@ fi
 if [[ "${TABLET_FOCUS:-}" == rotation ]]; then
   python3 .github/scripts/rotation-outcome.py "$RUNNER_TEMP" "$uuid" "$out" || status=1
 fi
+if [[ "$storage" == true ]]; then
+  # Narrow the disposable manifest before the shared exporter validates paths and image bytes.
+  mkdir "$RUNNER_TEMP/WharfScreens"
+  python3 -I -B - "$out/manifest.json" <<'PY'
+import json, re, sys
+from pathlib import Path
+manifest = Path(sys.argv[1])
+selected, seen = [], set()
+for test in json.loads(manifest.read_text()):
+    if not re.search(r'\bMediaNavigationTests\b.*\btestCachePlayedMusicStorage\b', test['testIdentifier']):
+        continue
+    for item in test['attachments']:
+        match = re.fullmatch(r'WharfMedia-(storage-normal|storage-ax5(?:-usage)?)(?:_[0-9]+_[A-Fa-f0-9-]+)?\.(?:png|jpe?g)',
+                             item.get('suggestedHumanReadableName', ''))
+        if match and match[1] not in seen:
+            selected.append({'testIdentifier': test['testIdentifier'], 'attachments': [item]})
+            seen.add(match[1])
+if not {'storage-normal', 'storage-ax5'} <= seen:
+    raise SystemExit('Missing required Storage screenshots')
+manifest.write_text(json.dumps(selected))
+PY
+fi
 if [[ -d "$out" ]]; then
   python3 .github/scripts/export-screens.py "$out" "$RUNNER_TEMP/WharfScreens/$lane"
 fi
@@ -113,6 +144,8 @@ import json, os, sys
 summary = json.load(sys.stdin)
 if summary["passedTests"] < int(sys.argv[2]) or summary["failedTests"] or summary["skippedTests"]:
     raise SystemExit("Required UI tests did not all run successfully")
+if sys.argv[3] == "true" and summary["passedTests"] != 1:
+    raise SystemExit("Expected only testCachePlayedMusicStorage")
 with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
     print(sys.argv[1], summary["passedTests"], "UI checks passed", file=out)
-' "$lane" "$minimum"
+' "$lane" "$minimum" "$storage"

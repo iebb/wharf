@@ -357,10 +357,9 @@ extension MediaNavigationTests {
         for largest in [false, true] {
             let app = XCUIApplication()
             app.launchEnvironment["WHARF_SAMPLE_HOME"] = "empty"
-            app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-appearance", "light"]
-            if largest {
-                app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
-            }
+            let size: UIContentSizeCategory = largest ? .accessibilityExtraExtraExtraLarge : .large
+            app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-appearance", "light",
+                                   "-UIPreferredContentSizeCategoryName", size.rawValue]
             app.launch()
             defer { app.terminate() }
             let elements = app.descendants(matching: .any)
@@ -392,8 +391,10 @@ extension MediaNavigationTests {
             let picker = elements["cache-played-music"].firstMatch
             let note = app.staticTexts[copy].firstMatch
             let usage = elements["music-cache-usage"].firstMatch
-            XCTAssertTrue(picker.isHittable)
+            let manage = elements["manage-cached-music"].firstMatch
+            XCTAssertTrue(picker.isEnabled && picker.isHittable)
             XCTAssertEqual(picker.label, "Cache Played Music")
+            XCTAssertFalse((picker.value as? String ?? "").isEmpty, "The cache limit must be announced")
             XCTAssertTrue(note.exists, "The complete note must be a separate accessibility element")
             XCTAssertGreaterThanOrEqual(note.frame.minY, picker.frame.maxY)
             XCTAssertLessThan(note.frame.minY, bottom)
@@ -401,12 +402,13 @@ extension MediaNavigationTests {
             var scene = largest ? "storage-ax5" : "storage-normal"
             if largest {
                 XCTAssertGreaterThan(note.frame.height, normalHeight * 2, "Expected accessibility-sized wrapping")
-                if !usage.exists || usage.frame.maxY > bottom {
+                // Include the navigation control below usage, without opening it or changing the cache.
+                if !manage.exists || manage.frame.maxY > bottom {
                     let firstTop = note.frame.minY
                     capture(scene)
                     scene = "storage-ax5-usage"
                     for _ in 0..<3 {
-                        let overflow = usage.exists ? usage.frame.maxY - bottom : height / 2
+                        let overflow = manage.exists ? manage.frame.maxY - bottom : height / 2
                         if overflow <= 0 { break }
                         scrollUp(overflow + 32)
                     }
@@ -419,6 +421,10 @@ extension MediaNavigationTests {
             XCTAssertGreaterThanOrEqual(usage.frame.minY, note.frame.maxY)
             XCTAssertGreaterThanOrEqual(usage.frame.minY, top)
             XCTAssertLessThanOrEqual(usage.frame.maxY, bottom)
+            XCTAssertTrue(manage.isEnabled && manage.isHittable)
+            XCTAssertEqual(manage.label, "Cached Music")
+            XCTAssertGreaterThanOrEqual(manage.frame.minY, usage.frame.maxY)
+            XCTAssertLessThanOrEqual(manage.frame.maxY, bottom)
             capture(scene)
         }
     }
