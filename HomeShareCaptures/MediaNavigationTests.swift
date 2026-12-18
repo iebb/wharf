@@ -47,6 +47,7 @@ final class MediaNavigationTests: XCTestCase {
         // Keep the clock, spoken identity, selection and target in one AX tree.
         typealias Reading = (seconds: Int, bounds: CGRect, cover: CGRect, pause: CGRect, tab: CGRect)
         let track = "Lantern Row, The Moorings, From \(device)"
+        var observed = "none"
         @MainActor func player(_ root: any XCUIElementSnapshot, queue: Bool) -> Reading? {
             let bounds = root.frame
             var nodes: [any XCUIElementSnapshot] = []
@@ -59,7 +60,14 @@ final class MediaNavigationTests: XCTestCase {
             }
             collect(root)
             let buttons = nodes.filter { $0.elementType == .button && $0.isEnabled }
-            guard nodes.contains(where: { $0.label == track && $0.value as? String == "Playing" }),
+            let current = nodes.contains(where: { $0.label == track && $0.value as? String == "Playing" })
+            // Fixed labels only: never log a hierarchy, track, filename or value.
+            let flags = ["Pause Lantern Row", "Cover", "Up Next", "Edit Up Next"].map { title in
+                guard let node = buttons.first(where: { $0.label == title }) else { return "-" }
+                return node.isSelected ? "s" : "+"
+            }.joined()
+            observed = "playing=\(current) clock=\(nodes.contains { $0.label == "Playback Position" }) buttons=\(flags)"
+            guard current,
                   let text = nodes.first(where: { $0.label == "Playback Position" })?.value as? String,
                   let pause = buttons.first(where: { $0.label == "Pause Lantern Row" }),
                   let cover = buttons.first(where: { $0.label == "Cover" && $0.isSelected == !queue }),
@@ -94,7 +102,10 @@ final class MediaNavigationTests: XCTestCase {
                 if let sample, sample.seconds != previous { break }
                 RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.25)))
             } while Date() < deadline
-            if sample == nil { capture(queue ? "unselected-queue" : "wrong-queue-target") }
+            if sample == nil {
+                print("WHARF_QUEUE_STATE queue=\(queue) \(observed)")
+                capture(queue ? "unselected-queue" : "wrong-queue-target")
+            }
             let current = try XCTUnwrap(sample, queue
                 ? "One tap must select Up Next with Mudflats first and Lantern Row still playing"
                 : "Expected Lantern Row playing on Cover with Up Next below the transport")
