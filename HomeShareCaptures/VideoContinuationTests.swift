@@ -198,12 +198,18 @@ final class TabletVideoTests: XCTestCase {
     }
 
     @MainActor
+    func testDarkRotationThenSecondVideo() async throws {
+        appearance = "dark"
+        try await verifyVideo(rotateForSecondVideo: true)
+    }
+
+    @MainActor
     func testTideTurningPlaysAndReturnsToHarbourVideos() async throws {
         try await verifyVideo()
     }
 
     @MainActor
-    private func verifyVideo() async throws {
+    private func verifyVideo(rotateForSecondVideo: Bool = false) async throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad only")
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -222,11 +228,12 @@ final class TabletVideoTests: XCTestCase {
         openHarbourVideos(in: app)
 
         let folder = app.navigationBars["Harbour Videos"].firstMatch
+        let options = folder.descendants(matching: .any)["Folder Options"].firstMatch
         let title = "Tide Turning.mp4"
         let tile = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "\(title), video")).firstMatch
         func assertFolder() {
             // Unlike the picker and history, FolderView has its own options menu.
-            visible(folder.descendants(matching: .any)["Folder Options"].firstMatch)
+            visible(options)
             visible(tile)
             check(visible(videos).isSelected, "Expected Videos selected beside Harbour Videos")
         }
@@ -245,6 +252,38 @@ final class TabletVideoTests: XCTestCase {
         check(viewer.waitForNonExistence(timeout: 10), "Done should close the movie")
         assertFolder()
         capture("tablet-after-done", XCUIScreen.main.screenshot())
+
+        guard rotateForSecondVideo else { return }
+        check(app.state == .runningForeground, "Expected Wharf in front after closing Tide Turning")
+        XCUIDevice.shared.orientation = .portrait
+
+        let secondTitle = "Gulls at Dusk.mp4"
+        let secondTile = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "\(secondTitle), video")).firstMatch
+        func assertPortraitForeground() {
+            check(app.state == .runningForeground, "Wharf should stay in the foreground")
+            let frame = app.windows.firstMatch.frame
+            check(frame.width > 0 && frame.height > frame.width, "Expected Wharf in portrait")
+        }
+        func assertPortraitFolder() {
+            assertPortraitForeground()
+            // The sidebar can collapse in portrait. Identify the detail pane itself.
+            visible(options)
+            visible(secondTile)
+        }
+        assertPortraitFolder()
+        capture("tablet-portrait-folder", XCUIScreen.main.screenshot())
+        secondTile.tap()
+        // Gulls runs for only 17 seconds. Don't query even the window before sampling.
+        try await captureAdvancingMovie(portrait: true)
+        let secondViewer = app.navigationBars[secondTitle].firstMatch
+        let secondDone = visible(secondViewer.buttons["Done"].firstMatch)
+        assertPortraitForeground()
+        secondDone.tap()
+        check(secondViewer.waitForNonExistence(timeout: 10), "Done should close Gulls at Dusk")
+        assertPortraitFolder()
+        try await Task.sleep(for: .seconds(1))
+        assertPortraitForeground()
+        capture("tablet-portrait-done", XCUIScreen.main.screenshot())
     }
 
     @MainActor
@@ -271,57 +310,80 @@ final class TabletVideoTests: XCTestCase {
     }
 
     @MainActor
-    private func captureAdvancingMovie() async throws {
+    private func captureAdvancingMovie(portrait: Bool = false) async throws {
         let deadline = Date().addingTimeInterval(12)
-        var first: Int?
+        var centers: [Int] = []
         repeat {
             let shot = XCUIScreen.main.screenshot()
-            if let center = discCenter(in: shot) {
-                if let first, abs(center - first) >= 10 {
-                    capture("tablet-movie", shot)
+            if let center = discCenter(in: shot, portrait: portrait) {
+                // Landscape's long pixel axis may run either way under EXIF rotation.
+                // In portrait require two separate forward steps, not a single transition.
+                if let last = centers.last {
+                    let delta = center - last
+                    if (portrait ? delta : abs(delta)) >= 10 { centers.append(center) }
+                } else {
+                    centers.append(center)
+                }
+                if centers.count == (portrait ? 3 : 2) {
+                    capture(portrait ? "tablet-portrait-movie" : "tablet-movie", shot)
                     return
                 }
-                if first == nil { first = center }
             }
             try await Task.sleep(for: .milliseconds(500))
         } while Date() < deadline
-        check(false, first == nil ? "Could not locate the disc in Tide Turning" : "Tide Turning did not advance")
+        let movie = portrait ? "Gulls at Dusk" : "Tide Turning"
+        check(false, centers.isEmpty ? "Could not locate the disc in \(movie)" : "\(movie) did not advance")
     }
 
     /// Like the phone test, track the white disc in DebugMediaFixtures.writeClip.
-    /// The sidebar makes the movie narrower than the screen. Measure displacement,
-    /// not elapsed time: the long pixel axis may run either way under EXIF rotation.
     @MainActor
-    private func discCenter(in shot: XCUIScreenshot) -> Int? {
-        guard let image = shot.image.cgImage else { return nil }
+    private func discCenter(in shot: XCUIScreenshot, portrait: Bool) -> Int? {
+        guard let image = shot.image.cgImage, !portrait || image.height > image.width else { return nil }
         let side = 480
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         pixels.withUnsafeMutableBytes { bytes in
             let context = CGContext(data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8,
                                     bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
                                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
-            if image.height > image.width {
+            // Only a landscape screenshot stored sideways needs its axes exchanged.
+            if !portrait && image.height > image.width {
                 context?.concatenate(CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0))
             }
             context?.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
         }
         var centers: [Int] = []
+        let chords = portrait ? 32...44 : 22...42
         for y in (side / 4)..<(3 * side / 4) {
-            func green(_ x: Int) -> Bool {
+            func background(_ x: Int) -> Bool {
                 guard (0..<side).contains(x) else { return false }
                 let i = (y * side + x) * 4
+                if portrait {
+                    // Gulls at Dusk has a purple (hue 0.75) background, not Tide's green.
+                    let red = Int(pixels[i])
+                    return Int(pixels[i + 2]) > red + 15 && red > Int(pixels[i + 1]) + 15
+                }
                 return Int(pixels[i + 1]) > Int(max(pixels[i], pixels[i + 2])) + 15
             }
-            // Reject thumbnails and chrome. The 40px disc scales with the detail column.
-            guard (0..<side).count(where: { green($0) }) > side / 2 else { continue }
+            // Reject thumbnails and chrome. In portrait, measure within the purple
+            // image so a sliding or resizing detail column can't move a still disc.
+            let row = 0..<side
+            guard row.count(where: { background($0) }) > side / 2 else { continue }
+            var crop = row
+            if portrait {
+                guard let left = row.first(where: { background($0) }),
+                      let right = row.last(where: { background($0) }) else { continue }
+                crop = left..<(right + 1)
+            }
             var run = 0
-            for x in 0..<side {
+            for x in crop {
                 let i = (y * side + x) * 4
                 if min(pixels[i], pixels[i + 1], pixels[i + 2]) > 120 {
                     run += 1
                 } else {
-                    if (22...42).contains(run), green(x - run - 4), green(x + 4) {
-                        centers.append(x - run / 2)
+                    // The source disc is 40px wide in a 480px image.
+                    let chord = run * side / crop.count
+                    if chords.contains(chord), background(x - run - 4), background(x + 4) {
+                        centers.append((x - run / 2 - crop.lowerBound) * side / crop.count)
                     }
                     run = 0
                 }
