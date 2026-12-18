@@ -372,6 +372,30 @@ private struct PlaybackPositionSlider: UIViewRepresentable {
     }
 }
 
+/// Keep the same live actions as the phone menu, including their labels,
+/// hints, roles and authorization checks. The popover closes before the
+/// chosen action can ask the viewer to present another sheet.
+private struct PlayerOptionRow: PrimitiveButtonStyle {
+    let choose: (@escaping @MainActor () -> Void) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button(role: configuration.role) {
+            choose { configuration.trigger() }
+        } label: {
+            configuration.label
+                .labelStyle(.titleAndIcon)
+                .font(.body)
+                .foregroundStyle(configuration.role == .destructive ? Color.red : Color.primary)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct NowPlayingView: View {
     @EnvironmentObject private var playback: PlaybackController
     @EnvironmentObject private var viewer: ViewerCenter
@@ -383,6 +407,13 @@ struct NowPlayingView: View {
     var inColumn = false
     @State private var scrubbing: Double?
     @State private var lyricActivityConsent: UUID?
+    @State private var showingOptions = false
+    private struct PendingOption {
+        let itemID: UUID
+        let fileID: UUID?
+        let invoke: @MainActor () -> Void
+    }
+    @State private var pendingOption: PendingOption?
     @State private var documentScrollPhase = ScrollPhase.idle
     @State private var paneSize = CGSize.zero
     @State private var reading = LyricReadingPosition()
@@ -410,32 +441,20 @@ struct NowPlayingView: View {
                 Button { viewer.share(file) } label: { Image(systemName: "square.and.arrow.up") }
                     .accessibilityLabel("Share")
             }
-            Menu {
-                if sections.contains(.queue) {
-                    Button("Up Next", systemImage: "list.bullet") { viewer.playerSection = .queue }
-                }
-                LyricActivityAction(lyrics: playback.lyrics, liveLyrics: playback.liveLyrics, consent: $lyricActivityConsent)
-                if let file = playback.current {
-                    ViewerFileTransferActions(file: file)
-                    Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
-                }
-                Button("Close Player", systemImage: "xmark", role: .destructive) {
-                    playback.close()
-                    viewer.surface = nil
-                }
-                .accessibilityHint(playback.closePlayerHint)
-            } label: {
-                if inColumn {
-                    // The native iPad bar draws a 36 pt capsule. Keep the
-                    // symbol at its system size, with a full menu hit area.
-                    Image(systemName: "ellipsis.circle")
-                        .frame(width: 44, height: 44)
-                        .contentShape(.interaction, Rectangle())
-                } else {
-                    Image(systemName: "ellipsis.circle")
-                }
+            if inColumn {
+                // Use the same native bar-button hit testing as Share. A Menu
+                // with an oversized icon label only widened the capsule.
+                Button { showingOptions = true } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityLabel("Player Options")
+                    .popover(isPresented: $showingOptions) { optionPopover }
+                    .onChange(of: playback.itemID) { _, _ in
+                        pendingOption = nil
+                        showingOptions = false
+                    }
+            } else {
+                Menu { playerOptions } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityLabel("Player Options")
             }
-            .accessibilityLabel("Player Options")
         } content: {
             playerBody
                 .frame(maxWidth: 560)
@@ -450,6 +469,46 @@ struct NowPlayingView: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(NowPlayingPalette.surface(colorScheme))
         .viewerActions(.nowPlaying)
+    }
+
+    @ViewBuilder private var playerOptions: some View {
+        if sections.contains(.queue) {
+            Button("Up Next", systemImage: "list.bullet") { viewer.playerSection = .queue }
+        }
+        LyricActivityAction(lyrics: playback.lyrics, liveLyrics: playback.liveLyrics, consent: $lyricActivityConsent)
+        if let file = playback.current {
+            ViewerFileTransferActions(file: file)
+            Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
+        }
+        Button("Close Player", systemImage: "xmark", role: .destructive) {
+            playback.close()
+            viewer.surface = nil
+        }
+        .accessibilityHint(playback.closePlayerHint)
+    }
+
+    private var optionPopover: some View {
+        let item = playback.itemID
+        let rows = VStack(alignment: .leading, spacing: 0) { playerOptions }
+            .padding(.vertical, 6)
+            .buttonStyle(PlayerOptionRow { action in
+                guard showingOptions, pendingOption == nil, playback.itemID == item else { return }
+                pendingOption = PendingOption(itemID: item, fileID: playback.current?.id, invoke: action)
+                showingOptions = false
+            })
+        return ViewThatFits(in: .vertical) {
+            rows.fixedSize(horizontal: false, vertical: true)
+            ScrollView { rows }
+        }
+        .frame(width: dynamicTypeSize.isAccessibilitySize ? 316 : 264)
+        .presentationCompactAdaptation(.popover)
+        .onDisappear {
+            let action = pendingOption
+            pendingOption = nil
+            guard let action, action.itemID == playback.itemID, action.fileID == playback.current?.id,
+                  viewer.surface == .nowPlaying else { return }
+            action.invoke()
+        }
     }
 
     @ViewBuilder private var playerBody: some View {
