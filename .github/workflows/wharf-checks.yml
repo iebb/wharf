@@ -2,7 +2,8 @@ name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
-  ${{ startsWith(github.event.head_commit.message, 'Store upgrade:') && 'Upgrade from original App Store source only' ||
+  ${{ startsWith(github.event.head_commit.message, 'Safety checks:') && 'One app build: retry, download replacement, video exit and existing checks' ||
+      startsWith(github.event.head_commit.message, 'Store upgrade:') && 'Upgrade from original App Store source only' ||
       (startsWith(github.event.head_commit.message, 'Player checks:') && contains(github.event.head_commit.message, '[store]')) && 'Original store upgrade and focused player checks' ||
       startsWith(github.event.head_commit.message, 'Player checks: first tap') && 'One tap on Up Next (iPhone only)' ||
       startsWith(github.event.head_commit.message, 'Player checks: queue only') && 'One tap on Up Next (iPhone and iPad only)' ||
@@ -30,6 +31,7 @@ jobs:
     name: Synthetic account changes
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Safety checks:') &&
       !startsWith(github.event.head_commit.message, 'Player checks:') && !startsWith(github.event.head_commit.message, 'Store upgrade:')
     runs-on: xcode-27
     timeout-minutes: 15
@@ -53,7 +55,8 @@ jobs:
         # Offline replay remains a separate investigation. Never run either
         # remote-playback experiment automatically on a branch update.
         lane: >-
-          ${{ fromJSON(startsWith(github.event.head_commit.message, 'Player checks:') && '["phone"]' || '["files","phone","video"]') }}
+          ${{ fromJSON(startsWith(github.event.head_commit.message, 'Safety checks:') && '["safety"]' ||
+                       startsWith(github.event.head_commit.message, 'Player checks:') && '["phone"]' || '["files","phone","video"]') }}
     env:
       GOTOOLCHAIN: local
       DESTINATION: platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2
@@ -87,8 +90,8 @@ jobs:
           xcodebuild build-for-testing -quiet -jobs 3 -project Wharf.xcodeproj -scheme "$SCHEME" \
             -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
             -onlyUsePackageVersionsFromResolvedFile
-      - name: Verify the 233 file, sharing, playback, cover and cache checks in one test host
-        if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
+      - name: Verify 267 app checks including send retry, download identity and video exit in one test host
+        if: "!cancelled() && steps.build.outcome == 'success' && (matrix.lane == 'files' || matrix.lane == 'safety')"
         timeout-minutes: 20
         run: bash .github/scripts/check-simulator.sh
       - name: Exercise Grid, Photos and selection controls
@@ -116,6 +119,7 @@ jobs:
     name: iPad controls and sidebar
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Safety checks:') &&
       !startsWith(github.event.head_commit.message, 'Player checks: first tap') &&
       !startsWith(github.event.head_commit.message, 'Store upgrade:')
     runs-on: xcode-27
