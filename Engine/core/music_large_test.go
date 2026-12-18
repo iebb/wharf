@@ -85,7 +85,8 @@ func TestStreamMusicRefillLargeBufferedBody(t *testing.T) {
 		name string
 		flip int
 	}{
-		{"matching", -1}, {"near start", 137}, {"inside overlap", 40961}, {"near end", len(sample) - 17},
+		{"matching", -1}, {"near start", 137}, {"inside overlap", 40961},
+		{"digest-only interior", len(sample)/2 + 5}, {"near end", len(sample) - 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := musicLargeBuffered(t, sample, "", "")
