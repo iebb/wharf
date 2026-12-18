@@ -2,7 +2,9 @@ name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
-  ${{ startsWith(github.event.head_commit.message, 'Player checks: first tap') && 'One tap on Up Next (iPhone only)' ||
+  ${{ startsWith(github.event.head_commit.message, 'Store upgrade:') && 'Upgrade from original App Store source only' ||
+      (startsWith(github.event.head_commit.message, 'Player checks:') && contains(github.event.head_commit.message, '[store]')) && 'Original store upgrade and focused player checks' ||
+      startsWith(github.event.head_commit.message, 'Player checks: first tap') && 'One tap on Up Next (iPhone only)' ||
       startsWith(github.event.head_commit.message, 'Player checks: queue only') && 'One tap on Up Next (iPhone and iPad only)' ||
       startsWith(github.event.head_commit.message, 'Player checks:') && 'Player controls only (iPhone and iPad)' || 'Wharf checks (no offline replay)' }}
 on:
@@ -24,7 +26,9 @@ env:
 jobs:
   accounts:
     name: Synthetic account changes
-    if: github.repository == 'iebb/wharf' && github.event.repository.private == false && !startsWith(github.event.head_commit.message, 'Player checks:')
+    if: >-
+      github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Player checks:') && !startsWith(github.event.head_commit.message, 'Store upgrade:')
     runs-on: xcode-27
     timeout-minutes: 15
     steps:
@@ -36,7 +40,9 @@ jobs:
 
   simulator:
     name: ${{ matrix.lane }}
-    if: github.repository == 'iebb/wharf' && github.event.repository.private == false
+    if: >-
+      github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Store upgrade:')
     runs-on: xcode-27
     timeout-minutes: 85
     strategy:
@@ -108,7 +114,8 @@ jobs:
     name: iPad controls and sidebar
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
-      !startsWith(github.event.head_commit.message, 'Player checks: first tap')
+      !startsWith(github.event.head_commit.message, 'Player checks: first tap') &&
+      !startsWith(github.event.head_commit.message, 'Store upgrade:')
     runs-on: xcode-27
     timeout-minutes: 65
     env:
@@ -144,3 +151,30 @@ jobs:
           path: ${{ runner.temp }}/WharfScreens/
           if-no-files-found: error
           retention-days: 2
+
+  upgrade:
+    name: In-place upgrade from the original store source
+    if: >-
+      github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      (startsWith(github.event.head_commit.message, 'Store upgrade:') ||
+       (startsWith(github.event.head_commit.message, 'Player checks:') && contains(github.event.head_commit.message, '[store]')))
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: bc0bb566748e9a97890a441548526b26dc2903fd
+          path: released
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Compare the retained library and open its one-off document
+        run: bash candidate/.github/scripts/store-upgrade.sh
