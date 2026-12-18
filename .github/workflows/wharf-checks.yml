@@ -4,6 +4,7 @@ name: Wharf checks
 run-name: >-
   ${{ startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && 'Wi-Fi saving: guards, matched M4A playback and offline replay' ||
       startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && 'Artwork startup and playback (iPhone app tests only)' ||
+      startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') && 'Wi-Fi handoff: transfer, refill and store guards on iPhone' ||
       startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'Isolated iPad rotation and second video' ||
       startsWith(github.event.head_commit.message, 'Player checks: tablet buttons') && 'iPad Share and More: center and both edges' ||
       startsWith(github.event.head_commit.message, 'Safety checks:') && 'One app build: retry, download replacement, video exit and existing checks' ||
@@ -50,6 +51,7 @@ jobs:
     name: ${{ matrix.lane }}
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') || github.run_attempt == '1') &&
       !startsWith(github.event.head_commit.message, 'Player checks: tablet') &&
       !startsWith(github.event.head_commit.message, 'Store upgrade:') &&
       (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') || github.run_attempt == '1')
@@ -63,21 +65,23 @@ jobs:
           ${{ fromJSON(startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && '["wifi"]' ||
                        startsWith(github.event.head_commit.message, 'Safety checks:') && '["safety"]' ||
                        startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && '["artwork"]' ||
+                       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') && '["wifi-handoff"]' ||
                        startsWith(github.event.head_commit.message, 'Player checks:') && '["phone"]' || '["files","phone","video"]') }}
     env:
       GOTOOLCHAIN: local
       DESTINATION: platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2
     steps:
       # Actions startsWith is case-insensitive. Check the literal prefix before checkout.
-      - name: Require the exact Wi-Fi saving opt-in
-        if: matrix.lane == 'wifi'
+      - name: Require the exact Wi-Fi opt-in
+        if: startsWith(matrix.lane, 'wifi')
         run: |
           python3 -I -B - <<'PY'
           import json, os
           with open(os.environ['GITHUB_EVENT_PATH']) as event:
               message = json.load(event)['head_commit']['message']
-          if os.environ['GITHUB_RUN_ATTEMPT'] != '1' or not message.startswith('Player checks: Wi-Fi saving'):
-              raise SystemExit('Expected the initial push with the exact Wi-Fi saving prefix')
+          prefix = {'wifi': 'Player checks: Wi-Fi saving', 'wifi-handoff': 'Player checks: Wi-Fi handoff'}['${{ matrix.lane }}']
+          if os.environ['GITHUB_RUN_ATTEMPT'] != '1' or not message.startswith(prefix):
+              raise SystemExit('Expected the initial push with the exact Wi-Fi prefix')
           PY
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -85,14 +89,14 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.26.x'
-          cache: ${{ matrix.lane != 'wifi' }}
+          cache: ${{ !startsWith(matrix.lane, 'wifi') }}
           cache-dependency-path: Engine/go.sum
       - name: Build and verify the pinned file engine
         id: engine
         shell: bash # Keep pipefail for the Wi-Fi diagnostic filters.
         run: |
           xcodebuild -version
-          if [[ '${{ matrix.lane }}' == wifi ]]; then
+          if [[ '${{ matrix.lane }}' == wifi* ]]; then
             bash Engine/build-library.sh 2>&1 | bash .github/scripts/wifi-guards.sh compile
           else
             bash Engine/build-library.sh
@@ -134,11 +138,23 @@ jobs:
               -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/WharfDD" \
               -onlyUsePackageVersionsFromResolvedFile
           }
-          if [[ '${{ matrix.lane }}' == wifi ]]; then
+          if [[ '${{ matrix.lane }}' == wifi* ]]; then
             build 2>&1 | bash .github/scripts/wifi-guards.sh compile
           else
             build
           fi
+      - name: Verify transfer, refill and store guards on one iPhone
+        id: handoff_guards
+        if: matrix.lane == 'wifi-handoff' && steps.build.outcome == 'success'
+        timeout-minutes: 20
+        run: bash .github/scripts/wifi-guards.sh handoff
+      - name: Check the Wi-Fi handoff
+        if: matrix.lane == 'wifi-handoff' && steps.handoff_guards.outcome == 'success'
+        timeout-minutes: 40
+        run: |
+          umask 077
+          ulimit -c 0
+          python3 -I -B .github/scripts/wifi-handoff.py
       - name: Verify Wi-Fi saving guards in one iPhone app host
         id: wifi_guards
         if: matrix.lane == 'wifi' && steps.build.outcome == 'success'
@@ -187,6 +203,7 @@ jobs:
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
       !startsWith(github.event.head_commit.message, 'Safety checks:') &&
+      !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') &&
       !startsWith(github.event.head_commit.message, 'Player checks: artwork startup') &&
       !startsWith(github.event.head_commit.message, 'Player checks: first tap') &&
@@ -235,6 +252,7 @@ jobs:
     name: In-place upgrade from the original store source
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') &&
       !startsWith(github.event.head_commit.message, 'Player checks: artwork startup') &&
       (startsWith(github.event.head_commit.message, 'Store upgrade:') ||
