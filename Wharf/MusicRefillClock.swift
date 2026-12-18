@@ -1,3 +1,14 @@
+import Foundation
+import Synchronization
+
+/// KVO runs before the main actor may have caught up with AVPlayer. A brief
+/// wait followed by recovery must still invalidate previously observed play.
+final class MusicPlaybackEpoch: Sendable {
+    private let token = Mutex(UUID())
+    var current: UUID { token.withLock { $0 } }
+    func interrupt() { token.withLock { $0 = UUID() } }
+}
+
 /// A media position (which can jump on a seek) is not a stopwatch. Only
 /// accumulate uninterrupted wall time while the same live item advances at
 /// its playback rate. The controller also resets directly on transport events.
