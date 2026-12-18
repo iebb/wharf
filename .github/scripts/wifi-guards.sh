@@ -30,9 +30,38 @@ phrases = (
     'compiler command failed', 'linker command failed', 'build failed', 'expected',
 )
 seen = set()
+# Build-for-testing never starts a test or provisions a fixture. Keep even
+# generated macro diagnostics to public file names and compiler vocabulary.
+# No quoted values, source excerpts, paths, environment, or free-form messages.
+keywords = set('''a an after already also ambiguous argument arguments arm64 as assigned assignment async at attached attribute
+available before between binding block build built by call called calling can cannot captured captures capture cast change class
+closure code command compiler compiling conformance conform conformance constant context converting could crash data declaration
+declared default different does duplicate during dynamic emit emitting empty enabled enum error escaping expansion expected explicit
+expression failed failure fatal file find first for from function generic group has have header import in incorrect init initializer
+input instance instead integer interface internal into invalid is isolated isolation issue it its job label ld library line linker
+load macro main member mismatched missing module must name named needs never no nonescaping nonisolated not object of on only
+operation operator optional or original output overload parameter passing path plugin possible preceding process produce produced
+property protocol provide reference references referencing requires resource result return returning rule run same scope self send
+sendable sending should signal simulator source static string struct subscript success swift swiftc symbol symbols synthesizing task
+test tests that the this to tool try tuple type unavailable unable undefined unexpected unknown unresolved use used user valid
+value variable warning was while with without write xcodebuild xcresulttool actor conflict risks race races causing may introduce
+cannotconvert time typechecking invocation incomplete compatible incompatibility permission denied multiple commands produce
+script execution exited exit fatal clang compiling phases metadata extraction application intent app intents shortcuts simulator
+sdk deployment target platform disk space left timeout timed out verification parse parsing failed install installed project package
+parameterized serialized expansion thrown throws throw throwing isolation concurrent concurrency unsupported support invalid redeclaration
+linking compiled ambiguous references succeeds error macos underlying reason open pipe generating interrupted abort trap segmentation fault'''.split())
+coordinates_rx = re.compile(r'([A-Za-z0-9_+-]+\.(?:swift|go|h))(:\d{1,7}(?::\d{1,7})?)?')
 
 def diagnostic(line):
-    line = line.strip()
+    line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line).strip()
+    if re.search(r'\b(?:fatal )?error:|\bUndefined symbols\b|\*\* TEST BUILD FAILED \*\*|\bfailed with a nonzero exit code', line):
+        labels = [name + pos for name, pos in coordinates_rx.findall(line) if name in sources][:3]
+        words = [word for word in re.findall(r'[a-z]+', line.lower()) if word in keywords][:30]
+        generated = 'generated test assertion' if 'macro expansion' in line or '__swiftmacro' in line else ''
+        msg = ' '.join(['Build issue:', *labels, generated, *words]).strip()
+        if msg not in seen and len(seen) < 100:
+            seen.add(msg)
+            print(msg, flush=True)
     prefix = ''
     source = location.fullmatch(line)
     if source:

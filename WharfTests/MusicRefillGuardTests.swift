@@ -56,7 +56,8 @@ struct MusicRefillGuardTests {
         #expect(throws: OfflinePlaybackStoreError.busy) { try reserve(store, scope: scope) }
         try original.close()
         store.abort(capture.id)
-        #expect(!capture.dispatch.claimDispatch(cancel: {}))
+        let reclaimed = capture.dispatch.claimDispatch(cancel: {})
+        #expect(!reclaimed)
         #expect(store.captureGeneration == generation)
 
         let writer = try reserve(store, scope: scope)
@@ -67,8 +68,11 @@ struct MusicRefillGuardTests {
             return Task.isCancelled
         }
         defer { worker.cancel() }
-        try #require(writer.dispatch.claimDispatch(cancel: { worker.cancel() }))
-        #expect(!writer.dispatch.claimDispatch(cancel: {}))
+        // Resolve the escaping @Sendable callback before expanding any test macro.
+        let accepted = writer.dispatch.claimDispatch(cancel: { worker.cancel() })
+        try #require(accepted)
+        let duplicated = writer.dispatch.claimDispatch(cancel: {})
+        #expect(!duplicated)
         #expect(throws: OfflinePlaybackStoreError.cancelled) {
             try store.finish(capture.id, verifiedBytes: count, contentDigest: digest)
         }
@@ -93,7 +97,8 @@ struct MusicRefillGuardTests {
         if fence != .pauseOrSkip { #expect(store.captureGeneration != generation) }
         #expect(worker.isCancelled)
         #expect(!writer.dispatch.allowsWorkerDispatch)
-        #expect(!writer.dispatch.claimDispatch(cancel: {}))
+        let revived = writer.dispatch.claimDispatch(cancel: {})
+        #expect(!revived)
         #expect(!store.isAdmitted(writer.id))
         #expect(store.pendingRemoval)
         #expect(FileManager.default.fileExists(atPath: writer.file.path))
@@ -132,11 +137,13 @@ struct MusicRefillGuardTests {
         store.setLimit(32)
         #expect(store.captureGeneration != generation)
         if let pending {
-            #expect(!pending.dispatch.claimDispatch(cancel: {}))
+            let revived = pending.dispatch.claimDispatch(cancel: {})
+            #expect(!revived)
             #expect(throws: OfflinePlaybackStoreError.cancelled) { try open(store, pending).close() }
             store.abort(pending.id)
         }
-        #expect(!capture.dispatch.claimDispatch(cancel: {}))
+        let reclaimed = capture.dispatch.claimDispatch(cancel: {})
+        #expect(!reclaimed)
         #expect(throws: OfflinePlaybackStoreError.cancelled) {
             try store.finish(capture.id, verifiedBytes: count, contentDigest: digest)
         }
