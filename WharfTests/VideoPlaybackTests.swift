@@ -178,6 +178,88 @@ struct VideoPlaybackTests {
         #expect(viewer.surface == nil)
     }
 
+    @Test @MainActor func closingAnAdvancingVideoReleasesPlayback() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        await DebugMediaFixtures.make(in: model.localRoot)
+        let files = try await model.list(location: .local, path: "")
+        let movie = try #require(files.first { $0.name == "Harbour Walk.mp4" })
+        let song = try #require(files.first { $0.name == "Morning Tide.m4a" })
+        let playback = PlaybackController(model: model)
+        defer { if playback.phase != .idle { playback.close() } }
+        let player = playback.player
+        player.isMuted = true
+        let viewer = ViewerCenter(model: model, playback: playback)
+        viewer.playFolder([movie, song], location: .local, directory: "")
+        let id = playback.itemID
+        await waitForLoad(playback)
+        try #require(playback.phase == .ready)
+        try #require(playback.hasVideo && playback.isRoutedVideo)
+        try #require(playback.current?.name == movie.name)
+        try #require(playback.upNext.first?.name == song.name)
+        let presentation = try #require(playback.videoPresentation)
+        presentation.viewer = viewer
+        let item = try #require(player.currentItem)
+        let asset = try #require(item.asset as? AVURLAsset)
+        try #require(asset.url.isFileURL && asset.url.lastPathComponent == movie.name)
+
+        // A positive requested rate alone can mean the player is still waiting.
+        let deadline = ContinuousClock.now + .seconds(8)
+        var firstPlayingTime: Double?
+        while ContinuousClock.now < deadline, player.currentItem === item, viewer.surface == .video {
+            let time = player.currentTime().seconds
+            if item.status == .readyToPlay, player.timeControlStatus == .playing, player.rate > 0, time.isFinite {
+                if let firstPlayingTime, time - firstPlayingTime >= 0.1 { break }
+                if firstPlayingTime == nil { firstPlayingTime = time }
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let start = try #require(firstPlayingTime)
+        let progress = player.currentTime().seconds - start
+        try #require(progress.isFinite && progress >= 0.1)
+        try #require(item.status == .readyToPlay)
+        try #require(player.timeControlStatus == .playing && player.rate > 0)
+        try #require(playback.isPlaying)
+        try #require(player.currentItem === item)
+        try #require(presentation.controller.player === player)
+        try #require(playback.itemID == id && playback.ownsVideoPresentation(presentation))
+        try #require(viewer.surface == .video)
+        try #require(playback.remoteCommandIsEnabled(.play, for: id))
+
+        @MainActor func expectClosed() {
+            #expect(viewer.surface == nil)
+            #expect(playback.phase == .idle && !playback.isActive)
+            #expect(playback.current == nil && playback.index == nil)
+            #expect(playback.queue.isEmpty)
+            #expect(playback.videoPresentation == nil)
+            #expect(presentation.controller.player == nil)
+            #expect(player.currentItem == nil)
+            #expect(player.timeControlStatus == .paused)
+            #expect(player.rate == 0)
+            #expect(!playback.isPlaying && !playback.isBuffering)
+            #expect(model.musicCapture == nil)
+        }
+
+        viewer.closeVideo(for: id)
+        expectClosed()
+        #expect(playback.itemID != id)
+        for command in [PlaybackController.RemoteCommand.play, .toggle, .next] {
+            #expect(!playback.remoteCommandIsEnabled(command, for: id))
+            #expect(!playback.performRemoteCommand(command, for: id))
+            #expect(!playback.performRemoteCommand(command, for: playback.itemID))
+        }
+        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+        let restored = await withCheckedContinuation { continuation in
+            presentation.playerViewController(presentation.controller,
+                restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: { continuation.resume(returning: $0) })
+        }
+        #expect(!restored)
+        await model.mediaHistory.waitForPersistence()
+        expectClosed()
+        #expect(model.mediaHistory.entries.map(\.kind) == [.videos])
+    }
+
     @MainActor private func waitForLoad(_ playback: PlaybackController) async {
         let deadline = ContinuousClock.now + .seconds(8)
         while playback.phase == .loading, ContinuousClock.now < deadline {
