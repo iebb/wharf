@@ -171,6 +171,71 @@ struct MusicRefillGuardTests {
         #expect(eligible)
     }
 
+    @Test(arguments: [0.5, 1.0, 2.0])
+    func unevenPositionReportsEarnThreeSecondsOnlyTogether(_ rate: Double) {
+        var clock = MusicRefillClock()
+        // 250 ms polls reporting alternating 200/300 ms of listening.
+        for tick in 0...12 {
+            let wall = Double(tick) * 0.25
+            let position = (wall - (tick.isMultiple(of: 2) ? 0 : 0.05)) * rate
+            let ready = clock.sample(uptime: wall, elapsed: position, rate: rate)
+            #expect(ready == (tick == 12))
+        }
+        #expect(clock.creditedSeconds == 3)
+        #expect(clock.mediaSeconds == 3)
+    }
+
+    @Test func smallRepeatedShortfallsNeverAccrueListeningTime() {
+        var clock = MusicRefillClock()
+        // At 3 seconds the position is only 2.544; even a whole song of
+        // 38 ms deficits must not add up to a continuous eligible span.
+        for tick in 0...48 {
+            let ready = clock.sample(uptime: Double(tick) * 0.25, elapsed: Double(tick) * 0.212, rate: 1)
+            #expect(!ready)
+        }
+    }
+
+    @Test func requiresBothClocksDespiteSmallBoundedError() {
+        for lead in [-0.05, 0.05] {
+            var clock = MusicRefillClock()
+            expectNotReady(&clock)
+            let wall = lead < 0 ? 3.0 : 2.95
+            let tooEarly = clock.sample(uptime: 10 + wall, elapsed: 20 + wall + lead, rate: 1)
+            #expect(!tooEarly)
+            let eligible = clock.sample(uptime: 13.25, elapsed: 23.25 + lead, rate: 1)
+            #expect(eligible)
+        }
+    }
+
+    @Test func aStaleReadingCannotAnchorTheNewWindow() {
+        var clock = MusicRefillClock()
+        expectNotReady(&clock)
+        let stale = clock.sample(uptime: 12.5, elapsed: 22.5, rate: 1)
+        #expect(!stale)
+        for tick in 1...12 {
+            let delta = Double(tick) * 0.25
+            let early = clock.sample(uptime: 12.5 + delta, elapsed: 22.5 + delta, rate: 1)
+            #expect(!early)
+        }
+        let ready = clock.sample(uptime: 15.75, elapsed: 25.75, rate: 1)
+        #expect(ready)
+    }
+
+    @Test func driftAndSpeedChangeStartNewSpans() {
+        for (elapsed, rate) in [(23.12, 1.0), (23.25, 2.0)] {
+            var clock = MusicRefillClock()
+            expectNotReady(&clock)
+            let reset = clock.sample(uptime: 13, elapsed: elapsed, rate: rate)
+            #expect(!reset)
+            #expect(clock.creditedSeconds == 0)
+            for tick in 1...12 {
+                let delta = Double(tick) * 0.25
+                let ready = clock.sample(uptime: 13 + delta, elapsed: elapsed + rate * delta, rate: rate)
+                #expect(ready == (tick == 12))
+            }
+        }
+    }
+
     @Test func pauseResetDiscardsProgressEvenWhenSamplesLineUp() {
         var clock = MusicRefillClock()
         expectNotReady(&clock)
