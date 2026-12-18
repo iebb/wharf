@@ -1,6 +1,7 @@
 """Opt-in ordinary M4A evidence, after build-for-testing. No shared simulator or external origin."""
 from dataclasses import dataclass
 import importlib.util
+import math
 from pathlib import Path
 import re
 import select
@@ -14,10 +15,26 @@ import time
 spec = importlib.util.spec_from_file_location('replay', Path(__file__).resolve().with_name('replay.py'))
 replay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(replay)
-require = replay.require
 LIVE = ('offEast', 'offWest', 'onEast', 'onWest', 'repeatEast')
 LOCAL = ('offlineEast', 'offlineWest')
 SELECTOR = 'WiFiReplayTests/play()'
+WIRE = set(b'''enter setup built starting preparing unavailable ready sent headers body eof pathDenied
+               notViable flushed cancel returned tls privacy options creating created noPath noMetadata
+               protocolDenied reportError sendError readError decodeError writeError eofError success
+               readyDenied startReturned waiting failed pathLost timedOut preflight denied deactivated
+               dnsFailure posixFailure tlsFailure unknownFailure submitting stale invalidStage invalidGET invalidRoute'''.split())
+NOTES = set(b'''reserved reserveBusy reserveMissed reserveFailed attached attachFailed interrupted claimed
+                claimFailed cancelled stopped bridgeEnd released wireFailed stored noProof noVersion rejected
+                duplicate inspectFailed digestFailed commitFailed storeFailed'''.split())
+FAILURES = set(b'''environment policy storage credentials listing stream player clock counters commit
+                   identity local pair operation'''.split())
+
+
+def require(ok, reason):
+    # Only our own fixed assertion names, never errors from the tools or fixture.
+    if not ok:
+        print('Wi-Fi replay assertion failed:', reason, flush=True)
+    replay.require(ok, reason)
 
 
 @dataclass
@@ -124,49 +141,108 @@ class MeasuredDAV(replay.DAV):
 
 def diagnostics(output, starts):
     replay.report_checkpoint(output)
-    # Never forward raw test or tool output. Recover partial evidence if one
-    # song failed before Swift could write a successful native report.
-    for name, msec in re.findall(rb'WHARF_WIFI_START ([A-Za-z]{1,16}) (\d{13})\b', output)[:8]:
+    # Recover observation windows even if a later assertion prevents the JSON
+    # report. The successful proof uses the report, not these log timestamps.
+    opened, closed = {}, {}
+    for name, msec in re.findall(rb'\bWHARF_WIFI_START ([A-Za-z]{1,16}) (\d{13})\b', output)[:8]:
         label = name.decode()
-        if label in LIVE:
-            starts[label] = int(msec) / 1000
-    for marker in re.findall(rb'WHARF_WIFI_WIRE (ready|sent|headers|body|eof)\b', output)[:16]:
-        print('Refill wire:', marker.decode(), flush=True)
-    notes = set(b'''interrupted claimed wireFailed stored duplicate rejected noVersion claimFailed stopped noProof
-                    commitFailed inspectFailed storeFailed digestFailed policy listing stream player clock counters
-                    commit identity local operation'''.split())
-    for name, code in re.findall(rb'WHARF_WIFI_NOTE ([A-Za-z]{1,16}) ([A-Za-z]{1,20})\b', output)[:48]:
-        if name.decode() in LIVE + LOCAL and code in notes:
-            print(f'{name.decode()}: {code.decode()}', flush=True)
-    for row in re.findall(rb'WHARF_WIFI_OBS ([A-Za-z]{1,16})' + rb' (\d{1,12})' * 6 + rb'\b', output)[:8]:
-        label = row[0].decode()
         if label in LIVE + LOCAL:
-            progress, gap, requests, ranged, payload, copies = map(int, row[1:])
-            print(f'{label}: advanceMs={progress} maxGapMs={gap} requests={requests} ranged={ranged} '
-                  f'bytes={payload} copies={copies}', flush=True)
+            opened[label] = int(msec)
+            if label in LIVE:
+                starts[label] = int(msec) / 1000
+
+    def relative(label, stamp):
+        elapsed = stamp - opened.get(label, 0)
+        return f'+{elapsed}ms' if label in opened and 0 <= elapsed <= 240000 else 'untimed'
+
+    row_pattern = rb'\bWHARF_WIFI_OBS ([A-Za-z]{1,16}) (-?\d{1,6})' + rb' (\d{1,12})' * 7 + rb' (\d{1,13})' * 3 + rb'\b'
+    for row in re.findall(row_pattern, output)[:8]:
+        label = row[0].decode()
+        if label not in LIVE + LOCAL:
+            continue
+        progress, gap, requests, ranged, payload, copies, duration, end, playing, until, stop = map(int, row[1:])
+        closed[label] = stop
+        window = ''
+        if label in LIVE:
+            region = f'{relative(label, playing)}..{relative(label, until)}' if playing and until else 'not observed'
+            window = f' sampledPlaying={region}'
+        print(f'{label}: observed advanceMs={progress} endMs={end} durationMs={duration or "unconfirmed"} '
+              f'maxGapMs={gap} requests={requests} ranged={ranged} bytes={payload} copies={copies}{window}', flush=True)
+
+    # A note belongs to its original capture even after close. Wire markers
+    # have no owner: use only the containing wall-clock interval, not log order.
+    pattern = rb'\bWHARF_WIFI_(WIRE|NOTE|ASSERT) (?:([A-Za-z]{1,16}) )?([A-Za-z]{1,32})(?: (\d{13}))?[ \t]*\r?$'
+    timeline = []
+    for kind, name, code, millis in re.findall(pattern, output, re.M):
+        label, stamp = name.decode(), int(millis or 0)
+        if kind == b'WIRE' and not name and code in WIRE:
+            label = max((key for key in LIVE if key in opened and opened[key] <= stamp),
+                        key=opened.get, default='unassigned')
+            if stamp > closed.get(label, stamp):
+                label = 'unassigned'
+            event = 'wire'
+        elif label in LIVE + LOCAL and kind == b'NOTE' and code in NOTES:
+            event = 'note'
+        elif label in LIVE + LOCAL and kind == b'ASSERT' and code in FAILURES:
+            event = 'test assertion failed'
+        else:
+            continue
+        timeline.append((stamp, f'{label} {relative(label, stamp)} {event}: {code.decode()}'))
+    for _, line in sorted(timeline, key=lambda entry: entry[0])[:256]:
+        print(line, flush=True)
+    for code in re.findall(rb'\bWHARF_WIFI_FAILURE ([A-Za-z]{1,20})\b', output)[:2]:
+        if code in FAILURES:
+            print('Native test failed:', code.decode(), flush=True)
+
+
+def launch(root, env, phase, starts):
+    # replay.command checkpoints failures and timeouts only. Inspect captured
+    # test stdout on success too, before summary or report validation can fail.
+    command = replay.command
+
+    def checkpoint(output):
+        diagnostics(output, starts)
+
+    def observed(*args, **kwargs):
+        output = command(*args, **kwargs)
+        if args[:2] == ('xcodebuild', 'test-without-building'):
+            checkpoint(output.encode())
+        return output
+
+    replay.command = observed
+    try:
+        return replay.launch_test(root, env, phase, SELECTOR, checkpoint=checkpoint)
+    finally:
+        replay.command = command
 
 
 def play(root, env, phase, starts=None):
     if starts is None:
         starts = {}
-    report = replay.launch_test(root, env, phase, SELECTOR, lambda output: diagnostics(output, starts))
+    report = launch(root, env, phase, starts)
     labels = LIVE if phase == 'capture' else LOCAL
     songs = report['songs']
-    require(report['phase'] == phase and set(songs) == set(labels), 'Incomplete playback evidence')
+    require(report['phase'] == phase and set(songs) == set(labels) and type(report['pid']) is int and report['pid'] > 0,
+            'Incomplete playback evidence')
     for label in labels:
         s = songs[label]
         seconds = 12 if label.endswith('East') else 17
-        require(.75 <= s['progress'] <= seconds + .1 and 0 <= s['gapMS'] <= 36000 and
+        require(all(type(s[k]) in (int, float) and math.isfinite(s[k]) for k in
+                    ('start', 'playing', 'until', 'duration', 'progress', 'end')) and
+                seconds - .5 <= s['duration'] < seconds + .5 and .75 <= s['progress'] <= seconds + .1 and
+                type(s['gapMS']) is int and 0 <= s['gapMS'] <= 36000 and type(s['interrupted']) is bool and
                 all(type(s[k]) is int and 0 <= s[k] < 10**12 for k in ('requests', 'ranged', 'bytes')), 'Invalid counters')
         if phase == 'capture':
             starts[label] = s['start']
             require(abs(s['end'] - seconds) < .1 and s['progress'] >= seconds - 1.1 and
+                    0 < s['start'] <= s['playing'] and s['until'] - s['playing'] >= 3 and
                     s['requests'] >= s['ranged'] > 0 and s['bytes'] > 0, 'Missing natural playback or ranges')
-            print(f"{label}: AV advance={s['progress']:.2f}s end={s['end']:.2f}s maxGapMs={s['gapMS']} "
+            print(f"{label}: AV duration={s['duration']:.3f}s advance={s['progress']:.2f}s end={s['end']:.2f}s maxGapMs={s['gapMS']} "
                   f"stream requests={s['requests']} ranged={s['ranged']} bytesRead={s['bytes']} "
                   f"interruptedSignal={int(s['interrupted'] is True)}", flush=True)
         else:
-            print(f"{label}: AV advance={s['progress']:.2f}s localFileBytes={s['bytes']} SHA256 verified", flush=True)
+            require(s['hashVerified'] is True and s['requests'] == s['ranged'] == 0 and s['bytes'] > 0,
+                    'Missing independent local file verification')
     return report
 
 
@@ -189,10 +265,20 @@ def account(server, starts):
             body = [r for r in reads if r.purpose == kind]
             name = 'PROPFIND' if kind == 'prop' else kind
             parts.append(f'{name} requests={len(body)} payload={sum(r.sent for r in body)}')
-        print(f"{label}: {'; '.join(parts)}; media CL={sum(r.expected for r in media)} "
+        print(f"{label}: observed {'; '.join(parts)}; media CL={sum(r.expected for r in media)} "
               f"206={sum(r.status == 206 for r in media)} complete={sum(r.sent == r.expected > 0 for r in media)} "
               f"interrupted={sum(bool(r.interrupted) for r in media)} matchingMediaTags={sum(r.versioned for r in media)} "
               f"If-Match exact={sum(r.matched for r in reads)} TLS notified={sum(r.notified for r in reads)}", flush=True)
+        if label in LIVE:
+            folder = 'East' if label.endswith('East') else 'West'
+            size = len(server.files[f'/{folder}/Track.m4a'])
+            extra = [r for r in reads if r.purpose == 'extra']
+            regions = ' '.join(f'[{r.offset},{r.offset + r.sent})' for r in media[:16] if r.sent)
+            interrupted = [int((r.interrupted - starts[label]) * 1000) for r in media if r.interrupted]
+            arrivals = [int((r.at - starts[label]) * 1000) for r in extra]
+            print(f'{label}: observed live byte regions (first 16 requests)={regions or "none"} '
+                  f'interruptedAtMs={interrupted[:16]} extraAtMs={arrivals[:4]} '
+                  f'extraBytes={sum(r.sent for r in extra)} sizeBytes={size}', flush=True)
     return groups
 
 
@@ -221,11 +307,25 @@ def verify(server, groups, songs):
             require(any(r.status == 206 and r.sent > 0 and 0 < r.interrupted < request.at for r in media),
                     'No peer-interrupted live range before extra request')
             delay = request.at - sample['playing']
-            print(f'{label}: authenticated whole If-Match GET after interruption, sampled playing={delay:.3f}s; '
-                  f'extra={request.sent} knownSize={size}', flush=True)
+            print(f'{label}: observed authenticated whole If-Match GET after interruption, sampled playing={delay:.3f}s; '
+                  f'extraBytes={request.sent} sizeBytes={size}', flush=True)
             require(delay >= 3 and request.at <= sample['until'], 'Extra request outside continuous play window')
             extras += 1
     require(extras > 0, 'No interrupted-read fallback exercised')
+
+
+class PairDAV(MeasuredDAV):
+    def handle(self):
+        # get_request already accepted TCP. TLS is performed lazily on read.
+        # Record only whether a request reached our handler. No peer details,
+        # raw exceptions, additional I/O or changes to the response timing.
+        at = time.time()
+        try:
+            super().handle()
+        finally:
+            if not hasattr(self, 'read'):
+                with self.server.lock:
+                    self.server.before_http.append(at)
 
 
 def run(root, device, nonce, _files, _baseline):
@@ -233,7 +333,8 @@ def run(root, device, nonce, _files, _baseline):
     starts = {}
     server = None
     try:
-        with replay.fixture(root, device, nonce, files, MeasuredDAV) as (server, env):
+        with replay.fixture(root, device, nonce, files, PairDAV) as (server, env):
+            server.before_http = []
             server.reads, server.lock, server.claimed = [], threading.Lock(), set()
             env['WIFI'] = '1'
             for path, data in files.items():
@@ -242,6 +343,13 @@ def run(root, device, nonce, _files, _baseline):
             live = play(root, env, 'capture', starts)
     finally:
         if server is not None:
+            if hasattr(server, 'before_http'):
+                print(f'Origin accepted sockets without HTTP={len(server.before_http)}', flush=True)
+                for at in sorted(server.before_http)[:12]:
+                    eligible = [key for key in LIVE if key in starts and starts[key] <= at]
+                    if eligible:
+                        label = max(eligible, key=starts.get)
+                        print(f'{label}: accepted socket without HTTP at +{int((at - starts[label]) * 1000)}ms', flush=True)
             groups = account(server, starts)  # handlers joined, including cancellations
     verify(server, groups, live['songs'])
     offline = replay.offline(root, env, server.server_address, play=play)
@@ -250,8 +358,16 @@ def run(root, device, nonce, _files, _baseline):
         song = offline['songs']['offline' + folder]
         require(song['id'] == live['songs'][source]['id'] and song['bytes'] == len(files[f'/{folder}/Track.m4a']),
                 'Recording changed at relaunch')
+    # Do not announce a verified replay until both IDs, the new PID and the
+    # independently controlled provider tripwire have all been checked.
     print('Offline: distinct process, same two recordings, server stopped; both plays combined: '
-          '0 provider attempts, 0 payload bytes; TCP tripwire positive control passed', flush=True)
+          '0 provider connection attempts, 0 payload bytes; TCP tripwire positive control passed', flush=True)
+    for folder in ('East', 'West'):
+        song = offline['songs']['offline' + folder]
+        path = f'/{folder}/Track.m4a'
+        extra = sum(r.sent for r in server.reads if r.path == path and r.purpose == 'extra')
+        print(f"offline{folder}: SHA256 verified=yes verifiedBytes={song['bytes']} duration={song['duration']:.3f}s "
+              f"AV advance={song['progress']:.3f}s totalLiveExtraBytes={extra} sizeBytes={len(files[path])}", flush=True)
 
 
 if __name__ == '__main__':
@@ -260,7 +376,9 @@ if __name__ == '__main__':
     try:
         require(not sys.argv[1:], 'Unexpected replay arguments')
         replay.fresh(replay.runner_temp(), perform=run)
-    except RuntimeError as error:
-        raise SystemExit(str(error)) from None
     except Exception as error:
-        raise SystemExit('Wi-Fi replay failed: ' + type(error).__name__) from None
+        # Never forward a tool exception, command, path or arbitrary error text.
+        known = ('Replay deadline reached', 'Test missing or skipped', 'Provider detector did not start',
+                 'Provider connection attempted, or detector failed', 'Provider detector unavailable')
+        reason = next((message for message in known if error.args == (message,)), 'Wi-Fi replay proof failed')
+        raise SystemExit(reason) from None
