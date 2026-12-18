@@ -2,15 +2,19 @@ import AVFoundation
 import CryptoKit
 import Darwin
 import Foundation
+import Synchronization
 
-/// No URL, server name, account name or login is sent to the writer. It can
-/// observe only a pre-existing playback session and the one empty file we own.
+/// Passive collection only observes a pre-existing playback session. The
+/// optional new request requires a second, one-use permit from that session;
+/// never rebuild its URL or follow a redirect in the app.
 private enum MusicCaptureBridge {
     struct Progress: Decodable, Sendable {
         enum State: String, Decodable, Sendable { case pending, complete, failed }
         let state: State
         let bytes: Int64
         let digest: String?
+        let interrupted: Bool?
+        let busy: Bool?
 
         #if DEBUG && targetEnvironment(simulator)
         struct Rejection: Decodable, Sendable {
@@ -51,6 +55,45 @@ private enum MusicCaptureBridge {
 
     @concurrent static func commit(session: String) async -> Bool {
         session.withCString { WharfMusicCaptureCommit($0) == 1 }
+    }
+
+    static func version(session: String, scope: String, expected: Int64) -> String? {
+        guard let raw = session.withCString({ WharfMusicVersion($0) }) else { return nil }
+        defer { WharfFree(raw) }
+        guard strlen(raw) == 64, let digest = String(validatingCString: raw),
+              digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return PlayedMusicPolicy.fingerprint([scope, String(expected), digest])
+    }
+
+    static func claim(session: String, spec: EngineSpec) -> MusicWiFiRequest? {
+        let auth = "Basic " + Data((spec.user + ":" + spec.pass).utf8).base64EncodedString()
+        guard let raw = session.withCString({ id in auth.withCString { WharfMusicRefillClaim(id, $0) } }) else { return nil }
+        defer { WharfFree(raw) }
+        let count = strlen(raw)
+        guard (1...65536).contains(count) else { return nil }
+        return try? JSONDecoder().decode(MusicWiFiRequest.self, from: Data(bytes: raw, count: count))
+    }
+
+    static func valid(_ session: String) -> Bool {
+        session.withCString { WharfMusicRefillValid($0) == 1 }
+    }
+
+    static func validate(_ headers: Data, session: String) -> Bool {
+        guard (1...32768).contains(headers.count) else { return false }
+        return session.withCString { id in
+            headers.withUnsafeBytes { raw in WharfMusicRefillHeaders(id, raw.baseAddress, Int32(raw.count)) == 1 }
+        }
+    }
+
+    static func checkChunk(_ bytes: Data, session: String) -> Bool {
+        guard (1...65536).contains(bytes.count) else { return false }
+        return session.withCString { id in
+            bytes.withUnsafeBytes { raw in WharfMusicRefillChunk(id, raw.baseAddress, Int32(raw.count)) == 1 }
+        }
+    }
+
+    static func commitRefill(_ session: String) -> Bool {
+        session.withCString { WharfMusicRefillCommit($0) == 1 }
     }
 
     @concurrent static func end(session: String) async {
@@ -109,8 +152,14 @@ enum MusicPayload {
     }
 }
 
+// Captured by both a concurrent callback and an actor-bound observer.
+private final class MusicTransferProgress: Sendable {
+    let bytes = Mutex<Int64>(0)
+}
+
 /// One opportunity to keep a recording. Reservation races normal stream-open:
-/// an unready stage loses; it never holds up AVPlayer or issues a second GET.
+/// an unready stage loses. Only an authenticated interruption can become a
+/// single extra transfer; the player never waits for it.
 @MainActor
 final class PlayedMusicCapture {
     private weak var model: AppModel?
@@ -128,6 +177,40 @@ final class PlayedMusicCapture {
     private var didPlay = false
     private var observed: SongMetadata?
     private var awaitingArtwork = false
+    private var clock = MusicRefillClock()
+    private var refillDisabled = false
+    private var interrupted = false
+    private var claimed = false
+    private var version: String?
+    private var progress: (@MainActor () -> (Double, Double)?)?
+    private var liveAsset: AVURLAsset?
+    #if DEBUG && targetEnvironment(simulator)
+    var musicTestLoopbackPort: UInt16?
+    var musicTestEvent: ((String) -> Void)?
+    #endif
+
+    private func event(_ name: String) {
+        #if DEBUG && targetEnvironment(simulator)
+        musicTestEvent?(name)
+        #endif
+    }
+
+    func bindRefill(asset: AVURLAsset, sample: @escaping @MainActor () -> (Double, Double)?) {
+        guard !stopped, !refillDisabled else { return }
+        liveAsset = asset
+        progress = sample
+    }
+
+    func interruptRefill() {
+        clock.reset()
+        if claimed { stop() }
+    }
+
+    func disableRefill() {
+        refillDisabled = true
+        interruptRefill()
+        if interrupted && !stopped { stop() }
+    }
 
     // The replay harness can report only fixed markers. Never log a session,
     // URL, owner, payload, digest or error, even on a disposable simulator.
@@ -194,19 +277,23 @@ final class PlayedMusicCapture {
             ReplayStep.ownerFailed.report()
             return true
         }
-        let scope = PlayedMusicPolicy.scope(owner: prefix, file: recording)
-        let suffix = (recording.name as NSString).pathExtension.lowercased()
         do {
-            let ticket = try store.begin(name: recording.name, mediaKind: .audio, scope: scope,
-                                        revision: PlayedMusicPolicy.fingerprint([UUID().uuidString]),
-                                        expectedBytes: expected, diskHeadroom: PlayedMusicPolicy.headroom,
-                                        stageExtension: suffix)
+            let ticket = try makeTicket(owner: prefix)
             reservation = ticket
             owner = prefix
             descriptor = try store.openCaptureFile(ticket)
             return true
         } catch OfflinePlaybackStoreError.busy { return false }
         catch { ReplayStep.reserveFailed.report(); stop(); return true }
+    }
+
+    private func makeTicket(owner: String) throws -> OfflinePlaybackReservation {
+        let scope = PlayedMusicPolicy.scope(owner: owner, file: recording)
+        let suffix = (recording.name as NSString).pathExtension.lowercased()
+        return try store.begin(name: recording.name, mediaKind: .audio, scope: scope,
+                               revision: PlayedMusicPolicy.fingerprint([UUID().uuidString]),
+                               expectedBytes: expected, diskHeadroom: PlayedMusicPolicy.headroom,
+                               stageExtension: suffix)
     }
 
     func attach(_ stream: StreamSession) {
@@ -225,9 +312,11 @@ final class PlayedMusicCapture {
             // Close even after a cancelled task or a destroyed player; a stage
             // is never removed while the worker could still be writing to it.
             let digest = await collect(stream.id, ticket: ticket)
-            if let digest, !Task.isCancelled { await publish(digest, ticket: ticket, session: stream.id) }
+            if let digest, let current = reservation, !Task.isCancelled {
+                await publish(digest, ticket: current, session: stream.id)
+            }
             await MusicCaptureBridge.end(session: stream.id)
-            store.abort(ticket.id)
+            if let current = reservation { store.abort(current.id) }
             worker = nil
             reservation = nil
             stop()
@@ -259,7 +348,10 @@ final class PlayedMusicCapture {
 
     func stop() {
         if !stopped, worker != nil { ReplayStep.cancelled.report() }
+        if !stopped { event("stopped") }
         stopped = true
+        progress = nil
+        liveAsset = nil
         observed = nil
         if model?.musicCapture === self { model?.musicCapture = nil }
         if let descriptor { Darwin.close(descriptor); self.descriptor = nil }
@@ -282,6 +374,16 @@ final class PlayedMusicCapture {
             store.reportWritten(progress.bytes, for: ticket.id)
             switch progress.state {
             case .failed:
+                if progress.interrupted == true, !refillDisabled,
+                   (recording.name as NSString).pathExtension.lowercased() == "m4a" {
+                    if !interrupted { event("interrupted") }
+                    interrupted = true
+                    guard didPlay, let (elapsed, rate) = self.progress?() else { clock.reset(); continue }
+                    let ready = clock.sample(uptime: ProcessInfo.processInfo.systemUptime, elapsed: elapsed, rate: rate)
+                    guard ready, progress.busy != true, !awaitingArtwork else { continue }
+                    return await refill(session, replacing: ticket)
+                }
+                event("noProof")
                 ReplayStep.pollFailed.report()
                 #if DEBUG && targetEnvironment(simulator)
                 progress.reportRejection(connection: connection)
@@ -294,34 +396,123 @@ final class PlayedMusicCapture {
                 // Nothing is admitted until this very item actually played.
                 // The writer alone waits for the existing thumbnail fallback;
                 // playback never waits for this writer or issues a second read.
-                if didPlay && !awaitingArtwork { ReplayStep.collected.report(); return digest }
+                if didPlay && !awaitingArtwork {
+                    if let owner {
+                        version = MusicCaptureBridge.version(session: session, scope: PlayedMusicPolicy.scope(owner: owner, file: recording),
+                                                             expected: expected)
+                    }
+                    ReplayStep.collected.report()
+                    return digest
+                }
             }
         }
         ReplayStep.fenced.report()
         return nil
     }
 
+    private func current(_ ticket: OfflinePlaybackReservation, refresh: Bool = false) -> Bool {
+        guard !stopped, !refillDisabled, !Task.isCancelled, let model, let owner,
+              model.musicCapture === self, model.placeRevisions[recording.location] == revision,
+              store.captureGeneration == generation, store.isAdmitted(ticket.id),
+              model.acceptsMusicScope(recording.musicScope, at: recording.location),
+              model.musicOwner(connection, refresh: refresh) == owner, let (elapsed, rate) = progress?(),
+              elapsed.isFinite, elapsed >= 0, rate.isFinite, rate > 0 else { return false }
+        return true
+    }
+
+    private func refill(_ session: String, replacing old: OfflinePlaybackReservation) async -> String? {
+        guard !claimed, let owner, current(old, refresh: true) else { return nil }
+        let scope = PlayedMusicPolicy.scope(owner: owner, file: recording)
+        guard let version = MusicCaptureBridge.version(session: session, scope: scope, expected: expected) else {
+            event("noVersion"); return nil
+        }
+        guard !store.entries.contains(where: {
+            $0.scope == scope && ($0.musicInfo?.sourceVersion == nil || $0.musicInfo?.sourceVersion == version)
+        }) else { event("duplicate"); return nil }
+        // Inspect only the asset the listener already has open, off the
+        // playback startup path. Unknown or protected never qualifies.
+        claimed = true
+        guard let asset = liveAsset, (try? await asset.load(.hasProtectedContent)) == false,
+              let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty,
+              current(old, refresh: true), let model,
+              let spec = try? model.spec(for: recording.location, directory: recording.directory),
+              PlayedMusicPolicy.accepts(recording, spec), let worker else { event("rejected"); return nil }
+
+        // Poll reports the interrupted state only AFTER the old fd closes.
+        // Retire it and reserve from scratch without suspension, preserving
+        // the original owner's generation and all intervening Clear/Off fences.
+        store.abort(old.id)
+        reservation = nil
+        guard !store.loadFailed, let ticket = try? makeTicket(owner: owner) else { event("rejected"); return nil }
+        reservation = ticket
+        guard current(ticket, refresh: true),
+              ticket.dispatch.claimDispatch(cancel: { worker.cancel() }),
+              let fd = try? store.openCaptureFile(ticket) else { event("rejected"); return nil }
+        guard let request = MusicCaptureBridge.claim(session: session, spec: spec) else {
+            Darwin.close(fd); event("claimFailed"); return nil
+        }
+        self.version = version
+        event("claimed")
+        let port: UInt16?
+        #if DEBUG && targetEnvironment(simulator)
+        port = musicTestLoopbackPort
+        #else
+        port = nil
+        #endif
+        // One bounded counter rather than one UI task per buffer. Cancellation
+        // is also synchronous via dispatch.close() on pause, clear or revoke.
+        let written = MusicTransferProgress()
+        let check = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
+                guard let self else { return }
+                guard self.current(ticket), MusicCaptureBridge.valid(session) else { self.stop(); return }
+                self.store.reportWritten(written.bytes.withLock { $0 }, for: ticket.id)
+            }
+        }
+        defer { check.cancel() }
+        let digest = await MusicWiFiTransfer.receive(request, expected: expected, descriptor: fd, loopbackTestPort: port,
+            allowed: { ticket.dispatch.allowsWorkerDispatch && MusicCaptureBridge.valid(session) },
+            validateHeaders: { MusicCaptureBridge.validate($0, session: session) },
+            validateChunk: { MusicCaptureBridge.checkChunk($0, session: session) },
+            report: { count in written.bytes.withLock { $0 = count } })
+        guard let digest, current(ticket), MusicCaptureBridge.valid(session) else { event("wireFailed"); return nil }
+        store.reportWritten(expected, for: ticket.id)
+        return digest
+    }
+
     private func publish(_ digest: String, ticket: OfflinePlaybackReservation, session: String) async {
         guard store.isAdmitted(ticket.id), didPlay, !stopped else { ReplayStep.fenced.report(); return }
-        guard let info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed) else {
+        guard var info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed) else {
+            event("inspectFailed")
             ReplayStep.inspectFailed.report()
             return
         }
         guard await MusicPayload.matches(url: ticket.file, size: expected, digest: digest) else {
+            event("digestFailed")
             ReplayStep.digestFailed.report()
             return
         }
         guard !Task.isCancelled, !stopped, store.isAdmitted(ticket.id) else { ReplayStep.fenced.report(); return }
-        guard await MusicCaptureBridge.commit(session: session) else { ReplayStep.commitFailed.report(); return }
+        if !claimed {
+            guard await MusicCaptureBridge.commit(session: session) else { ReplayStep.commitFailed.report(); return }
+        }
         guard !Task.isCancelled, !stopped, store.isAdmitted(ticket.id) else { ReplayStep.fenced.report(); return }
         guard let model, model.musicCapture === self, let owner,
               model.placeRevisions[recording.location] == revision,
               model.musicOwner(connection, refresh: true) == owner else { ReplayStep.ownerChanged.report(); return }
+        info.sourceVersion = version
+        // No actor suspension between the last transport/session check,
+        // irrevocably consuming this permit, and atomic local publication.
+        if claimed && (!current(ticket) || version == nil || !MusicCaptureBridge.commitRefill(session)) {
+            event("commitFailed"); return
+        }
         // The store accounts for superseded snapshots before selecting LRU
         // victims, even if a prior index claims the same digest.
         do {
             _ = try store.finish(ticket.id, verifiedBytes: expected, contentDigest: digest, musicInfo: info)
+            event("stored")
             ReplayStep.stored.report()
-        } catch { ReplayStep.storeFailed.report() }
+        } catch { event("storeFailed"); ReplayStep.storeFailed.report() }
     }
 }
