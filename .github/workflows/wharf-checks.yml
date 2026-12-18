@@ -2,7 +2,7 @@ name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
-  ${{ startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && 'Wi-Fi saving: guards, matched M4A playback and offline replay' ||
+  ${{ startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && 'Wi-Fi saving: guards, isolated transfer, matched M4A playback and offline replay' ||
       startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && 'Artwork startup and playback (iPhone app tests only)' ||
       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') && 'Wi-Fi handoff: transfer, refill and store guards on iPhone' ||
       startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'Isolated iPad rotation and second video' ||
@@ -56,7 +56,7 @@ jobs:
       !startsWith(github.event.head_commit.message, 'Store upgrade:') &&
       (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') || github.run_attempt == '1')
     runs-on: xcode-27
-    timeout-minutes: ${{ matrix.lane == 'wifi' && 110 || 85 }}
+    timeout-minutes: ${{ matrix.lane == 'wifi' && 145 || 85 }}
     strategy:
       fail-fast: false
       matrix:
@@ -160,8 +160,16 @@ jobs:
         if: matrix.lane == 'wifi' && steps.build.outcome == 'success'
         timeout-minutes: 20
         run: bash .github/scripts/wifi-guards.sh
+      # The transfer needs only the build. Only the six guards gate the replay pair.
+      - name: Check isolated Wi-Fi transfer
+        if: "!cancelled() && matrix.lane == 'wifi' && steps.build.outcome == 'success'"
+        timeout-minutes: 35
+        run: |
+          umask 077
+          ulimit -c 0
+          python3 -I -B .github/scripts/wifi-control.py
       - name: Compare two ordinary M4As before and after saving and verify offline playback
-        if: matrix.lane == 'wifi' && steps.wifi_guards.outcome == 'success'
+        if: "!cancelled() && matrix.lane == 'wifi' && steps.wifi_guards.outcome == 'success'"
         timeout-minutes: 50
         run: |
           umask 077
