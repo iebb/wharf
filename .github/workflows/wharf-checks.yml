@@ -2,7 +2,8 @@ name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
-  ${{ startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'Isolated iPad rotation and second video' ||
+  ${{ startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && 'Artwork startup and playback (iPhone app tests only)' ||
+      startsWith(github.event.head_commit.message, 'Player checks: tablet rotation') && 'Isolated iPad rotation and second video' ||
       startsWith(github.event.head_commit.message, 'Player checks: tablet buttons') && 'iPad Share and More: center and both edges' ||
       startsWith(github.event.head_commit.message, 'Safety checks:') && 'One app build: retry, download replacement, video exit and existing checks' ||
       startsWith(github.event.head_commit.message, 'Store upgrade:') && 'Upgrade from original App Store source only' ||
@@ -59,6 +60,7 @@ jobs:
         # remote-playback experiment automatically on a branch update.
         lane: >-
           ${{ fromJSON(startsWith(github.event.head_commit.message, 'Safety checks:') && '["safety"]' ||
+                       startsWith(github.event.head_commit.message, 'Player checks: artwork startup') && '["artwork"]' ||
                        startsWith(github.event.head_commit.message, 'Player checks:') && '["phone"]' || '["files","phone","video"]') }}
     env:
       GOTOOLCHAIN: local
@@ -97,6 +99,10 @@ jobs:
         if: "!cancelled() && steps.build.outcome == 'success' && (matrix.lane == 'files' || matrix.lane == 'safety')"
         timeout-minutes: 20
         run: bash .github/scripts/check-simulator.sh
+      - name: Verify artwork startup and playback in one app test host
+        if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'artwork'"
+        timeout-minutes: 20
+        run: bash .github/scripts/check-simulator.sh artwork
       - name: Exercise Grid, Photos and selection controls
         if: "!cancelled() && steps.build.outcome == 'success' && matrix.lane == 'files'"
         timeout-minutes: 44
@@ -125,6 +131,7 @@ jobs:
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
       !startsWith(github.event.head_commit.message, 'Safety checks:') &&
+      !startsWith(github.event.head_commit.message, 'Player checks: artwork startup') &&
       !startsWith(github.event.head_commit.message, 'Player checks: first tap') &&
       !startsWith(github.event.head_commit.message, 'Store upgrade:')
     runs-on: xcode-27
@@ -171,6 +178,7 @@ jobs:
     name: In-place upgrade from the original store source
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Player checks: artwork startup') &&
       (startsWith(github.event.head_commit.message, 'Store upgrade:') ||
        (startsWith(github.event.head_commit.message, 'Player checks:') && contains(github.event.head_commit.message, '[store]')))
     runs-on: xcode-27
