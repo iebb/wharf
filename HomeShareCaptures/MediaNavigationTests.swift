@@ -80,10 +80,12 @@ final class MediaNavigationTests: XCTestCase {
         // Read all bounds in the same app coordinate space. screenPoint may
         // instead be in the physical display's portrait space on a rotated pad.
         let upNext = visible(app.buttons["Up Next"].firstMatch, "Up Next segment")
+        // The current-track summary is spoken text, not a button. Match both
+        // the exact identity and state. Only actions need a touch point.
         let playing = app.descendants(matching: .any).matching(NSPredicate(
             format: "label == %@ AND value == 'Playing'", "Lantern Row, The Moorings, From \(device)"
         )).firstMatch
-        visible(playing, "Playing Lantern Row before the tab tap")
+        XCTAssertTrue(playing.waitForExistence(timeout: 12), "Playing Lantern Row before the tab tap")
         let before = try subsequentReading(after: start)
         let coverFrame = cover.frame
         let pauseFrame = pause.frame
@@ -109,13 +111,13 @@ final class MediaNavigationTests: XCTestCase {
         ).firstMatch
         visible(firstQueued, "Mudflats first in Up Next")
         XCTAssertTrue(upNext.isSelected)
-        visible(playing, "The same recording is playing in Up Next")
+        capture("up-next")
+        XCTAssertTrue(playing.waitForExistence(timeout: 12), "The same recording is playing in Up Next")
         let onQueue = try secondsPlayed()
         XCTAssertGreaterThanOrEqual(onQueue, before, "The tab must not restart the recording")
         let after = try subsequentReading(after: onQueue)
         XCTAssertTrue(playing.exists)
         print("WHARF_QUEUE_ONE_TAP \(before) \(onQueue) \(after)")
-        capture("up-next")
 
         visible(pause, "Pause Lantern Row in Up Next").tap()
         visible(app.buttons["Play Lantern Row"].firstMatch, "Paused Lantern Row")
@@ -126,9 +128,9 @@ final class MediaNavigationTests: XCTestCase {
         XCTAssertTrue(resume.wait(for: \.isEnabled, toEqual: true, timeout: 10))
         visible(cover, "Return to Cover").tap()
         let paused = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label BEGINSWITH 'Mudflats, Saltmarsh' AND value == 'Paused'")
+            NSPredicate(format: "label == %@ AND value == 'Paused'", "Mudflats, Saltmarsh, From \(device)")
         ).firstMatch
-        visible(paused, "Mudflats must remain paused")
+        XCTAssertTrue(paused.waitForExistence(timeout: 12), "Mudflats must remain paused")
         XCTAssertTrue(cover.isSelected)
         capture("next-paused")
 
@@ -147,7 +149,7 @@ final class MediaNavigationTests: XCTestCase {
             XCTAssertTrue(visible(music, "Music after Done").isSelected)
         }
         mini.tap()
-        visible(paused, "Reopening Now Playing must preserve the paused song")
+        XCTAssertTrue(paused.waitForExistence(timeout: 12), "Reopening Now Playing must preserve the paused song")
 
         app.terminate()
         app.launch()
@@ -200,7 +202,7 @@ final class MediaNavigationTests: XCTestCase {
         let summary = app.descendants(matching: .any).matching(
             NSPredicate(format: "label == %@", "\(track), From \(device)")
         ).firstMatch
-        visible(summary, "Now Playing the timed recording")
+        XCTAssertTrue(summary.waitForExistence(timeout: 12), "Now Playing the timed recording")
         let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == 'Playing'"), object: summary)
         XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 8), .completed, "Timed Lantern Row did not start")
         visible(app.buttons["Pause Lantern Row"].firstMatch, "Pause timed Lantern Row").tap()
@@ -230,7 +232,8 @@ final class MediaNavigationTests: XCTestCase {
 
         func assertPaused(on segment: XCUIElement) {
             XCTAssertTrue(segment.isSelected, "Expected \(segment.label) to be selected")
-            XCTAssertEqual(visible(summary, track).value as? String, "Paused", segment.label)
+            XCTAssertTrue(summary.waitForExistence(timeout: 12), track)
+            XCTAssertEqual(summary.value as? String, "Paused", segment.label)
             XCTAssertTrue(visible(play, "Resume Lantern Row").isEnabled, segment.label)
             XCTAssertEqual(position.value as? String, pausedPosition, "Playback moved on \(segment.label)")
         }
@@ -351,7 +354,7 @@ extension MediaNavigationTests {
             let playing = app.descendants(matching: .any).matching(NSPredicate(
                 format: "label == %@ AND value == 'Playing'", "\(track), From On My iPad"
             )).firstMatch
-            visible(playing, "Playing Lantern Row from Harbour Music")
+            XCTAssertTrue(playing.waitForExistence(timeout: 12), "Playing Lantern Row from Harbour Music")
             let position = app.descendants(matching: .any)["Playback Position"].firstMatch
             XCTAssertTrue(position.waitForExistence(timeout: 8))
             let start = try XCTUnwrap(position.value as? String)

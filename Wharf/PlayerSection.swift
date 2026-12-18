@@ -1,11 +1,12 @@
 import SwiftUI
+import UIKit
 
 /// Kept by ViewerCenter, not by an individual sheet or column. Navigation
 /// never changes the player item, the queue, position or play intent.
 enum PlayerSection: String, Hashable, CaseIterable {
     case cover, lyrics, queue
 
-    var label: LocalizedStringKey {
+    var label: LocalizedStringResource {
         switch self {
         case .cover: "Cover"
         case .lyrics: "Lyrics"
@@ -13,7 +14,7 @@ enum PlayerSection: String, Hashable, CaseIterable {
         }
     }
 
-    var hint: LocalizedStringKey {
+    var hint: LocalizedStringResource {
         switch self {
         case .cover: "Shows the main player."
         case .lyrics: "Shows the lyrics without changing playback."
@@ -31,9 +32,6 @@ enum PlayerSection: String, Hashable, CaseIterable {
 
 struct PlayerSectionPicker: View {
     let sections: [PlayerSection]
-    // Observe selection here, not through a new binding that captures the
-    // entire NowPlayingView each time the playback clock ticks. Keep the
-    // native control and its touch tracking independent of the scrubber.
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var type
 
@@ -65,21 +63,69 @@ struct PlayerSectionPicker: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(section == selection ? [.isSelected] : [])
-                        .accessibilityHint(section.hint)
+                        .accessibilityHint(Text(section.hint))
                     }
                 }
             } else {
-                Picker("Now Playing", selection: Binding(
-                    get: { selection }, set: { viewer.playerSection = $0 }
-                )) {
-                    ForEach(sections, id: \.self) { section in
-                        Text(section.label).tag(section).accessibilityHint(section.hint)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(minHeight: 44)
+                PlayerSegments(sections: sections, selected: selection, viewer: viewer)
+                    .id(sections)
+                    .frame(maxWidth: .infinity, minHeight: 44)
             }
+        }
+    }
+}
+
+/// Keep one native control for the lifetime of a set of tabs. Playback can
+/// redraw the surrounding sheet while a finger is down. Only an actual
+/// section change should write the selection, never a progress update.
+private struct PlayerSegments: UIViewRepresentable {
+    let sections: [PlayerSection]
+    let selected: PlayerSection
+    let viewer: ViewerCenter
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UISegmentedControl {
+        let control = UISegmentedControl(items: sections.map { String(localized: $0.label) })
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        control.setContentHuggingPriority(.required, for: .vertical)
+        control.addTarget(context.coordinator, action: #selector(Coordinator.changed), for: .valueChanged)
+        if control.accessibilityElementCount() == sections.count {
+            for (index, section) in sections.enumerated() {
+                let item = control.accessibilityElement(at: index) as? NSObject
+                item?.accessibilityHint = String(localized: section.hint)
+            }
+        }
+        return control
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        return CGSize(width: width, height: uiView.intrinsicContentSize.height)
+    }
+
+    func updateUIView(_ control: UISegmentedControl, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.owner = self
+        if control.isEnabled != context.environment.isEnabled {
+            control.isEnabled = context.environment.isEnabled
+        }
+        guard !control.isTracking, coordinator.applied != selected,
+              let index = sections.firstIndex(of: selected) else { return }
+        coordinator.applied = selected
+        if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
+    }
+
+    @MainActor final class Coordinator: NSObject {
+        var owner: PlayerSegments?
+        var applied: PlayerSection?
+
+        @objc func changed(_ control: UISegmentedControl) {
+            let index = control.selectedSegmentIndex
+            guard let owner, owner.sections.indices.contains(index) else { return }
+            let section = owner.sections[index]
+            applied = section
+            if owner.viewer.playerSection != section { owner.viewer.playerSection = section }
         }
     }
 }
