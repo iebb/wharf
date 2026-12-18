@@ -41,9 +41,18 @@ enum MusicWiFiTransfer {
         report: @escaping @Sendable (Int64) -> Void
     ) async -> String? {
         guard descriptor >= 0 else { return nil }
+        // Keep the normal admission order, including short circuiting. Only
+        // the injected simulator fixture gets fixed, non-sensitive markers.
+        func observed(_ pass: Bool, _ failure: StaticString) -> Bool {
+            if !pass, loopbackTestPort != nil { trace(failure, .loopback) }
+            return pass
+        }
+        if loopbackTestPort != nil { trace("preflight", .loopback) }
         let digest: String?
-        if !Task.isCancelled, allowed(), (1...8_000_000_000).contains(expected), stage(descriptor, size: 0),
-           request.isSingleGET, let required = request.requiredInterface(loopbackTestPort: loopbackTestPort),
+        if observed(!Task.isCancelled, "cancel"), observed(allowed(), "stale"),
+           observed((1...8_000_000_000).contains(expected) && stage(descriptor, size: 0), "invalidStage"),
+           observed(request.isSingleGET, "invalidGET"),
+           let required = request.requiredInterface(loopbackTestPort: loopbackTestPort),
            let port = NWEndpoint.Port(rawValue: request.port) {
             // Arm cancellation before even creating a TLS connection. Socket
             // setup and final privacy cleanup are not part of the file lease.
@@ -52,7 +61,13 @@ enum MusicWiFiTransfer {
             let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
             watchdog.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
             watchdog.setEventHandler {
-                if !attempt.live || !allowed() { attempt.finish(nil) }
+                if !attempt.live {
+                    trace("deactivated", required)
+                    attempt.finish(nil)
+                } else if !allowed() {
+                    trace("stale", required)
+                    attempt.finish(nil)
+                }
             }
             watchdog.activate()
             defer { watchdog.cancel() }
@@ -76,6 +91,7 @@ enum MusicWiFiTransfer {
             }
             trace("returned", required)
         } else {
+            if loopbackTestPort != nil { trace("denied", .loopback) }
             digest = nil
         }
         // No file operation is running or can start after the continuation resumes.
@@ -85,7 +101,21 @@ enum MusicWiFiTransfer {
 
     private static func trace(_ event: StaticString, _ required: NWInterface.InterfaceType) {
         #if DEBUG && targetEnvironment(simulator)
-        if required == .loopback { print("WHARF_WIFI_WIRE \(event)") }
+        if required == .loopback {
+            print("WHARF_WIFI_WIRE \(event) \(Int64(Date().timeIntervalSince1970 * 1000))")
+        }
+        #endif
+    }
+
+    // No descriptions, addresses, credentials, validators or server output.
+    private static func traceFailure(_ error: NWError, _ required: NWInterface.InterfaceType) {
+        #if DEBUG && targetEnvironment(simulator)
+        switch error {
+        case .dns: trace("dnsFailure", required)
+        case .posix: trace("posixFailure", required)
+        case .tls: trace("tlsFailure", required)
+        default: trace("unknownFailure", required)
+        }
         #endif
     }
 
@@ -265,14 +295,17 @@ enum MusicWiFiTransfer {
              validateHeaders: @escaping @Sendable (Data) -> Bool, validateChunk: @escaping @Sendable (Data) -> Bool,
              report: @escaping @Sendable (Int64) -> Void, attempt: Attempt) {
             self.attempt = attempt
+            MusicWiFiTransfer.trace("tls", required)
             let tls = NWProtocolTLS.Options()
             let options = tls.securityProtocolOptions
             sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)
             sec_protocol_options_set_tls_server_name(options, host)
             sec_protocol_options_add_tls_application_protocol(options, "http/1.1")
             // Keep Network's native chain and name verification. No shared session or logs.
+            MusicWiFiTransfer.trace("privacy", required)
             let privacy = NWParameters.PrivacyContext(description: "Music transfer")
             privacy.disableLogging()
+            MusicWiFiTransfer.trace("options", required)
             let parameters = NWParameters(tls: tls)
             parameters.setPrivacyContext(privacy)
             parameters.requiredInterfaceType = required
@@ -283,14 +316,16 @@ enum MusicWiFiTransfer {
             parameters.multipathServiceType = .disabled
             parameters.serviceClass = .background
             self.privacy = privacy
+            MusicWiFiTransfer.trace("creating", required)
             self.connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
+            MusicWiFiTransfer.trace("created", required)
             self.required = required
             self.descriptor = descriptor
             self.allowed = allowed
             #if DEBUG && targetEnvironment(simulator)
             self.validateHeaders = { bytes in
                 let accepted = validateHeaders(bytes)
-                if accepted && required == .loopback { print("WHARF_WIFI_WIRE headers") }
+                if accepted { MusicWiFiTransfer.trace("headers", required) }
                 return accepted
             }
             #else
@@ -313,7 +348,10 @@ enum MusicWiFiTransfer {
             timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
-                if !(self.sent ? self.usable : self.active) { self.finish() }
+                if !(self.sent ? self.usable : self.active) {
+                    MusicWiFiTransfer.trace("deactivated", self.required)
+                    self.finish()
+                }
             }
             pathTimer = timer
             timer.activate()
@@ -337,11 +375,17 @@ enum MusicWiFiTransfer {
                     MusicWiFiTransfer.trace("preparing", self.required)
                     if self.sent { self.finish() }
                 case .ready:
-                    #if DEBUG && targetEnvironment(simulator)
-                    if self.required == .loopback { print("WHARF_WIFI_WIRE ready") }
-                    #endif
+                    MusicWiFiTransfer.trace("ready", self.required)
                     self.send(bytes)
-                default: // Including .waiting: never wait for another path or restart.
+                case .waiting(let error): // Never wait for another path or restart.
+                    MusicWiFiTransfer.trace("waiting", self.required)
+                    MusicWiFiTransfer.traceFailure(error, self.required)
+                    self.finish()
+                case .failed(let error):
+                    MusicWiFiTransfer.trace("failed", self.required)
+                    MusicWiFiTransfer.traceFailure(error, self.required)
+                    self.finish()
+                default:
                     MusicWiFiTransfer.trace("unavailable", self.required)
                     self.finish()
                 }
@@ -358,49 +402,82 @@ enum MusicWiFiTransfer {
                 guard self.active else { return false }
                 MusicWiFiTransfer.trace("starting", required)
                 connection.start(queue: queue)
+                MusicWiFiTransfer.trace("startReturned", required)
                 return true
             }) else { return finish() }
         }
 
         private func send(_ bytes: Data) {
             guard !sent, let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
+                MusicWiFiTransfer.trace("noMetadata", required)
                 return finish()
             }
             if let alpn = sec_protocol_metadata_get_negotiated_protocol(tls.securityProtocolMetadata),
-               String(cString: alpn) != "http/1.1" { return finish() }
+               String(cString: alpn) != "http/1.1" {
+                MusicWiFiTransfer.trace("protocolDenied", required)
+                return finish()
+            }
             guard usable, attempt.perform({
                 guard self.usable else { return false }
                 sent = true
+                MusicWiFiTransfer.trace("submitting", required)
                 connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
                     guard let self else { return }
-                    guard error == nil else { return self.finish() }
+                    if let error {
+                        MusicWiFiTransfer.trace("sendError", self.required)
+                        MusicWiFiTransfer.traceFailure(error, self.required)
+                        return self.finish()
+                    }
                     MusicWiFiTransfer.trace("sent", self.required)
                     self.read()
                 })
                 return true
-            }) else { return finish() }
+            }) else {
+                // Cancellation can win the lease after send was submitted.
+                if sent { MusicWiFiTransfer.trace("deactivated", required) }
+                else { MusicWiFiTransfer.trace("readyDenied", required) }
+                return finish()
+            }
         }
 
         private func read() {
-            guard usable else { return finish() }
+            guard usable else {
+                MusicWiFiTransfer.trace("pathLost", required)
+                return finish()
+            }
             connection.receive(minimumIncompleteLength: 1, maximumLength: response.maximumLength) { [weak self] data, context, complete, error in
                 guard let self else { return }
                 // Require Network's error-free end of the TLS stream, not just Content-Length.
                 let eof = complete && context?.isFinal != false
-                guard error == nil, self.usable, eof || data?.isEmpty == false,
-                      let body = self.response.payload(data ?? Data(), validateHeaders: self.validateHeaders,
-                                                       validateChunk: self.validateChunk),
-                      body.isEmpty || self.write(body) else { return self.finish() }
-                #if DEBUG && targetEnvironment(simulator)
-                if self.required == .loopback {
-                    if !body.isEmpty && self.response.exact { print("WHARF_WIFI_WIRE body") }
-                    if eof { print("WHARF_WIFI_WIRE eof") }
+                if let error {
+                    MusicWiFiTransfer.trace("readError", self.required)
+                    MusicWiFiTransfer.traceFailure(error, self.required)
+                    return self.finish()
                 }
-                #endif
+                guard self.usable else {
+                    MusicWiFiTransfer.trace("pathLost", self.required)
+                    return self.finish()
+                }
+                guard eof || data?.isEmpty == false,
+                      let body = self.response.payload(data ?? Data(), validateHeaders: self.validateHeaders,
+                                                       validateChunk: self.validateChunk) else {
+                    MusicWiFiTransfer.trace("decodeError", self.required)
+                    return self.finish()
+                }
+                guard body.isEmpty || self.write(body) else {
+                    MusicWiFiTransfer.trace("writeError", self.required)
+                    return self.finish()
+                }
+                if !body.isEmpty && self.response.exact { MusicWiFiTransfer.trace("body", self.required) }
                 if eof {
+                    MusicWiFiTransfer.trace("eof", self.required)
                     guard self.response.exact, self.usable, self.attempt.perform({
                         Darwin.fsync(self.descriptor) == 0 && MusicWiFiTransfer.stage(self.descriptor, size: self.response.received)
-                    }), self.usable else { return self.finish() }
+                    }), self.usable else {
+                        MusicWiFiTransfer.trace("eofError", self.required)
+                        return self.finish()
+                    }
+                    MusicWiFiTransfer.trace("success", self.required)
                     self.finish(self.hash.finalize().map { String(format: "%02x", $0) }.joined())
                 } else {
                     self.attempt.extend(seconds: self.response.exact ? 5 : 20)
