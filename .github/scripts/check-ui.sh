@@ -100,7 +100,8 @@ run_ui() {
     -resultBundlePath "$result" "${suite_args[@]}"
 }
 if [[ "$storage" == true ]]; then
-  run_ui >/dev/null 2>&1 || { echo 'testCachePlayedMusicStorage failed'; exit 1; }
+  # A failed assertion can still leave useful, explicitly named Storage views.
+  run_ui >/dev/null 2>&1 || { status=$?; echo 'testCachePlayedMusicStorage failed'; }
 elif [[ "${TABLET_FOCUS:-}" == rotation ]]; then
   run_ui >"$RUNNER_TEMP/wharf-rotation.log" 2>&1 || status=$?
 else
@@ -115,8 +116,9 @@ if [[ "${TABLET_FOCUS:-}" == rotation ]]; then
 fi
 if [[ "$storage" == true ]]; then
   # Narrow the disposable manifest before the shared exporter validates paths and image bytes.
+  [[ -f "$out/manifest.json" ]] || { echo 'No Storage attachment manifest'; exit 1; }
   mkdir "$RUNNER_TEMP/WharfScreens"
-  python3 -I -B - "$out/manifest.json" <<'PY'
+  python3 -I -B - "$out/manifest.json" "$status" <<'PY'
 import json, re, sys
 from pathlib import Path
 manifest = Path(sys.argv[1])
@@ -130,13 +132,14 @@ for test in json.loads(manifest.read_text()):
         if match and match[1] not in seen:
             selected.append({'testIdentifier': test['testIdentifier'], 'attachments': [item]})
             seen.add(match[1])
-if not {'storage-normal', 'storage-ax5'} <= seen:
+if not selected or (sys.argv[2] == '0' and not {'storage-normal', 'storage-ax5'} <= seen):
     raise SystemExit('Missing required Storage screenshots')
 manifest.write_text(json.dumps(selected))
 PY
 fi
 if [[ -d "$out" ]]; then
   python3 .github/scripts/export-screens.py "$out" "$RUNNER_TEMP/WharfScreens/$lane"
+  if [[ "$storage" == true ]]; then echo 'storage_ready=true' >> "$GITHUB_OUTPUT"; fi
 fi
 if [[ $status != 0 ]]; then exit "$status"; fi
 xcrun xcresulttool get test-results summary --path "$result" | python3 -c '

@@ -380,15 +380,26 @@ extension MediaNavigationTests {
                 start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.3)
             }
 
+            // Preserve evidence before a layout assertion stops the test, but never
+            // name a screenshot unless Settings and the requested section are visible.
+            @MainActor func captureStorage(_ scene: String, _ anchors: XCUIElement...) {
+                let viewport = CGRect(x: app.frame.minX, y: top, width: app.frame.width, height: height)
+                guard done.isHittable, anchors.contains(where: { $0.exists && viewport.intersects($0.frame) }) else {
+                    return XCTFail("No visible Storage section for \(scene)")
+                }
+                capture(scene)
+            }
+
             let header = elements[largest ? "Music Cache" : "Storage"].firstMatch
             for _ in 0..<7 {
                 let offset = header.exists ? header.frame.minY - top : height / 2
                 if offset < 48 { break }
                 scrollUp(offset - 16)
             }
+            let picker = elements["cache-played-music"].firstMatch
+            captureStorage(largest ? "storage-ax5" : "storage-normal", header, picker)
             XCTAssertTrue(header.isHittable)
             XCTAssertGreaterThanOrEqual(header.frame.minY, top)
-            let picker = elements["cache-played-music"].firstMatch
             let note = app.staticTexts[copy].firstMatch
             let usage = elements["music-cache-usage"].firstMatch
             let manage = elements["manage-cached-music"].firstMatch
@@ -399,19 +410,17 @@ extension MediaNavigationTests {
             XCTAssertGreaterThanOrEqual(note.frame.minY, picker.frame.maxY)
             XCTAssertLessThan(note.frame.minY, bottom)
 
-            var scene = largest ? "storage-ax5" : "storage-normal"
             if largest {
                 XCTAssertGreaterThan(note.frame.height, normalHeight * 2, "Expected accessibility-sized wrapping")
                 // Include the navigation control below usage, without opening it or changing the cache.
                 if !manage.exists || manage.frame.maxY > bottom {
                     let firstTop = note.frame.minY
-                    capture(scene)
-                    scene = "storage-ax5-usage"
                     for _ in 0..<3 {
                         let overflow = manage.exists ? manage.frame.maxY - bottom : height / 2
                         if overflow <= 0 { break }
                         scrollUp(overflow + 32)
                     }
+                    captureStorage("storage-ax5-usage", usage, manage)
                     XCTAssertLessThan(firstTop - note.frame.minY, height - 80, "The two views must overlap")
                 }
             } else {
@@ -425,7 +434,6 @@ extension MediaNavigationTests {
             XCTAssertEqual(manage.label, "Cached Music")
             XCTAssertGreaterThanOrEqual(manage.frame.minY, usage.frame.maxY)
             XCTAssertLessThanOrEqual(manage.frame.maxY, bottom)
-            capture(scene)
         }
     }
 }
