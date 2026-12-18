@@ -63,7 +63,7 @@ state() {
   step=$1
   local result=0
   python3 .github/scripts/store-state.py "$1" "$uuid" "$lab/proof" > "$lab/$1.check" 2>&1 || result=$?
-  grep -E "^STORE phase=$1 files=[0-9]+ bytes=[0-9]+$" "$lab/$1.check" || true
+  grep -E "^STORE phase=$1 (files=[0-9]+ bytes=[0-9]+|error=(ARGUMENTS|ORDER|CONTAINERS|BINARY|FIXTURES|CONTENTS|STORAGE|COLLISION|MARKER|CONNECTION|DEFAULTS|PROJECTION|OPEN|CHECKPOINT))$" "$lab/$1.check" || true
   return "$result"
 }
 install() {
