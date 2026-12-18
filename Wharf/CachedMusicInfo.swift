@@ -7,6 +7,10 @@ struct CachedMusicInfo: Codable, Equatable, Sendable {
     let artist: String?
     let duration: Double?
     let thumbnail: Data?
+    // Scope-bound one-way fingerprint only. This cannot reopen a remote
+    // object. Old indexes without it remain playable but do not justify
+    // spending extra data on another copy.
+    var sourceVersion: String? = nil
 
     // Keep enough room inside the 16 KiB entry limit for the name, scope,
     // replacement markers and JSON/base64 expansion. Never retain raw art.
@@ -20,6 +24,7 @@ struct CachedMusicInfo: Codable, Equatable, Sendable {
 
     var isValid: Bool {
         Self.label(title) == title && Self.label(artist) == artist && (thumbnail?.count ?? 0) <= Self.pictureLimit
+            && (sourceVersion.map { $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } } ?? true)
             && (duration.map { $0.isFinite && $0 > 0 && $0 < 1_000_000_000 } ?? true)
     }
 

@@ -196,6 +196,8 @@ final class PlaybackController: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var enrichmentTask: Task<Void, Never>?
     #if DEBUG && targetEnvironment(simulator)
+    var musicTestLoopbackPort: UInt16?
+    var musicTestEvent: ((String) -> Void)?
     var beforeEmbeddedArtworkRead: (@MainActor () async -> Void)?
     var holdEmbeddedArtworkResult: (@MainActor () async -> Void)?
     var pendingArtworkUpdate: Task<Void, Never>? { enrichmentTask }
@@ -245,6 +247,7 @@ final class PlaybackController: ObservableObject {
                 // Read the current status, not a notification from a prior item.
                 let status = self.player.timeControlStatus
                 if status == .playing, self.phase == .ready, !self.hasVideo { self.capture?.playing() }
+                if status != .playing { self.capture?.interruptRefill() }
                 if status == .playing, self.phase == .ready, let id = self.offlineEntryID, !self.recordedOfflineStart {
                     self.recordedOfflineStart = true
                     self.model.offlinePlayback.markPlayed(id)
@@ -406,7 +409,10 @@ final class PlaybackController: ObservableObject {
     }
 
     func updateScenePhase(_ phase: ScenePhase) {
-        if phase != .active, phase != scenePhase { sampleHistory(checkpoint: true) }
+        if phase != .active, phase != scenePhase {
+            capture?.disableRefill()
+            sampleHistory(checkpoint: true)
+        }
         if phase == .background && scenePhase != .background {
             continuingThroughBuffering = backgroundAudioEnabled && player.timeControlStatus == .playing
         } else if phase == .active {
@@ -583,6 +589,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func pause() {
+        capture?.disableRefill()
         transportIntent.setPlaying(false)
         player.pause()
         sampleHistory(checkpoint: true)
@@ -600,6 +607,7 @@ final class PlaybackController: ObservableObject {
 
     func seek(to seconds: Double, exact: Bool = false) {
         guard canSeek, seconds.isFinite else { return }
+        capture?.interruptRefill()
         let target = max(0, min(seconds, duration ?? seconds))
         let request = UUID()
         lyricSeek = (request, lyricPosition)
@@ -793,6 +801,10 @@ final class PlaybackController: ObservableObject {
                         } else {
                             if scenePhase == .active, !isRoutedVideo, transportIntent.playing {
                                 capture = PlayedMusicCapture(model: model, file: file, spec: spec)
+                                #if DEBUG && targetEnvironment(simulator)
+                                capture?.musicTestLoopbackPort = musicTestLoopbackPort
+                                capture?.musicTestEvent = musicTestEvent
+                                #endif
                             }
                             stream = try await StreamSession.open(spec: spec, path: file.openPath)
                         }
@@ -831,7 +843,7 @@ final class PlaybackController: ObservableObject {
                     await fail(NSError(domain: AVFoundationErrorDomain, code: AVError.Code.fileFormatNotRecognized.rawValue), id: id)
                     return
                 }
-                let visual = (try? await asset.loadTracks(withMediaCharacteristic: .visual)) ?? []
+                let visual = try? await asset.loadTracks(withMediaCharacteristic: .visual)
                 let (metadata, picture) = await SongMetadata.prepare(from: asset)
                 guard id == itemID, !Task.isCancelled else { return }
                 // AV property loading suspended above. Recheck the same lease
@@ -844,7 +856,7 @@ final class PlaybackController: ObservableObject {
                         throw EngineFailure(code: "denied", message: "", data: nil)
                     }
                 }
-                hasVideo = !visual.isEmpty
+                hasVideo = visual?.isEmpty == false
                 if hasVideo { capture?.stop(); capture = nil; liveLyrics.stop() }
                 else { capture?.observe(metadata, awaitingArtwork: picture != nil) }
                 let assetDuration = time.isNumeric && time.seconds > 0 ? time.seconds : nil
@@ -855,6 +867,19 @@ final class PlaybackController: ObservableObject {
                 let item = AVPlayerItem(asset: asset)
                 observe(item, id: id)
                 player.replaceCurrentItem(with: item)
+                if let capture, let opened, visual?.isEmpty == true, assetDuration != nil {
+                    let streamID = opened.id
+                    capture.bindRefill(asset: asset) { [weak self, weak item, weak capture] in
+                        guard let self, let item, let capture, self.capture === capture, self.itemID == id,
+                              self.session?.id == streamID, self.player.currentItem === item,
+                              self.phase == .ready, item.status == .readyToPlay,
+                              self.player.timeControlStatus == .playing, self.transportIntent.playing,
+                              self.scenePhase == .active, !self.hasVideo, !self.isRoutedVideo,
+                              self.lyricSeek == nil, self.current?.musicScope?.isCurrent != false,
+                              !self.isOfflinePlayback else { return nil }
+                        return (self.player.currentTime().seconds, Double(self.player.rate))
+                    }
+                } else { capture?.disableRefill() }
                 if let localVersion, let file = folderSource?.file {
                     // Only a verified history tap or a retry of the very same
                     // local version can carry a timestamp across AVPlayerItems.
