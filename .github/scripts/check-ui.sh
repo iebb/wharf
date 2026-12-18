@@ -22,8 +22,15 @@ case "$lane" in
     minimum=2
     if [[ "$lane" == tablet ]]; then
       model='iPad Pro 13-inch (M5)'
-      cases+=(MediaNavigationTests/testTabletFolderAndSidebar MediaNavigationTests/testTabletToolbarActions TabletVideoTests)
-      minimum=6
+      cases+=(
+        MediaNavigationTests/testTabletFolderAndSidebar
+        MediaNavigationTests/testTabletToolbarShareTop
+        MediaNavigationTests/testTabletToolbarShareBottom
+        MediaNavigationTests/testTabletToolbarMoreTop
+        MediaNavigationTests/testTabletToolbarMoreBottom
+        TabletVideoTests
+      )
+      minimum=9
     fi ;;
   *) exit 2 ;;
 esac
@@ -47,6 +54,8 @@ xcrun simctl boot "$uuid"
 xcrun simctl bootstatus "$uuid" -b >/dev/null
 suite_args=()
 for suite in "${cases[@]}"; do suite_args+=("-only-testing:HomeShareCaptures/$suite"); done
+# Avoid long Xcode 27 diagnostic collection on each independent tablet miss.
+if [[ "$lane" == tablet ]]; then suite_args+=(-collect-test-diagnostics never); fi
 result="$RUNNER_TEMP/Wharf-$lane.xcresult"
 status=0
 # The walkthrough job built this scheme once. Grid runs with the file tests,
