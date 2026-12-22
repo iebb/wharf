@@ -29,6 +29,15 @@ public actor TelegramService {
         4: Endpoint(host: "149.154.167.91", port: 443),
         5: Endpoint(host: "91.108.56.130", port: 443)
     ]
+    /// A live account was rejected, not a setup error or voluntary logout.
+    /// Consumers must still verify this is their active service and login.
+    public struct Revocation: Sendable {
+        public static let notification = Notification.Name("WharfTelegram.SessionRevoked")
+        public let source: TelegramService
+        public let connection: UUID
+        public let owner: Int64
+    }
+
     let keychain: SessionKeychain
     var credentials: TelegramAPICredentials?
     var state: SessionKeychain.Snapshot {
@@ -129,7 +138,7 @@ public actor TelegramService {
             }
             let mapped = TelegramError.map(error)
             if mapped as? TelegramError == .notSignedIn, epoch == generation {
-                try? await forgetSession()
+                try? await forgetSession(revoked: true)
             }
             throw mapped
         }
@@ -268,7 +277,8 @@ public actor TelegramService {
         try await forgetSession()
     }
 
-    func forgetSession() async throws {
+    func forgetSession(revoked: Bool = false) async throws {
+        let owner = state.account?.userID
         generation &+= 1
         for task in connecting.values { task.cancel() }
         connecting.removeAll()
@@ -278,6 +288,10 @@ public actor TelegramService {
         chatCache.removeAll(); mediaCache.removeAll(); namedItems.removeAll()
         phoneNumber = ""; phoneCodeHash = ""
         state = SessionKeychain.Snapshot()
+        if revoked, let owner, let connection = UUID(uuidString: keychain.config.connectionID) {
+            NotificationCenter.default.post(name: Revocation.notification,
+                object: Revocation(source: self, connection: connection, owner: owner))
+        }
         try keychain.clear()
         for value in old { try? await value.disconnect() }
     }
