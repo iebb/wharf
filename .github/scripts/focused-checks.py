@@ -190,9 +190,11 @@ def simulator(lane):
     scheme, target = ('Wharf', 'WharfTests') if lane == 'app' else ('HomeShareCaptures', 'HomeShareCaptures')
     types = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devicetypes', '-j'],
                                                stderr=subprocess.DEVNULL))['devicetypes']
-    model = next(item['identifier'] for item in types if item['name'] == 'iPhone 18 Pro')
+    ios26 = TOPIC == 'Playlist' and os.getenv('DEVELOPER_DIR') == '/Applications/Xcode_26.6.app/Contents/Developer'
+    name, runtime = ('iPhone 17 Pro', '26-5') if ios26 else ('iPhone 18 Pro', '27-2')
+    model = next(item['identifier'] for item in types if item['name'] == name)
     device = subprocess.check_output(['xcrun', 'simctl', 'create', 'WharfExamples', model,
-                                      'com.apple.CoreSimulator.SimRuntime.iOS-27-2'],
+                                      f'com.apple.CoreSimulator.SimRuntime.iOS-{runtime}'],
                                      text=True, stderr=subprocess.DEVNULL).strip()
     try:
         options = ['-project', 'Wharf.xcodeproj', '-scheme', scheme, '-jobs', '3',

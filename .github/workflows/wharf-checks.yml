@@ -47,7 +47,8 @@ jobs:
        startsWith(github.event.head_commit.message, 'Playlist checks:')) &&
       (!contains(github.event.head_commit.message, '[no-app]') || !contains(github.event.head_commit.message, '[no-ui]') ||
        (startsWith(github.event.head_commit.message, 'Directory checks:') && !contains(github.event.head_commit.message, '[no-package]')))
-    runs-on: xcode-27
+    runs-on: >-
+      ${{ startsWith(github.event.head_commit.message, 'Playlist checks: [combined] [ios26]') && 'macos-26' || 'xcode-27' }}
     timeout-minutes: ${{ matrix.lane == 'package' && 15 || 65 }}
     strategy:
       fail-fast: false
@@ -60,6 +61,9 @@ jobs:
           - lane: ${{ contains(github.event.head_commit.message, '[no-ui]') && 'ui' || 'none' }}
     env:
       GOTOOLCHAIN: local
+      DEVELOPER_DIR: >-
+        ${{ startsWith(github.event.head_commit.message, 'Playlist checks: [combined] [ios26]') &&
+            '/Applications/Xcode_26.6.app/Contents/Developer' || '/Applications/Xcode_27.2.app/Contents/Developer' }}
       TOPIC: ${{ startsWith(github.event.head_commit.message, 'Directory checks:') && 'Directory' || 'Playlist' }}
     steps:
       # startsWith is case-insensitive. Check the literal prefix before checkout.
