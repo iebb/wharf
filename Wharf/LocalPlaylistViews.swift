@@ -335,11 +335,16 @@ private struct PlaylistNameEditor: View {
                 Text(renaming == nil ? LocalizedStringKey("Create a Local Playlist") : "Rename Playlist")
                     .font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 if let track {
+                    let current = track.isCurrent(in: model)
+                    let source = track.isTelegram ? String(localized: "From Telegram") : model.deviceName
+                    let details = [track.artist, source].compactMap { $0 }.joined(separator: ", ")
                     VStack(alignment: .leading, spacing: 0) {
                         Text("First Track").font(.footnote.weight(.medium)).foregroundStyle(WharfColor.mutedForeground)
                         PlaylistSong(track: track)
                     }
-                    .accessibilityElement(children: .combine)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(current ? Text("First Track, \(track.title)") : Text("Unavailable"))
+                    .accessibilityValue(Text(verbatim: current ? details : ""))
                     .accessibilityIdentifier("playlist-first-track")
                 }
                 VStack(alignment: .leading, spacing: 8) {
@@ -737,14 +742,17 @@ private struct PlaylistDetail: View {
             }
             .font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
             if list.tracks.isEmpty {
-                ContentUnavailableView {
-                    Label("No Tracks", systemImage: "music.note")
-                } description: {
+                VStack(spacing: 12) {
+                    Image(systemName: "music.note").font(.system(size: 48))
+                        .foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text("No Tracks").font(.title2.bold())
                     guidance.foregroundStyle(WharfColor.mutedForeground)
-                } actions: {
-                    musicButton.buttonStyle(.wharfPrimaryInline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    musicButton.buttonStyle(.wharfPrimaryInline).padding(.top, 8)
                 }
-                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 16).padding(.vertical, 36)
             } else if editing {
                 Text("Editing this playlist won’t change Up Next.")
                     .font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
@@ -768,7 +776,7 @@ private struct PlaylistDetail: View {
     }
 
     private var musicButton: some View {
-        Button("Go to Music", systemImage: "music.note", action: goToMusic)
+        Button("Go to Music", action: goToMusic)
             .accessibilityIdentifier("playlist-go-to-music")
             .accessibilityFocused($goFocused)
     }
@@ -776,6 +784,7 @@ private struct PlaylistDetail: View {
     private func playButton(_ list: LocalPlaylist) -> some View {
         let first = list.tracks.first
         return Button("Play All", systemImage: "play.fill") { play(list, nil) }
+            .labelStyle(.titleAndIcon)
             .buttonStyle(WharfPrimaryButtonStyle(width: .intrinsic, minHeight: 46))
             .disabled(first.map { available?.contains($0.id) != true || !$0.isCurrent(in: model) } ?? true)
             .accessibilityHint("Plays this playlist in order.")

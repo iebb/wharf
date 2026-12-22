@@ -417,6 +417,14 @@ struct NowPlayingView: View {
         let invoke: @MainActor () -> Void
     }
     @State private var pendingOption: PendingOption?
+
+    // Native toolbar menus can retain the actions from the loading phase.
+    // Rebuild when playback proves eligibility or the first playlist appears.
+    private struct OptionsIdentity: Hashable {
+        let item: UUID
+        let eligible: Bool
+        let hasLists: Bool
+    }
     @State private var documentScrollPhase = ScrollPhase.idle
     @State private var paneSize = CGSize.zero
     @State private var reading = LyricReadingPosition()
@@ -464,7 +472,8 @@ struct NowPlayingView: View {
                 .accessibilityLabel("Player Options")
                 .accessibilityIdentifier("player-options")
                 .accessibilityFocused($optionsFocused)
-                .id(playback.itemID)
+                .id(OptionsIdentity(item: playback.itemID, eligible: playback.playlistTrack != nil,
+                                    hasLists: !model.localPlaylists.isRestoring && !model.localPlaylists.playlists.isEmpty))
             }
         } content: {
             playerBody

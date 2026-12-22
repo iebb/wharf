@@ -22,8 +22,10 @@ final class LocalPlaylistScreens: XCTestCase {
         let afterEnd = Date().addingTimeInterval(first.length - first.position + 7)
         capture("01-Telegram")
         tap("player-options")
-        tap("Create a Local Playlist")
+        capture("01b-Menu")
+        tapMenu("Create a Local Playlist", id: "playlist-create")
         let field = visible(app.textFields["playlist-name"].firstMatch)
+        capture("02a-Draft")
         let summary = app.descendants(matching: .any)["playlist-first-track"].firstMatch
         XCTAssertTrue(summary.waitForExistence(timeout: 5) && summary.label.contains("Lantern Row"))
         field.tap()
@@ -44,9 +46,9 @@ final class LocalPlaylistScreens: XCTestCase {
 
         // Crosswind's provider does not grant playlist permission.
         tap("player-options")
-        visible(app.buttons["Get Info"].firstMatch)
-        XCTAssertFalse(app.buttons["Create a Local Playlist"].firstMatch.exists)
-        XCTAssertFalse(app.buttons["Add to Playlist"].firstMatch.exists)
+        visible(menuItem("Get Info"))
+        XCTAssertFalse(menuItem("Create a Local Playlist", id: "playlist-create").exists)
+        XCTAssertFalse(menuItem("Add to Playlist", id: "playlist-add").exists)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.06, dy: 0.8)).tap()
         tap("Next")
         current(local)
@@ -54,7 +56,8 @@ final class LocalPlaylistScreens: XCTestCase {
         current(local, state: "Paused")
         tap("Lyrics")
         tap("player-options")
-        tap("Add to Playlist")
+        capture("03a-Local-Menu")
+        tapMenu("Add to Playlist", id: "playlist-add")
         let destination = visible(buttons("playlist-add-destination-").firstMatch)
         XCTAssertEqual(destination.label, playlistName)
         XCTAssertEqual(destination.value as? String, "1 track")
@@ -67,7 +70,8 @@ final class LocalPlaylistScreens: XCTestCase {
         // The local history row must resolve to the same recording we just
         // added in Now Playing. The Telegram namesake must not collide.
         visible(buttons("history-music-options-").firstMatch).tap()
-        tap("Add to Playlist")
+        capture("03c-Music-Menu")
+        tapMenu("Add to Playlist", id: "playlist-add")
         let already = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier BEGINSWITH 'playlist-already-added-'")
         ).firstMatch
@@ -78,6 +82,7 @@ final class LocalPlaylistScreens: XCTestCase {
         capture("04-Already-Added")
         tap("playlist-cancel")
         openList()
+        capture("04a-Order")
         let original = order()
         reorder()
         let reordered = order()
@@ -120,7 +125,7 @@ final class LocalPlaylistScreens: XCTestCase {
         tap("playlist-done-editing")
         XCTAssertEqual(buttons("playlist-track-").count, 1)
         tap("playlist-options")
-        tap("Delete Playlist")
+        tapMenu("Delete Playlist")
         visible(app.buttons["Cancel"].firstMatch)
         capture("10-Delete-Only-Playlist")
         tap("Delete Playlist")
@@ -157,7 +162,11 @@ final class LocalPlaylistScreens: XCTestCase {
         XCTAssertEqual(app.staticTexts["playlist-title"].firstMatch.label, playlistName)
         XCTAssertFalse(app.buttons["playlist-play-all"].firstMatch.exists)
         capture("12-Empty-Playlist")
-        tap("playlist-go-to-music")
+        let go = visible(app.buttons["playlist-go-to-music"].firstMatch)
+        XCTAssertEqual(go.label, "Go to Music")
+        XCTAssertGreaterThanOrEqual(go.frame.height, 44)
+        XCTAssertGreaterThan(go.frame.width, 2 * go.frame.height)
+        go.tap()
         visible(app.buttons["Browse Folders"].firstMatch)
         tap("playlists")
         XCTAssertEqual(visible(buttons("playlist-row-").firstMatch).value as? String, "0 tracks")
@@ -238,6 +247,21 @@ final class LocalPlaylistScreens: XCTestCase {
                     withVelocity: .slow, thenHoldForDuration: 0.4)
         tap("playlist-done-editing")
         visible(app.buttons["playlist-play-all"].firstMatch)
+    }
+
+    // Native menus may expose a menu item rather than a button. An explicit
+    // identifier must not replace the visible text we check here.
+    func menuItem(_ label: String, id: String? = nil) -> XCUIElement {
+        app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@ OR identifier == %@", label, id ?? label)
+        ).firstMatch
+    }
+
+    func tapMenu(_ title: String, id: String? = nil, file: StaticString = #filePath, line: UInt = #line) {
+        let action = visible(menuItem(title, id: id), file: file, line: line)
+        XCTAssertEqual(action.label, title, file: file, line: line)
+        XCTAssertTrue(action.isEnabled, file: file, line: line)
+        action.tap()
     }
 
     func buttons(_ prefix: String) -> XCUIElementQuery {
