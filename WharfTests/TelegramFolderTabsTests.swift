@@ -158,15 +158,11 @@ struct TelegramFolderTabsTests {
         #expect(TelegramFolderStore.load(id, account: "123") == nil)
     }
 
-    @Test func pollingReevaluatesSelectedRuleFolderEvenWithIdenticalDefinitions() {
-        let rules = TelegramDialogFilter(id: 4, title: "Unread groups", categories: .groups, excludeRead: true)
-        let explicit = TelegramDialogFilter(id: 7, title: "Named chats")
-        let refresh = TelegramFolderRefresh.loaded([rules, explicit])
-        #expect(refresh.shouldReload(rules, previous: rules, periodic: true))
-        #expect(!refresh.shouldReload(rules, previous: rules, periodic: false))
-        #expect(!refresh.shouldReload(explicit, previous: explicit, periodic: true))
-        #expect(refresh.shouldReload(explicit, previous: nil, periodic: false))
-        #expect(TelegramFolderRefresh.unavailable.folders.isEmpty)
+    @Test func waitTextDoesNotContainASecondFrozenCountdown() {
+        let waiting = TelegramProblem(kind: .wait(until: now.addingTimeInterval(42)))
+        #expect(waiting.retryMessage == "Telegram is limiting requests.")
+        #expect(TelegramProblem.from(waiting, now: now.addingTimeInterval(4)) == waiting)
+        #expect(TelegramRetryButton.title(remaining: 0.01) == "Try Again in 0:01")
     }
 
     @Test func inFlightLocalListingSurvivesQueryChangeButNotTabChange() {

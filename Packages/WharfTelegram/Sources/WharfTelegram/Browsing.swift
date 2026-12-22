@@ -30,10 +30,12 @@ extension TelegramService {
         return TelegramChatPhoto(id: p.photoId, dc: p.dcId)
     }
 
-    func cachePeers(chats: [TL.ChatType], users: [TL.UserType]) {
+    func cachePeers(chats: [TL.ChatType], users: [TL.UserType], onPeer: (TelegramPeer) -> Void = { _ in }) {
         for raw in users {
-            guard case let .user(u) = raw, !u.min || chatCache["user:\(u.id)"] == nil else { continue }
+            guard case let .user(u) = raw else { continue }
             let p = TelegramPeer(kind: .user, id: u.id, accessHash: u.accessHash ?? 0)
+            onPeer(p)
+            if u.min && chatCache[p.key] != nil { continue }
             let name = [u.firstName, u.lastName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
             let isSelf = u.id == state.account?.userID
             store(TelegramChat(peer: p, kind: isSelf ? .savedMessages : (u.bot ? .bot : .user),
@@ -46,12 +48,14 @@ extension TelegramService {
             switch raw {
             case let .chat(c):
                 let p = TelegramPeer(kind: .basicGroup, id: c.id)
+                onPeer(p)
                 store(TelegramChat(peer: p, kind: .group, title: c.title.isEmpty ? "Group" : c.title,
                     isArchived: chatCache[p.key]?.isArchived ?? false, isForum: false, isProtected: c.noforwards,
                     canSendMedia: !c.left && !c.deactivated && c.migratedTo == nil && (c.creator || c.adminRights != nil || !Self.documentsBanned(c.defaultBannedRights)),
                     lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo)))
             case let .channel(c):
                 let p = TelegramPeer(kind: .channel, id: c.id, accessHash: c.accessHash ?? 0)
+                onPeer(p)
                 if c.min && chatCache[p.key] != nil { continue }
                 let admin = c.creator || (c.broadcast ? c.adminRights?.postMessages == true : c.adminRights != nil)
                 let allowed = c.broadcast ? admin : (admin || (!Self.documentsBanned(c.bannedRights) && !Self.documentsBanned(c.defaultBannedRights)))
@@ -60,9 +64,11 @@ extension TelegramService {
                     canSendMedia: !c.left && allowed, lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo)))
             case let .chatForbidden(c):
                 let p = TelegramPeer(kind: .basicGroup, id: c.id)
+                onPeer(p)
                 chatCache[p.key] = TelegramChat(peer: p, kind: .group, title: c.title, isArchived: false, isForum: false, isProtected: true, canSendMedia: false, lastMessageDate: nil)
             case let .channelForbidden(c):
                 let p = TelegramPeer(kind: .channel, id: c.id, accessHash: c.accessHash)
+                onPeer(p)
                 chatCache[p.key] = TelegramChat(peer: p, kind: c.broadcast ? .channel : .supergroup, title: c.title, isArchived: false, isForum: false, isProtected: true, canSendMedia: false, lastMessageDate: nil)
             default: break
             }
@@ -83,59 +89,25 @@ extension TelegramService {
     /// section 1 follows it with `isArchived` entries for the adapter's Archived
     /// folder. The adapter can alternatively page archivedChats independently.
     public func chats(after: TelegramPageCursor? = nil) async throws -> TelegramPage<TelegramChat> {
-        try await perform {
+        try await performRead(accountID: nil) { owner in
             let section = after?.section ?? 0
-            var page = try await self.dialogPage(section: section, after: after)
+            var page = try await self.dialogPage(section: section, after: after, owner: owner)
             if after == nil, let saved = self.savedPeer {
-                let entry = self.chatCache[saved.key] ?? TelegramChat(peer: saved, kind: .savedMessages, title: "Saved Messages", isArchived: false, isForum: false, isProtected: false, canSendMedia: true, lastMessageDate: nil)
-                page.items.insert(entry, at: 0)
+                page.items.insert(self.chatCache[saved.key] ?? Self.savedChat(saved), at: 0)
+            }
+            // Only the legacy engine listing walks into the archive. The
+            // interactive list has independent main and archive cursors.
+            if page.next == nil && section == 0 {
+                page.next = TelegramPageCursor(offsetID: 0, offsetDate: 0, offsetPeer: nil, section: 1)
             }
             return page
         }
     }
 
     public func archivedChats(after: TelegramPageCursor? = nil) async throws -> TelegramPage<TelegramChat> {
-        try await perform { try await self.dialogPage(section: 1, after: after) }
-    }
-
-    func dialogPage(section: Int32, after: TelegramPageCursor?) async throws -> TelegramPage<TelegramChat> {
-        let epoch = generation
-        let api = try await primary()
-        let raw = try await api.messages.getDialogs(excludePinned: after != nil && after?.offsetID != 0,
-            folderId: section, offsetDate: after?.offsetDate ?? 0, offsetId: after?.offsetID ?? 0,
-            offsetPeer: after?.offsetPeer.map(input) ?? .inputPeerEmpty(TL.InputPeerEmpty()), limit: 100, hash: 0)
-        try check(epoch)
-        let dialogs: [TL.DialogType], messages: [TL.MessageType], complete: Bool, total: Int?
-        switch raw {
-        case let .dialogs(v):
-            dialogs = v.dialogs; messages = v.messages; complete = true; cachePeers(chats: v.chats, users: v.users)
-            // The whole list in one answer only when this was its first page.
-            total = after == nil || after?.offsetID == 0 ? v.dialogs.count : nil
-        case let .dialogsSlice(v):
-            dialogs = v.dialogs; messages = v.messages; complete = v.dialogs.isEmpty; cachePeers(chats: v.chats, users: v.users)
-            total = Int(v.count)
-        case .dialogsNotModified: throw TelegramError.telegram("Unexpected unchanged dialogs")
+        try await performRead(accountID: nil) { owner in
+            try await self.dialogPage(section: 1, after: after, owner: owner)
         }
-        var items: [TelegramChat] = []
-        var cursor: TelegramPageCursor?
-        for dialog in dialogs {
-            guard case let .dialog(d) = dialog, let peer = peer(d.peer) else { continue }
-            let date = messages.first(where: { Self.matches($0, peer: peer, id: d.topMessage) }).map(Self.messageDate) ?? 0
-            // Cursor follows the raw dialog even if Saved Messages is filtered.
-            cursor = TelegramPageCursor(offsetID: d.topMessage, offsetDate: date, offsetPeer: peer, section: section)
-            guard peer.id != state.account?.userID || peer.kind != .user else { continue }
-            guard var chat = chatCache[peer.key] else { continue }
-            chat.isArchived = section == 1
-            Self.applyDialogState(d, to: &chat)
-            chat.lastMessageDate = date == 0 ? nil : Date(timeIntervalSince1970: TimeInterval(date))
-            chatCache[peer.key] = chat
-            items.append(chat)
-        }
-        var next = complete ? nil : cursor
-        if next == after { next = nil } // No loops on a malformed or stationary server cursor.
-        if next == nil && section == 0 { next = TelegramPageCursor(offsetID: 0, offsetDate: 0, offsetPeer: nil, section: 1) }
-        items.sort { ($0.lastMessageDate ?? .distantPast) > ($1.lastMessageDate ?? .distantPast) }
-        return TelegramPage(items: items, next: next, total: total)
     }
 
     public func chat(_ peer: TelegramPeer) async throws -> TelegramChat {

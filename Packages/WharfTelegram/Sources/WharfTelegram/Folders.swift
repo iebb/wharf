@@ -49,6 +49,10 @@ public struct TelegramDialogFilter: Sendable, Hashable, Codable, Identifiable {
         let key = chat.peer.key
         if excluded.contains(where: { $0.key == key }) { return false }
         if pinned.contains(where: { $0.key == key }) || included.contains(where: { $0.key == key }) { return true }
+        return matchesCategory(chat)
+    }
+
+    private func matchesCategory(_ chat: TelegramChat) -> Bool {
         if isShared || chat.kind == .savedMessages { return false }
         if excludeArchived && chat.isArchived { return false }
         if excludeMuted && chat.isMuted { return false }
@@ -65,16 +69,27 @@ public struct TelegramDialogFilter: Sendable, Hashable, Codable, Identifiable {
     /// The folder's chats in Telegram's order: pinned chats in their pinned
     /// order, then the rest by last message, newest first.
     public func order(_ chats: [TelegramChat]) -> [TelegramChat] {
-        var seen: Set<String> = []
-        let members = chats.filter { contains($0) && seen.insert($0.peer.key).inserted }
-        let byKey = Dictionary(members.map { ($0.peer.key, $0) }, uniquingKeysWith: { first, _ in first })
-        let pinnedChats = pinned.compactMap { byKey[$0.key] }
-        let pinnedKeys = Set(pinnedChats.map(\.peer.key))
-        let rest = members.enumerated().filter { !pinnedKeys.contains($0.element.peer.key) }.sorted {
-            let left = $0.element.lastMessageDate ?? .distantPast, right = $1.element.lastMessageDate ?? .distantPast
-            return left == right ? $0.offset < $1.offset : left > right
-        }.map(\.element)
-        return pinnedChats + rest
+        let pins = Set(pinned.map(\.key))
+        let names = Set(included.map(\.key))
+        var seen = Set(excluded.map(\.key))
+        var pinnedByKey: [String: TelegramChat] = [:]
+        var rest: [TelegramChat] = []
+        for chat in chats {
+            let key = chat.peer.key
+            guard seen.insert(key).inserted else { continue }
+            if pins.contains(key) { pinnedByKey[key] = chat }
+            else if names.contains(key) || matchesCategory(chat) { rest.append(chat) }
+        }
+        // Swift's stable sort preserves server order for identical dates.
+        rest.sort { ($0.lastMessageDate ?? .distantPast) > ($1.lastMessageDate ?? .distantPast) }
+        return pinned.compactMap { pinnedByKey.removeValue(forKey: $0.key) } + rest
+    }
+
+    /// Pins first; do not request excluded peers or repeat a peer with a
+    /// different access hash. Membership is by (kind, id), not by hash.
+    var namedPeers: [TelegramPeer] {
+        var seen = Set(excluded.map(\.key))
+        return (pinned + included).filter { seen.insert($0.key).inserted }
     }
 
     /// Whether only named chats can be members, so no dialog scan is needed.
@@ -83,12 +98,9 @@ public struct TelegramDialogFilter: Sendable, Hashable, Codable, Identifiable {
 
 extension TelegramService {
     /// The account's chat folders in Telegram's order, All Chats left out.
-    public func chatFolders() async throws -> [TelegramDialogFilter] {
-        try await perform {
-            let epoch = self.generation
-            let api = try await self.primary()
-            let result = try await api.messages.getDialogFilters()
-            try self.check(epoch)
+    public func chatFolders(expectedAccountID: Int64? = nil) async throws -> [TelegramDialogFilter] {
+        try await performRead(accountID: expectedAccountID) { owner in
+            let result = try await self.dialogRPC(owner) { try await $0.messages.getDialogFilters() }
             return result.filters.compactMap { self.folder($0) }
         }
     }
@@ -128,59 +140,8 @@ extension TelegramService {
         }
     }
 
-    /// Every chat of one folder, in the folder's order. Folders that name
-    /// their chats are read with getPeerDialogs; folders by kind need the
-    /// whole dialog list (main list, then the archive), read to a bound.
-    public func chats(in folder: TelegramDialogFilter) async throws -> [TelegramChat] {
-        try await perform {
-            var found: [String: TelegramChat] = [:]
-            if !folder.explicitOnly {
-                var cursor: TelegramPageCursor?
-                var pages = 0
-                repeat {
-                    let page = try await self.dialogPage(section: cursor?.section ?? 0, after: cursor)
-                    for chat in page.items { found[chat.peer.key] = chat }
-                    let previous = cursor
-                    cursor = page.next
-                    pages += 1
-                    if cursor == previous { break }
-                } while cursor != nil && pages < 40
-            }
-            // Named chats the scan didn't reach, Saved Messages among them.
-            let named = (folder.pinned + folder.included).filter { found[$0.key] == nil }
-            var seen: Set<String> = []
-            let unique = named.filter { seen.insert($0.key).inserted }
-            for start in stride(from: 0, to: unique.count, by: 100) {
-                let batch = Array(unique[start..<min(start + 100, unique.count)])
-                for chat in try await self.peerDialogs(batch) { found[chat.peer.key] = chat }
-            }
-            return folder.order(Array(found.values))
-        }
-    }
-
-    /// Current dialog state for named peers: date, mute, unread and archive.
-    func peerDialogs(_ peers: [TelegramPeer]) async throws -> [TelegramChat] {
-        guard !peers.isEmpty else { return [] }
-        let epoch = generation
-        let api = try await primary()
-        let result = try await api.messages.getPeerDialogs(peers: peers.map { .inputDialogPeer(TL.InputDialogPeer(peer: input($0))) })
-        try check(epoch)
-        cachePeers(chats: result.chats, users: result.users)
-        var chats: [TelegramChat] = []
-        for raw in result.dialogs {
-            guard case let .dialog(d) = raw, let peer = peer(d.peer), var chat = chatCache[peer.key] else { continue }
-            let date = result.messages.first(where: { Self.matches($0, peer: peer, id: d.topMessage) }).map(Self.messageDate) ?? 0
-            chat.lastMessageDate = date == 0 ? nil : Date(timeIntervalSince1970: TimeInterval(date))
-            chat.isArchived = d.folderId == 1
-            Self.applyDialogState(d, to: &chat)
-            chatCache[peer.key] = chat
-            chats.append(chat)
-        }
-        return chats
-    }
-
     static func applyDialogState(_ dialog: TL.Dialog, to chat: inout TelegramChat, now: Date = Date()) {
-        chat.isMuted = (dialog.notifySettings.muteUntil ?? 0) > Int32(now.timeIntervalSince1970)
+        chat.isMuted = TimeInterval(dialog.notifySettings.muteUntil ?? 0) > now.timeIntervalSince1970
         chat.isUnread = dialog.unreadCount > 0 || dialog.unreadMark
     }
 }

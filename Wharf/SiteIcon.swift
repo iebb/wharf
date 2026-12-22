@@ -144,14 +144,11 @@ extension AppModel {
     /// Once, after the connection's own root lists successfully.
     func fetchAutomaticIcon(for id: UUID) {
         guard let connection = connections.first(where: { $0.id == id }) else { return }
-        if connection.service == .telegram {
-            guard ChatIconCache.picture(connection: id, path: "account") == nil, !iconFetches.contains(id) else { return }
-            iconFetches.insert(id)
-            Task { await fetchAccountPhoto(id) }
-            return
-        }
+        // Telegram can use an existing local icon, but browsing must never
+        // resolve or download the signed-in user's profile photo.
+        guard connection.service == .webdav else { return }
         var choice = PlaceIconStore.load(id)
-        guard connection.service == .webdav, !choice.siteFetched, !iconFetches.contains(id) else { return }
+        guard !choice.siteFetched, !iconFetches.contains(id) else { return }
         iconFetches.insert(id)
         choice.siteFetched = true
         PlaceIconStore.save(choice, id: id)
@@ -166,17 +163,6 @@ extension AppModel {
         choice.siteFetched = true
         if let data, SiteIconRules.accepted(data: data) { choice.site = data }
         PlaceIconStore.save(choice, id: id)
-        objectWillChange.send()
-    }
-
-    private func fetchAccountPhoto(_ id: UUID) async {
-        guard let service = try? await telegramService(id), let data = try? await service.accountPhoto() else { return }
-        guard connections.contains(where: { $0.id == id }), let image = data as Data? else { return }
-        let stored = await Task.detached { () -> Data in
-            guard let image = ImageDecoding.downsample(image, maxPixel: 256), let jpeg = image.jpegData(compressionQuality: 0.85) else { return image }
-            return jpeg
-        }.value
-        ChatIconCache.store(stored, connection: id, path: "account")
         objectWillChange.send()
     }
 }

@@ -47,8 +47,7 @@ struct TelegramRow: Identifiable, Hashable {
 
 /// Where the next page comes from. Opaque to views.
 enum TelegramCursor: Hashable {
-    case chats(TelegramPageCursor)
-    case archived(TelegramPageCursor)
+    case directory(TelegramChatListCursor)
     case topics(TelegramPageCursor)
     case media(String)
 }
@@ -133,7 +132,7 @@ enum TelegramMediaKind: Equatable {
 }
 
 /// A mapped, user-safe Telegram failure. Never carries service text.
-struct TelegramProblem: Equatable {
+struct TelegramProblem: Error, Equatable {
     enum Kind: Equatable {
         case signIn, notConfigured, wait(until: Date), offline, timeout, unavailable, protected, readOnly, tooLarge, unconfirmed, partialSend, other
         case accountNotVerified, preparationFailed
@@ -141,6 +140,7 @@ struct TelegramProblem: Equatable {
     var kind: Kind
 
     static func from(_ error: Error, now: Date = Date()) -> TelegramProblem {
+        if let problem = error as? TelegramProblem { return problem }
         if let telegram = error as? TelegramError {
             switch telegram {
             case .notSignedIn, .invalidCredentials: return .init(kind: .signIn)
@@ -225,6 +225,11 @@ struct TelegramProblem: Equatable {
         }
     }
 
+    /// With a retry control, the button alone owns the moving time.
+    var retryMessage: String {
+        waitUntil == nil ? message() : String(localized: "Telegram is limiting requests.")
+    }
+
     var waitUntil: Date? { if case .wait(let until) = kind { return until }; return nil }
 }
 
@@ -291,6 +296,7 @@ struct TelegramMusicCoverID: Hashable {
 final class TelegramCache {
     /// Connections being signed out: no new operation may start.
     var closing: Set<UUID> = []
+    var revoked: Set<UUID> = []
     var titles: [String: String] = [:]
     var chats: [String: TelegramChat] = [:]
     var thumbnails: [UUID: [String: UIImage]] = [:]
@@ -314,8 +320,6 @@ final class TelegramCache {
     var failedMusicCovers: [TelegramMusicCoverID: TelegramMusicBinding] = [:]
     var musicImageGeneration = UUID()
     static let musicCoverSlots = AsyncLimiter(2)
-    /// Small chat photos by connection, then peer and photo ID.
-    var photos: [UUID: [String: UIImage]] = [:]
     var imageGeneration = UUID()
     /// What listings showed of each chat's files, keyed like `chats`.
     var observations: [String: TelegramFileObservation] = [:]
@@ -327,10 +331,26 @@ final class TelegramCache {
     /// copy (TelegramFolderStore) fills this on the next launch.
     private var folders: [UUID: TelegramFolderStore.Snapshot] = [:]
     private var browseGenerations: [UUID: UInt64] = [:]
+    private var directories: [UUID: (session: TelegramBrowseSession, requests: TelegramDirectoryRequests)] = [:]
+
+    func directory(_ session: TelegramBrowseSession) -> TelegramDirectoryRequests {
+        let id = session.connection
+        if let current = directories[id], current.session == session { return current.requests }
+        let requests = TelegramDirectoryRequests()
+        guard browseSession(id, account: session.account) == session else { requests.invalidate(); return requests }
+        directories[id]?.requests.invalidate()
+        directories[id] = (session, requests)
+        return requests
+    }
 
     func browseSession(_ id: UUID, account: String) -> TelegramBrowseSession? {
-        guard !closing.contains(id) else { return nil }
+        guard !closing.contains(id), !revoked.contains(id) else { return nil }
         return TelegramBrowseSession(connection: id, account: account, generation: browseGenerations[id, default: 0])
+    }
+
+    func hasFolderDefinitions(_ session: TelegramBrowseSession) -> Bool {
+        _ = cachedFolders(session)
+        return folders[session.connection]?.account == session.account
     }
 
     func cachedFolders(_ session: TelegramBrowseSession) -> [TelegramDialogFilter] {
@@ -360,6 +380,7 @@ final class TelegramCache {
     }
 
     func invalidateFolderSession(_ id: UUID) {
+        directories.removeValue(forKey: id)?.requests.invalidate()
         browseGenerations[id, default: 0] &+= 1
         folders[id] = nil
         musicCovers = musicCovers.filter { $0.key.session.connection != id }
@@ -392,21 +413,19 @@ final class TelegramCache {
         observations = observations.filter { !$0.key.hasPrefix(prefix) }
         topicWritable = topicWritable.filter { !$0.key.hasPrefix(prefix) }
         thumbnails[id] = nil
-        photos[id] = nil
         archivedTotals[id] = nil
         shareDestinations[id] = nil
         invalidateFolderSession(id)
         UserDefaults.standard.removeObject(forKey: TelegramFolderTabs.key(id))
     }
 
-    /// Settings → Clear Thumbnails: Telegram thumbnails and chat photos too.
+    /// Settings → Clear Thumbnails also clears Telegram artwork.
     func clearImages() {
         imageGeneration = UUID()
         thumbnails = [:]
         musicCovers = [:]
         failedMusicCovers = [:]
         musicImageGeneration = UUID()
-        photos = [:]
         NotificationCenter.default.post(name: .wharfTelegramImagesCleared, object: nil)
     }
 }
@@ -431,32 +450,71 @@ extension AppModel {
     /// One page of a Telegram folder. Chat media goes through the engine
     /// adapter so viewers can resolve the same names; chat lists come from the
     /// service because rows need kind and posting rights.
-    func telegramPage(location: LocationRef, path: String, query: String, cursor: TelegramCursor?) async throws -> TelegramPageResult {
+    func telegramPage(location: LocationRef, path: String, query: String, cursor: TelegramCursor?,
+                      folder: TelegramDialogFilter? = nil, refresh: Bool = false, retry: Bool = false,
+                      isCurrent: @escaping @MainActor () -> Bool = { true }) async throws -> TelegramPageResult {
         guard let session = telegramBrowseSession(location) else { throw TelegramError.notSignedIn }
+        do {
+            return try await telegramPage(session: session, location: location, path: path, query: query, cursor: cursor,
+                                          folder: folder, refresh: refresh, retry: retry, isCurrent: isCurrent)
+        } catch {
+            retireTelegramDirectoryOnAuthFailure(error, session: session)
+            throw error
+        }
+    }
+
+    /// A revoked session can leave the saved connection in place for reconnect.
+    /// Retire only this generation; never clear a newer or different login.
+    private func retireTelegramDirectoryOnAuthFailure(_ error: Error, session: TelegramBrowseSession) {
+        let id = session.connection
+        guard TelegramProblem.from(error).kind == .signIn, telegramBrowseSession(.connection(id)) == session else { return }
+        telegramCache.revoked.insert(id)
+        telegramCache.forget(id)
+        publishSharedPlaces()
+        NotificationCenter.default.post(name: .wharfTelegramSignedOut, object: id)
+    }
+
+    private func telegramPage(session: TelegramBrowseSession, location: LocationRef, path: String, query: String, cursor: TelegramCursor?,
+                              folder: TelegramDialogFilter?, refresh: Bool, retry: Bool,
+                              isCurrent: @escaping @MainActor () -> Bool) async throws -> TelegramPageResult {
         let id = session.connection
         let scope = try TelegramScope(path: path)
         #if DEBUG
-        if TelegramSamples.isSample(id) { return try samplePage(id, scope: scope, query: query) }
+        if TelegramSamples.isSample(id) {
+            if scope == .root, let folder {
+                return TelegramPageResult(rows: try folder.order(TelegramSamples.chats).map { try chatRow($0, connection: id) }, next: nil)
+            }
+            let sample = try samplePage(id, scope: scope, query: query)
+            return scope == .root ? try TelegramSamples.directoryPage(sample, after: cursor) : sample
+        }
         #endif
-        if offline { throw TelegramError.network }
+        if offline, scope != .root && scope != .archived { throw TelegramError.network }
         let service = try await telegramFolderService(session)
         switch scope {
-        case .root:
-            var after: TelegramPageCursor?
-            if case .chats(let value) = cursor { after = value }
-            let page = try await service.chats(after: after)
-            try checkTelegramBrowseSession(session)
-            fetchAutomaticIcon(for: id)
-            return try rootPage(page, connection: id)
-        case .archived:
-            var after: TelegramPageCursor?
-            if case .archived(let value) = cursor { after = value }
-            let page = try await service.archivedChats(after: after)
-            try checkTelegramBrowseSession(session)
-            if let total = page.total { telegramCache.archivedTotals[id] = total }
-            let rows = try page.items.map { try chatRow($0, connection: id) }
-            noteShareDestinations(id, rows: rows)
-            return TelegramPageResult(rows: rows, next: page.next.map(TelegramCursor.archived))
+        case .root, .archived:
+            guard let owner = session.ownerID else { throw TelegramError.notSignedIn }
+            let section: TelegramChatListScope = scope == .archived ? .archived : folder.map(TelegramChatListScope.folder) ?? .main
+            var after: TelegramChatListCursor?
+            if case .directory(let value) = cursor { after = value }
+            let request = TelegramDirectoryRequests.Page(scope: section, after: after, refresh: refresh)
+            let requests = telegramCache.directory(session)
+            if after == nil, !refresh, !retry, requests.wait != nil || offline,
+               let known = await service.cachedChatList(section, expectedAccountID: owner) {
+                try await checkTelegramFolderAccount(service, session: session)
+                guard isCurrent() else { throw CancellationError() }
+                return try directoryRows(known, section: section, connection: id, restoring: true)
+            }
+            let page = try await requests.page(request, retry: retry, isCurrent: isCurrent) { [self] in
+                try checkTelegramBrowseSession(session)
+                if offline { throw TelegramError.network }
+                let fresh = try await service.chatList(section, after: request.after, refresh: refresh, expectedAccountID: owner)
+                try await checkTelegramFolderAccount(service, session: session)
+                return fresh
+            }
+            try await checkTelegramFolderAccount(service, session: session)
+            let result = try directoryRows(page, section: section, connection: id)
+            noteShareDestinations(id, rows: result.rows)
+            return result
         case .topics(let folder):
             let chat = try await telegramChat(id, folder: folder)
             var after: TelegramPageCursor?
@@ -489,19 +547,30 @@ extension AppModel {
         }
     }
 
-    /// All Chats: the service continues into the archive after the main list;
-    /// stop there and offer Archived as the last folder instead.
-    private func rootPage(_ page: TelegramPage<TelegramChat>, connection id: UUID) throws -> TelegramPageResult {
-        var rows = try page.items.filter { !$0.isArchived }.map { try chatRow($0, connection: id) }
-        let reachedArchive = page.items.contains(where: \.isArchived) || page.next == nil
-        if page.items.contains(where: \.isArchived) || (page.items.isEmpty && page.next == nil), let total = page.total {
-            telegramCache.archivedTotals[id] = total
+    /// Archive is a destination, not another page of All Chats.
+    private func directoryRows(_ page: TelegramChatListSnapshot, section: TelegramChatListScope, connection id: UUID,
+                               restoring: Bool = false) throws -> TelegramPageResult {
+        var rows = try page.items.map { chat in
+            let known = restoring ? telegramCache.chats[TelegramCache.key(id, TelegramCache.peerKey(chat.peer))] : nil
+            return try chatRow(known ?? chat, connection: id)
         }
-        noteShareDestinations(id, rows: rows)
-        if reachedArchive {
-            rows.append(TelegramRow(item: EngineItem(name: String(localized: "Archived"), path: TelegramScope.archivedPath, isDir: true, size: 0, hasSize: false), kind: .archived))
-        }
-        return TelegramPageResult(rows: rows, next: reachedArchive ? nil : page.next.map(TelegramCursor.chats))
+        if section == .main {
+            rows.append(TelegramRow(item: EngineItem(name: String(localized: "Archived"), path: TelegramScope.archivedPath,
+                                                     isDir: true, size: 0, hasSize: false), kind: .archived))
+        } else if section == .archived, let total = page.total { telegramCache.archivedTotals[id] = total }
+        return TelegramPageResult(rows: rows, next: page.next.map(TelegramCursor.directory))
+    }
+
+    func telegramDirectoryWait(_ location: LocationRef) -> TelegramProblem? {
+        guard let session = telegramBrowseSession(location) else { return nil }
+        return telegramCache.directory(session).wait
+    }
+
+    /// Existing rows stay usable, including while the server has asked us to wait.
+    func telegramKnownPage(_ location: LocationRef, section: TelegramChatListScope) -> TelegramPageResult? {
+        guard let session = telegramBrowseSession(location),
+              let page = telegramCache.directory(session).snapshots[section] else { return nil }
+        return try? directoryRows(page, section: section, connection: session.connection, restoring: true)
     }
 
     #if DEBUG
@@ -515,7 +584,9 @@ extension AppModel {
     private func samplePage(_ id: UUID, scope: TelegramScope, query: String) throws -> TelegramPageResult {
         switch scope {
         case .root:
-            let result = try rootPage(TelegramPage(items: TelegramSamples.chats, next: nil, total: TelegramSamples.archived.count), connection: id)
+            let page = TelegramChatListSnapshot(items: TelegramSamples.chats.filter { !$0.isArchived }, next: nil, total: nil)
+            let result = try directoryRows(page, section: .main, connection: id)
+            telegramCache.archivedTotals[id] = TelegramSamples.archived.count
             for (peer, observation) in TelegramSamples.observations() {
                 telegramCache.observations[TelegramCache.key(id, TelegramCache.peerKey(peer))] = observation
             }
@@ -539,6 +610,10 @@ extension AppModel {
         return telegramCache.browseSession(id, account: account)
     }
 
+    func telegramHasFolderDefinitions(_ session: TelegramBrowseSession) -> Bool {
+        telegramCache.hasFolderDefinitions(session)
+    }
+
     /// The account's last successful snapshot, never an unowned legacy cache.
     func telegramCachedFolders(_ location: LocationRef) -> [TelegramDialogFilter] {
         guard let session = telegramBrowseSession(location) else { return [] }
@@ -548,48 +623,32 @@ extension AppModel {
         return telegramCache.cachedFolders(session)
     }
 
-    /// A failed refresh hides the tabs. Cancellation or a replaced session is
-    /// not a refresh result and must not erase the current account's cache.
-    func refreshTelegramFolders(_ location: LocationRef) async -> TelegramFolderRefresh? {
-        guard let session = telegramBrowseSession(location) else { return nil }
-        #if DEBUG
-        if TelegramSamples.isSample(session.connection) { return .loaded(TelegramSamples.folders) }
-        #endif
-        do {
-            if offline { throw TelegramError.network }
-            let service = try await telegramFolderService(session)
-            let folders = try await service.chatFolders()
-            try await checkTelegramFolderAccount(service, session: session)
-            guard telegramBrowseSession(location) == session else { return nil }
-            telegramCache.updateFolders(folders, session: session)
-            return .loaded(folders)
-        } catch is CancellationError {
-            return nil
-        } catch {
-            guard !Task.isCancelled, telegramBrowseSession(location) == session else { return nil }
-            telegramCache.updateFolders(nil, session: session)
-            return .unavailable
-        }
-    }
-
-    /// One folder's chats, in the folder's order, as root rows.
-    func telegramFolderPage(location: LocationRef, folder: TelegramDialogFilter) async throws -> TelegramPageResult {
+    /// Rules are a separate RPC. A transient failure must not hide known tabs
+    /// or invalidate a successful list, and a wait applies to both requests.
+    func refreshTelegramFolders(_ location: LocationRef, refresh: Bool, retry: Bool) async throws -> [TelegramDialogFilter] {
         guard let session = telegramBrowseSession(location) else { throw TelegramError.notSignedIn }
-        let id = session.connection
         #if DEBUG
-        if TelegramSamples.isSample(id) {
-            let rows = try folder.order(TelegramSamples.chats).map { try chatRow($0, connection: id) }
-            return TelegramPageResult(rows: rows, next: nil)
-        }
+        if TelegramSamples.isSample(session.connection) { return TelegramSamples.folders }
         #endif
-        if offline { throw TelegramError.network }
-        let service = try await telegramFolderService(session)
-        let chats = try await service.chats(in: folder)
-        try await checkTelegramFolderAccount(service, session: session)
+        guard let owner = session.ownerID else { throw TelegramError.notSignedIn }
+        let requests = telegramCache.directory(session)
+        let fresh: [TelegramDialogFilter]
+        do {
+            fresh = try await requests.folders(refresh: refresh, retry: retry) { [self] in
+                try checkTelegramBrowseSession(session)
+                if offline { throw TelegramError.network }
+                let service = try await telegramFolderService(session)
+                let rules = try await service.chatFolders(expectedAccountID: owner)
+                try await checkTelegramFolderAccount(service, session: session)
+                return rules
+            }
+        } catch {
+            retireTelegramDirectoryOnAuthFailure(error, session: session)
+            throw error
+        }
         try checkTelegramBrowseSession(session)
-        let rows = try chats.map { try chatRow($0, connection: id) }
-        noteShareDestinations(id, rows: rows)
-        return TelegramPageResult(rows: rows, next: nil)
+        telegramCache.updateFolders(fresh, session: session)
+        return fresh
     }
 
     private func checkTelegramBrowseSession(_ session: TelegramBrowseSession) throws {
@@ -760,27 +819,6 @@ extension AppModel {
         telegramConnectionID(location).flatMap { telegramCache.archivedTotals[$0] }
     }
 
-    /// Telegram's small chat photo, kept with the thumbnails in memory.
-    func telegramChatPhoto(_ location: LocationRef, chat: TelegramChat) async -> UIImage? {
-        guard let id = telegramConnectionID(location), let photo = chat.photo, !telegramCache.closing.contains(id) else { return nil }
-        let epoch = telegramCache.imageGeneration
-        let key = TelegramCache.peerKey(chat.peer) + "#\(photo.id)"
-        if let cached = telegramCache.photos[id]?[key] { return cached }
-        guard let service = try? await telegramService(id),
-              let data = try? await service.chatPhoto(chat.peer, photo: photo) else { return nil }
-        let image = await Task.detached(operation: { ImageDecoding.downsample(data, maxPixel: 160) }).value
-        guard let image, telegramCache.imageGeneration == epoch, !telegramCache.closing.contains(id), connections.contains(where: { $0.id == id }) else { return nil }
-        var cache = telegramCache.photos[id] ?? [:]
-        if cache.count >= 400, let evicted = cache.keys.first { cache[evicted] = nil }
-        cache[key] = image
-        telegramCache.photos[id] = cache
-        if let path = try? TelegramRoute.folder(TelegramFolder(peer: chat.peer), topics: chat.isForum).appending(to: ""),
-           let data = image.jpegData(compressionQuality: 0.85) {
-            ChatIconCache.store(data, connection: id, path: path)
-        }
-        return image
-    }
-
     /// Telegram's own thumbnail through the adapter; never the full file.
     func telegramThumbnail(location: LocationRef, directory: String, item: EngineItem) async -> UIImage? {
         guard item.audio == nil, let id = telegramConnectionID(location), !telegramCache.closing.contains(id) else { return nil }
@@ -907,6 +945,7 @@ extension AppModel {
             port: nil, user: user, share: account.username ?? "", startFolder: "", guest: false,
             usesPrivateKey: false, hostKey: "", fingerprint: "")
         try upsert(connection, password: nil, keyPEM: nil, passphrase: nil)
+        telegramCache.revoked.remove(id)
     }
 
     /// The signed-in account for settings, from the device session only.
