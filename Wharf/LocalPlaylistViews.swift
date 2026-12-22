@@ -748,7 +748,10 @@ private struct PlaylistDetail: View {
                     Text("No Tracks").font(.title2.bold())
                     guidance.foregroundStyle(WharfColor.mutedForeground)
                         .fixedSize(horizontal: false, vertical: true)
-                    musicButton.buttonStyle(.wharfPrimaryInline).padding(.top, 8)
+                    musicButton
+                        .buttonStyle(.wharfPrimary)
+                        .contentShape(Rectangle())
+                        .padding(.top, 8)
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)

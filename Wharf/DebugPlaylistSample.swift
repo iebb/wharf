@@ -8,20 +8,21 @@ import WharfTelegram
 struct DebugPlaylistSample: Sendable {
     static let launch: Self? = {
         let environment = ProcessInfo.processInfo.environment
-        guard let mode = environment["WHARF_SAMPLE_PLAYLIST"], ["playing", "music"].contains(mode),
+        guard let mode = environment["WHARF_SAMPLE_PLAYLIST"], ["playing", "paused", "music"].contains(mode),
               let key = environment["WHARF_SAMPLE_PLAYLIST_ROOT"], let id = UUID(uuidString: key) else { return nil }
-        return Self(id: id, playing: mode == "playing")
+        return Self(id: id, playing: mode != "music", paused: mode == "paused")
     }()
 
     private let id: UUID
     private let playing: Bool
+    private let paused: Bool
     private var root: URL { URL.temporaryDirectory.appending(path: "PlaylistSamples/\(id.uuidString)", directoryHint: .isDirectory) }
     private static let artist = "Quay Lines"
     private static let folder = TelegramFolder(peer: TelegramPeer(kind: .basicGroup, id: 9))
-    private static let first = Message(id: 1, title: "Lantern Row", seconds: 36, allowed: true)
-    private static let next = Message(id: 2, title: "Crosswind", seconds: 90, allowed: false)
+    private static let first = Message(id: 1, title: "Lantern Row", seconds: 150, allowed: true)
+    private static let next = Message(id: 2, title: "Crosswind", seconds: 135, allowed: false)
 
-    static func isolatedPlayer() -> Self { Self(id: UUID(), playing: true) }
+    static func isolatedPlayer() -> Self { Self(id: UUID(), playing: true, paused: false) }
 
     func discard() {
         try? FileManager.default.removeItem(at: root)
@@ -88,7 +89,7 @@ struct DebugPlaylistSample: Sendable {
         try await Self.tone(Self.first, at: root.appending(path: Self.first.name), frequency: 330)
         try await Self.tone(Self.next, at: root.appending(path: Self.next.name), frequency: 392)
         // Same name, title and artist, but audibly and measurably different.
-        try await Self.tone(Self.first, at: local, frequency: 440, seconds: 72)
+        try await Self.tone(Self.first, at: local, frequency: 440, seconds: 112)
         try Task.checkCancellation()
         guard let session = viewer.model.telegramBrowseSession(location), let version = DownloadDestination.version(at: local) else { return }
         let first = try Self.first.item(in: root, session: session)
@@ -96,6 +97,7 @@ struct DebugPlaylistSample: Sendable {
         viewer.open(first, location: location, directory: try TelegramRoute.folder(Self.folder).component(), siblings: [first, next])
         guard viewer.surface == .nowPlaying else { return }
         viewer.playback.addToQueue(FileRef(location: .local, directory: "", name: Self.first.name, size: version.size))
+        if paused { viewer.playback.pause() }
     }
 
     private static func tone(_ message: Message, at url: URL, frequency: Double, seconds: Int? = nil) async throws {
