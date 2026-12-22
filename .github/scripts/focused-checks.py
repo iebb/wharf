@@ -1,0 +1,177 @@
+"""Run only the requested synthetic suites. Never publish test logs or result bundles."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+TOPIC = os.environ['TOPIC']
+TEMP = Path(os.environ['RUNNER_TEMP'])
+SUITES = {
+    'Directory': {
+        'app': ('TelegramDirectoryRequestsTests', 'TelegramFolderTabsTests', 'A11yTelegramTests',
+                'TelegramChatListTests', 'TelegramMusicCoverTests'),
+        'ui': ('TelegramDirectoryScreens', 'TelegramSongScreens'),
+    },
+    'Playlist': {
+        'app': ('LocalPlaylistTests',),
+        'ui': ('LocalPlaylistScreens',),
+    },
+}
+
+
+def build(*args):
+    # Only the build phase may feed the existing public compiler diagnostic filter.
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode:
+        subprocess.run(['bash', '.github/scripts/wifi-guards.sh', 'compile'], input=result.stdout,
+                       stderr=subprocess.DEVNULL)
+        raise SystemExit('Compilation failed')
+
+
+def package():
+    if TOPIC != 'Directory':
+        raise SystemExit('Unexpected package check')
+    options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
+    build('swift', 'build', '--build-tests', *options)
+    tests = subprocess.run(['swift', 'test', '--skip-build', *options],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    # Swift Testing and XCTest each report a final count. Never print a case name or issue.
+    def count(pattern):
+        matches = re.findall(pattern, tests.stdout)
+        return int(matches[-1]) if matches else 0
+
+    swift = count(rb'Test run with (\d{1,6}) tests?(?: in \d+ suites?)? passed\b')
+    xctest = count(rb'Executed (\d{1,6}) tests?, with 0 failures?\b')
+    if tests.returncode or not (swift or xctest):
+        raise SystemExit('Package checks failed or no passes confirmed')
+    print(f'WharfTelegram: Swift Testing {swift}, XCTest {xctest} passed')
+
+
+def verify(result, suites, target):
+    def report(kind):
+        return json.loads(subprocess.check_output(
+            ['xcrun', 'xcresulttool', 'get', 'test-results', kind, '--path', result], stderr=subprocess.DEVNULL))
+
+    passed = dict.fromkeys(suites, 0)
+    other = dict.fromkeys(suites, 0)
+
+    def visit(node, parents=frozenset()):
+        kind = (node.get('nodeType') or '').lower()
+        case = kind in ('test case', 'test case run')
+        if case or kind == 'test suite':
+            if not case:
+                parents = frozenset()
+            for key in ('nodeIdentifier', 'nodeIdentifierURL'):
+                parts = (node.get(key) or '').split('/')
+                if case:
+                    parts = parts[:-1]
+                parents |= set(suites).intersection(part.removeprefix(target + '.') for part in parts)
+        children = sum(visit(child, parents) for child in node.get('children') or [])
+        if not case:
+            return children
+        if len(parents) != 1:
+            raise SystemExit('Unexpected test suite')
+        suite, = parents
+        # Count parameterized runs once, at the leaves.
+        outcome = (node.get('result') or '').lower()
+        if outcome == 'passed':
+            if not children:
+                passed[suite] += 1
+        elif outcome or not children:
+            other[suite] += 1
+        return 1
+
+    summary = report('summary')
+    cases = sum(visit(root) for root in report('tests')['testNodes'])
+    for suite in suites:
+        print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
+    return (all(passed.values()) and not any(other.values()) and summary['passedTests'] >= cases
+            and not summary['failedTests'] and not summary['skippedTests'] and not summary.get('expectedFailures', 0))
+
+
+def screens(result, suites):
+    source = TEMP / 'FocusedAttachments'
+    export = subprocess.run(['xcrun', 'xcresulttool', 'export', 'attachments', '--path', result,
+                             '--output-path', source], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    manifest = source / 'manifest.json'
+    if source.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+        print('No attachment manifest')
+        return False
+    output = TEMP / 'WharfExamples'
+    output.mkdir()
+    seen = set()
+    count = 0
+    for test in json.loads(manifest.read_text()):
+        parts = test['testIdentifier'].split('/')
+        if len(parts) < 2:
+            continue
+        suite = parts[-2].removeprefix('HomeShareCaptures.')
+        if suite not in suites:
+            continue
+        for item in test['attachments']:
+            match = re.fullmatch(r'WharfExample-([A-Za-z0-9][A-Za-z0-9_-]{0,79}?)(?:_\d+_[A-Fa-f0-9-]+)?\.(png|jpe?g)',
+                                 item.get('suggestedHumanReadableName') or '')
+            filename = item.get('exportedFileName') or ''
+            if not match or not filename or Path(filename).name != filename:
+                continue
+            image = source / filename
+            if image.is_symlink() or not image.is_file():
+                continue
+            label, ext = match.groups()
+            signature = b'\x89PNG\r\n\x1a\n' if ext == 'png' else b'\xff\xd8\xff'
+            with image.open('rb') as stream:
+                if not stream.read(8).startswith(signature):
+                    continue
+            count += 1
+            shutil.copyfile(image, output / f'WharfExample-{count:02d}-{label}.{ext}')
+            seen.add(suite)
+    print(f'Validated example screens: {count}')
+    if count:
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+            print('screens=true', file=outputs)
+    return export.returncode == 0 and seen == set(suites)
+
+
+def simulator(lane):
+    suites = SUITES[TOPIC][lane]
+    if not suites:
+        raise SystemExit('Missing test selection')
+    scheme, target = ('Wharf', 'WharfTests') if lane == 'app' else ('HomeShareCaptures', 'HomeShareCaptures')
+    device = subprocess.check_output(['xcrun', 'simctl', 'create', 'WharfExamples',
+                                      'com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro',
+                                      'com.apple.CoreSimulator.SimRuntime.iOS-27-2'],
+                                     text=True, stderr=subprocess.DEVNULL).strip()
+    try:
+        options = ['-project', 'Wharf.xcodeproj', '-scheme', scheme, '-jobs', '3',
+                   '-destination', f'platform=iOS Simulator,id={device}', '-derivedDataPath', TEMP / 'WharfDD',
+                   '-onlyUsePackageVersionsFromResolvedFile', 'CODE_SIGNING_ALLOWED=NO']
+        build('xcodebuild', 'build-for-testing', '-quiet', *options)
+        if lane == 'ui':
+            subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = TEMP / 'Focused.xcresult'
+        selected = [f'-only-testing:{target}/{suite}' for suite in suites]
+        tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
+                                '-skipPackageUpdates', '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics',
+                                'never', '-resultBundlePath', result, *selected],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Export first, even after a failed test or if the result tree cannot be verified.
+        complete = lane != 'ui' or screens(result, suites)
+        if not verify(result, suites, target) or tests.returncode or not complete:
+            raise SystemExit('Selected tests or example screens failed or incomplete')
+    finally:
+        for action in ('shutdown', 'delete'):
+            subprocess.run(['xcrun', 'simctl', action, device], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+try:
+    if sys.argv[1] == 'package':
+        package()
+    else:
+        simulator(sys.argv[1])
+except Exception:
+    raise SystemExit('Unable to verify focused checks')
