@@ -262,29 +262,18 @@ struct TelegramChatLabel: View {
     }
 }
 
-/// A chat's folder icon with its cached photo loaded. Decorative: the row's
-/// label says the kind.
+/// A directory row never opens its peer. Use the stable, local initials
+/// and kind symbols here, not a file request for each profile photo.
 struct TelegramChatFolder: View {
     @EnvironmentObject private var model: AppModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let row: TelegramRow
     var location: LocationRef?
     var size: ChatFolderIcon.Size = .list
-    @State private var photo: UIImage?
-
-    private var chat: TelegramChat? { location.flatMap { model.telegramCachedChat($0, path: row.item.path) } }
 
     var body: some View {
-        ChatFolderIcon(kind: row.kind, photo: photo, size: size,
+        let chat = location.flatMap { model.telegramCachedChat($0, path: row.item.path) }
+        ChatFolderIcon(kind: row.kind, photo: nil, size: size,
                        initials: TelegramAvatar.initials(row.item.name), color: TelegramAvatar.color(chat?.peer.id ?? 0))
-            .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramImagesCleared)) { _ in photo = nil }
-            .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { _ in photo = nil }
-            .task(id: chat?.photo) {
-                guard let location, let chat, chat.photo != nil else { photo = nil; return }
-                let image = await model.telegramChatPhoto(location, chat: chat)
-                guard !Task.isCancelled else { return }
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { photo = image }
-            }
     }
 }
 

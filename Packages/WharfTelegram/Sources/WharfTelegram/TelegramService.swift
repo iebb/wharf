@@ -32,10 +32,10 @@ public actor TelegramService {
     let keychain: SessionKeychain
     var credentials: TelegramAPICredentials?
     var state: SessionKeychain.Snapshot {
-        didSet { if oldValue.account?.userID != state.account?.userID { invalidateMusic() } }
+        didSet { if oldValue.account?.userID != state.account?.userID { invalidateChatLists(); invalidateMusic() } }
     }
     var generation: UInt64 = 0 {
-        didSet { if oldValue != generation { invalidateMusic() } }
+        didSet { if oldValue != generation { invalidateChatLists(); invalidateMusic() } }
     }
     // Reference-cache eviction must not revoke a still-open song. Keep only
     // weak links to leases held by references, visible rows and playback.
@@ -57,6 +57,14 @@ public actor TelegramService {
     var phoneCodeHash = ""
     var emailCode = false
     var chatCache: [String: TelegramChat] = [:]
+    var chatLists = ChatListCache()
+
+    private func invalidateChatLists() {
+        chatLists.cancelRequests()
+        chatLists = ChatListCache()
+        chatCache.removeAll()
+    }
+
     var mediaCache: [TelegramMediaID: MediaReference] = [:]
     var namedItems: [TelegramFolder: [String: TelegramMediaID]] = [:]
 

@@ -246,6 +246,8 @@ struct DestinationPicker: View {
     @State private var targetSession: TelegramBrowseSession?
     @State private var telegramRows: [TelegramRow] = []
     @State private var telegramNext: TelegramCursor?
+    @State private var morePending = false
+    @State private var directoryIssue: TelegramProblem?
     @State private var telegramStack: [String] = []
     /// A Telegram chat directory's List or Grid, shared with the browser.
     @State private var directoryView = FolderMediaState()
@@ -362,6 +364,11 @@ struct DestinationPicker: View {
     var body: some View {
         if validSource && targetIsCurrent {
             activePicker
+                .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSessionChanged)) { note in
+                    guard let session = targetSession, note.object as? UUID == session.connection else { return }
+                    loadID = UUID(); telegramRows = []; items = []; telegramNext = nil
+                    directoryIssue = nil; loaded = false; loading = false; morePending = false
+                }
         } else {
             NavigationStack {
                 ContentUnavailableView("Connection Unavailable", systemImage: "folder")
@@ -555,6 +562,16 @@ struct DestinationPicker: View {
                 } else if !downloading || !loaded { Button("Reload Folder") { Task { await load() } }.buttonStyle(.wharfRowAction) }
             }
             if telegram {
+                if let issue = directoryIssue {
+                    Text(issue.retryMessage).foregroundStyle(WharfColor.error)
+                    TelegramRetryButton(problem: issue) {
+                        Task {
+                            guard directoryIssue != nil else { return }
+                            if telegramNext != nil { await loadMoreTelegram(retry: true) }
+                            else { await load(retry: true) }
+                        }
+                    }.buttonStyle(.wharfRowAction)
+                }
                 telegramDestinations
             } else {
                 let folders = items.filter { $0.isDir && (!emailSource || EmailCopyAdapter.isSafeLeaf($0.name)) }
@@ -646,14 +663,9 @@ struct DestinationPicker: View {
         guard accepts(target) else { return }
         targetSession = model.telegramBrowseSession(target)
         location = target; directory = ""; telegramStack = []
-        Task {
-            await load()
-            // Saved Messages is the proposed Telegram target; Go Up reaches the other chats.
-            if model.isTelegram(target), location == target, directory.isEmpty,
-               let saved = telegramRows.first(where: { $0.kind == .saved }) {
-                openTelegram(saved)
-            }
-        }
+        // Do not list messages in any chat until the person selects it.
+        telegramRows = []; telegramNext = nil; items = []
+        Task { await load() }
     }
 
     @ViewBuilder
@@ -674,8 +686,12 @@ struct DestinationPicker: View {
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 16))
             }
         }
-        if telegramNext != nil {
-            // Loads by itself when it appears; it's a status, not a button.
+        if case .directory = telegramNext, directoryIssue == nil {
+            Button("Load More") { Task { await loadMoreTelegram() } }
+                .buttonStyle(.wharfRowAction)
+                .disabled(loading || morePending)
+        } else if telegramNext != nil, directoryIssue == nil {
+            // Deliberately opened topic and media listings retain their own paging.
             HStack(spacing: 8) {
                 ProgressView()
                 Text("Loading More…").foregroundStyle(WharfColor.mutedForeground)
@@ -705,38 +721,56 @@ struct DestinationPicker: View {
         Task { await load() }
     }
 
-    private func loadMoreTelegram() async {
-        guard let location, let cursor = telegramNext, !loading else { return }
+    private func loadMoreTelegram(retry: Bool = false) async {
+        guard let location, let cursor = telegramNext, !loading, !morePending, targetIsCurrent else { return }
         let requestID = loadID
         let requestedDirectory = directory
+        morePending = true; directoryIssue = nil
+        defer { if loadID == requestID { morePending = false } }
         do {
-            let page = try await model.telegramPage(location: location, path: requestedDirectory, query: "", cursor: cursor)
-            guard loadID == requestID, directory == requestedDirectory else { return }
-            var seen = Set(telegramRows.map(\.id))
-            telegramRows.append(contentsOf: page.rows.filter { seen.insert($0.id).inserted })
+            let page = try await model.telegramPage(location: location, path: requestedDirectory, query: "", cursor: cursor, retry: retry,
+                                                    isCurrent: { loadID == requestID && directory == requestedDirectory && targetIsCurrent })
+            guard loadID == requestID, directory == requestedDirectory, targetIsCurrent else { return }
+            if case .directory = cursor { telegramRows = page.rows }
+            else {
+                var seen = Set(telegramRows.map(\.id))
+                telegramRows.append(contentsOf: page.rows.filter { seen.insert($0.id).inserted })
+            }
             telegramNext = page.next
         } catch {
-            guard loadID == requestID else { return }
-            telegramNext = nil
-            message = TelegramProblem.from(error).message()
+            guard loadID == requestID, targetIsCurrent else { return }
+            if case .directory = cursor { directoryIssue = TelegramProblem.from(error) }
+            else { telegramNext = nil; message = TelegramProblem.from(error).message() }
         }
     }
 
-    private func load() async {
+    private func load(retry: Bool = false) async {
         guard let location, accepts(location) else { return }
         let requestID = UUID()
         loadID = requestID
         let requestedDirectory = directory
         loading = true; loaded = false; message = nil; sampleContentFailed = false
+        morePending = false; directoryIssue = nil
         defer { if loadID == requestID { loading = false } }
         do {
             if model.isTelegram(location) {
                 if !((try? TelegramScope(path: requestedDirectory))?.isChat ?? false) {
                     directoryView.begin(model: model, location: location, path: requestedDirectory, directory: true)
                 }
-                let page = try await model.telegramPage(location: location, path: requestedDirectory, query: "", cursor: nil)
-                guard loadID == requestID else { return }
+                guard targetIsCurrent else { return }
+                let section: TelegramChatListScope? = switch telegramScope {
+                case .root: .main
+                case .archived: .archived
+                default: nil
+                }
+                let known = section.flatMap { model.telegramKnownPage(location, section: $0) }
+                telegramRows = known?.rows ?? []; telegramNext = known?.next
+                items = telegramRows.map(\.item)
+                let page = try await model.telegramPage(location: location, path: requestedDirectory, query: "", cursor: nil,
+                                                        retry: retry, isCurrent: { loadID == requestID && directory == requestedDirectory && targetIsCurrent })
+                guard loadID == requestID, targetIsCurrent else { return }
                 telegramRows = page.rows; telegramNext = page.next
+                if section != nil { directoryIssue = model.telegramDirectoryWait(location) }
                 items = page.rows.map(\.item)
                 loaded = true
                 return
@@ -751,6 +785,10 @@ struct DestinationPicker: View {
             loaded = true
         } catch {
             guard loadID == requestID else { return }
+            if telegramDirectory, targetIsCurrent, telegramScope == .root || telegramScope == .archived {
+                directoryIssue = TelegramProblem.from(error)
+                return
+            }
             items = []; telegramRows = []; telegramNext = nil
             message = model.isTelegram(location) ? TelegramProblem.from(error).message() : FileText.listing(error, name: model.title(for: location), isConnection: !downloading).message
         }

@@ -48,25 +48,8 @@ enum TelegramFolderTabs {
     }
 }
 
-enum TelegramFolderRefresh {
-    case loaded([TelegramDialogFilter])
-    case unavailable
-
-    var folders: [TelegramDialogFilter] {
-        switch self {
-        case .loaded(let folders): folders
-        case .unavailable: []
-        }
-    }
-
-    /// Definitions can stay unchanged while category membership changes.
-    func shouldReload(_ folder: TelegramDialogFilter, previous: TelegramDialogFilter?, periodic: Bool) -> Bool {
-        folder != previous || (periodic && !folder.isShared && !folder.categories.isEmpty)
-    }
-}
-
 /// The last successful folder list, owned by a specific Telegram account.
-/// Removed on refresh failure, sign-out, or reconnect.
+/// Removed on sign-out or reconnect, never shared between accounts.
 enum TelegramFolderStore {
     struct Snapshot: Codable, Equatable {
         let account: String

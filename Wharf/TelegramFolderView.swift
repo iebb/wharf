@@ -10,7 +10,6 @@ struct TelegramFolderView: View {
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     let location: LocationRef
     let path: String
@@ -33,13 +32,15 @@ struct TelegramFolderView: View {
     @State private var problem: TelegramProblem?
     @State private var pageProblem: TelegramProblem?
     @State private var requestID = UUID()
+    @State private var tabLoad: Task<Void, Never>?
     @State private var query = ""
     @State private var rootByName = false
     /// The root's folder tab (build 5 §2) and the account's folders.
     @State private var tab: TelegramTab = .all
     @State private var folders: [TelegramDialogFilter] = []
-    /// Rows already loaded per tab, so switching back shows them at once.
-    @State private var tabRows: [TelegramTab: [TelegramRow]] = [:]
+    @State private var retryPage = false
+    @State private var retryRefresh = false
+    @State private var pendingQuery: String?
     @State private var sortKey: SortKey = .date
     @State private var sortDirection: SortDirection = .descending
     /// Telegram folders' Automatic fallback; folders open in Grid (rev. 1.2.1 §1).
@@ -104,6 +105,13 @@ struct TelegramFolderView: View {
     private var selectedFolder: TelegramDialogFilter? {
         guard case .folder(let id) = tab else { return nil }
         return folders.first { $0.id == id }
+    }
+    private var directory: TelegramChatListScope? {
+        switch scope {
+        case .root: selectedFolder.map(TelegramChatListScope.folder) ?? .main
+        case .archived: .archived
+        default: nil
+        }
     }
     private var rootEmpty: TelegramEmptyRoot? {
         guard scope == .root, query.isEmpty else { return nil }
@@ -185,7 +193,7 @@ struct TelegramFolderView: View {
             // With a problem the list shows no rows at all.
             .wharfEmptyState(when: problem != nil, listIsEmpty: true) {
                 if let problem {
-                    TelegramProblemPane(problem: problem, retry: { Task { await reload() } }, signIn: openSignIn)
+                    TelegramProblemPane(problem: problem, retry: retryListing, signIn: openSignIn)
                 }
             }
             .wharfEmptyState(when: showsEmptyState, listIsEmpty: displayed.isEmpty) { emptyOverlay }
@@ -194,7 +202,10 @@ struct TelegramFolderView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await reload() }
+        .refreshable {
+            guard !loading, !paging else { return }
+            await reload(refresh: true, retry: true)
+        }
         .task(id: browseRoute) {
             clear()
             guard model.telegramBrowseSession(location) != nil else {
@@ -205,35 +216,31 @@ struct TelegramFolderView: View {
                 folders = model.telegramCachedFolders(location)
                 tab = TelegramFolderTabs.resolve(stored: tabKey.flatMap { UserDefaults.standard.string(forKey: $0) }, folders: folders)
             }
+            restoreRows()
             media.begin(model: model, location: location, path: path, initial: isChat ? .grid : .list, directory: !isChat)
             await reload()
         }
-        .task(id: query) {
-            guard isChat else { return }
+        // Discovery is independent of the ordinary list. A remembered folder
+        // is already in the same-account cache; a late discovery never selects it.
+        .task(id: browseRoute) {
+            guard scope == .root, let session = browseRoute.session,
+                  !model.telegramHasFolderDefinitions(session) else { return }
+            await refreshFolders(session: session, refresh: false, retry: false)
+        }
+        .onChange(of: query) { _, value in if isChat { pendingQuery = value } }
+        .task(id: pendingQuery) {
+            guard isChat, let value = pendingQuery else { return }
             do {
                 try await Task.sleep(for: .milliseconds(350))
                 try Task.checkCancellation()
+                guard value == query else { return }
+                // Query changes never trigger another list of chats.
                 await reload()
             } catch { }
         }
-        .onChange(of: query) { _, _ in
-            // Root search remains a name filter; request more chats while a
-            // query is active, so it isn't limited to the first loaded page.
-            if !isChat, !query.isEmpty { Task { await loadMore() } }
+        .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) {
+            if isChat { Task { await reload() } }
         }
-        .task(id: scope == .root && scenePhase == .active ? browseRoute : nil) {
-            // The transport only exposes RPC replies. Poll serially while
-            // this root is visible and foregrounded; never scan other tabs.
-            guard scope == .root, scenePhase == .active,
-                  let session = model.telegramBrowseSession(location) else { return }
-            var periodic = false
-            while !Task.isCancelled, model.telegramBrowseSession(location) == session {
-                await refreshFolders(session: session, periodic: periodic)
-                do { try await Task.sleep(for: .seconds(60)) } catch { break }
-                periodic = true
-            }
-        }
-        .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { Task { await reload() } }
         .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { notification in
             if let id = notification.object as? UUID, model.telegramConnectionID(location) == id {
                 clear(); problem = .init(kind: .signIn)
@@ -334,7 +341,7 @@ struct TelegramFolderView: View {
         .alert(downloadProblem?.title ?? "", isPresented: Binding(get: { downloadProblem != nil }, set: { if !$0 { downloadProblem = nil } })) {
             Button("OK", role: .cancel) { downloadProblem = nil }
         } message: { Text(downloadProblem?.message ?? "") }
-        .onDisappear { downloadCheck?.cancel() }
+        .onDisappear { downloadCheck?.cancel(); tabLoad?.cancel() }
         .disabled(sending)
     }
 
@@ -506,7 +513,7 @@ struct TelegramFolderView: View {
     /// A finished listing with nothing to show. Saved Messages that didn't
     /// resolve gets no invented state; a failed listing shows its own problem.
     private var showsEmptyState: Bool {
-        guard problem == nil, !(loading && displayed.isEmpty) else { return false }
+        guard problem == nil, pageProblem == nil, !(loading && displayed.isEmpty) else { return false }
         return rootEmpty != nil || (!loading && displayed.isEmpty && next == nil)
     }
 
@@ -526,12 +533,21 @@ struct TelegramFolderView: View {
     @ViewBuilder
     private var pageFooter: some View {
         if let pageProblem {
-            // Loaded rows stay listed above: one inline row, not the overlay.
-            WharfInlineErrorRow(title: Text("Couldn't Load More"), message: Text(pageProblem.message())) {
-                TelegramRetryButton(problem: pageProblem) { Task { await loadMore() } }
+            // Keep already loaded rows usable, including on an expired deadline.
+            WharfInlineErrorRow(title: pageProblem.waitUntil == nil ? Text("Couldn't Load More") : Text("Please Wait"),
+                                message: Text(pageProblem.retryMessage)) {
+                TelegramRetryButton(problem: pageProblem, retry: retryListing)
                     .buttonStyle(.wharfRowAction)
             }
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        } else if next != nil, directory != nil {
+            if paging {
+                ProgressView("Loading More…").frame(maxWidth: .infinity, minHeight: 44)
+            } else if !loading {
+                Button("Load More") { Task { await loadMore() } }
+                    .buttonStyle(.wharfRowAction)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
         } else if next != nil {
             ProgressView("Loading More…")
                 .frame(maxWidth: .infinity, minHeight: 44)
@@ -862,61 +878,80 @@ struct TelegramFolderView: View {
     private func choose(_ value: TelegramTab) {
         guard value != tab, let session = model.telegramBrowseSession(location) else { return }
         if let key = tabKey { UserDefaults.standard.set(value.storage, forKey: key) }
+        tabLoad?.cancel()
         showTab(value)
         let token = requestID
-        Task {
+        tabLoad = Task {
             guard requestID == token, model.telegramBrowseSession(location) == session else { return }
             await reload()
         }
     }
 
-    private func showTab(_ value: TelegramTab) {
+    private func showTab(_ value: TelegramTab, reusingRequest: Bool = false) {
         if tab != value { visible.reset() }
         tab = value
-        requestID = UUID()
+        if !reusingRequest { requestID = UUID() }
         selection = []
         loading = true; paging = false; problem = nil; pageProblem = nil
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
-            rows = tabRows[value] ?? []
-            next = nil
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { restoreRows() }
+    }
+
+    private func restoreRows() {
+        guard let directory else { return }
+        let known = model.telegramKnownPage(location, section: directory)
+        rows = known?.rows ?? []
+        next = known?.next
+        retryPage = false; retryRefresh = false
+    }
+
+    private func refreshFolders(session: TelegramBrowseSession, refresh: Bool, retry: Bool) async {
+        let original = requestID
+        do {
+            let fresh = try await model.refreshTelegramFolders(location, refresh: refresh, retry: retry)
+            guard !Task.isCancelled, model.telegramBrowseSession(location) == session else { return }
+            guard !(refresh || retry) || requestID == original else { return }
+            let continuing = refresh || retry
+            let before = selectedFolder
+            folders = fresh
+            if case .folder = tab, selectedFolder == nil {
+                if let key = tabKey { UserDefaults.standard.removeObject(forKey: key) }
+                showTab(.all, reusingRequest: continuing)
+            } else if before != selectedFolder { showTab(tab, reusingRequest: continuing) }
+            else { return }
+            // A pull already owns the replacement page; discovery cannot
+            // start a second request on behalf of a newly selected tab.
+            if !continuing { await reload() }
+        } catch is CancellationError { }
+        catch {
+            guard !Task.isCancelled, model.telegramBrowseSession(location) == session else { return }
+            let reason = TelegramProblem.from(error)
+            if reason.kind == .signIn { clear(); problem = reason }
+            else if reason.waitUntil != nil { showFailure(reason) }
         }
     }
 
-    /// A missing or unavailable folder falls back to All Chats. A transient
-    /// failure hides the tabs without discarding the remembered selection.
-    private func refreshFolders(session: TelegramBrowseSession, periodic: Bool) async {
-        guard let refresh = await model.refreshTelegramFolders(location), !Task.isCancelled,
-              model.telegramBrowseSession(location) == session else { return }
-        let previous = selectedFolder
-        let fresh = refresh.folders
-        if folders != fresh {
-            // Reusing a folder ID isn't enough: its membership rules may
-            // have changed, or the folder could have disappeared.
-            for folder in folders where !fresh.contains(folder) { tabRows[.folder(folder.id)] = nil }
-            folders = fresh
-        }
-        let stored = tabKey.flatMap { UserDefaults.standard.string(forKey: $0) }
-        let resolved = TelegramFolderTabs.resolve(stored: stored, folders: fresh)
-        if case .loaded = refresh, resolved == .all, case .folder = TelegramTab(storage: stored), let key = tabKey {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-        if resolved != tab {
-            showTab(resolved)
-            await reload()
-        } else if let folder = selectedFolder,
-                  refresh.shouldReload(folder, previous: previous, periodic: periodic) {
-            if folder != previous { showTab(resolved) }
-            if folder != previous || !loading { await reload(keepingRowsOnFailure: folder == previous) }
+    private func showFailure(_ reason: TelegramProblem) {
+        if reason.kind == .signIn { clear(); problem = reason }
+        else if rows.isEmpty { problem = reason; pageProblem = nil }
+        else { problem = nil; pageProblem = reason }
+    }
+
+    private func retryListing() {
+        let token = requestID
+        Task {
+            guard requestID == token, !loading, !paging, problem != nil || pageProblem != nil else { return }
+            if retryPage { await loadMore(retry: true) }
+            else { await reload(refresh: retryRefresh, retry: true) }
         }
     }
 
     private func clear() {
-        downloadCheck?.cancel()
+        downloadCheck?.cancel(); tabLoad?.cancel(); tabLoad = nil
         fileListing = nil; downloadProtected = []; downloadProblem = nil
         listedMusic = []
         if isChat { media.store.clearTelegramMusicArtwork() }
         rows = []; next = nil; problem = nil; pageProblem = nil; selection = []; loading = false; paging = false
-        tabRows = [:]; folders = []; tab = .all; readOnly = false
+        folders = []; tab = .all; readOnly = false; pendingQuery = nil; retryPage = false; retryRefresh = false
         requestID = UUID()
     }
 
@@ -924,19 +959,27 @@ struct TelegramFolderView: View {
         TelegramListingRequest(id: requestID, tab: tab, scope: scope, query: query)
     }
 
-    private func reload(keepingRowsOnFailure: Bool = false) async {
+    private func reload(refresh: Bool = false, retry: Bool = false) async {
         guard let session = model.telegramBrowseSession(location) else { return }
         requestID = UUID()
+        if scope == .root, refresh || (retry && !model.telegramHasFolderDefinitions(session)) {
+            let token = requestID
+            loading = true; paging = false; problem = nil; pageProblem = nil
+            await refreshFolders(session: session, refresh: refresh, retry: retry)
+            guard requestID == token else { return }
+            guard !Task.isCancelled, model.telegramBrowseSession(location) == session else { loading = false; return }
+            if problem != nil || pageProblem != nil { loading = false; return }
+        }
         let request = listingRequest()
         let folder = scope == .root ? selectedFolder : nil
-        loading = true; paging = false; problem = nil; pageProblem = nil; next = nil
+        retryRefresh = refresh; retryPage = false
+        loading = true; paging = false; problem = nil; pageProblem = nil
+        if directory == nil { next = nil }
         defer { if requestID == request.id { loading = false } }
         do {
-            let page = if let folder {
-                try await model.telegramFolderPage(location: location, folder: folder)
-            } else {
-                try await model.telegramPage(location: location, path: path, query: request.serverQuery ?? "", cursor: nil)
-            }
+            let page = try await model.telegramPage(location: location, path: path, query: request.serverQuery ?? "", cursor: nil,
+                                                    folder: folder, refresh: refresh, retry: retry,
+                                                    isCurrent: { listingRequest() == request })
             try Task.checkCancellation()
             guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             // A chat search replaces the listing. Only an accepted replacement
@@ -948,7 +991,10 @@ struct TelegramFolderView: View {
             if request.serverQuery == "" { listedMusic = page.rows.filter(TelegramMusicSearch.isTrack) }
             fileListing = (browseRoute, request)
             next = page.next
-            if scope == .root, tabRows[request.tab] != page.rows { tabRows[request.tab] = page.rows }
+            if directory != nil {
+                problem = nil; pageProblem = nil
+                if let wait = model.telegramDirectoryWait(location) { showFailure(wait) }
+            }
             if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
             if isChat { await media.listed(rows.map(\.item), fallback: layout) }
             guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
@@ -958,27 +1004,34 @@ struct TelegramFolderView: View {
             guard !Task.isCancelled, listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
             let mapped = TelegramProblem.from(error)
             if mapped.kind == .signIn { clear(); problem = mapped }
-            else if !keepingRowsOnFailure { rows = []; next = nil; problem = mapped }
+            else if directory != nil { showFailure(mapped) }
+            else { rows = []; next = nil; problem = mapped }
             if isChat { model.forgetTelegramFiles(location, path: path) }
         }
     }
 
-    private func loadMore() async {
+    private func loadMore(retry: Bool = false) async {
         guard let cursor = next, !paging, !loading, !isChat || hasCurrentFileListing,
               let session = model.telegramBrowseSession(location) else { return }
         let request = listingRequest()
-        paging = true; pageProblem = nil
+        paging = true; pageProblem = nil; retryPage = true; retryRefresh = false
         defer { if requestID == request.id { paging = false } }
         do {
-            let page = try await model.telegramPage(location: location, path: path, query: request.serverQuery ?? "", cursor: cursor)
+            let page = try await model.telegramPage(location: location, path: path, query: request.serverQuery ?? "", cursor: cursor,
+                                                    folder: scope == .root ? selectedFolder : nil, retry: retry,
+                                                    isCurrent: { listingRequest() == request })
             try Task.checkCancellation()
             guard listingRequest() == request, model.telegramBrowseSession(location) == session else { return }
+            if directory != nil {
+                rows = page.rows; next = page.next; retryPage = false
+                pageProblem = model.telegramDirectoryWait(location)
+                return
+            }
             var existing = Set(rows.map(\.id))
             let additions = page.rows.filter { existing.insert($0.id).inserted }
             rows.append(contentsOf: additions)
             if request.serverQuery == "" { listedMusic.append(contentsOf: additions.filter(TelegramMusicSearch.isTrack)) }
             next = page.next
-            if scope == .root { tabRows[request.tab] = rows }
             if request.serverQuery == "" { model.recordTelegramFiles(location, path: path, files: rows.map(\.item), complete: next == nil) }
         } catch is CancellationError { }
         catch {
@@ -990,7 +1043,7 @@ struct TelegramFolderView: View {
 
     /// ~two screens before the end for a three-column grid or list.
     private func prefetchIfNeeded(_ row: TelegramRow) async {
-        guard next != nil, pageProblem == nil, let index = displayed.firstIndex(where: { $0.id == row.id }),
+        guard directory == nil, next != nil, pageProblem == nil, let index = displayed.firstIndex(where: { $0.id == row.id }),
               displayed.count - index <= (grid || directoryGrid ? 42 : 24) else { return }
         await loadMore()
     }
@@ -1279,7 +1332,7 @@ struct TelegramProblemPane: View {
     let signIn: () -> Void
 
     var body: some View {
-        WharfEmptyState(problem.title, systemImage: problem.symbol, description: Text(problem.message())) {
+        WharfEmptyState(problem.title, systemImage: problem.symbol, description: Text(problem.retryMessage)) {
             if problem.kind == .signIn {
                 Button("Sign In", action: signIn).buttonStyle(.wharfPrimaryInline)
             } else if problem.kind != .unavailable && problem.kind != .notConfigured {
