@@ -165,7 +165,7 @@ final class LocalPlaylistStore {
     private func update(_ change: (inout [LocalPlaylist], AppModel) throws -> Void) async throws {
         await restore?.value
         try Task.checkCancellation()
-        guard let model, !loadFailed else { throw LocalPlaylistError.loadFailed }
+        guard let model, !loadFailed, pendingPurge.isEmpty else { throw LocalPlaylistError.loadFailed }
         guard !isSaving else { throw LocalPlaylistError.saveFailed }
         var draft = playlists
         try change(&draft, model)
@@ -316,6 +316,7 @@ private struct PlaylistDisk: Sendable {
     let directory: URL
     private var index: URL { directory.appending(path: "playlists-v1.json") }
     private let limit = 8 * 1024 * 1024
+    private let retirementPrefix = "retired-"
 
     @concurrent static func localIssues(in playlist: LocalPlaylist, root: URL) async -> [UUID: LocalPlaylistError] {
         var issues: [UUID: LocalPlaylistError] = [:]
@@ -347,25 +348,41 @@ private struct PlaylistDisk: Sendable {
         guard values.isDirectory == true, values.isSymbolicLink == false else { throw LocalPlaylistError.loadFailed }
     }
 
-    func read() throws -> [LocalPlaylist] {
+    func read(retiring connection: UUID? = nil) throws -> [LocalPlaylist] {
         do {
             try checkDirectory()
-            let values = try index.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true,
-                  let size = values.fileSize, size > 0, size <= limit else { throw LocalPlaylistError.loadFailed }
-            var lists = try JSONDecoder().decode([LocalPlaylist].self, from: Data(contentsOf: index))
-            try validate(lists)
-            let connections = Set(lists.flatMap { $0.tracks.compactMap(\.connection) })
-            let retired = connections.filter { FileManager.default.fileExists(atPath: retirement($0).path) }
-            if !retired.isEmpty {
-                for id in retired { lists = lists.removingTelegram(id) }
-                try write(lists)
-                for id in retired { try FileManager.default.removeItem(at: retirement(id)) }
-            }
-            return lists
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            guard !DownloadDestination.entryExists(directory) else { throw error }
             return []
         }
+
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        var lists: [LocalPlaylist] = []
+        if names.contains(index.lastPathComponent) || DownloadDestination.entryExists(index) {
+            guard let file = DownloadDestination.version(at: index), file.size > 0, file.size <= limit else {
+                throw LocalPlaylistError.loadFailed
+            }
+            lists = try JSONDecoder().decode([LocalPlaylist].self, from: Data(contentsOf: index))
+            try validate(lists)
+        }
+
+        // A previous purge may have committed the archive but not removed its
+        // marker. Find markers independently, even when the index is absent.
+        var markers: [URL] = []
+        var retired = Set<UUID>()
+        if let connection { retired.insert(connection) }
+        for name in names where name.hasPrefix(retirementPrefix) {
+            guard let id = UUID(uuidString: String(name.dropFirst(retirementPrefix.count))) else { continue }
+            let marker = directory.appending(path: name, directoryHint: .notDirectory)
+            guard DownloadDestination.version(at: marker)?.size == 0 else { throw LocalPlaylistError.loadFailed }
+            markers.append(marker)
+            retired.insert(id)
+        }
+        var kept = lists
+        for id in retired { kept = kept.removingTelegram(id) }
+        if kept != lists { try write(kept) }
+        for marker in markers { try FileManager.default.removeItem(at: marker) }
+        return kept
     }
 
     func write(_ lists: [LocalPlaylist]) throws {
@@ -384,22 +401,18 @@ private struct PlaylistDisk: Sendable {
         try data.write(to: index, options: [.atomic, .completeFileProtection])
     }
 
-    private func retirement(_ id: UUID) -> URL { directory.appending(path: "retired-" + id.uuidString) }
-
     func retireTelegram(_ connection: UUID) -> Bool {
-        // A failed read/write must not erase unrelated playlists. Retain a
-        // tiny revocation marker until the filtered archive is durable.
-        let marker = retirement(connection)
         do {
-            let saved = try read()
-            let kept = saved.removingTelegram(connection)
-            guard kept != saved || FileManager.default.fileExists(atPath: marker.path) else { return true }
-            try write(kept)
-            try? FileManager.default.removeItem(at: marker)
+            _ = try read(retiring: connection)
             return true
         } catch {
-            guard (try? checkDirectory()) != nil else { return false }
-            return (try? Data().write(to: marker, options: [.atomic, .completeFileProtection])) != nil
+            // Record the revocation for the next restore, but a marker alone
+            // cannot authorize edits: it would also purge a new login's songs.
+            let marker = directory.appending(path: retirementPrefix + connection.uuidString, directoryHint: .notDirectory)
+            if (try? checkDirectory()) != nil, !DownloadDestination.entryExists(marker) {
+                try? Data().write(to: marker, options: [.atomic, .completeFileProtection])
+            }
+            return false
         }
     }
 }

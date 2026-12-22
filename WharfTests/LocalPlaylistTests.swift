@@ -201,6 +201,36 @@ struct LocalPlaylistTests {
         #expect(relaunched.localPlaylists.playlists.first?.tracks.isEmpty == true)
     }
 
+    @Test func failedRetirementCannotPurgeSongsAddedAfterSignIn() async throws {
+        let library = Library()
+        defer { library.clean() }
+        let model = library.model()
+        let store = model.localPlaylists
+        let id = try await store.create(name: "Night Ferry")
+        let saved = try Data(contentsOf: library.index)
+        let marker = library.directory.appending(path: "retired-" + library.connection.uuidString)
+
+        // Force the fallback, then recover an archive with no matching tracks.
+        try Data().write(to: library.index, options: .atomic)
+        store.retireTelegram(library.connection)
+        await store.waitForPersistence()
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+        try saved.write(to: library.index, options: .atomic)
+        store.didSignIn(library.connection)
+        await #expect(throws: LocalPlaylistError.loadFailed) { try await store.rename(id, to: "Pier") }
+
+        let next = library.model()
+        await next.localPlaylists.waitForPersistence()
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        #expect(try Data(contentsOf: library.index) == saved)
+        let file = try library.message(in: next)
+        let song = try #require(next.localPlaylists.track(for: file))
+        try await next.localPlaylists.add(song, to: id)
+        let restored = library.model()
+        await restored.localPlaylists.waitForPersistence()
+        #expect(restored.localPlaylists.playlists == next.localPlaylists.playlists)
+    }
+
     @Test func missingOwnerDoesNotDeleteAndSignOutDoesNotRemoveLocalSongs() async throws {
         let library = Library()
         defer { library.clean() }
@@ -235,6 +265,78 @@ struct LocalPlaylistTests {
 
     #if DEBUG && targetEnvironment(simulator)
     private final class OpenCount: Sendable { let calls = Mutex(0) }
+
+    @Test func setupErrorsNeverRetireSongsButRevokedPlaybackDoes() async throws {
+        let library = Library()
+        defer { library.clean() }
+        let model = library.model()
+        let location = LocationRef.connection(library.connection)
+        let original = try #require(model.telegramBrowseSession(location))
+        let owner = try #require(original.ownerID)
+        let source = try library.message(in: model)
+        let song = try #require(model.localPlaylists.track(for: source))
+        let store = model.localPlaylists
+        try await store.create(name: "Night Ferry", adding: song)
+        for error in [TelegramError.invalidCredentials, .notConfigured] {
+            let engine = TelegramEngineAdapter.failure(error)
+            #expect(TelegramProblem.from(error).kind == .notConfigured)
+            #expect(TelegramProblem.from(engine).kind == .notConfigured)
+            model.retireTelegramDirectoryOnAuthFailure(error, session: original)
+            model.retireTelegramDirectoryOnAuthFailure(engine, session: original)
+        }
+        #expect(store.hasTracks(from: library.connection) && song.isCurrent(in: model))
+        await model.confirmTelegramRevocation(connection: library.connection, owner: owner + 1) { true }
+        await model.confirmTelegramRevocation(connection: library.connection, owner: owner) { false }
+        await model.confirmTelegramRevocation(connection: library.connection, owner: owner) {
+            model.telegramCache.invalidateBrowseSession(library.connection)
+            return true
+        }
+        #expect(store.hasTracks(from: library.connection))
+        let login = try #require(model.telegramBrowseSession(location))
+        let file = try library.message(in: model)
+        let playback = PlaybackController(model: model, telegramNetwork: .metered,
+            telegramCoverFetch: { _, _, _, _, _ in nil }, telegramOpen: { _, _, _, _ in throw CancellationError() })
+        defer { playback.close() }
+        try #require(playback.start([file], at: 0))
+        #expect(!playback.queue.isEmpty && !playback.isPlaylistEntry(file))
+        await model.confirmTelegramRevocation(connection: library.connection, owner: owner) {
+            model.retireTelegramDirectoryOnAuthFailure(TelegramError.notSignedIn, session: login)
+            return true
+        }
+        await store.waitForPersistence()
+        #expect(playback.queue.isEmpty && !store.hasTracks(from: library.connection))
+        #expect(!song.isCurrent(in: model) && model.telegramBrowseSession(location) == nil)
+        let restored = library.model()
+        await restored.localPlaylists.waitForPersistence()
+        #expect(restored.localPlaylists.playlists.first?.tracks.isEmpty == true)
+    }
+
+    @Test func missingMessageMasksOnlyThatRecording() async throws {
+        let library = Library()
+        defer { library.clean() }
+        let model = library.model()
+        let store = model.localPlaylists
+        let file = try library.message(in: model)
+        let otherFile = try library.message(in: model, document: "document:806")
+        let song = try #require(store.track(for: file))
+        let other = try #require(store.track(for: otherFile))
+        let list = try await store.create(name: "Night Ferry", adding: song)
+        try await store.add(other, to: list)
+        let saved = try #require(store.playlists.first)
+        let player = PlaybackController(model: model, telegramNetwork: .metered,
+            telegramCoverFetch: { _, _, _, _, _ in nil }, telegramOpen: { _, _, _, _ in
+                throw EngineFailure(code: "notfound", message: "", data: nil)
+            })
+        defer { player.close() }
+        let viewer = ViewerCenter(model: model, playback: player)
+        try await viewer.openPlaylist(saved)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while player.phase == .loading && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(30)) }
+        #expect(!saved.tracks[0].isCurrent(in: model))
+        #expect(saved.tracks[1].isCurrent(in: model))
+        #expect(player.current == nil && player.hasNext)
+        #expect(store.playlists == [saved])
+    }
 
     @Test func savedConnectionAloneDoesNotRestorePrivateLabels() async throws {
         let library = Library()

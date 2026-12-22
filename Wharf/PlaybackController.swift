@@ -867,7 +867,13 @@ final class PlaybackController: ObservableObject {
                                   model.telegramBrowseSession(file.location) == login,
                                   file.audio == nil || (file.telegramSource != nil && file.audio?.matches(session: login, directory: file.directory, handle: file.openPath) == true)
                             else { throw EngineFailure(code: "auth", message: "", data: nil) }
-                            stream = try await telegramOpen(spec, file.openPath, login, file.audio)
+                            do {
+                                stream = try await telegramOpen(spec, file.openPath, login, file.audio)
+                            } catch let error as EngineFailure where playlist != nil && error.code == "notfound" {
+                                // The pinned message lookup failed before any audio was read.
+                                // A transient file-reference failure during playback is different.
+                                throw EngineFailure(code: "playlist_changed", message: "", data: nil)
+                            }
                             if let playlist, !playlist.accepts(stream) {
                                 await stream.close()
                                 throw EngineFailure(code: "playlist_changed", message: "", data: nil)

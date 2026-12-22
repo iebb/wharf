@@ -143,8 +143,8 @@ struct TelegramProblem: Error, Equatable {
         if let problem = error as? TelegramProblem { return problem }
         if let telegram = error as? TelegramError {
             switch telegram {
-            case .notSignedIn, .invalidCredentials: return .init(kind: .signIn)
-            case .notConfigured: return .init(kind: .notConfigured)
+            case .notSignedIn: return .init(kind: .signIn)
+            case .notConfigured, .invalidCredentials: return .init(kind: .notConfigured)
             case .floodWait(let seconds): return .init(kind: .wait(until: now.addingTimeInterval(TimeInterval(max(1, seconds)))))
             case .network: return .init(kind: .offline)
             case .timeout: return .init(kind: .timeout)
@@ -297,6 +297,7 @@ final class TelegramCache {
     /// Connections being signed out: no new operation may start.
     var closing: Set<UUID> = []
     var revoked: Set<UUID> = []
+    var revocationObserver: AnyCancellable?
     var titles: [String: String] = [:]
     var chats: [String: TelegramChat] = [:]
     var thumbnails: [UUID: [String: UIImage]] = [:]
@@ -467,13 +468,40 @@ extension AppModel {
         }
     }
 
-    /// A revoked session can leave the saved connection in place for reconnect.
-    /// Retire only this generation; never clear a newer or different login.
-    private func retireTelegramDirectoryOnAuthFailure(_ error: Error, session: TelegramBrowseSession) {
+    /// A stream, document or transfer can lose authorization without a folder
+    /// view or playlist entry open. Match the exact service and generation.
+    func observeTelegramRevocations() {
+        telegramCache.revocationObserver = NotificationCenter.default.publisher(for: TelegramService.Revocation.notification)
+            .sink { @Sendable [weak self] event in
+                guard let loss = event.object as? TelegramService.Revocation else { return }
+                Task { @MainActor [weak self] in
+                    await self?.confirmTelegramRevocation(connection: loss.connection, owner: loss.owner) {
+                        await TelegramProviderRegistry.shared.stillRevoked(loss)
+                    }
+                }
+            }
+    }
+
+    func confirmTelegramRevocation(connection id: UUID, owner: Int64, stillRevoked: @MainActor () async -> Bool) async {
+        let original = telegramBrowseSession(.connection(id))
+        guard await stillRevoked(), !telegramCache.closing.contains(id),
+              connections.contains(where: { $0.id == id && $0.service == .telegram && $0.user == String(owner) }) else { return }
+        // The directory error might have masked this login while the callback
+        // was in flight. Do not lose the purge, or retire a new generation.
+        if let current = telegramBrowseSession(.connection(id)) {
+            guard current == original else { return }
+            retireTelegramDirectoryOnAuthFailure(TelegramError.notSignedIn, session: current)
+        }
+        guard telegramCache.revoked.contains(id) else { return }
+        localPlaylists.retireTelegram(id)
+    }
+
+    /// A missing local session alone can reflect unavailable device storage.
+    /// Mask the failed generation; only a confirmed revocation purges entries.
+    func retireTelegramDirectoryOnAuthFailure(_ error: Error, session: TelegramBrowseSession) {
         let id = session.connection
         guard TelegramProblem.from(error).kind == .signIn, telegramBrowseSession(.connection(id)) == session else { return }
         telegramCache.revoked.insert(id)
-        localPlaylists.retireTelegram(id)
         telegramCache.forget(id)
         publishSharedPlaces()
         NotificationCenter.default.post(name: .wharfTelegramSignedOut, object: id)

@@ -638,6 +638,7 @@ final class AppModel: ObservableObject {
             .appendingPathComponent("Wharf", isDirectory: true)
         try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        observeTelegramRevocations()
         load()
         publishSharedPlaces()
         #if DEBUG

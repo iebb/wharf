@@ -28,6 +28,14 @@ actor TelegramProviderRegistry {
         return service
     }
 
+    /// Do not recreate a service when examining an old failure. A reconnect
+    /// can replace the instance or sign back in on the existing instance.
+    func stillRevoked(_ loss: TelegramService.Revocation) async -> Bool {
+        let key = loss.connection.uuidString
+        guard case .signedOut = await loss.source.authorizationState() else { return false }
+        return services[key] === loss.source && !closing.contains(key)
+    }
+
     func beginClosing(_ connectionID: UUID) { closing.insert(connectionID.uuidString) }
     func endClosing(_ connectionID: UUID) { closing.remove(connectionID.uuidString) }
     func isClosing(_ connectionID: String) -> Bool { closing.contains(UUID(uuidString: connectionID)?.uuidString ?? connectionID) }
@@ -748,8 +756,8 @@ actor TelegramEngineAdapter {
             let code: String
             switch telegram {
             case .protectedContent: code = "protected"
-            case .notConfigured: code = "telegram-not-configured"
-            case .notSignedIn, .invalidCredentials: code = "auth"
+            case .notConfigured, .invalidCredentials: code = "telegram-not-configured"
+            case .notSignedIn: code = "auth"
             case .mediaUnavailable: code = "notfound"
             case .sendMediaForbidden: code = "denied"
             case .floodWait: code = "flood-wait"
