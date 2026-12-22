@@ -2,7 +2,9 @@ name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
-  ${{ startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && 'Wi-Fi saving: guards, isolated transfer, matched M4A playback and offline replay' ||
+  ${{ startsWith(github.event.head_commit.message, 'Directory checks:') && 'Directory checks (selected fixtures)' ||
+      startsWith(github.event.head_commit.message, 'Playlist checks:') && 'Playlist checks (selected fixtures)' ||
+      startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && 'Wi-Fi saving: guards, isolated transfer, matched M4A playback and offline replay' ||
       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi tagged [storage-ax5]') && 'Tagged song and separate maximum-text Storage (iPhone)' ||
       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi Storage only') && 'Largest text: Music Cache only (iPhone)' ||
       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi retry') && 'Wi-Fi retry: playing, paused and live stops' ||
@@ -36,10 +38,79 @@ env:
         startsWith(github.event.head_commit.message, 'Player checks: queue only') }}
 
 jobs:
+  # A repair push can combine [no-package], [no-app] and [no-ui] in the head message.
+  focused:
+    name: Focused ${{ matrix.lane }} checks
+    if: >-
+      github.repository == 'iebb/wharf' && github.event.repository.private == false && github.run_attempt == '1' &&
+      (startsWith(github.event.head_commit.message, 'Directory checks:') ||
+       startsWith(github.event.head_commit.message, 'Playlist checks:')) &&
+      (!contains(github.event.head_commit.message, '[no-app]') || !contains(github.event.head_commit.message, '[no-ui]') ||
+       (startsWith(github.event.head_commit.message, 'Directory checks:') && !contains(github.event.head_commit.message, '[no-package]')))
+    runs-on: xcode-27
+    timeout-minutes: ${{ matrix.lane == 'package' && 15 || 65 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [package, app, ui]
+        exclude:
+          - lane: ${{ (startsWith(github.event.head_commit.message, 'Playlist checks:') || contains(github.event.head_commit.message, '[no-package]')) && 'package' || 'none' }}
+          - lane: ${{ contains(github.event.head_commit.message, '[no-app]') && 'app' || 'none' }}
+          - lane: ${{ contains(github.event.head_commit.message, '[no-ui]') && 'ui' || 'none' }}
+    env:
+      GOTOOLCHAIN: local
+      TOPIC: ${{ startsWith(github.event.head_commit.message, 'Directory checks:') && 'Directory' || 'Playlist' }}
+    steps:
+      # startsWith is case-insensitive. Check the literal prefix before checkout.
+      - name: Require the exact opt-in
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os
+          with open(os.environ['GITHUB_EVENT_PATH']) as event:
+              message = json.load(event)['head_commit']['message']
+          if not message.startswith(os.environ['TOPIC'] + ' checks:'):
+              raise SystemExit('Expected the exact check prefix')
+          PY
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: matrix.lane != 'package'
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build only the prerequisite library for Simulator
+        if: matrix.lane != 'package'
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          bash Engine/build-library.sh 2>&1 | bash .github/scripts/wifi-guards.sh compile
+      - name: Run selected fixture checks
+        id: checks
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          exec python3 -I -B .github/scripts/focused-checks.py '${{ matrix.lane }}'
+      - name: Keep only validated example screens, including partial results
+        if: "!cancelled() && matrix.lane == 'ui' && steps.checks.outputs.screens == 'true'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wharf-${{ env.TOPIC }}-examples
+          path: |
+            ${{ runner.temp }}/WharfExamples/WharfExample-*.png
+            ${{ runner.temp }}/WharfExamples/WharfExample-*.jpg
+            ${{ runner.temp }}/WharfExamples/WharfExample-*.jpeg
+          if-no-files-found: error
+          retention-days: 2
+
   accounts:
     name: Synthetic account changes
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Directory checks:') &&
+      !startsWith(github.event.head_commit.message, 'Playlist checks:') &&
       !startsWith(github.event.head_commit.message, 'Safety checks:') &&
       !startsWith(github.event.head_commit.message, 'Player checks:') && !startsWith(github.event.head_commit.message, 'Store upgrade:')
     runs-on: xcode-27
@@ -55,6 +126,8 @@ jobs:
     name: ${{ matrix.lane }}
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Directory checks:') &&
+      !startsWith(github.event.head_commit.message, 'Playlist checks:') &&
       (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') || github.run_attempt == '1') &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi follow-up') &&
       (!startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi tagged [storage-ax5]') || github.run_attempt == '1') &&
@@ -318,6 +391,8 @@ jobs:
           startsWith(github.event.head_commit.message, 'Player checks: tablet buttons') && 'Native iPad toolbar hit areas' || 'iPad controls and sidebar' }}
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      !startsWith(github.event.head_commit.message, 'Directory checks:') &&
+      !startsWith(github.event.head_commit.message, 'Playlist checks:') &&
       !startsWith(github.event.head_commit.message, 'Safety checks:') &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi handoff') &&
       !startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') &&
