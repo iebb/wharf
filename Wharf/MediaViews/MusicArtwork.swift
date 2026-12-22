@@ -95,8 +95,7 @@ enum MusicArtwork {
     @concurrent static func telegramDetails(asset: AVURLAsset, filename: String, embedded: Data?, header: TelegramMusicHeader?) async
         -> (tags: AudioTags, image: UIImage?) {
         var tags = await header?.tags() ?? AudioTags()
-        let stem = MusicTitle.display(metadata: nil, filename: filename)
-        tags.title = TelegramTrackPresentation.songTitle(tags.title, filename: filename, stem: stem)
+        tags.title = TelegramTrackPresentation.songTitle(tags.title, filename: filename)
         tags.artist = TelegramTrackPresentation.performer(tags.artist)
         var items: [AVMetadataItem] = []
         if case let .loaded(common) = asset.status(of: .commonMetadata) { items.append(contentsOf: common.prefix(64)) }
@@ -112,7 +111,7 @@ enum MusicArtwork {
             }
             switch item.commonKey {
             case .commonKeyTitle where tags.title == nil:
-                tags.title = TelegramTrackPresentation.songTitle(loadedText(), filename: filename, stem: stem)
+                tags.title = TelegramTrackPresentation.songTitle(loadedText(), filename: filename)
             case .commonKeyArtist where tags.artist == nil:
                 tags.artist = TelegramTrackPresentation.performer(loadedText())
             case .commonKeyArtwork where tags.pictures.count < AudioTags.pictureLimit:

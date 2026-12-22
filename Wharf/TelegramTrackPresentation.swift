@@ -15,19 +15,28 @@ struct TelegramTrackPresentation {
     init(filename: String, listing: EngineAudioMetadata?, active: EngineAudioMetadata? = nil, extra: AudioTags = AudioTags()) {
         let stem = MusicTitle.display(metadata: nil, filename: filename)
         let pair = Self.filenamePair(filename, stem: stem)
-        // An echo of the filename is not a resolved title. Don't split a real
-        // title, even if the tag itself includes a spaced dash.
-        taggedTitle = Self.songTitle(listing?.title, filename: filename, stem: stem)
-            ?? Self.songTitle(active?.title, filename: filename, stem: stem)
-            ?? Self.songTitle(extra.title, filename: filename, stem: stem)
+        // A stem repeated as a tag may just be the file label. An embedded
+        // artist distinct from the presumed prefix disambiguates a real title
+        // such as “Signals - Live” without turning “Signals” into an artist.
+        func resolvedTitle(_ value: String?, embeddedArtist: String? = nil) -> String? {
+            guard let text = Self.songTitle(value, filename: filename) else { return nil }
+            if text == stem && (pair != nil || stem.contains("_")) {
+                guard let performer = Self.performer(embeddedArtist),
+                      pair?.artist.caseInsensitiveCompare(performer) != .orderedSame else { return nil }
+            }
+            return text
+        }
+        let performer = Self.performer(active?.artist) ?? Self.performer(extra.artist)
+        taggedTitle = resolvedTitle(listing?.title)
+            ?? resolvedTitle(active?.title, embeddedArtist: performer)
+            ?? resolvedTitle(extra.title, embeddedArtist: performer)
         title = taggedTitle ?? pair?.title ?? stem
-        artist = Self.performer(listing?.artist) ?? Self.performer(active?.artist) ?? Self.performer(extra.artist) ?? pair?.artist
+        artist = Self.performer(listing?.artist) ?? performer ?? pair?.artist
         duration = Self.validDuration(listing?.duration) ?? Self.validDuration(active?.duration)
     }
 
-    static func songTitle(_ tag: String?, filename: String, stem: String) -> String? {
-        guard let text = AudioTags.cleaned(tag), text.caseInsensitiveCompare(filename) != .orderedSame,
-              text != stem || (!stem.contains(" - ") && !stem.contains("_")) else { return nil }
+    static func songTitle(_ tag: String?, filename: String) -> String? {
+        guard let text = AudioTags.cleaned(tag), text.caseInsensitiveCompare(filename) != .orderedSame else { return nil }
         return text
     }
 

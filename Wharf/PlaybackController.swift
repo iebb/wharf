@@ -381,7 +381,7 @@ final class PlaybackController: ObservableObject {
     func musicPresentation(for file: FileRef) -> (title: String?, artist: String?, duration: Double?, artwork: UIImage?)? {
         guard phase == .ready, !hasVideo, !isRoutedVideo, let current, current.matchesMusicItem(file) else { return nil }
         if telegramLogin != nil || model.isTelegram(file.location) || file.audio?.binding != nil {
-            guard let audio = session?.openedAudio, audio == file.audio || (file.audio == nil && current.id == file.id),
+            guard let audio = session?.openedAudio, audio == file.audio,
                   telegramLogin == model.telegramBrowseSession(file.location), file.telegramSource != nil,
                   audio.matches(session: telegramLogin, directory: file.directory, handle: file.openPath) else { return nil }
         }
@@ -893,6 +893,15 @@ final class PlaybackController: ObservableObject {
                 guard verifiedLogin() else { close(); return }
                 duration = assetDuration ?? verifiedAudio?.duration
                 if let file = current, let verifiedAudio, !hasVideo, !isRoutedVideo {
+                    // Files can open a route before Music lists it. Pin the just-
+                    // verified rendition to this queue occurrence only, preserving
+                    // its UUID and all original routing and version fields.
+                    if file.audio == nil {
+                        guard let index, file.id == folderSource?.file.id, file.telegramSource != nil else { close(); return }
+                        queue[index] = FileRef(location: file.location, directory: file.directory, name: file.name,
+                                               size: file.size, handle: file.handle, modTime: file.modTime,
+                                               audio: verifiedAudio, musicScope: file.musicScope, id: file.id)
+                    }
                     presentTelegramSong(file, listing: verifiedAudio, embedded: metadata)
                 } else {
                     telegramDisplayTitle = nil
@@ -949,7 +958,7 @@ final class PlaybackController: ObservableObject {
                     return
                 }
                 let isVideo = hasVideo
-                if verifiedAudio != nil { useAvailableMusicCover(for: file) }
+                if verifiedAudio != nil, let current { useAvailableMusicCover(for: current) }
                 // Read the single lazy value only here, after the transport
                 // decision. No early fallback pass or second asset open.
                 if !hasVideo || picture != nil {
@@ -1007,6 +1016,8 @@ final class PlaybackController: ObservableObject {
                                 await self.loadOpenedTelegramCover(file: file, audio: verifiedAudio, login: login, id: id)
                                 return
                             }
+                            if let existing = self.artwork?.cgImage, let candidate = image.cgImage,
+                               max(existing.width, existing.height) > max(candidate.width, candidate.height) { return }
                             self.usingTelegramThumbnail = false
                             cover = image
                         } else {
