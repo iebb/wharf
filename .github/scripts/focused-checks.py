@@ -131,6 +131,11 @@ def verify(result, suites, target):
     cases = sum(visit(root) for root in report('tests')['testNodes'])
     for suite in suites:
         print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
+    if TOPIC == 'Playlist':
+        required = ({'LocalPlaylistTests': 12, 'TelegramMusicCoverTests': 2} if target == 'WharfTests'
+                    else {'LocalPlaylistScreens': 3})
+        if passed != required:
+            return False
     return (all(passed.values()) and not any(other.values()) and summary['passedTests'] >= cases
             and not summary['failedTests'] and not summary['skippedTests'] and not summary.get('expectedFailures', 0))
 
@@ -197,7 +202,7 @@ def simulator(lane):
         if lane == 'ui':
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        result = TEMP / 'Focused.xcresult'
+        result = TEMP / f'Focused-{lane}.xcresult'
         cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]

@@ -55,7 +55,8 @@ jobs:
         lane: [package, app, ui]
         exclude:
           - lane: ${{ (startsWith(github.event.head_commit.message, 'Playlist checks:') || contains(github.event.head_commit.message, '[no-package]')) && 'package' || 'none' }}
-          - lane: ${{ contains(github.event.head_commit.message, '[no-app]') && 'app' || 'none' }}
+          - lane: >-
+              ${{ (contains(github.event.head_commit.message, '[no-app]') || startsWith(github.event.head_commit.message, 'Playlist checks: [combined]')) && 'app' || 'none' }}
           - lane: ${{ contains(github.event.head_commit.message, '[no-ui]') && 'ui' || 'none' }}
     env:
       GOTOOLCHAIN: local
@@ -86,7 +87,19 @@ jobs:
           umask 077
           ulimit -c 0
           bash Engine/build-library.sh 2>&1 | bash .github/scripts/wifi-guards.sh compile
+      # With [combined] only the UI job exists. Run both selections here,
+      # sharing compilation but not simulator state, results or screenshots.
+      - name: Check playlist storage, sign-in and Files artwork
+        if: >-
+          matrix.lane == 'ui' && startsWith(github.event.head_commit.message, 'Playlist checks: [combined]')
+        id: playlist_app
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          exec python3 -I -B .github/scripts/focused-checks.py app
       - name: Run selected fixture checks
+        if: "!cancelled() && (success() || steps.playlist_app.outcome == 'failure')"
         id: checks
         shell: bash
         run: |

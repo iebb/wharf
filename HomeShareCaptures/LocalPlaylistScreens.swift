@@ -12,45 +12,28 @@ final class LocalPlaylistScreens: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
-    @MainActor func testPlayingSongThroughColdReplay() async throws {
-        try launch(playing: true)
-        current(remote, timeout: 45)
-        // The first recording lasts 36s. Leave the real player running while
-        // typing; no advance command, fake clock or injected save action.
-        let first = try clock()
-        XCTAssertEqual(first.length, 36)
-        let afterEnd = Date().addingTimeInterval(first.length - first.position + 7)
-        capture("01-Telegram")
+    @MainActor func testPausedMenuAndColdReplay() throws {
+        try launch(playing: true, paused: true)
+        current(remote, state: "Paused", timeout: 75)
+        XCTAssertEqual(try clock().length, 150)
+        capture("01-Paused-Telegram")
         tap("player-options")
-        capture("01b-Menu")
+        capture("01b-Paused-Menu")
         tapMenu("Create a Local Playlist", id: "playlist-create")
         let field = visible(app.textFields["playlist-name"].firstMatch)
-        capture("02a-Draft")
         let summary = app.descendants(matching: .any)["playlist-first-track"].firstMatch
         XCTAssertTrue(summary.waitForExistence(timeout: 5) && summary.label.contains("Lantern Row"))
         field.tap()
         field.typeText(playlistName)
-        try await Task.sleep(for: .seconds(max(0, afterEnd.timeIntervalSinceNow)))
-        XCTAssertTrue(summary.label.contains("Lantern Row"))
-        XCTAssertEqual(field.value as? String, playlistName)
         capture("02-First-Track")
-        let save = visible(app.buttons["playlist-save"].firstMatch)
-        let beforeSave = Date()
-        save.tap()
-        current(remote, title: "Crosswind")
-        // The sheet obscures the transport. Verify the second clock was
-        // already running before Save, not merely that it started afterward.
-        let advanced = try clock()
-        XCTAssertGreaterThan(advanced.position, Date().timeIntervalSince(beforeSave) + 1)
-        capture("03-Advanced")
-
-        // Crosswind's provider does not grant playlist permission.
-        tap("player-options")
-        visible(menuItem("Get Info"))
-        XCTAssertFalse(menuItem("Create a Local Playlist", id: "playlist-create").exists)
-        XCTAssertFalse(menuItem("Add to Playlist", id: "playlist-add").exists)
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.06, dy: 0.8)).tap()
+        tap("playlist-save")
+        capture("03-Saved-Paused")
+        current(remote, state: "Paused")
         tap("Next")
+        current(remote, title: "Crosswind", state: "Paused")
+        tap("Next")
+        current(local, state: "Paused")
+        tap("Play Lantern Row")
         current(local)
         tap("Pause Lantern Row")
         current(local, state: "Paused")
@@ -62,8 +45,8 @@ final class LocalPlaylistScreens: XCTestCase {
         XCTAssertEqual(destination.label, playlistName)
         XCTAssertEqual(destination.value as? String, "1 track")
         destination.tap()
-        current(local, state: "Paused")
         capture("03b-Lyrics")
+        current(local, state: "Paused")
         XCTAssertTrue(app.buttons["Lyrics"].firstMatch.isSelected)
         tap("Minimize Player")
 
@@ -101,11 +84,11 @@ final class LocalPlaylistScreens: XCTestCase {
         capture("07-Saved-Order")
         tap("playlist-play-all")
         current(local)
-        XCTAssertEqual(try clock().length, 72)
+        XCTAssertEqual(try clock().length, 112)
         capture("08-Local-First")
         tap("Next")
         current(remote)
-        XCTAssertEqual(try clock().length, 36)
+        XCTAssertEqual(try clock().length, 150)
         capture("09-Telegram-Next")
 
         // Start again from the row, then remove the upcoming track and the
@@ -139,6 +122,62 @@ final class LocalPlaylistScreens: XCTestCase {
         current(remote)
     }
 
+    @MainActor func testPlayingDraftAcrossNaturalEnd() async throws {
+        try launch(playing: true)
+        current(remote, timeout: 75)
+        // On a busy simulator repeated live queries can outlast the track.
+        // Read the clock, active song and menu button in one accessibility tree.
+        let player = try app.snapshot()
+        var nodes: [any XCUIElementSnapshot] = []
+        @MainActor func visit(_ node: any XCUIElementSnapshot) {
+            nodes.append(node)
+            for child in node.children { visit(child) }
+        }
+        visit(player)
+        XCTAssertTrue(nodes.contains { $0.label == "Lantern Row, Quay Lines" && $0.value as? String == "Playing" })
+        let option = try XCTUnwrap(nodes.first { $0.identifier == "player-options" && $0.isEnabled })
+        let first = try clock(from: nodes.first { $0.label == "Playback Position" }?.value as? String)
+        XCTAssertEqual(first.length, 150)
+        let afterEnd = Date().addingTimeInterval(first.length - first.position + 12)
+        let bounds = player.frame
+        app.coordinate(withNormalizedOffset: CGVector(dx: (option.frame.midX - bounds.minX) / bounds.width,
+                                                       dy: (option.frame.midY - bounds.minY) / bounds.height)).tap()
+        tapMenu("Create a Local Playlist", id: "playlist-create")
+        let field = visible(app.textFields["playlist-name"].firstMatch)
+        let opened = Date()
+        field.tap()
+        field.typeText(playlistName)
+        let summary = app.descendants(matching: .any)["playlist-first-track"].firstMatch
+        XCTAssertTrue(summary.waitForExistence(timeout: 5) && summary.label.contains("Lantern Row"))
+        capture("13-Playing-Draft")
+        // No seek, manual skip, fake clock, or injected save while naming.
+        try await Task.sleep(for: .seconds(max(0, afterEnd.timeIntervalSinceNow)))
+        XCTAssertTrue(summary.label.contains("Lantern Row"))
+        XCTAssertEqual(field.value as? String, playlistName)
+        let save = visible(app.buttons["playlist-save"].firstMatch)
+        let beforeSave = Date()
+        save.tap()
+        capture("14-Advanced")
+        current(remote, title: "Crosswind")
+        let advanced = try clock()
+        XCTAssertEqual(advanced.length, 135)
+        XCTAssertGreaterThan(advanced.position, Date().timeIntervalSince(beforeSave) + 1)
+        XCTAssertLessThan(advanced.position, Date().timeIntervalSince(opened) - 1)
+        tap("Pause Crosswind")
+        current(remote, title: "Crosswind", state: "Paused")
+        tap("player-options")
+        visible(menuItem("Get Info"))
+        XCTAssertFalse(menuItem("Create a Local Playlist", id: "playlist-create").exists)
+        XCTAssertFalse(menuItem("Add to Playlist", id: "playlist-add").exists)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.06, dy: 0.8)).tap()
+        tap("Minimize Player")
+        openList(count: 1)
+        let firstRow = visible(buttons("playlist-track-").firstMatch)
+        XCTAssertEqual(firstRow.label, "Play Lantern Row")
+        XCTAssertEqual(buttons("playlist-track-").count, 1)
+        capture("15-Original-Only")
+    }
+
     @MainActor func testEmptyMusicAndCancel() throws {
         try launch(playing: false)
         text("No Recent Music")
@@ -165,7 +204,7 @@ final class LocalPlaylistScreens: XCTestCase {
         let go = visible(app.buttons["playlist-go-to-music"].firstMatch)
         XCTAssertEqual(go.label, "Go to Music")
         XCTAssertGreaterThanOrEqual(go.frame.height, 44)
-        XCTAssertGreaterThan(go.frame.width, 2 * go.frame.height)
+        XCTAssertGreaterThan(go.frame.width, app.frame.width * 0.70)
         go.tap()
         visible(app.buttons["Browse Folders"].firstMatch)
         tap("playlists")
@@ -182,11 +221,11 @@ final class LocalPlaylistScreens: XCTestCase {
 }
 
 @MainActor private extension LocalPlaylistScreens {
-    func launch(playing: Bool) throws {
+    func launch(playing: Bool, paused: Bool = false) throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
         XCUIDevice.shared.orientation = .portrait
         app.launchEnvironment["WHARF_SAMPLE_PLAYLIST_ROOT"] = UUID().uuidString
-        app.launchEnvironment["WHARF_SAMPLE_PLAYLIST"] = playing ? "playing" : "music"
+        app.launchEnvironment["WHARF_SAMPLE_PLAYLIST"] = playing ? (paused ? "paused" : "playing") : "music"
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-lyrics.onlineConsent.v1", "disabled",
                                "-appearance", playing ? "light" : "dark", "-UIPreferredContentSizeCategoryName",
                                playing ? "UICTContentSizeCategoryL" : "UICTContentSizeCategoryXXXL"]
@@ -203,7 +242,11 @@ final class LocalPlaylistScreens: XCTestCase {
     }
 
     func clock() throws -> (position: Double, length: Double) {
-        let spoken = try XCTUnwrap(app.descendants(matching: .any)["Playback Position"].firstMatch.value as? String)
+        try clock(from: app.descendants(matching: .any)["Playback Position"].firstMatch.value as? String)
+    }
+
+    func clock(from value: String?) throws -> (position: Double, length: Double) {
+        let spoken = try XCTUnwrap(value)
         let parts = spoken.components(separatedBy: " of ")
         XCTAssertEqual(parts.count, 2)
         func seconds(_ part: String?) throws -> Double {
@@ -215,11 +258,11 @@ final class LocalPlaylistScreens: XCTestCase {
         return try (seconds(parts.first), seconds(parts.last))
     }
 
-    func openList() {
+    func openList(count: Int = 2) {
         tap("playlists")
         let row = visible(buttons("playlist-row-").firstMatch)
         XCTAssertEqual(row.label, playlistName)
-        XCTAssertEqual(row.value as? String, "2 tracks")
+        XCTAssertEqual(row.value as? String, count == 1 ? "1 track" : "\(count) tracks")
         row.tap()
         visible(app.buttons["playlist-play-all"].firstMatch)
     }
