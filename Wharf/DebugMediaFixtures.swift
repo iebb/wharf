@@ -4,8 +4,9 @@ import AVFoundation
 import ImageIO
 import UIKit
 import UniformTypeIdentifiers
+import WharfTelegram
 
-/// Synthetic media for simulator checks (WHARF_UI_FIXTURES=1 only). Nothing
+/// Synthetic media for opt-in simulator checks. Nothing
 /// here ships in a release build.
 enum DebugMediaFixtures {
     static func make(in folder: URL) async {
@@ -197,7 +198,7 @@ enum DebugMediaFixtures {
         CGImageDestinationFinalize(destination)
     }
 
-    private static func albumArt(title: String, hue: CGFloat) -> Data {
+    static func albumArt(title: String, hue: CGFloat) -> Data {
         let format = UIGraphicsImageRendererFormat()
         // One genuinely large, embedded JPEG and one intentionally small
         // one, both drawn from the same 400-point layout at export time.
@@ -376,4 +377,75 @@ enum DebugMediaFixtures {
         try await export.export(to: url, as: .m4a)
     }
 }
+
+#if targetEnvironment(simulator)
+/// A local-only player entry for native captures. No connection is installed
+/// in the regular app model, and both the stream and thumbnail are injected.
+enum DebugSongSample: String, Sendable {
+    case tagged, filename, untagged
+
+    static let launch = ProcessInfo.processInfo.environment["WHARF_SAMPLE_SONG"].flatMap(DebugSongSample.init(rawValue:))
+
+    var name: String { self == .filename ? "East,西 - Night-Train.m4a" : "星雲_便り_試聴版.m4a" }
+
+    @MainActor func playback(model: AppModel) -> PlaybackController {
+        let url = model.localRoot.appending(path: name)
+        let thumbnail = self == .filename ? DebugMediaFixtures.albumArt(title: "Night-Train", hue: 0.68) : nil
+        return PlaybackController(model: model, telegramNetwork: .metered, telegramCoverFetch: { _, _, _, _, _ in thumbnail },
+                                  telegramOpen: { _, _, _, expected in
+            StreamSession(id: "telegram-stream-" + UUID().uuidString, url: url, size: nil, seekable: true, openedAudio: expected)
+        })
+    }
+
+    @MainActor func open(model: AppModel, viewer: ViewerCenter) async throws {
+        let id = UUID()
+        model.connections = [Connection(id: id, name: "Telegram", service: .telegram, address: "", port: nil, user: "42",
+                                        share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
+        let location = LocationRef.connection(id)
+        guard let session = model.telegramBrowseSession(location) else { throw CancellationError() }
+        let folder = TelegramFolder(peer: TelegramPeer(kind: .basicGroup, id: 9))
+        let directory = try TelegramRoute.folder(folder).component()
+        let route = TelegramRoute.media(TelegramMediaID(folder: folder, messageID: 1, attachment: "document:11"))
+        let binding = TelegramMusicBinding(session: session, directory: directory, handle: try route.component(),
+                                           revision: "sample", token: UUID(), isCurrent: { true })
+        let audio = EngineAudioMetadata(title: self == .tagged ? name : nil, artist: nil, duration: 45,
+                                        artworkKey: self == .filename ? binding.artworkKey : nil,
+                                        revisionKey: binding.revision, binding: binding)
+        let url = model.localRoot.appending(path: name)
+        try await write(to: url)
+        try Task.checkCancellation()
+        let item = EngineItem(name: name, path: try route.appending(to: directory), isDir: false, size: 0, hasSize: false, audio: audio)
+        viewer.open(item, location: location, directory: directory, siblings: [item])
+    }
+
+    func write(to url: URL) async throws {
+        let lyrics = AVMutableMetadataItem()
+        lyrics.identifier = .iTunesMetadataLyrics
+        lyrics.value = """
+        [00:00.00]作曲：月灯工房
+        [00:04.00]青い星を数えて
+        [00:10.00]小さな切手を貼る
+        [00:16.00]雲の向こうの町まで
+        [00:23.00]手紙はそっと届く
+        [00:31.00]明け方の窓辺に
+        [00:38.00]青い星がひとつ
+        """ as NSString
+        var tags: [AVMetadataItem] = [lyrics]
+        if self == .tagged {
+            let title = AVMutableMetadataItem()
+            title.identifier = .commonIdentifierTitle
+            title.value = "星雲の便り" as NSString
+            let artist = AVMutableMetadataItem()
+            artist.identifier = .commonIdentifierArtist
+            artist.value = "藍色カルテット" as NSString
+            let cover = AVMutableMetadataItem()
+            cover.identifier = .iTunesMetadataCoverArt
+            cover.dataType = kCMMetadataBaseDataType_JPEG as String
+            cover.value = DebugMediaFixtures.albumArt(title: "星雲の便り", hue: 0.58) as NSData
+            tags += [title, artist, cover]
+        }
+        try await DebugMediaFixtures.writeAudio(to: url, seconds: 45, frequency: 262, tags: tags)
+    }
+}
+#endif
 #endif

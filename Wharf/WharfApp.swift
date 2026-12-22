@@ -8,6 +8,16 @@ struct WharfApp: App {
     @StateObject private var viewer: ViewerCenter
 
     init() {
+        #if DEBUG && targetEnvironment(simulator)
+        if let sample = DebugSongSample.launch {
+            let model = AppModel(isolatedRoot: URL.temporaryDirectory.appending(path: UUID().uuidString))
+            let playback = sample.playback(model: model)
+            _model = StateObject(wrappedValue: model)
+            _playback = StateObject(wrappedValue: playback)
+            _viewer = StateObject(wrappedValue: ViewerCenter(model: model, playback: playback))
+            return
+        }
+        #endif
         LyricActivity.cleanUpAbandonedSessions()
         let model = AppModel()
         let playback = PlaybackController(model: model)
@@ -16,9 +26,20 @@ struct WharfApp: App {
         _viewer = StateObject(wrappedValue: ViewerCenter(model: model, playback: playback))
     }
 
+    @ViewBuilder private var root: some View {
+        #if DEBUG && targetEnvironment(simulator)
+        if let sample = DebugSongSample.launch {
+            Color.clear.tint(WharfColor.accent).viewerRoot()
+                .task { try? await sample.open(model: model, viewer: viewer) }
+        } else { RootView() }
+        #else
+        RootView()
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
-            RootView()
+            root
                 .environmentObject(model)
                 .environmentObject(playback)
                 .environmentObject(viewer)

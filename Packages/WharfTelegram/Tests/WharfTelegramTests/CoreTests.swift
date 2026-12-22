@@ -83,6 +83,39 @@ private extension TelegramService {
         #expect(edited.item.audio?.revisionKey != mapped.item.audio?.revisionKey)
     }
 
+    @Test func ordinaryMusicDocumentKeepsKindAndOwnsInlineCoverWithoutTags() async throws {
+        let folder = TelegramFolder(peer: peer)
+        let service = SessionBoundaryTests().service()
+        await service.testMusicOwner(42)
+        let name = "East,西 - Night-Train.m4a"
+        let file = TL.DocumentAttributeType.documentAttributeFilename(TL.DocumentAttributeFilename(fileName: name))
+        let inline = TL.PhotoSizeType.photoCachedSize(TL.PhotoCachedSize(type: "s", w: 60, h: 60, bytes: Data([1, 2])))
+        let mapped = try #require(TelegramService.mapMedia(document([file], thumbs: [inline]), folder: folder, protected: false))
+        let song = await service.remember(mapped)
+        #expect(song.kind == .document && song.fileName == name && song.originalName == name)
+        #expect(song.audio?.title == nil && song.audio?.artist == nil && song.duration == nil)
+        let token = try #require(song.audio?.rendition)
+        let key = try #require(song.audio?.artworkKey)
+        #expect(try await service.thumbnail(song.id) == nil)
+        let bytes = try await service.loadMusicArtwork(song.id, matching: key, allowsRemote: false) { _, _, _ in
+            Issue.record("Inline document artwork must be satisfied locally")
+            return Data()
+        }
+        #expect(bytes == Data([1, 2]))
+        let bare = try #require(TelegramService.mapMedia(document([file]), folder: folder, protected: false))
+        let edited = await service.remember(bare)
+        #expect(!token.isCurrent && edited.audio?.rendition?.isCurrent == true)
+        #expect(edited.audio?.artworkKey == nil && edited.audio?.revisionKey != song.audio?.revisionKey)
+        let note = TL.DocumentAttributeType.documentAttributeFilename(TL.DocumentAttributeFilename(fileName: "Lyrics.txt"))
+        #expect(TelegramService.mapMedia(document([note], thumbs: [inline]), folder: folder, protected: false)?.item.audio == nil)
+        let voice = TL.DocumentAttributeType.documentAttributeAudio(TL.DocumentAttributeAudio(voice: true, duration: 7))
+        #expect(TelegramService.mapMedia(document([file, voice], thumbs: [inline]), folder: folder, protected: false)?.item.audio == nil)
+        let artistOnly = TL.DocumentAttributeType.documentAttributeAudio(TL.DocumentAttributeAudio(duration: 0, title: " ", performer: " Mint Trio "))
+        let tagged = try #require(TelegramService.mapMedia(document([file, artistOnly], thumbs: [inline]), folder: folder, protected: false))
+        #expect(tagged.item.kind == .audio && tagged.item.duration == nil)
+        #expect(tagged.item.audio?.artist == "Mint Trio" && tagged.item.audio?.title == nil && tagged.item.audio?.artworkKey != nil)
+    }
+
     @Test func audioRevisionAllowsRefreshedFileReferenceButRejectsReplacement() throws {
         let folder = TelegramFolder(peer: peer)
         let attributes: [TL.DocumentAttributeType] = [.documentAttributeAudio(TL.DocumentAttributeAudio(duration: 194))]

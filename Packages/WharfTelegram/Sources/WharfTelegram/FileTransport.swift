@@ -145,11 +145,11 @@ extension TelegramService {
         return try await performRead(accountID: token.accountID) { _ in
             try Task.checkCancellation()
             try self.checkRendition(token, for: id)
-            guard let reference = self.mediaCache[id], reference.item.kind == .audio,
+            guard let reference = self.mediaCache[id], reference.item.kind == .audio || reference.item.kind == .document,
                   reference.item.audio?.artworkKey == key, let size = reference.thumbnailSize,
                   size > 0, size <= Self.musicArtworkByteLimit else { return nil }
             if let bytes = reference.thumbnailBytes { return bytes.count == size ? bytes : nil }
-            guard allowsRemote, case let .inputDocumentFileLocation(cover)? = reference.thumbnailLocation,
+            guard reference.item.kind == .audio, allowsRemote, case let .inputDocumentFileLocation(cover)? = reference.thumbnailLocation,
                   !cover.thumbSize.isEmpty, id.attachment == "document:\(cover.id)" else { return nil }
             // Non-precise getFile limits must divide 1 MiB and be a multiple of 4 KiB.
             var limit: Int32 = 4096
@@ -166,7 +166,7 @@ extension TelegramService {
         try await perform {
             var reference = try await self.cachedReference(id)
             // Songs require the exact, bounded, owner-checked music path.
-            guard reference.item.kind != .audio else { return nil }
+            guard reference.item.kind != .audio, reference.item.audio == nil else { return nil }
             if let bytes = reference.thumbnailBytes { return bytes }
             guard var location = reference.thumbnailLocation else { return nil }
             for attempt in 0..<2 {
@@ -185,7 +185,7 @@ extension TelegramService {
                 }
                 catch let e as MTProtoRPCError where Self.expiredReference(e.message) && attempt == 0 {
                     reference = try await self.refreshReference(reference.item.id)
-                    guard reference.item.kind != .audio else { return nil }
+                    guard reference.item.kind != .audio, reference.item.audio == nil else { return nil }
                     if let bytes = reference.thumbnailBytes { return bytes }
                     guard let refreshed = reference.thumbnailLocation else { return nil }
                     location = refreshed

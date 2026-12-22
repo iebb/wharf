@@ -560,7 +560,7 @@ private struct PlaybackTrackRow: View {
         let visibleID = telegram && artworkVisible ? store.telegramMusicArtworkTaskID(for: item) : nil
         let thumbnail = telegram ? (loadedArtwork?.id == visibleID ? loadedArtwork?.image : nil) : slot?.thumbnail
         TrackRow(filename: item.name, details: slot?.details, active: activeTags,
-                 telegram: telegram ? TelegramTrackPresentation(item: item, active: activeTags) : nil,
+                 telegram: telegram ? TelegramTrackPresentation(filename: item.name, listing: store.telegramMusicMetadata(for: item), active: activeTags) : nil,
                  artwork: active?.artwork ?? thumbnail, grouped: grouped, columns: columns, albumArtist: albumArtist,
                  hasLinkedLyrics: hasLinkedLyrics, nowPlaying: nowPlaying, playing: nowPlaying && playback.isPlaying, buffering: nowPlaying && playback.isBuffering,
                  selecting: selecting, selected: selected)
@@ -732,30 +732,6 @@ struct MusicHeader: View {
     }
 }
 
-/// Display and search only. Telegram's listing wins; same-revision playback
-/// can fill in missing fields without changing the file or the folder order.
-struct TelegramTrackPresentation {
-    let title: String
-    let artist: String?
-    let duration: Double?
-
-    init(item: EngineItem, active: EngineAudioMetadata? = nil) {
-        title = MusicTitle.display(metadata: AudioTags.cleaned(item.audio?.title) ?? AudioTags.cleaned(active?.title), filename: item.name)
-        artist = AudioTags.cleaned(item.audio?.artist) ?? AudioTags.cleaned(active?.artist)
-        duration = Self.validDuration(item.audio?.duration) ?? Self.validDuration(active?.duration)
-    }
-
-    static func validDuration(_ value: Double?) -> Double? {
-        guard let value, value.isFinite, value > 0 else { return nil }
-        return value
-    }
-
-    var subtitle: String? {
-        let fields = [artist, MediaText.duration(duration)].compactMap { $0 }
-        return fields.isEmpty ? nil : fields.joined(separator: " · ")
-    }
-}
-
 struct TrackRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -779,7 +755,10 @@ struct TrackRow: View {
     private var title: String {
         telegram?.title ?? MusicTitle.display(metadata: AudioTags.cleaned(details?.title) ?? active?.title, filename: filename)
     }
-    private var artist: String? { telegram?.artist ?? AudioTags.cleaned(details?.artist) ?? AudioTags.cleaned(active?.artist) }
+    private var artist: String? {
+        if let telegram { return telegram.artist }
+        return AudioTags.cleaned(details?.artist) ?? AudioTags.cleaned(active?.artist)
+    }
     private var album: String? { AudioTags.cleaned(details?.album) }
     private var duration: Double? {
         if let telegram { return telegram.duration }

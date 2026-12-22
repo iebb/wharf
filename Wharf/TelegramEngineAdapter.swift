@@ -327,7 +327,8 @@ actor TelegramEngineAdapter {
     }
 
     nonisolated static func audioMetadata(for item: TelegramMediaItem, root: String, session: TelegramBrowseSession?) throws -> EngineAudioMetadata? {
-        guard item.kind == .audio, let audio = item.audio, let session else { return nil }
+        guard item.kind == .audio || (item.kind == .document && ViewerRouter.route(for: item.fileName) == .audio),
+              let audio = item.audio, let session else { return nil }
         guard let token = audio.rendition, token.accountID == session.ownerID, token.isCurrent,
               let revision = audio.revisionKey, !revision.isEmpty, item.id.attachment.hasPrefix("document:"),
               let parent = try TelegramRoute.decode(root), !parent.topics, parent.media == nil, parent.folder == item.id.folder else {
@@ -340,6 +341,11 @@ actor TelegramEngineAdapter {
                                    duration: item.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
                                    artworkKey: audio.artworkKey == nil ? nil : binding.artworkKey,
                                    revisionKey: revision, binding: binding)
+    }
+
+    /// In-memory only, never a Telegram operation or a read from the stream.
+    func takeMusicHeader(stream: String, matching audio: EngineAudioMetadata) async -> TelegramMusicHeader? {
+        await streams[stream]?.1.takeMusicHeader(matching: audio)
     }
 
     /// Only a listed, pinned message in this chat. Never resolve a name or

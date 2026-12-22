@@ -140,6 +140,7 @@ final class PlayerQueueOrder {
 
 private struct PlayerQueueRow: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var playback: PlaybackController
     @Environment(\.dynamicTypeSize) private var typeSize
     let file: FileRef
     let position: Int
@@ -157,7 +158,7 @@ private struct PlayerQueueRow: View {
         // listing tags stay available across a thumbnail clear, never its art.
         let lookup = originalSource == nil || originalSource == current?.source ? current : nil
         let disk = cleared || lookup?.source.session != nil ? nil : lookup
-        let match = lookup?.telegramPeek(in: model, includeImage: !cleared) ?? (loaded?.lookup == disk ? loaded : nil)
+        let match = lookup?.telegramPeek(in: model, includeImage: !cleared, playback: playback) ?? (loaded?.lookup == disk ? loaded : nil)
         let title = MusicTitle.display(metadata: match?.title, filename: file.name)
         let tag = match?.artist?.trimmingCharacters(in: .whitespacesAndNewlines)
         let artist = tag?.isEmpty == false ? tag : nil
@@ -262,14 +263,18 @@ struct PlayerQueueLookup: Equatable {
         imageGeneration = model.telegramCache.imageGeneration
     }
 
-    @MainActor func telegramPeek(in model: AppModel, includeImage: Bool) -> Result? {
+    @MainActor func telegramPeek(in model: AppModel, includeImage: Bool, playback: PlaybackController? = nil) -> Result? {
         guard let session = source.session, session == model.telegramBrowseSession(file.location),
               source.placeRevision == model.placeRevisions[file.location],
               imageGeneration == model.telegramCache.imageGeneration, let audio = file.audio,
               audio.matches(session: session, directory: file.directory, handle: file.openPath) else { return nil }
-        let image = includeImage ? model.cachedTelegramMusicCover(location: file.location, path: file.openPath,
-                                                                  artworkKey: audio.artworkKey) : nil
-        return Result(lookup: self, title: audio.title, artist: audio.artist, duration: audio.duration, image: image)
+        let active = playback?.musicPresentation(for: file)
+        let cached = includeImage && audio.artworkKey == audio.binding?.artworkKey
+            ? model.cachedTelegramMusicCover(location: file.location, path: file.openPath, artworkKey: audio.artworkKey) : nil
+        let tags = active.map { EngineAudioMetadata(title: $0.title, artist: $0.artist, duration: $0.duration, artworkKey: nil) }
+        let song = TelegramTrackPresentation(filename: file.name, listing: audio, active: tags)
+        return Result(lookup: self, title: song.title, artist: song.artist, duration: song.duration,
+                      image: includeImage ? active?.artwork ?? cached : nil)
     }
 
     @MainActor func diskPeek(in model: AppModel, cache: MediaDetailsCache? = nil) async -> Result? {

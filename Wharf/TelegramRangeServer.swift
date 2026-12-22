@@ -37,6 +37,38 @@ struct TelegramHTTPRange: Equatable, Sendable {
     struct InvalidRange: Error {}
 }
 
+/// A single-use view of the contiguous beginning AVPlayer already requested.
+/// No file, URL or range source is available to this parser. Never fill gaps,
+/// keep a whole recording, or retain bytes after playback takes its snapshot.
+struct TelegramMusicHeader: Sendable {
+    private let limit: Int
+    private var bytes: [UInt8] = []
+
+    init(size: Int64) {
+        limit = min(MediaLimits.audioWindow, Int(max(1, size) - 1))
+    }
+
+    mutating func observe(_ data: Data, offset: Int64) {
+        let count = bytes.count
+        guard count < limit, offset >= 0, offset <= Int64(count) else { return }
+        bytes.append(contentsOf: data.dropFirst(count - Int(offset)).prefix(limit - count))
+    }
+
+    @concurrent func tags() async -> AudioTags {
+        guard !Task.isCancelled, !bytes.isEmpty else { return AudioTags() }
+        let start = ID3Reader.tagSize(bytes) ?? 0
+        let id3 = start > 0 ? ID3Reader.parse(bytes) : AudioTags()
+        let view = ByteView(bytes)
+        if ISOBoxes.isISOBMFF(view), let moov = ISOBoxes.children(view, from: 0, to: bytes.count).first(where: { $0.type == "moov" }) {
+            return MP4TagReader.parseMoov(Array(bytes[moov.start..<ISOBoxes.end(moov, within: bytes.count)]))
+        }
+        if FLACReader.isFLAC(view, at: start) {
+            return FLACReader.parse(bytes, start: start).tags.merged(with: id3)
+        }
+        return id3
+    }
+}
+
 /// One ephemeral IPv4 loopback listener per stream. A send must drain before
 /// another bounded Telegram read starts; no media is prefetched on open/HEAD.
 actor TelegramRangeServer {
@@ -49,6 +81,7 @@ actor TelegramRangeServer {
     private let item: TelegramMediaItem
     private let expectedAccountID: Int64?
     private let openedAudio: EngineAudioMetadata?
+    private var musicHeader: TelegramMusicHeader?
     private let queue = DispatchQueue(label: "ad.neko.wharf.telegram.range")
     private var listener: NWListener?
     private var startup: CheckedContinuation<UInt16, Error>?
@@ -70,6 +103,13 @@ actor TelegramRangeServer {
         self.item = item
         self.expectedAccountID = expectedAccountID
         self.openedAudio = openedAudio
+        if openedAudio != nil { musicHeader = TelegramMusicHeader(size: item.size) }
+    }
+
+    func takeMusicHeader(matching audio: EngineAudioMetadata) -> TelegramMusicHeader? {
+        guard !closed, openedAudio == audio, openedAudio?.binding?.isCurrent() == true else { return nil }
+        defer { musicHeader = nil }
+        return musicHeader
     }
 
     func open() async throws -> EngineData {
@@ -126,6 +166,7 @@ actor TelegramRangeServer {
 
     func close() {
         closed = true
+        musicHeader = nil
         startup?.resume(throwing: CancellationError()); startup = nil
         listener?.cancel(); listener = nil
         for (connection, task) in clients.values { task.cancel(); connection.cancel() }
@@ -299,6 +340,7 @@ actor TelegramRangeServer {
         bytes += Int64(data.count)
         try Task.checkCancellation()
         guard data.count <= length else { throw Self.incompleteRead }
+        musicHeader?.observe(data, offset: offset)
         return data
     }
 }

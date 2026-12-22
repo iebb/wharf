@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import MediaPlayer
 import Synchronization
 import Testing
 import UIKit
@@ -34,6 +35,41 @@ struct TelegramMusicCoverTests {
         track.audio?.artist = nil
         track.audio?.duration = 51
         #expect(TelegramTrackPresentation(item: track).subtitle == MediaText.duration(51))
+    }
+
+    @Test func filenamePairIsDisplayOnlyAndNeverOverridesRealFields() {
+        let name = "East,西 - Night-Train.m4a"
+        var track = item(name)
+        let bare = TelegramTrackPresentation(item: track)
+        #expect(bare.title == "Night-Train" && bare.artist == "East,西")
+        #expect(bare.taggedTitle == nil)
+        #expect(track.name == name && track.path == name && track.audio == nil)
+        #expect(LyricsSidecar.candidates(for: name) == ["East,西 - Night-Train.lrc", "East,西 - Night-Train.LRC"])
+        let untagged = SongMetadata().lyricsMetadata(duration: 70)
+        #expect(untagged.title.isEmpty && untagged.artist.isEmpty)
+        let active = EngineAudioMetadata(title: "Paper Kites", artist: "Plum Quartet", duration: 70, artworkKey: nil)
+        track.audio = EngineAudioMetadata(title: "  \(name) ", artist: " Mint Trio ", duration: nil, artworkKey: "inline")
+        let artistOnly = TelegramTrackPresentation(item: track)
+        #expect(artistOnly.title == "Night-Train" && artistOnly.artist == "Mint Trio")
+        let mixed = TelegramTrackPresentation(item: track, active: active)
+        #expect(mixed.title == "Paper Kites" && mixed.artist == "Mint Trio")
+        #expect(mixed.duration == 70 && track.audio?.artworkKey == "inline")
+        track.audio?.title = "Amber - Alt Mix"
+        track.audio?.artist = "  "
+        let titleOnly = TelegramTrackPresentation(item: track)
+        #expect(titleOnly.title == "Amber - Alt Mix" && titleOnly.artist == "East,西")
+        #expect(TelegramTrackPresentation(item: track, active: active).artist == "Plum Quartet")
+        track.audio?.title = "East,西 - Night-Train"
+        track.audio?.artist = "Telegram"
+        #expect(TelegramTrackPresentation(item: track).title == "Night-Train")
+        #expect(TelegramTrackPresentation(item: track).artist == "East,西")
+    }
+
+    @Test(arguments: ["星雲_便り_試聴版", "Sailor-Cloud", "Sailor — Cloud", "01 - Cloud", "Cloud - 42",
+                      "Sailor - Cloud - Take", "Sailor - ", " - Cloud", "Old/Sailor - Cloud", "Telegram - Cloud"])
+    func uncertainNamesStayNeutral(stem: String) {
+        let track = TelegramTrackPresentation(item: item(stem + ".mp3"))
+        #expect(track.title == stem && track.artist == nil && track.subtitle == nil)
     }
 
     @Test func telegramMusicSearchCombinesLoadedDisplayTagsWithExistingSearchHits() {
@@ -370,6 +406,122 @@ struct TelegramMusicCoverTests {
         model.telegramCache.invalidateFolderSession(session.connection)
         #expect(playback.artwork == nil && playback.queue.isEmpty)
     }
+
+    #if targetEnvironment(simulator)
+    @Test(arguments: [DebugSongSample.tagged, .filename, .untagged])
+    @MainActor func coverAndLyricsKeepTheSameSongAndIgnoreCredits(sample: DebugSongSample) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let model = AppModel(isolatedRoot: root)
+        let playback = sample.playback(model: model)
+        let viewer = ViewerCenter(model: model, playback: playback)
+        defer { playback.close(); try? FileManager.default.removeItem(at: root) }
+        try await sample.open(model: model, viewer: viewer)
+        try #require(await wait { playback.phase == .ready })
+        playback.pause()
+        await playback.pendingArtworkUpdate?.value
+        try #require(await wait {
+            if case .loaded(let lyrics) = playback.lyrics.state {
+                return lyrics.isSynced && lyrics.activeLine(at: 0)?.text == "作曲：月灯工房"
+            }
+            return false
+        })
+        let file = try #require(playback.current)
+        let expected: (String, String?) = switch sample {
+        case .tagged: ("星雲の便り", "藍色カルテット")
+        case .filename: ("Night-Train", "East,西")
+        case .untagged: ("星雲_便り_試聴版", nil)
+        }
+        let (title, artist) = expected
+        let id = playback.itemID
+        #expect(file.name == sample.name && file.openPath != file.name)
+        #expect(playback.embeddedTitle == (sample == .tagged ? title : nil))
+        for section in [PlayerSection.cover, .lyrics, .queue, .cover] {
+            viewer.playerSection = section
+            #expect(playback.current == file && playback.itemID == id)
+            #expect(playback.title == title && playback.artist == artist)
+            #expect((playback.artwork != nil) == (sample != .untagged))
+            let active = try #require(playback.musicPresentation(for: file))
+            let tags = EngineAudioMetadata(title: active.title, artist: active.artist, duration: active.duration, artworkKey: nil)
+            let row = TelegramTrackPresentation(filename: file.name, listing: file.audio, active: tags)
+            #expect(row.title == title && row.artist == artist && active.artwork === playback.artwork)
+        }
+        let lookup = try #require(PlayerQueueLookup(file: file, model: model))
+        let repeated = try #require(lookup.telegramPeek(in: model, includeImage: true, playback: playback))
+        #expect(repeated.title == title && repeated.artist == artist && repeated.image === playback.artwork)
+        let info = try #require(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        #expect(info[MPMediaItemPropertyTitle] as? String == title)
+        #expect(info[MPMediaItemPropertyArtist] as? String == artist)
+        #expect((info[MPMediaItemPropertyArtwork] != nil) == (sample != .untagged))
+    }
+
+    @Test @MainActor func musicRowQueueAndColdOpenUseOnlyTheirOwnCurrentCover() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, location, directory, session, listed) = try telegramCoverFixture(isolatedRoot: root)
+        var first = listed
+        first.name = "East,西 - Night-Train.m4a"
+        first.audio?.title = nil
+        first.audio?.artist = nil
+        let folder = try #require(TelegramRoute.decode(directory)?.folder)
+        var second = first
+        second.path = try TelegramRoute.media(TelegramMediaID(folder: folder, messageID: 2, attachment: "document:99")).appending(to: directory)
+        second.audio = try metadata(second.path, session: session, revision: "Second")
+        second.audio?.title = "Brass Sky"
+        second.audio?.artworkKey = nil
+        let store = MediaFolderStore()
+        store.begin(model: model, location: location, path: directory)
+        #expect(store.telegramMusicMetadata(for: first) == first.audio)
+        let image = cover(.purple)
+        let cached = await model.telegramMusicCover(location: location, directory: directory, item: first, session: session,
+                                                    network: .metered, isOffline: { true }) { _, _, _, _, remote in
+            #expect(!remote)
+            return image
+        }
+        try #require(cached != nil)
+        let file = FileRef(first, location: location, directory: directory)
+        let other = FileRef(second, location: location, directory: directory)
+        let lookup = try #require(PlayerQueueLookup(file: file, model: model))
+        let peek = try #require(lookup.telegramPeek(in: model, includeImage: true))
+        #expect(peek.title == "Night-Train" && peek.artist == "East,西" && peek.image === cached)
+        let otherLookup = try #require(PlayerQueueLookup(file: other, model: model))
+        #expect(otherLookup.telegramPeek(in: model, includeImage: true)?.image == nil)
+        let url = model.localRoot.appending(path: "Synthetic.m4a")
+        try await DebugMediaFixtures.writeAudio(to: url, seconds: 8, frequency: 220, tags: [])
+        let opened = try #require(first.audio)
+        let playback = PlaybackController(model: model, telegramNetwork: .metered, telegramCoverFetch: { _, _, _, _, _ in
+            Issue.record("A cached or absent cover cannot request another thumbnail")
+            return nil
+        }, telegramOpen: { _, _, login, expected in
+            #expect(login == session)
+            return StreamSession(id: "telegram-stream-" + UUID().uuidString, url: url, size: nil, seekable: true,
+                                 openedAudio: expected ?? opened)
+        })
+        defer { playback.close() }
+        let viewer = ViewerCenter(model: model, playback: playback)
+        viewer.open(first, location: location, directory: directory, siblings: [first, second])
+        try #require(await wait { playback.phase == .ready && playback.artwork != nil })
+        #expect(playback.artwork === cached && playback.artist == "East,西")
+        let oldInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo
+        let oldArtwork = try #require(oldInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)
+        playback.pause()
+        playback.next()
+        try #require(await wait { playback.phase == .ready && playback.current?.openPath == other.openPath })
+        await playback.pendingArtworkUpdate?.value
+        #expect(playback.title == "Brass Sky" && playback.artist == "Invented Artist" && playback.artwork == nil)
+        #expect(playback.musicPresentation(for: file) == nil)
+        #expect(oldArtwork.image(at: CGSize(width: 16, height: 16))?.cgImage == nil)
+        // Files can open a route without a listing. Only the exact stream's
+        // verified binding authorizes a memory cover, never the old filename.
+        first.audio = nil
+        viewer.open(first, location: location, directory: directory, siblings: [])
+        try #require(await wait { playback.phase == .ready && playback.artwork != nil })
+        #expect(playback.artwork === cached && playback.artist == "East,西")
+        model.telegramCache.invalidateFolderSession(session.connection)
+        #expect(playback.artist == nil && playback.artwork == nil && playback.queue.isEmpty)
+        #expect(store.telegramMusicMetadata(for: second) == nil)
+        #expect(lookup.telegramPeek(in: model, includeImage: true) == nil)
+    }
+    #endif
 
     @MainActor private func wait(_ condition: () -> Bool) async -> Bool {
         let deadline = ContinuousClock.now + .seconds(8)

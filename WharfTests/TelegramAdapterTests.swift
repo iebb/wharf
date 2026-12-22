@@ -110,6 +110,13 @@ struct TelegramAdapterTests {
         let request = EngineRequest(op: "streamOpen", telegramBrowseSession: login, expectedAudio: tagged.audio)
         let encoded = try JSONEncoder().encode(request)
         #expect(String(decoding: encoded, as: UTF8.self) == #"{"op":"streamOpen"}"#)
+        var document = media
+        document.kind = .document
+        document.audio = TelegramAudioMetadata(artworkKey: "inline", revisionKey: "sample")
+        // A supported file must have the same verifiable token as attributed audio.
+        #expect(throws: CancellationError.self) { try TelegramEngineAdapter.engineItem(document, root: root, session: login) }
+        document.fileName = "Notes.txt"
+        #expect(try TelegramEngineAdapter.engineItem(document, root: root, session: login).audio == nil)
         var voice = media
         voice.kind = .voice
         #expect(try TelegramEngineAdapter.engineItem(voice, root: root).audio == nil)

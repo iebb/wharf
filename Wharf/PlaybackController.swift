@@ -144,7 +144,12 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var seekable = false
     @Published private(set) var embeddedTitle: String?
     @Published private(set) var artist: String?
-    @Published private(set) var artwork: UIImage?
+    @Published private(set) var artwork: UIImage? {
+        didSet {
+            telegramArtworkScope?.retire()
+            telegramArtworkScope = nil
+        }
+    }
     @Published private(set) var hasVideo = false
     @Published private(set) var multipleRoutes = false
     @Published private(set) var rate: Float = 1
@@ -209,6 +214,8 @@ final class PlaybackController: ObservableObject {
     private var telegramLogin: TelegramBrowseSession?
     private var telegramImageGeneration: UUID?
     private var usingTelegramThumbnail = false
+    private var telegramDisplayTitle: String?
+    private var telegramArtworkScope: MusicScope?
     private var stagedEmail: (fileID: UUID, preview: EmailPreviewFile)?
     var isPlayingEmail: Bool { stagedEmail != nil }
 
@@ -316,6 +323,7 @@ final class PlaybackController: ObservableObject {
     var hasNext: Bool { index.map { $0 + 1 < queue.count } ?? false }
     var title: String {
         guard let name = currentName else { return "" }
+        if let telegramDisplayTitle { return telegramDisplayTitle }
         return hasVideo || (isOfflinePlayback && isRoutedVideo)
             ? embeddedTitle ?? name
             : MusicTitle.display(metadata: embeddedTitle, filename: name)
@@ -358,11 +366,23 @@ final class PlaybackController: ObservableObject {
         }
     }
 
+    /// Keep presentation separate from SongMetadata, which is also the input
+    /// to optional lyric lookup. A filename is never a tag or a lookup key.
+    private func presentTelegramSong(_ file: FileRef, listing: EngineAudioMetadata?, embedded: SongMetadata = SongMetadata(),
+                                     extra: AudioTags = AudioTags()) {
+        let active = EngineAudioMetadata(title: embedded.title, artist: embedded.artist, duration: nil, artworkKey: nil)
+        let song = TelegramTrackPresentation(filename: file.name, listing: listing, active: active, extra: extra)
+        telegramDisplayTitle = song.title
+        embeddedTitle = song.taggedTitle
+        artist = song.artist
+    }
+
     /// Same-rendition details from ordinary playback, never a provider read.
     func musicPresentation(for file: FileRef) -> (title: String?, artist: String?, duration: Double?, artwork: UIImage?)? {
         guard phase == .ready, !hasVideo, !isRoutedVideo, let current, current.matchesMusicItem(file) else { return nil }
         if telegramLogin != nil || model.isTelegram(file.location) || file.audio?.binding != nil {
-            guard let audio = session?.openedAudio, audio == file.audio, telegramLogin == model.telegramBrowseSession(file.location),
+            guard let audio = session?.openedAudio, audio == file.audio || (file.audio == nil && current.id == file.id),
+                  telegramLogin == model.telegramBrowseSession(file.location), file.telegramSource != nil,
                   audio.matches(session: telegramLogin, directory: file.directory, handle: file.openPath) else { return nil }
         }
         return (embeddedTitle, artist, duration, artwork)
@@ -371,9 +391,9 @@ final class PlaybackController: ObservableObject {
     /// A visible row may finish first. Native playback art still wins.
     func useAvailableMusicCover(for file: FileRef) {
         guard artwork == nil, telegramImageGeneration == model.telegramCache.musicImageGeneration,
-              musicPresentation(for: file) != nil,
-              let cover = model.cachedTelegramMusicCover(location: file.location, path: file.openPath,
-                                                         artworkKey: file.audio?.artworkKey) else { return }
+              musicPresentation(for: file) != nil, let audio = session?.openedAudio,
+              let key = audio.artworkKey, key == audio.binding?.artworkKey,
+              let cover = model.cachedTelegramMusicCover(location: file.location, path: file.openPath, artworkKey: key) else { return }
         usingTelegramThumbnail = true
         artwork = cover
         publishNowPlaying()
@@ -746,6 +766,10 @@ final class PlaybackController: ObservableObject {
         artist = offlineLease?.entry.musicInfo?.artist
         seekable = false
         hasVideo = isRoutedVideo
+        if let file = current, let login = telegramLogin, !hasVideo, file.telegramSource != nil,
+           let audio = file.audio, audio.matches(session: login, directory: file.directory, handle: file.openPath) {
+            presentTelegramSong(file, listing: audio)
+        }
         if hasVideo || email != nil { liveLyrics.stop() }
         installCommands(for: id)
         updateVideoBackgroundPolicy()
@@ -868,8 +892,13 @@ final class PlaybackController: ObservableObject {
                 let assetDuration = time.isNumeric && time.seconds > 0 ? time.seconds : nil
                 guard verifiedLogin() else { close(); return }
                 duration = assetDuration ?? verifiedAudio?.duration
-                embeddedTitle = offlineLease?.entry.musicInfo?.title ?? verifiedAudio?.title ?? metadata.title
-                artist = offlineLease?.entry.musicInfo?.artist ?? verifiedAudio?.artist ?? metadata.artist
+                if let file = current, let verifiedAudio, !hasVideo, !isRoutedVideo {
+                    presentTelegramSong(file, listing: verifiedAudio, embedded: metadata)
+                } else {
+                    telegramDisplayTitle = nil
+                    embeddedTitle = offlineLease?.entry.musicInfo?.title ?? metadata.title
+                    artist = offlineLease?.entry.musicInfo?.artist ?? metadata.artist
+                }
                 let item = AVPlayerItem(asset: asset)
                 observe(item, id: id)
                 player.replaceCurrentItem(with: item)
@@ -965,23 +994,29 @@ final class PlaybackController: ObservableObject {
                         #endif
                         guard authorized() else { capture?.stop(); return }
                         capture?.finishObservedArtwork(bytes)
-                        let cover = await MusicArtwork.forPlayback(embedded: bytes, from: url, cacheKey: cacheKey,
-                                                                  allowHeaderFallback: !isVideo && email == nil && spec.kind != "telegram" && (replay == nil || file.location == .local),
-                                                                  webDAVFLAC: webDAVFLAC,
-                                                                  remoteOnline: remoteOnline)
-                        guard let self, authorized() else { return }
-                        if let login = self.telegramLogin {
+                        let cover: UIImage?
+                        if spec.kind == "telegram", !isVideo, let verifiedAudio, let opened {
+                            let header = await TelegramEngineAdapter.shared.takeMusicHeader(stream: opened.id, matching: verifiedAudio)
+                            guard authorized() else { return }
+                            let details = await MusicArtwork.telegramDetails(asset: asset, filename: file.name, embedded: bytes, header: header)
+                            guard let self, authorized(), let login = self.telegramLogin else { return }
+                            self.presentTelegramSong(file, listing: verifiedAudio, embedded: metadata, extra: details.tags)
+                            self.publishNowPlaying()
                             guard self.telegramImageGeneration == self.model.telegramCache.musicImageGeneration else { return }
-                            if cover == nil {
-                                if !isVideo, let verifiedAudio {
-                                    await self.loadOpenedTelegramCover(file: file, audio: verifiedAudio, login: login, id: id)
-                                }
+                            guard let image = details.image else {
+                                await self.loadOpenedTelegramCover(file: file, audio: verifiedAudio, login: login, id: id)
                                 return
                             }
-                            if let existing = self.artwork?.cgImage, let candidate = cover?.cgImage,
-                               max(existing.width, existing.height) > max(candidate.width, candidate.height) { return }
                             self.usingTelegramThumbnail = false
+                            cover = image
+                        } else {
+                            cover = await MusicArtwork.forPlayback(embedded: bytes, from: url, cacheKey: cacheKey,
+                                                                   allowHeaderFallback: !isVideo && email == nil && spec.kind != "telegram" && (replay == nil || file.location == .local),
+                                                                   webDAVFLAC: webDAVFLAC,
+                                                                   remoteOnline: remoteOnline)
                         }
+                        guard let self, authorized(),
+                              self.telegramLogin == nil || self.telegramImageGeneration == self.model.telegramCache.musicImageGeneration else { return }
                         self.artwork = cover
                         self.history?.rememberCover(cover, id: id)
                         self.publishNowPlaying()
@@ -989,8 +1024,14 @@ final class PlaybackController: ObservableObject {
                 }
                 // Audio only and from the open asset, never from a listed file.
                 if !hasVideo && email == nil {
+                    var offline = replay != nil || model.offline
+                    #if DEBUG
+                    // Injected local Telegram fixtures must never resolve sidecars
+                    // through the provider or use an online lyrics preference.
+                    if spec.kind == "telegram", url.isFileURL { offline = true }
+                    #endif
                     lyrics.start(asset: asset, spec: spec, name: file.name,
-                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: replay != nil || model.offline)
+                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: offline)
                 }
             } catch {
                 guard id == itemID, !Task.isCancelled else { return }
@@ -1187,6 +1228,11 @@ final class PlaybackController: ObservableObject {
     }
 
     private func teardownItem() {
+        if telegramLogin != nil {
+            telegramDisplayTitle = nil
+            embeddedTitle = nil
+            artist = nil
+        }
         telegramLogin = nil
         capture?.stop()
         capture = nil
@@ -1227,7 +1273,7 @@ final class PlaybackController: ObservableObject {
             return
         }
         var info: [String: Any] = [
-            // The file or embedded title only: never a server address or path.
+            // The displayed song title only: never a server address or path.
             MPMediaItemPropertyTitle: title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
             MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .playing ? Double(player.rate) : 0,
@@ -1238,14 +1284,21 @@ final class PlaybackController: ObservableObject {
         if let position = isOfflinePlayback ? 0 : index { info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = position }
         if let artist { info[MPMediaItemPropertyArtist] = artist }
         if let duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        if let artwork { info[MPMediaItemPropertyArtwork] = Self.nowPlayingArtwork(artwork, scope: current?.musicScope) }
+        if let artwork {
+            if telegramLogin != nil, telegramArtworkScope == nil { telegramArtworkScope = MusicScope() }
+            info[MPMediaItemPropertyArtwork] = Self.nowPlayingArtwork(artwork, scope: telegramArtworkScope ?? current?.musicScope,
+                                                                      binding: session?.openedAudio?.binding)
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     /// MediaPlayer asks for the image off the main thread; a handler made in
     /// this main-actor class would trap there, so it's made outside it.
-    nonisolated static func nowPlayingArtwork(_ image: UIImage, scope: MusicScope? = nil) -> MPMediaItemArtwork {
-        MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in scope?.isCurrent == false ? UIImage() : image }
+    nonisolated static func nowPlayingArtwork(_ image: UIImage, scope: MusicScope? = nil,
+                                             binding: TelegramMusicBinding? = nil) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in
+            scope?.isCurrent == false || binding?.isCurrent() == false ? UIImage() : image
+        }
     }
 
     private func removeCommands() {

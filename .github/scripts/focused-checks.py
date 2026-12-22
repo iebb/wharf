@@ -12,7 +12,7 @@ TEMP = Path(os.environ['RUNNER_TEMP'])
 SUITES = {
     'Directory': {
         'app': ('TelegramDirectoryRequestsTests', 'TelegramFolderTabsTests', 'A11yTelegramTests',
-                'TelegramChatListTests', 'TelegramMusicCoverTests'),
+                'TelegramChatListTests', 'TelegramMusicCoverTests', 'TelegramAdapterTests', 'LocalEmbeddedCoverTests'),
         'ui': ('TelegramDirectoryScreens', 'TelegramSongScreens'),
     },
     'Playlist': {
@@ -107,9 +107,7 @@ def verify(result, suites, target):
         kind = (node.get('nodeType') or '').lower()
         case = kind in ('test case', 'test case run')
         if case or kind == 'test suite':
-            if not case:
-                parents = frozenset()
-            for key in ('nodeIdentifier', 'nodeIdentifierURL'):
+            for key in ('nodeIdentifier', 'nodeIdentifierURL', 'name'):
                 parts = (node.get(key) or '').split('/')
                 if case:
                     parts = parts[:-1]
@@ -185,20 +183,24 @@ def simulator(lane):
     if not suites:
         raise SystemExit('Missing test selection')
     scheme, target = ('Wharf', 'WharfTests') if lane == 'app' else ('HomeShareCaptures', 'HomeShareCaptures')
-    device = subprocess.check_output(['xcrun', 'simctl', 'create', 'WharfExamples',
-                                      'com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro',
+    types = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devicetypes', '-j'],
+                                               stderr=subprocess.DEVNULL))['devicetypes']
+    model = next(item['identifier'] for item in types if item['name'] == 'iPhone 18 Pro')
+    device = subprocess.check_output(['xcrun', 'simctl', 'create', 'WharfExamples', model,
                                       'com.apple.CoreSimulator.SimRuntime.iOS-27-2'],
                                      text=True, stderr=subprocess.DEVNULL).strip()
     try:
         options = ['-project', 'Wharf.xcodeproj', '-scheme', scheme, '-jobs', '3',
                    '-destination', f'platform=iOS Simulator,id={device}', '-derivedDataPath', TEMP / 'WharfDD',
-                   '-onlyUsePackageVersionsFromResolvedFile', 'CODE_SIGNING_ALLOWED=NO']
+                   '-onlyUsePackageVersionsFromResolvedFile']
         build('xcodebuild', 'build-for-testing', '-quiet', *options)
         if lane == 'ui':
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         result = TEMP / 'Focused.xcresult'
-        selected = [f'-only-testing:{target}/{suite}' for suite in suites]
+        cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
+                 'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
+        selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
         tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
                                 '-skipPackageUpdates', '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics',
                                 'never', '-resultBundlePath', result, *selected],

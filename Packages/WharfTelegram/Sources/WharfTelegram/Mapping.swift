@@ -102,6 +102,16 @@ enum MediaNaming {
             return type.preferredFilenameExtension
         }
     }
+    // An ordinary audio file sent as a document may have no audio attribute.
+    // Keep its document kind, filename, filters and transport unchanged.
+    static func isAudioDocument(original: String?, mime: String) -> Bool {
+        let ext = original.map { ($0 as NSString).pathExtension } ?? extensionForMIME(mime) ?? ""
+        switch ext.lowercased() {
+        case "mp3", "m4a", "m4b", "aac", "alac", "wav", "aif", "aiff", "aifc", "caf", "flac", "opus", "ogg", "oga", "wma", "ape": return true
+        default: return !ext.isEmpty && UTType(filenameExtension: ext)?.conforms(to: .audio) == true
+        }
+    }
+
     static func disambiguate(_ name: String, messageID: Int32) -> String {
         let url = URL(fileURLWithPath: name)
         let ext = url.pathExtension
@@ -188,7 +198,7 @@ extension TelegramService {
             else if let video { kind = video.roundMessage ? .roundVideo : .video; duration = video.duration }
             location = .inputDocumentFileLocation(TL.InputDocumentFileLocation(id: doc.id, accessHash: doc.accessHash, fileReference: doc.fileReference, thumbSize: ""))
             let thumb: PhotoRepresentation?
-            if kind == .audio, let audio {
+            if kind == .audio || (kind == .document && MediaNaming.isAudioDocument(original: original, mime: mime)) {
                 thumb = PhotoRepresentation.musicArtwork(in: doc.thumbs)
                 func tag(_ value: String?) -> String? {
                     guard let value else { return nil }
@@ -196,19 +206,22 @@ extension TelegramService {
                         .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                     return cleaned.isEmpty ? nil : cleaned
                 }
-                if audio.duration <= 0 { duration = nil }
+                if (audio?.duration ?? 0) <= 0 { duration = nil }
                 // File references rotate without an edit. Bind tags, duration
                 // and the actual inline bytes even for edits in the same second.
                 let coverKey = thumb.map { cover in
                     let digest = cover.bytes.map { SHA256.hash(data: $0).description } ?? ""
                     return "\(cover.type):\(cover.width)x\(cover.height):\(cover.size):\(digest)"
                 }
-                let title = tag(audio.title), artist = tag(audio.performer)
-                let fields = [String(doc.id), String(doc.size), String(doc.date), String(message.date),
+                let title = tag(audio?.title), artist = tag(audio?.performer)
+                let fields: [String] = [String(doc.id), String(doc.size), String(doc.date), String(message.date),
                               message.editDate.map(String.init) ?? "", tag(original) ?? "", tag(mime) ?? "",
-                              String(audio.duration), title ?? "", artist ?? "", coverKey ?? ""]
+                              audio.map { String($0.duration) } ?? "", title ?? "", artist ?? "", coverKey ?? ""]
                 let revision = SHA256.hash(data: Data(fields.joined(separator: "\u{0}").utf8)).description
-                audioMetadata = TelegramAudioMetadata(title: title, artist: artist, artworkKey: thumb == nil ? nil : revision,
+                // Preserve the descriptor in the revision, but a plain document
+                // only exposes art already present in this message. No new RPC.
+                let hasCover = kind == .audio ? thumb != nil : thumb?.bytes != nil
+                audioMetadata = TelegramAudioMetadata(title: title, artist: artist, artworkKey: hasCover ? revision : nil,
                                                       revisionKey: revision)
             } else {
                 thumb = doc.thumbs?.compactMap(PhotoRepresentation.parse).max(by: { $0.area < $1.area })
