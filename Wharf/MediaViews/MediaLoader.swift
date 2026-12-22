@@ -627,11 +627,18 @@ final class MediaFolderStore {
         return slot
     }
 
-    func telegramMusicArtworkTaskID(for item: EngineItem) -> TelegramMusicArtworkTaskID? {
+    func telegramMusicMetadata(for item: EngineItem) -> EngineAudioMetadata? {
         guard let browseSession, model?.telegramBrowseSession(location) == browseSession,
-              musicImageGeneration == model?.telegramCache.musicImageGeneration,
-              let audio = item.audio, let artworkKey = audio.artworkKey, let handle = item.path.split(separator: "/").last,
+              let audio = item.audio, let handle = item.path.split(separator: "/").last,
+              item.path == path + "/" + String(handle),
               audio.matches(session: browseSession, directory: path, handle: String(handle)) else { return nil }
+        return audio
+    }
+
+    func telegramMusicArtworkTaskID(for item: EngineItem) -> TelegramMusicArtworkTaskID? {
+        guard let browseSession, musicImageGeneration == model?.telegramCache.musicImageGeneration,
+              let audio = telegramMusicMetadata(for: item), let artworkKey = audio.artworkKey,
+              artworkKey == audio.binding?.artworkKey else { return nil }
         return TelegramMusicArtworkTaskID(session: browseSession, path: item.path, artworkKey: artworkKey, revision: musicArtworkRevision)
     }
 

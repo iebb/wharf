@@ -1102,8 +1102,8 @@ enum TelegramMusicSearch {
         var seen = Set(server.map(\.id))
         return server + listed.filter { row in
             guard isTrack(row) else { return false }
-            let presentation = TelegramTrackPresentation(item: row.item)
-            let fields: [String?] = [row.item.name, presentation.title, presentation.artist]
+            // Only actual listing fields participate, never display guesses.
+            let fields: [String?] = [row.item.name, AudioTags.cleaned(row.item.audio?.title), AudioTags.cleaned(row.item.audio?.artist)]
             return fields.contains { $0?.localizedStandardContains(text) == true } && seen.insert(row.id).inserted
         }
     }

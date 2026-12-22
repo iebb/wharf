@@ -89,6 +89,44 @@ enum MusicArtwork {
         return image(art)
     }
 
+    /// AVFoundation may expose a blank first value or omit a picture from
+    /// common metadata. Inspect only values already in memory and the bytes
+    /// supplied for this playback, never reload a metadata item or open a URL.
+    @concurrent static func telegramDetails(asset: AVURLAsset, filename: String, embedded: Data?, header: TelegramMusicHeader?) async
+        -> (tags: AudioTags, image: UIImage?) {
+        var tags = await header?.tags() ?? AudioTags()
+        let stem = MusicTitle.display(metadata: nil, filename: filename)
+        tags.title = TelegramTrackPresentation.songTitle(tags.title, filename: filename, stem: stem)
+        tags.artist = TelegramTrackPresentation.performer(tags.artist)
+        var items: [AVMetadataItem] = []
+        if case let .loaded(common) = asset.status(of: .commonMetadata) { items.append(contentsOf: common.prefix(64)) }
+        if case let .loaded(all) = asset.status(of: .metadata) { items.append(contentsOf: all.prefix(64)) }
+        for item in items {
+            guard !Task.isCancelled else { return (AudioTags(), nil) }
+            // The raw value can already be present before AVFoundation has
+            // materialized the corresponding stringValue or dataValue.
+            func loadedText() -> String? {
+                if case let .loaded(text?) = item.status(of: .stringValue) { return text }
+                if case let .loaded(value) = item.status(of: .value) { return value as? String }
+                return nil
+            }
+            switch item.commonKey {
+            case .commonKeyTitle where tags.title == nil:
+                tags.title = TelegramTrackPresentation.songTitle(loadedText(), filename: filename, stem: stem)
+            case .commonKeyArtist where tags.artist == nil:
+                tags.artist = TelegramTrackPresentation.performer(loadedText())
+            case .commonKeyArtwork where tags.pictures.count < AudioTags.pictureLimit:
+                let data: Data?
+                if case let .loaded(bytes?) = item.status(of: .dataValue) { data = bytes }
+                else if case let .loaded(value) = item.status(of: .value) { data = value as? Data }
+                else { continue }
+                if let data, data != embedded { tags.addPicture(.init(type: 0, data: data)) }
+            default: break
+            }
+        }
+        return (tags, bestCover(native: image(embedded), bytes: embedded, pictures: tags.pictures).image)
+    }
+
     private static func edge(_ image: UIImage) -> Int {
         max(image.cgImage?.width ?? 0, image.cgImage?.height ?? 0)
     }

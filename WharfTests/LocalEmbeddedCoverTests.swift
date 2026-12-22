@@ -39,6 +39,26 @@ struct LocalEmbeddedCoverTests {
         #expect(cache.record(for: key)?.details.title == "Previous revision")
     }
 
+    @Test @MainActor func telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures() async {
+        let front = cover(48)
+        for bytes in [flac([picture(front)]), id3([apic(front)]), m4a([front], padding: 0)] {
+            var header = TelegramMusicHeader(size: Int64(bytes.count + 8_192))
+            header.observe(Data(bytes.dropFirst(8)), offset: 8) // no guessing across a gap
+            #expect(await header.tags().artwork == nil)
+            header.observe(Data(bytes.prefix(16)), offset: 0)
+            header.observe(Data(bytes.dropFirst(8)), offset: 8) // overlapping ranges
+            #expect(await header.tags().artwork == front)
+        }
+        let large = flac([picture(front)], padding: MediaLimits.audioWindow)
+        var capped = TelegramMusicHeader(size: Int64(large.count + 1))
+        capped.observe(Data(large), offset: 0)
+        #expect(await capped.tags().artwork == nil)
+        let truncated = flac([picture(front)])
+        var partial = TelegramMusicHeader(size: Int64(truncated.count))
+        partial.observe(Data(truncated), offset: 0)
+        #expect(await partial.tags().artwork == nil)
+    }
+
     @Test @MainActor func labeledFrontBeatsNativeBackOrIcon() async throws {
         let back = cover(640), icon = cover(32), front = cover(512)
         let bad = Data([0xff, 0xd8])
@@ -186,9 +206,9 @@ struct LocalEmbeddedCoverTests {
         be32(bytes.count + 8) + Array(kind.utf8) + bytes
     }
 
-    private func m4a(_ pictures: [Data]) -> [UInt8] {
+    private func m4a(_ pictures: [Data], padding: Int = MediaLimits.audioWindow) -> [UInt8] {
         var bytes = box("ftyp", Array("M4A ".utf8) + be32(0))
-        bytes += box("mdat", Array(repeating: 0, count: MediaLimits.audioWindow))
+        bytes += box("mdat", Array(repeating: 0, count: padding))
         let fields = pictures.flatMap { box("data", be32(14) + be32(0) + Array($0)) }
         let list = box("ilst", box("covr", fields))
         bytes += box("moov", box("udta", box("meta", be32(0) + list)))

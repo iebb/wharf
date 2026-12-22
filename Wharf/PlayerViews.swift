@@ -646,18 +646,21 @@ struct NowPlayingView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var source: String? {
-        playback.isOfflinePlayback ? String(localized: "Offline Playback") : playback.current.map { model.title(for: $0.location) }
+    private var spokenSource: String? {
+        if playback.isOfflinePlayback { return String(localized: "Offline Playback") }
+        guard let file = playback.current, !model.isTelegram(file.location) else { return nil }
+        return model.title(for: file.location)
     }
 
     private var summary: some View {
-        let detail = [playback.artist, source].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-        let from = source.map { String(localized: "From \($0)") }
+        // A source is never an artist. Keep the distinct VoiceOver origin
+        // announcement for other sources; omit the Telegram account entirely.
+        let from = spokenSource.map { String(localized: "From \($0)") }
         let spoken = [playback.title, playback.artist, from].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         return VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: playback.title).font(.title2.bold()).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
-            if !detail.isEmpty {
-                Text(verbatim: detail).font(.subheadline).foregroundStyle(NowPlayingPalette.detail(colorScheme))
+            if let artist = playback.artist, !artist.isEmpty {
+                Text(verbatim: artist).font(.subheadline).foregroundStyle(NowPlayingPalette.detail(colorScheme))
             }
         }
         .multilineTextAlignment(.leading)
@@ -1117,6 +1120,7 @@ struct UpNextView: View {
 /// opens a file or requests metadata from a connection.
 private struct QueueTrackLabel: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var playback: PlaybackController
     let file: FileRef
     @State private var cached: (lookup: PlayerQueueLookup, title: String)?
 
@@ -1124,7 +1128,8 @@ private struct QueueTrackLabel: View {
 
     var body: some View {
         let lookup = PlayerQueueLookup(file: file, model: model)
-        let cachedTitle = cached?.lookup == lookup ? cached?.title : nil
+        let cachedTitle = lookup?.telegramPeek(in: model, includeImage: false, playback: playback)?.title
+            ?? (cached?.lookup == lookup ? cached?.title : nil)
         Label(isAudio ? MusicTitle.display(metadata: cachedTitle, filename: file.name) : file.name,
               systemImage: isAudio ? "waveform" : "film")
             .foregroundStyle(.primary)
