@@ -175,6 +175,11 @@ actor TelegramEngineAdapter {
     }
 
     func call(_ request: EngineRequest) async throws -> EngineResponse {
+        #if DEBUG && targetEnvironment(simulator)
+        // This player has an injected local stream, never a real account.
+        // Even a manual Share during a capture must not open a provider.
+        if ProcessInfo.processInfo.environment["WHARF_SAMPLE_SONG"] != nil { throw notFound }
+        #endif
         do { return try await dispatch(request) }
         catch { throw Self.failure(error) }
     }
