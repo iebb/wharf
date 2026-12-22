@@ -357,6 +357,35 @@ struct LocalPlaylistTests {
         }
     }
 
+    @Test func menuPermissionFollowsTheOpenedRecording() async throws {
+        // Exercise the exact generated recordings used by the UI, independently
+        // of how the native menu exposes its actions to accessibility.
+        let sample = DebugPlaylistSample.isolatedPlayer()
+        defer { sample.discard() }
+        let model = sample.model()
+        let playback = sample.playback(model: model)
+        defer { playback.close() }
+        let viewer = ViewerCenter(model: model, playback: playback)
+        try await sample.open(viewer: viewer)
+        try await ready(playback)
+        try #require(playback.queue.count == 3)
+        let selected = try #require(playback.playlistTrack)
+        #expect(selected.isTelegram && selected.title == "Lantern Row")
+        playback.next()
+        try await ready(playback)
+        #expect(playback.title == "Crosswind")
+        #expect(playback.playlistTrack == nil)
+        #expect(selected.isCurrent(in: model))
+        playback.next()
+        try await ready(playback)
+        playback.pause()
+        let local = try #require(playback.playlistTrack)
+        #expect(!local.isTelegram && local.title == selected.title)
+        #expect(!selected.hasSameSource(as: local))
+        await model.localPlaylists.waitForPersistence()
+        await model.mediaHistory.waitForPersistence()
+    }
+
     @Test func mixedPlaybackSnapshotSurvivesAdvanceEditsAndColdRestore() async throws {
         let library = Library()
         defer { library.clean() }

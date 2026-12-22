@@ -21,6 +21,13 @@ struct DebugPlaylistSample: Sendable {
     private static let first = Message(id: 1, title: "Lantern Row", seconds: 36, allowed: true)
     private static let next = Message(id: 2, title: "Crosswind", seconds: 90, allowed: false)
 
+    static func isolatedPlayer() -> Self { Self(id: UUID(), playing: true) }
+
+    func discard() {
+        try? FileManager.default.removeItem(at: root)
+        UserDefaults.standard.removePersistentDomain(forName: "PlaylistSamples.\(id.uuidString)")
+    }
+
     @MainActor func model() -> AppModel {
         let model = AppModel(isolatedRoot: root)
         model.connections = [Connection(id: id, name: "Telegram", service: .telegram, address: "", port: nil, user: "42",
