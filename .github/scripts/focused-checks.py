@@ -201,6 +201,13 @@ def simulator(lane):
         cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
+        if lane == 'app' and TOPIC == 'Playlist':
+            # Two changed player checks share this build. Do not replay the
+            # directory, old audio matrix or prior offline-transfer scenarios.
+            suites += ('TelegramMusicCoverTests',)
+            selected += [f'-only-testing:{target}/TelegramMusicCoverTests/{method}()' for method in (
+                'embeddedLiveTitleCanMatchTheStemWithoutBecomingAnArtist',
+                'musicRowQueueAndColdOpenUseOnlyTheirOwnCurrentCover')]
         tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
                                 '-skipPackageUpdates', '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics',
                                 'never', '-resultBundlePath', result, *selected],

@@ -15,6 +15,15 @@ struct MediaDetails: Codable, Equatable, Sendable {
     var disc: Int?
     var year: Int?
     var hasThumbnail = false
+    /// Present only for an unprotected app-local song, tied to the version
+    /// checked by the folder reader. Legacy or partial metadata is not proof.
+    var playlistVersion: LocalTransferVersion?
+
+    /// A listing time can be rounded to the second. A cache hit is not a
+    /// verified song if the actual file was replaced under the same key.
+    func matchesLocalSong(_ file: FileRef, root: URL) -> Bool {
+        playlistVersion == HistoryFile.version(file, root: root)
+    }
     /// Only the date was read, for a folder's month headers; a cell still
     /// reads its own header. Optional so records cached earlier still decode.
     var dateOnly: Bool?
@@ -75,7 +84,9 @@ final class MediaDetailsCache: Sendable {
     static func musicKey(location: LocationRef, scope: MusicScope?, directory: String, name: String, size: Int64?, modTime: String?) -> String {
         let namespace: String
         switch location {
-        case .local, .shareInbox: namespace = "wharf-music-v2" // Retain persistent app-owned entries.
+        // Older local records never checked playability or content protection.
+        case .local: namespace = "wharf-local-music-v4"
+        case .shareInbox: namespace = "wharf-music-v2"
         case .connection, .folder:
             namespace = "wharf-music-v3:" + (scope?.id ?? unbound).uuidString
         }

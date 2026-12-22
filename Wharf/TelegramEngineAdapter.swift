@@ -178,7 +178,8 @@ actor TelegramEngineAdapter {
         #if DEBUG && targetEnvironment(simulator)
         // This player has an injected local stream, never a real account.
         // Even a manual Share during a capture must not open a provider.
-        if ProcessInfo.processInfo.environment["WHARF_SAMPLE_SONG"] != nil { throw notFound }
+        let environment = ProcessInfo.processInfo.environment
+        if environment["WHARF_SAMPLE_SONG"] != nil || environment["WHARF_SAMPLE_PLAYLIST"] != nil { throw notFound }
         #endif
         do { return try await dispatch(request) }
         catch { throw Self.failure(error) }
@@ -345,7 +346,7 @@ actor TelegramEngineAdapter {
         return EngineAudioMetadata(title: AudioTags.cleaned(audio.title), artist: AudioTags.cleaned(audio.artist),
                                    duration: item.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
                                    artworkKey: audio.artworkKey == nil ? nil : binding.artworkKey,
-                                   revisionKey: revision, binding: binding)
+                                   revisionKey: revision, binding: binding, allowsPlaylist: !item.isProtected)
     }
 
     /// In-memory only, never a Telegram operation or a read from the stream.

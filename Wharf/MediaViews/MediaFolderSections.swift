@@ -160,6 +160,7 @@ final class VisiblePhotos {
 /// Rows of the Photos, Videos or Music view inside the folder's List.
 struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     @EnvironmentObject private var viewer: ViewerCenter
+    @State private var playlistRequest: PlaylistTrackRequest?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -211,7 +212,9 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                 switch kind {
                 case .photos: photos(media)
                 case .videos: videos(media)
-                case .music: music(media)
+                case .music:
+                    // Keep the draft with the section, not a recyclable song row.
+                    music(media).playlistTrackSheet($playlistRequest)
                 }
             }
             otherItems
@@ -428,7 +431,11 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
                              selecting: selecting, selected: selected)
         }
         .buttonStyle(.plain)
-        .contextMenu { actions(item) }
+        .contextMenu {
+            playlistActions(item, file: source.file)
+            actions(item)
+        }
+        .accessibilityActions { playlistActions(item, file: source.file) }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if !selecting {
                 Button("Play", systemImage: "play.fill") { open(item, queue) }
@@ -440,6 +447,19 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
         .task(id: source.slotKey) {
             guard source.slotKey != nil, !Task.isCancelled else { return }
             await store.load(item, kind: .music)
+        }
+    }
+
+    @ViewBuilder private func playlistActions(_ item: EngineItem, file: FileRef) -> some View {
+        let details = keepsIncomingOrder ? nil : store.slot(for: item).details
+        if !selecting, viewer.model.localPlaylists.canAdd(file, version: details?.playlistVersion) {
+            let title = MusicTitle.display(metadata: file.audio?.title ?? details?.title, filename: file.name)
+            PlaylistTrackActions(title: title) { destination in
+                let track = viewer.model.localPlaylists.track(for: file, version: details?.playlistVersion,
+                                                              title: details?.title, artist: details?.artist,
+                                                              duration: details?.duration)
+                playlistRequest = PlaylistTrackRequest(destination: destination, track: track)
+            }
         }
     }
 
@@ -750,6 +770,8 @@ struct TrackRow: View {
     let buffering: Bool
     let selecting: Bool
     let selected: Bool
+    var playlistSource: String? = nil
+    var playlistUnavailable = false
     @ScaledMetric(relativeTo: .subheadline) private var timeWidth: CGFloat = 64
 
     private var title: String {
@@ -846,12 +868,12 @@ struct TrackRow: View {
                 }
             }
         } else {
-            titleText.lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+            titleText.lineLimit(playlistSource != nil ? nil : (dynamicTypeSize.isAccessibilitySize ? 3 : 1))
         }
     }
 
     var body: some View {
-        let large = dynamicTypeSize.isAccessibilitySize
+        let large = dynamicTypeSize.isAccessibilitySize || (playlistSource != nil && dynamicTypeSize >= .xLarge)
         HStack(alignment: large ? .top : .center, spacing: 12) {
             if selecting {
                 WharfSelectionMark(selected: selected)
@@ -875,7 +897,13 @@ struct TrackRow: View {
             } else {
                 VStack(alignment: .leading, spacing: large ? 4 : 2) {
                     titleWithBadge
-                    metadataLine.font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                    if let playlistSource {
+                        if let artist { Text(verbatim: artist).font(.footnote).foregroundStyle(WharfColor.mutedForeground) }
+                        Text(verbatim: playlistSource).font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                        if playlistUnavailable { Text("Unavailable").font(.footnote).foregroundStyle(WharfColor.error) }
+                    } else {
+                        metadataLine.font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                    }
                     if large { trailing }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

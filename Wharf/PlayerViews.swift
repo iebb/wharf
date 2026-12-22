@@ -40,7 +40,7 @@ struct VideoViewerScreen: View {
         ViewerChrome(title: playback.currentName ?? "", inColumn: false, barBackground: presented ? WharfColor.playerSurround : nil) {
             viewer.closeVideo(for: itemID)
         } actions: {
-            if let file = playback.current {
+            if let file = playback.fileForActions {
                 Button { viewer.share(file) } label: { Image(systemName: "square.and.arrow.up") }
                     .accessibilityLabel("Share")
                 FileActionsMenu(file: file, showQueue: { showQueue = true }, showsShare: false, videoItemID: itemID)
@@ -248,14 +248,14 @@ struct PlaybackFailureView: View {
             // screen without scrolling.
             VStack(spacing: 12) {
                 if dynamicTypeSize.isAccessibilitySize { closeButton }
-                if failure == .unsupported, let file = playback.current {
+                if failure == .unsupported, let file = playback.fileForActions {
                     if viewer.canDownload(from: file.location) {
                         Button("Download…", systemImage: "arrow.down.to.line") { viewer.download(file) }
                             .wharfSecondaryButton()
                     }
                     Button("Copy To…") { viewer.copy(file) }.wharfSecondaryButton()
                 }
-                if case .read = failure {
+                if case .read = failure, playback.current != nil || playback.isOfflinePlayback {
                     Button("Try Again") { playback.retry() }.buttonStyle(.wharfPrimaryInline)
                 }
                 if playback.hasNext { Button("Skip to Next File") { playback.next() }.wharfSecondaryButton() }
@@ -407,6 +407,9 @@ struct NowPlayingView: View {
     var inColumn = false
     @State private var scrubbing: Double?
     @State private var lyricActivityConsent: UUID?
+    @State private var playlistRequest: PlaylistTrackRequest?
+    @State private var pendingPlaylist: PlaylistTrackRequest?
+    @AccessibilityFocusState(for: .voiceOver) private var optionsFocused: Bool
     @State private var showingOptions = false
     private struct PendingOption {
         let itemID: UUID
@@ -437,7 +440,7 @@ struct NowPlayingView: View {
                      minimizesPlayback: !playback.isPlayingEmail, usesDoneForMinimize: inColumn) {
             viewer.surface = nil
         } actions: {
-            if let file = playback.current {
+            if let file = playback.fileForActions {
                 Button { viewer.share(file) } label: { Image(systemName: "square.and.arrow.up") }
                     .accessibilityLabel("Share")
             }
@@ -446,14 +449,22 @@ struct NowPlayingView: View {
                 // with an oversized icon label only widened the capsule.
                 Button { showingOptions = true } label: { Image(systemName: "ellipsis.circle") }
                     .accessibilityLabel("Player Options")
+                    .accessibilityIdentifier("player-options")
+                    .accessibilityFocused($optionsFocused)
                     .popover(isPresented: $showingOptions) { optionPopover }
                     .onChange(of: playback.itemID) { _, _ in
                         pendingOption = nil
                         showingOptions = false
                     }
             } else {
-                Menu { playerOptions } label: { Image(systemName: "ellipsis.circle") }
-                    .accessibilityLabel("Player Options")
+                Menu {
+                    playlistOptions
+                    playerOptions
+                } label: { Image(systemName: "ellipsis.circle") }
+                .accessibilityLabel("Player Options")
+                .accessibilityIdentifier("player-options")
+                .accessibilityFocused($optionsFocused)
+                .id(playback.itemID)
             }
         } content: {
             playerBody
@@ -468,7 +479,27 @@ struct NowPlayingView: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(NowPlayingPalette.surface(colorScheme))
+        .onAppear { _ = model.localPlaylists }
+        .playlistTrackSheet($playlistRequest, inPlayer: true) { optionsFocused = true }
         .viewerActions(.nowPlaying)
+    }
+
+    @ViewBuilder private var playlistOptions: some View {
+        if let track = playback.playlistTrack {
+            let item = playback.itemID
+            PlaylistTrackActions(title: track.title) { destination in
+                guard item == playback.itemID, viewer.surface == .nowPlaying else { return }
+                let request = PlaylistTrackRequest(destination: destination, track: track)
+                if inColumn {
+                    guard showingOptions, pendingOption == nil, pendingPlaylist == nil else { return }
+                    pendingPlaylist = request
+                    showingOptions = false
+                } else {
+                    playlistRequest = request
+                }
+            }
+            Divider()
+        }
     }
 
     @ViewBuilder private var playerOptions: some View {
@@ -476,7 +507,7 @@ struct NowPlayingView: View {
             Button("Up Next", systemImage: "list.bullet") { viewer.playerSection = .queue }
         }
         LyricActivityAction(lyrics: playback.lyrics, liveLyrics: playback.liveLyrics, consent: $lyricActivityConsent)
-        if let file = playback.current {
+        if let file = playback.fileForActions {
             ViewerFileTransferActions(file: file)
             Button("Get Info", systemImage: "info.circle") { viewer.infoFile = file }
         }
@@ -489,13 +520,17 @@ struct NowPlayingView: View {
 
     private var optionPopover: some View {
         let item = playback.itemID
-        let rows = VStack(alignment: .leading, spacing: 0) { playerOptions }
-            .padding(.vertical, 6)
-            .buttonStyle(PlayerOptionRow { action in
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            // Capture the selected track now, but present only after dismissal.
+            // Navigation and file commands still require the same current item.
+            playlistOptions.buttonStyle(PlayerOptionRow { action in action() })
+            playerOptions.buttonStyle(PlayerOptionRow { action in
                 guard showingOptions, pendingOption == nil, playback.itemID == item else { return }
                 pendingOption = PendingOption(itemID: item, fileID: playback.current?.id, invoke: action)
                 showingOptions = false
             })
+        }
+        .padding(.vertical, 6)
         return ViewThatFits(in: .vertical) {
             rows.fixedSize(horizontal: false, vertical: true)
             ScrollView { rows }
@@ -505,6 +540,11 @@ struct NowPlayingView: View {
         .onDisappear {
             let action = pendingOption
             pendingOption = nil
+            if let pendingPlaylist {
+                self.pendingPlaylist = nil
+                if viewer.surface == .nowPlaying { playlistRequest = pendingPlaylist }
+                return
+            }
             guard let action, action.itemID == playback.itemID, action.fileID == playback.current?.id,
                   viewer.surface == .nowPlaying else { return }
             action.invoke()
@@ -539,6 +579,7 @@ struct NowPlayingView: View {
                             if section == .lyrics { lyricsPanel() }
                             else { PlayerQueue { EmptyView() } }
                         }
+                        .safeAreaInset(edge: .top, spacing: 0) { PlaylistConfirmation() }
                         .frame(width: geometry.size.width, height: geometry.size.height)
                     }
                     .frame(minHeight: 196, idealHeight: 196, maxHeight: .infinity)
@@ -546,8 +587,9 @@ struct NowPlayingView: View {
                 .padding(.top, 12)
                 if section == .queue {
                     PlayerQueue { playerControls.padding(.top, 12) }
+                        .safeAreaInset(edge: .top, spacing: 0) { PlaylistConfirmation() }
                 } else {
-                    lyricsDocument
+                    lyricsDocument.safeAreaInset(edge: .top, spacing: 0) { PlaylistConfirmation() }
                 }
             }
         }
@@ -570,6 +612,7 @@ struct NowPlayingView: View {
             let side = max(0, min(limit, geometry.size.width - 32, geometry.size.height))
             MusicSleeve(image: playback.artwork, side: side, radius: 18, raised: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) { PlaylistConfirmation() }
         }
     }
 

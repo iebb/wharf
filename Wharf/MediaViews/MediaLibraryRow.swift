@@ -41,6 +41,8 @@ struct MediaLibraryRow: View {
     let layout: MediaLibraryLayout
     let leadPreview: MediaLibraryArtwork.Preview?
     let focus: AccessibilityFocusState<UUID?>.Binding
+    let optionsFocus: AccessibilityFocusState<UUID?>.Binding
+    @Binding var playlistRequest: PlaylistTrackRequest?
     let play: (_ startOver: Bool) -> Void
     let remove: () -> Void
 
@@ -82,8 +84,8 @@ struct MediaLibraryRow: View {
             }
         }
         .listRowInsets(EdgeInsets(top: 0, leading: layout.inset, bottom: 0, trailing: layout.inset))
-        // The Cached Music row below Last Played owns its full-width rule.
-        .listRowSeparator(.hidden, edges: library == .music && featured && PlayedMusicPolicy.available ? .all : .top)
+        // The Playlists shortcut below Last Played owns its full-width rule.
+        .listRowSeparator(.hidden, edges: library == .music && featured ? .all : .top)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) { actions }
         .task(id: entry.id) {
             guard leadPreview == nil, preview?.id != entry.id else { return }
@@ -108,15 +110,31 @@ struct MediaLibraryRow: View {
         .accessibilityValue(Text(verbatim: spokenDetail))
         .accessibilityHint(playHint)
         .accessibilityFocused(focus, equals: entry.id)
-        .accessibilityActions { actions }
+        .accessibilityActions {
+            playlistActions
+            actions
+        }
+    }
+
+    @ViewBuilder private var playlistActions: some View {
+        if library == .music, let track = LocalPlaylistTrack(history: entry) {
+            PlaylistTrackActions(title: track.title) { destination in
+                playlistRequest = PlaylistTrackRequest(destination: destination, track: track)
+            }
+        }
     }
 
     private var options: some View {
-        Menu { actions } label: {
+        Menu {
+            playlistActions
+            actions
+        } label: {
             Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .accessibilityLabel(Text(library.options))
+        .accessibilityIdentifier("history-\(library.rawValue)-options-\(entry.id.uuidString)")
+        .accessibilityFocused(optionsFocus, equals: entry.id)
         .accessibilityValue(Text(verbatim: [title, source].compactMap { $0 }.joined(separator: ", ")))
     }
 

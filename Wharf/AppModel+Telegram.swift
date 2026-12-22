@@ -379,13 +379,17 @@ final class TelegramCache {
         }
     }
 
-    func invalidateFolderSession(_ id: UUID) {
+    func invalidateBrowseSession(_ id: UUID) {
         directories.removeValue(forKey: id)?.requests.invalidate()
         browseGenerations[id, default: 0] &+= 1
+        NotificationCenter.default.post(name: .wharfTelegramSessionChanged, object: id)
+    }
+
+    func invalidateFolderSession(_ id: UUID) {
         folders[id] = nil
         musicCovers = musicCovers.filter { $0.key.session.connection != id }
         failedMusicCovers = failedMusicCovers.filter { $0.key.session.connection != id }
-        NotificationCenter.default.post(name: .wharfTelegramSessionChanged, object: id)
+        invalidateBrowseSession(id)
         TelegramFolderStore.remove(id)
     }
     /// Chats and topics listed this session, in list order, for Save to
@@ -469,6 +473,7 @@ extension AppModel {
         let id = session.connection
         guard TelegramProblem.from(error).kind == .signIn, telegramBrowseSession(.connection(id)) == session else { return }
         telegramCache.revoked.insert(id)
+        localPlaylists.retireTelegram(id)
         telegramCache.forget(id)
         publishSharedPlaces()
         NotificationCenter.default.post(name: .wharfTelegramSignedOut, object: id)
@@ -946,6 +951,7 @@ extension AppModel {
             usesPrivateKey: false, hostKey: "", fingerprint: "")
         try upsert(connection, password: nil, keyPEM: nil, passphrase: nil)
         telegramCache.revoked.remove(id)
+        localPlaylists.didSignIn(id)
     }
 
     /// The signed-in account for settings, from the device session only.
@@ -968,6 +974,7 @@ extension AppModel {
         // The registry refuses new services for this connection, including
         // the adapter's, until sign-out ends either way.
         await registry.beginClosing(id)
+        await localPlaylists.waitForPersistence()
         let service = await registry.serviceForSignOut(id)
         await registry.remove(connectionID: id.uuidString)
         do {
@@ -978,6 +985,11 @@ extension AppModel {
             telegramCache.closing.remove(id)
             throw error
         }
+        // Only a successful local sign-out retires the references. If logout
+        // failed above, the saved list still belongs to the original owner.
+        telegramCache.revoked.insert(id)
+        localPlaylists.retireTelegram(id)
+        await localPlaylists.waitForPersistence()
         // Drop any instance a racing adapter request created from the old
         // Keychain snapshot while the logout was in flight.
         await registry.remove(connectionID: id.uuidString)

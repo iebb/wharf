@@ -17,6 +17,8 @@ enum PlaybackFailure: Equatable {
 enum PlaybackText {
     static func readMessage(code: String) -> String {
         switch code {
+        case "playlist_changed": String(localized: "Open the current version from its folder.")
+        case "playlist_unavailable": String(localized: "Try again later or choose another track.")
         case "auth", "email_auth": String(localized: "Check the sign-in details for this connection.")
         case "offline", "email_offline": String(localized: "Connect to a network, then try again.")
         case "timeout": String(localized: "The server didn't respond. Check that you can reach it from this network.")
@@ -170,6 +172,21 @@ final class PlaybackController: ObservableObject {
     // Keep replay authorization attached to each queue entry across edits,
     // skips and retries. Other sources never acquire a history session.
     private var historyQueue: [UUID: MediaHistoryEntry] = [:]
+    private var playlistQueue: [UUID: PlaylistQueueEntry] = [:]
+    private var verifiedPlaylistTrack: LocalPlaylistTrack?
+    // A rejected song leaves a gap, not a FileRef that can be inspected or reopened.
+    private var rejectedPosition: Int?
+    private var upNextStart: Int? { index.map { $0 + 1 } ?? rejectedPosition }
+
+    func isPlaylistEntry(_ file: FileRef) -> Bool { playlistQueue[file.id] != nil }
+
+    /// Playlist authorization covers playback, not another read by path.
+    var fileForActions: FileRef? { current.flatMap { isPlaylistEntry($0) ? nil : $0 } }
+
+    var playlistTrack: LocalPlaylistTrack? {
+        guard phase == .ready, !hasVideo, let verifiedPlaylistTrack, verifiedPlaylistTrack.isCurrent(in: model) else { return nil }
+        return verifiedPlaylistTrack
+    }
     private var history: MediaHistoryStore?
     private var localVersion: LocalTransferVersion?
 
@@ -318,9 +335,15 @@ final class PlaybackController: ObservableObject {
     var current: FileRef? { index.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
     var offlineEntryID: UUID? { offlineLease?.entry.id }
     var isOfflinePlayback: Bool { offlineLease != nil }
-    var currentName: String? { offlineLease?.entry.name ?? current?.name }
-    var upNext: [FileRef] { index.map { Array(queue.dropFirst($0 + 1)) } ?? [] }
-    var hasNext: Bool { index.map { $0 + 1 < queue.count } ?? false }
+    var currentName: String? {
+        if rejectedPosition != nil { return String(localized: "Unavailable") }
+        if let current, let entry = playlistQueue[current.id], !entry.track.isCurrent(in: model) {
+            return String(localized: "Unavailable")
+        }
+        return offlineLease?.entry.name ?? current?.name
+    }
+    var upNext: [FileRef] { upNextStart.map { Array(queue.dropFirst($0)) } ?? [] }
+    var hasNext: Bool { upNextStart.map { $0 < queue.count } ?? false }
     var title: String {
         guard let name = currentName else { return "" }
         if let telegramDisplayTitle { return telegramDisplayTitle }
@@ -331,39 +354,38 @@ final class PlaybackController: ObservableObject {
     var isActive: Bool { phase != .idle && currentName != nil }
 
     private func discardMusic(scope: MusicScope) {
-        guard let index, queue.contains(where: { $0.musicScope === scope }) else { return }
-        if current?.musicScope === scope {
-            close()
-            embeddedTitle = nil; artist = nil; duration = nil
-            return
-        }
-        // Preserve the current occurrence, including when the same FileRef
-        // appears on both sides of the retired entries.
-        let removedBefore = queue[..<index].count { $0.musicScope === scope }
-        queue.removeAll { $0.musicScope === scope }
-        self.index = index - removedBefore
+        discardFiles { $0.musicScope === scope }
+    }
+
+    func discardFiles(at location: LocationRef) -> Bool {
+        discardFiles { $0.location == location }
+    }
+
+    /// Keep the same occurrence (or the gap left by a rejected track) when
+    /// an unrelated source disappears. Return true if playback was closed.
+    @discardableResult
+    private func discardFiles(where matches: (FileRef) -> Bool) -> Bool {
+        guard let position = index ?? rejectedPosition else { return false }
+        let removed = Set(queue.filter(matches).map(\.id))
+        guard !removed.isEmpty else { return false }
+        if let current, removed.contains(current.id) { close(); return true }
+        let keptBefore = position - queue.prefix(position).count { removed.contains($0.id) }
+        queue.removeAll { removed.contains($0.id) }
+        if index != nil { index = keptBefore } else { rejectedPosition = keptBefore }
         updateCommands()
         publishNowPlaying()
+        return false
     }
 
     /// The queue may contain several copies of the same rendition. Remove
     /// invalidated entries even when another provider is currently playing.
     private func discardTelegramMusic(connection: UUID? = nil) {
-        let stale = Set(queue.filter { file in
+        if session?.openedAudio?.binding?.isCurrent() == false { close(); return }
+        discardFiles { file in
             if let connection { return file.location == .connection(connection) }
             return file.audio?.binding?.isCurrent() == false
-        }.map(\.id))
-        if session?.openedAudio?.binding?.isCurrent() == false || current.map({ stale.contains($0.id) }) == true {
-            close()
-            embeddedTitle = nil; artist = nil; duration = nil
-        } else if !stale.isEmpty, let prior = index, queue.indices.contains(prior) {
-            // firstIndex(of:) would jump to the first copy of a repeated song.
-            let removedBefore = queue.prefix(prior).filter { stale.contains($0.id) }.count
-            queue.removeAll { stale.contains($0.id) }
-            index = prior - removedBefore
-            updateCommands()
-            publishNowPlaying()
         }
+        if let connection { playlistQueue = playlistQueue.filter { $0.value.track.connection != connection } }
     }
 
     /// Keep presentation separate from SongMetadata, which is also the input
@@ -411,7 +433,7 @@ final class PlaybackController: ObservableObject {
     private var isContinuingInPiP: Bool { videoPresentation?.pictureInPicture.isContinuing == true }
     private var mayAdvanceQueue: Bool { !isRoutedVideo || (scenePhase == .active && !isContinuingInPiP) }
     private var canGoNext: Bool { hasNext && mayAdvanceQueue }
-    private var previousPosition: Int? { index.flatMap { $0 > 0 ? $0 - 1 : nil } }
+    private var previousPosition: Int? { (index ?? rejectedPosition).flatMap { $0 > 0 ? $0 - 1 : nil } }
     private var canGoPrevious: Bool { mayAdvanceQueue && (canSeek || previousPosition != nil) }
     private var canSeek: Bool { seekable && phase == .ready }
     private var canPause: Bool { phase == .ready && player.timeControlStatus != .paused }
@@ -491,7 +513,16 @@ final class PlaybackController: ObservableObject {
         return startQueue(entries.map(\.file), at: index, replay: replay, resumeAt: startOver ? 0 : entries[index].resumeAt ?? 0)
     }
 
-    private func startQueue(_ files: [FileRef], at start: Int, replay: [UUID: MediaHistoryEntry], resumeAt: Double) -> Bool {
+    func startPlaylist(_ entries: [PlaylistQueueEntry], at index: Int) -> Bool {
+        guard entries.indices.contains(index), entries[index].available(in: model),
+              entries.allSatisfy({ $0.login == nil || $0.available(in: model) }) else { return false }
+        let playlist = Dictionary(entries.map { ($0.file.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard playlist.count == entries.count else { return false }
+        return startQueue(entries.map(\.file), at: index, replay: [:], resumeAt: 0, playlist: playlist)
+    }
+
+    private func startQueue(_ files: [FileRef], at start: Int, replay: [UUID: MediaHistoryEntry], resumeAt: Double,
+                            playlist: [UUID: PlaylistQueueEntry] = [:]) -> Bool {
         guard !files.isEmpty, files.allSatisfy({ canQueue($0) }) else { return false }
         let position = min(max(0, start), files.count - 1)
         // The editor can defer a validated selection. Don't displace another
@@ -500,6 +531,7 @@ final class PlaybackController: ObservableObject {
         if stagedEmail != nil { close() }
         liveLyrics.stop()
         historyQueue = replay
+        playlistQueue = playlist
         queue = files
         load(.file(files[position]), at: position, resumeAt: resumeAt)
         return true
@@ -509,6 +541,7 @@ final class PlaybackController: ObservableObject {
         liveLyrics.stop()
         if stagedEmail != nil { close() }
         historyQueue = [:]
+        playlistQueue = [:]
         queue = []
         recordedOfflineStart = false
         load(.offline(lease), at: nil)
@@ -523,23 +556,22 @@ final class PlaybackController: ObservableObject {
 
     func playNext(_ file: FileRef) {
         guard !isOfflinePlayback, stagedEmail == nil, canQueue(file) else { return }
-        guard let index else { start([file], at: 0); return }
-        queue.insert(file, at: index + 1)
+        guard let startPosition = upNextStart else { start([file], at: 0); return }
+        queue.insert(file, at: startPosition)
         updateCommands()
     }
 
     func addToQueue(_ file: FileRef) {
         guard !isOfflinePlayback, stagedEmail == nil, canQueue(file) else { return }
-        guard index != nil else { start([file], at: 0); return }
+        guard upNextStart != nil else { start([file], at: 0); return }
         queue.append(file)
         updateCommands()
     }
 
     /// A FileRef can appear twice. Address the exact upcoming occurrence.
     func jumpUpNext(at offset: Int) {
-        guard mayAdvanceQueue, let index, queue.indices.contains(index),
-              offset >= 0, offset < queue.count - index - 1 else { return }
-        load(index + 1 + offset)
+        guard mayAdvanceQueue, let start = upNextStart, offset >= 0, offset < queue.count - start else { return }
+        load(start + offset)
     }
 
     func jump(to file: FileRef) {
@@ -548,15 +580,15 @@ final class PlaybackController: ObservableObject {
     }
 
     func removeUpNext(at offsets: IndexSet) {
-        guard let index else { return }
-        let absolute = IndexSet(offsets.map { $0 + index + 1 })
+        guard let start = upNextStart else { return }
+        let absolute = IndexSet(offsets.map { $0 + start })
         queue.remove(atOffsets: absolute)
         updateCommands()
     }
 
     func moveUpNext(from source: IndexSet, to destination: Int) {
-        guard let index else { return }
-        queue.move(fromOffsets: IndexSet(source.map { $0 + index + 1 }), toOffset: destination + index + 1)
+        guard let start = upNextStart else { return }
+        queue.move(fromOffsets: IndexSet(source.map { $0 + start }), toOffset: destination + start)
         updateCommands()
     }
 
@@ -567,7 +599,7 @@ final class PlaybackController: ObservableObject {
 
     func previous() {
         guard canGoPrevious else { return }
-        switch PreviousTrackAction.resolve(canSeek: canSeek, elapsed: elapsed, index: index) {
+        switch PreviousTrackAction.resolve(canSeek: canSeek, elapsed: elapsed, index: index ?? rejectedPosition) {
         case .restart: seek(to: 0)
         case .previous: _ = advance(by: -1, startPlaying: playAfterManualChange)
         case .disabled: break
@@ -596,6 +628,7 @@ final class PlaybackController: ObservableObject {
 
     private func startPlayback(request: VideoBackgroundPlayback.StartRequest) {
         guard canStartPlayback(request: request) else { return }
+        if let current, let entry = playlistQueue[current.id], !entry.available(in: model) { close(); return }
         transportIntent.setPlaying(true)
         activateSession()
         // A paused video leaves the policy at `.pauses`. An explicit Lock
@@ -669,6 +702,8 @@ final class PlaybackController: ObservableObject {
         liveLyrics.stop()
         endHistory()
         historyQueue = [:]
+        playlistQueue = [:]
+        verifiedPlaylistTrack = nil
         localVersion = nil
         itemID = UUID()
         lyrics.cancel()
@@ -676,7 +711,9 @@ final class PlaybackController: ObservableObject {
         offlineLease = nil
         stagedEmail = nil
         queue = []
+        rejectedPosition = nil
         index = nil
+        embeddedTitle = nil; artist = nil; duration = nil
         phase = .idle
         isPlaying = false
         isBuffering = false
@@ -692,14 +729,14 @@ final class PlaybackController: ObservableObject {
         if emailPreview(for: file) != nil { return true }
         guard canQueue(file) else { return false }
         if let row = historyQueue[file.id] { return model.mediaHistory.isPlayable(row) }
+        if let entry = playlistQueue[file.id] { return entry.available(in: model) }
         return true
     }
 
     /// Once Play All has started a row can still disappear. Skip only on
     /// sequential navigation; an explicit tap never opens its neighbor.
     private func advance(by step: Int, startPlaying: Bool, audioOnly: Bool = false) -> Bool {
-        guard let position = index else { return false }
-        var cursor = position + step
+        guard var cursor = (step > 0 ? upNextStart : previousPosition) else { return false }
         while queue.indices.contains(cursor) {
             let file = queue[cursor]
             if isAvailable(file) {
@@ -714,9 +751,10 @@ final class PlaybackController: ObservableObject {
     }
 
     private func discardUnavailable(at position: Int) {
-        guard let active = index, position != active else { close(); return }
+        guard position != index else { close(); return }
         queue.remove(at: position)
-        if position < active { index = active - 1 }
+        if let active = index, position < active { index = active - 1 }
+        if let gap = rejectedPosition, position < gap { rejectedPosition = gap - 1 }
         updateCommands()
         publishNowPlaying()
     }
@@ -748,11 +786,14 @@ final class PlaybackController: ObservableObject {
         case .offline(let lease): offlineLease = lease
         case .file: offlineLease = nil
         }
+        rejectedPosition = nil
         index = position
         telegramLogin = current.flatMap { model.telegramBrowseSession($0.location) }
         telegramImageGeneration = telegramLogin == nil ? nil : model.telegramCache.musicImageGeneration
         let email = current.flatMap { emailPreview(for: $0) }
         let replay = current.flatMap { historyQueue[$0.id] }
+        let playlist = current.flatMap { playlistQueue[$0.id] }
+        verifiedPlaylistTrack = nil
         if case .file(let file) = source, email == nil, HistoryFile.kind(file) != nil {
             history = model.mediaHistory
             history?.begin(file, id: id)
@@ -795,7 +836,7 @@ final class PlaybackController: ObservableObject {
                         folderSource = (file, EngineSpec(kind: "email"))
                         break
                     }
-                    guard canQueue(file) else { close(); return }
+                    guard canQueue(file), playlist?.available(in: model) != false else { close(); return }
                     let spec = try model.spec(for: file.location, directory: file.directory)
                     guard spec.kind != "email" else { throw EngineFailure(code: "denied", message: "", data: nil) }
                     folderSource = (file, spec)
@@ -803,8 +844,8 @@ final class PlaybackController: ObservableObject {
                         throw EngineFailure(code: "auth", message: "", data: nil)
                     }
                     if history != nil {
-                        if let replay {
-                            localVersion = try verifyLocal(file, expected: replay.version, replay: replay)
+                        if let expected = replay?.version ?? playlist?.track.localVersion {
+                            localVersion = try verifyLocal(file, expected: expected, replay: replay)
                         } else {
                             localVersion = HistoryFile.version(file, root: model.localRoot)
                             // Not being eligible for local history must not block
@@ -827,6 +868,10 @@ final class PlaybackController: ObservableObject {
                                   file.audio == nil || (file.telegramSource != nil && file.audio?.matches(session: login, directory: file.directory, handle: file.openPath) == true)
                             else { throw EngineFailure(code: "auth", message: "", data: nil) }
                             stream = try await telegramOpen(spec, file.openPath, login, file.audio)
+                            if let playlist, !playlist.accepts(stream) {
+                                await stream.close()
+                                throw EngineFailure(code: "playlist_changed", message: "", data: nil)
+                            }
                         } else {
                             if scenePhase == .active, !isRoutedVideo, transportIntent.playing {
                                 capture = PlayedMusicCapture(model: model, file: file, spec: spec)
@@ -846,6 +891,7 @@ final class PlaybackController: ObservableObject {
                 session = opened
                 let verifiedAudio = opened?.openedAudio
                 @MainActor func verifiedLogin() -> Bool {
+                    guard playlist?.track.isCurrent(in: model) != false else { return false }
                     guard let login = telegramLogin else { return verifiedAudio == nil && current?.musicScope?.isCurrent != false }
                     guard let file = current, login == model.telegramBrowseSession(file.location),
                           file.audio == nil || file.audio == verifiedAudio else { return false }
@@ -864,8 +910,9 @@ final class PlaybackController: ObservableObject {
                 // Ordinary playback isn't contingent on history eligibility.
                 // A replay, however, cannot use protected or unverifiable media.
                 let unprotected: Bool
-                if history != nil { unprotected = (try? await asset.load(.hasProtectedContent)) == false }
-                else { unprotected = false }
+                if history != nil || playlist != nil || verifiedAudio?.allowsPlaylist == true {
+                    unprotected = (try? await asset.load(.hasProtectedContent)) == false
+                } else { unprotected = false }
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
                 guard id == itemID, !Task.isCancelled else { return }
                 guard playable && !protected else {
@@ -885,6 +932,9 @@ final class PlaybackController: ObservableObject {
                         history?.remove(replay.id)
                         throw EngineFailure(code: "denied", message: "", data: nil)
                     }
+                }
+                if playlist != nil, !unprotected || visual?.isEmpty != true {
+                    throw EngineFailure(code: "denied", message: "", data: nil)
                 }
                 hasVideo = visual?.isEmpty == false
                 if hasVideo { capture?.stop(); capture = nil; liveLyrics.stop() }
@@ -944,6 +994,15 @@ final class PlaybackController: ObservableObject {
                 if isRoutedVideo {
                     videoPresentation = VideoPlaybackPresentation(playback: self, itemID: id,
                         supportsPiP: hasVideo && AVPictureInPictureController.isPictureInPictureSupported())
+                }
+                if let file = folderSource?.file, unprotected, visual?.isEmpty == true, !isRoutedVideo, email == nil {
+                    if let localVersion {
+                        verifiedPlaylistTrack = LocalPlaylistTrack(id: id, local: file, version: localVersion,
+                                                                   title: title, artist: artist, duration: duration)
+                    } else if let verifiedAudio {
+                        verifiedPlaylistTrack = LocalPlaylistTrack(id: id, telegram: file, audio: verifiedAudio, model: model,
+                                                                   title: title, artist: artist, duration: duration)
+                    }
                 }
                 phase = .ready
                 updateVideoBackgroundPolicy()
@@ -1035,10 +1094,10 @@ final class PlaybackController: ObservableObject {
                 }
                 // Audio only and from the open asset, never from a listed file.
                 if !hasVideo && email == nil {
-                    var offline = replay != nil || model.offline
+                    // The pinned message does not grant permission to look up
+                    // another document based on a song name.
+                    var offline = replay != nil || playlist != nil || model.offline
                     #if DEBUG
-                    // Injected local Telegram fixtures must never resolve sidecars
-                    // through the provider or use an online lyrics preference.
                     if spec.kind == "telegram", url.isFileURL { offline = true }
                     #endif
                     lyrics.start(asset: asset, spec: spec, name: file.name,
@@ -1096,7 +1155,7 @@ final class PlaybackController: ObservableObject {
         let issue = history.sample(id: itemID, status: player.timeControlStatus, elapsed: player.currentTime().seconds,
                                    checkpoint: checkpoint, ended: ended)
         if issue == nil, !hasVideo { history.rememberCover(artwork, id: itemID) }
-        if issue != nil, let current, historyQueue[current.id] != nil {
+        if issue != nil, let current, historyQueue[current.id] != nil || playlistQueue[current.id] != nil {
             // A replacement at AVPlayer's final reopen must not keep playing
             // under the previous item's metadata. Don't close a newer item.
             let id = itemID
@@ -1178,7 +1237,31 @@ final class PlaybackController: ObservableObject {
             var streamCode: String?
             if !(error is EngineFailure) { streamCode = await session?.stats()?.code }
             guard id == itemID else { return }
-            failure = PlaybackText.failure(for: error, streamCode: streamCode)
+            let cause = PlaybackText.failure(for: error, streamCode: streamCode)
+            if case .read(let code) = cause, ["auth", "protected", "denied", "playlist_changed"].contains(code),
+               let file = current, let entry = playlistQueue[file.id], entry.login != nil, let position = index {
+                let entireLogin = code == "auth"
+                model.localPlaylists.hide(entry, session: entireLogin)
+                guard id == itemID else { return }
+                // A rejected login invalidates every occurrence, including
+                // earlier songs and files appended from the same source.
+                itemID = UUID()
+                teardownItem()
+                verifiedPlaylistTrack = nil
+                embeddedTitle = nil; artist = nil; duration = nil; elapsed = 0
+                rejectedPosition = position
+                index = nil
+                discardFiles { candidate in
+                    if let queued = playlistQueue[candidate.id], queued.login != nil,
+                       !queued.track.isCurrent(in: model) { return true }
+                    guard candidate.location == file.location else { return false }
+                    return entireLogin || (candidate.directory == file.directory && candidate.openPath == file.openPath)
+                }
+                installCommands(for: itemID)
+                failure = .read(code: code == "playlist_changed" ? code : "playlist_unavailable")
+            } else {
+                failure = cause
+            }
         }
         lyrics.cancel()
         clearEnrichment()
@@ -1277,7 +1360,7 @@ final class PlaybackController: ObservableObject {
     // MARK: Now Playing and remote commands
 
     private func publishNowPlaying() {
-        guard currentName != nil, current?.musicScope?.isCurrent != false, current?.audio?.binding?.isCurrent() != false,
+        guard rejectedPosition == nil, currentName != nil, current?.musicScope?.isCurrent != false, current?.audio?.binding?.isCurrent() != false,
               session?.openedAudio?.binding?.isCurrent() != false,
               telegramLogin == nil || current.flatMap({ model.telegramBrowseSession($0.location) }) == telegramLogin else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil

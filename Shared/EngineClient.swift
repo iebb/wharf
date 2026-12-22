@@ -111,6 +111,8 @@ struct EngineAudioMetadata: Hashable, Sendable {
     var artworkKey: String?
     var revisionKey: String? = nil
     var binding: TelegramMusicBinding? = nil
+    /// Positive, in-memory permission for this specific message and chat.
+    var allowsPlaylist = false
 
     func matches(session: TelegramBrowseSession?, directory: String, handle: String) -> Bool {
         guard let binding, binding.session.ownerID != nil, binding.session == session,

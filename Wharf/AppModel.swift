@@ -466,6 +466,11 @@ final class AppModel: ObservableObject {
             }
         }
         didSet {
+            for old in oldValue where old.service == .telegram {
+                guard !connections.contains(where: { $0.id == old.id && $0.service == .telegram && $0.user == old.user }) else { continue }
+                localPlaylists.retireTelegram(old.id)
+                if !telegramCache.closing.contains(old.id) { telegramCache.invalidateBrowseSession(old.id) }
+            }
             for old in oldValue where musicScopes[.connection(old.id)] != nil {
                 var replacement = connections.first { $0.id == old.id }
                 replacement?.name = old.name // A label change doesn't rebind the root.
@@ -570,6 +575,7 @@ final class AppModel: ObservableObject {
     lazy var musicOwners = MusicCacheOwners(parent: publishesSharedPlaces ? .cachesDirectory : support)
     weak var musicCapture: PlayedMusicCapture?
     weak var musicViewer: ViewerCenter?
+    lazy var localPlaylists = LocalPlaylistStore(model: self, support: support)
     private var loadedHistory: MediaHistoryStore?
     var mediaHistory: MediaHistoryStore {
         if let loadedHistory { return loadedHistory }
@@ -591,6 +597,10 @@ final class AppModel: ObservableObject {
     let localRoot: URL
     let shareInbox: URL?
     private let support: URL
+    #if DEBUG
+    // Only sandboxed libraries may inject a synthetic, offline session.
+    var isolatedPlaylistOwner: ((Connection) -> Int64?)?
+    #endif
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "ad.neko.wharf.network")
     private var grantedFolders: [UUID: URL] = [:]
@@ -608,6 +618,9 @@ final class AppModel: ObservableObject {
         self.oneDriveSample = oneDriveSample
         self.dropboxSample = dropboxSample
         if let isolatedRoot {
+            #if DEBUG
+            isolatedPlaylistOwner = { Int64($0.user) }
+            #endif
             self.localRoot = isolatedRoot.appendingPathComponent("Files", isDirectory: true)
             self.shareInbox = isolatedRoot.appendingPathComponent("ShareInbox", isDirectory: true)
             self.support = isolatedRoot.appendingPathComponent("Support", isDirectory: true)
