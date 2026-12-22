@@ -31,22 +31,66 @@ def build(*args):
         raise SystemExit('Compilation failed')
 
 
+def chat_counts(output):
+    # Publish only whole probe records, rebuilding every field from fixed names and integers.
+    labels = ('cold + concurrent', 'separate discovery', 'warm + tab return', 'one next + replay',
+              'empty first + return', 'later match + tab switch', 'intentional archive + reuse',
+              '100 named + return', 'remaining named', 'mixed + shared partial', 'only missing named',
+              'wait + time advance', 'manual double retry', 'failed + successful refresh',
+              'account + session changes', 'stationary cursor', 'engine')
+    methods = ('getDialogs', 'getPeerDialogs', 'getDialogFilters', 'getUsers', 'getFile', 'getHistory',
+               'getReplies', 'search', 'getMessages', 'channelMessages', 'getForumTopics', 'getForumTopicsByID', 'other')
+    pattern = re.compile(r'Chat list ([a-z0-9 +]{1,40}): ' + ' '.join(key + r'=([0-9]{1,4})' for key in methods))
+    records = {}
+    for line in output.decode('ascii', errors='replace').splitlines():
+        hit = pattern.fullmatch(line)
+        if hit and hit[1] in labels:
+            records[hit[1]] = list(map(int, hit.groups()[1:]))
+    for label in labels:
+        if label in records:
+            print(f'Chat list {label}: ' + ' '.join(f'{key}={n}' for key, n in zip(methods, records[label])))
+    print(f'Chat list aggregates: {len(records)}/{len(labels)}')
+    return len(records) == len(labels)
+
+
+def failure_locations(output, files):
+    # No assertion values, paths, titles, or unvalidated text from the test process.
+    locations = set()
+    for line in output.decode('ascii', errors='replace').splitlines():
+        if not re.search(r'(?i)recorded an issue|error:|failed|failure', line):
+            continue
+        for name, number in re.findall(r'\b([A-Za-z0-9_]{1,64}\.swift):([1-9][0-9]{0,4})\b', line):
+            if name in files:
+                locations.add((name, int(number)))
+    for name, number in sorted(locations)[:24]:
+        print(f'Test failure: {name}:{number}')
+
+
 def package():
     if TOPIC != 'Directory':
         raise SystemExit('Unexpected package check')
     options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
     build('swift', 'build', '--build-tests', *options)
-    tests = subprocess.run(['swift', 'test', '--skip-build', *options],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    tests = subprocess.run(['swift', 'test', '--skip-build', *options], capture_output=True)
+    output = tests.stdout + b'\n' + tests.stderr
+    complete = chat_counts(output)
+    if tests.returncode:
+        tracked = subprocess.check_output(['git', 'ls-files', '-z', '--',
+                                           'Packages/WharfTelegram/Tests/WharfTelegramTests/*.swift'],
+                                          stderr=subprocess.DEVNULL)
+        failure_locations(output, {Path(path).name for path in tracked.decode().split('\0')})
+        raise SystemExit('WharfTelegram package tests failed')
+    if not complete:
+        raise SystemExit('Missing required chat list aggregates')
 
     # Swift Testing and XCTest each report a final count. Never print a case name or issue.
     def count(pattern):
-        matches = re.findall(pattern, tests.stdout)
+        matches = re.findall(pattern, output)
         return int(matches[-1]) if matches else 0
 
     swift = count(rb'Test run with (\d{1,6}) tests?(?: in \d+ suites?)? passed\b')
     xctest = count(rb'Executed (\d{1,6}) tests?, with 0 failures?\b')
-    if tests.returncode or not (swift or xctest):
+    if not (swift or xctest):
         raise SystemExit('Package checks failed or no passes confirmed')
     print(f'WharfTelegram: Swift Testing {swift}, XCTest {xctest} passed')
 
@@ -158,9 +202,11 @@ def simulator(lane):
         tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
                                 '-skipPackageUpdates', '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics',
                                 'never', '-resultBundlePath', result, *selected],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         # Export first, even after a failed test or if the result tree cannot be verified.
         complete = lane != 'ui' or screens(result, suites)
+        if tests.returncode:
+            failure_locations(tests.stdout, {suite + '.swift' for suite in suites})
         if not verify(result, suites, target) or tests.returncode or not complete:
             raise SystemExit('Selected tests or example screens failed or incomplete')
     finally:
