@@ -320,7 +320,7 @@ final class ViewerCenter: ObservableObject {
     /// The folder of the file the viewer shows, if one is open.
     var openFolder: FolderRoute? {
         switch surface {
-        case .video, .nowPlaying: playback.current.map { FolderRoute(location: $0.location, path: $0.directory) }
+        case .video, .nowPlaying: playback.fileForActions.map { FolderRoute(location: $0.location, path: $0.directory) }
         case .images: (emailImage?.file ?? gallery.flatMap { $0.files.indices.contains($0.index) ? $0.files[$0.index] : nil })
             .map { FolderRoute(location: $0.location, path: $0.directory) }
         case .editor: editor.map { FolderRoute(location: $0.id.location, path: $0.id.directory) }
@@ -430,6 +430,24 @@ final class ViewerCenter: ObservableObject {
         model.musicViewer = self
         playingCachedMusic = (owner, entry.id, entry.scope)
         playback.startOffline(lease)
+        surface = .nowPlaying
+    }
+
+    /// Only an explicit Play request can replace the queue. A newer media
+    /// request, presentation, or track change wins during local preflight.
+    func openPlaylist(_ playlist: LocalPlaylist, startingAt trackID: UUID? = nil) async throws {
+        guard surface == nil, !needsEditorDecision else { throw CancellationError() }
+        let token = UUID(), previous = playback.itemID
+        pendingCachedMusic = nil
+        openingHistory = token
+        defer { if openingHistory == token { openingHistory = nil } }
+        let selection = try await model.localPlaylists.selection(playlist, startingAt: trackID)
+        try Task.checkCancellation()
+        guard openingHistory == token, previous == playback.itemID, surface == nil,
+              !needsEditorDecision else { throw CancellationError() }
+        guard playback.startPlaylist(selection.entries, at: selection.index) else { throw LocalPlaylistError.unavailable }
+        cancelFetch()
+        emailDocument = nil
         surface = .nowPlaying
     }
 
@@ -694,7 +712,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     func share(_ file: FileRef) {
-        guard model.allowsFolderRoute(file.location), !model.isSampleFixture(file.location) else { return }
+        guard !playback.isPlaylistEntry(file), model.allowsFolderRoute(file.location), !model.isSampleFixture(file.location) else { return }
         if model.isEmail(file.location) {
             let preview = playback.emailPreview(for: file)
                 ?? emailImage.flatMap { $0.file.id == file.id ? $0.preview : nil }
@@ -709,7 +727,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     func copyPlan(for file: FileRef) -> TransferPlan? {
-        guard model.allowsFolderRoute(file.location), !model.isSampleFixture(file.location) else { return nil }
+        guard !playback.isPlaylistEntry(file), model.allowsFolderRoute(file.location), !model.isSampleFixture(file.location) else { return nil }
         var plan = TransferPlan(action: "copy", name: file.name, source: file.location, sourceDirectory: file.directory)
         if model.isEmail(file.location) {
             guard let handle = file.handle, EmailCopyAdapter.isExactHandle(handle), EmailCopyAdapter.isSafeLeaf(file.name) else { return nil }
@@ -728,7 +746,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     func download(_ file: FileRef) {
-        guard canDownload(from: file.location) else { return }
+        guard !playback.isPlaylistEntry(file), canDownload(from: file.location) else { return }
         copyPlan = TransferPlan(action: "copy", name: file.name, source: file.location,
                                 sourceDirectory: file.directory, intent: .download)
     }
@@ -765,9 +783,8 @@ final class ViewerCenter: ObservableObject {
         if shareFile?.emailSource == location { shareFile = nil }
         if emailDocument?.file.location == location { emailDocument = nil }
         if emailImage?.file.location == location { closeSurface() }
-        if playback.queue.contains(where: { $0.location == location }) {
-            playback.close()
-            if surface == .video || surface == .nowPlaying { surface = nil }
+        if playback.discardFiles(at: location), surface == .video || surface == .nowPlaying {
+            surface = nil
         }
         if gallery?.files.contains(where: { $0.location == location }) == true {
             gallery = nil

@@ -93,10 +93,12 @@ private final class MusicRead: Sendable {
     private let generation: UUID?
     private let retired = Mutex(false)
     private let scope: MusicScope?
+    let localSong: (file: FileRef, root: URL)?
 
-    init(generation: UUID?, scope: MusicScope?) {
+    init(generation: UUID?, scope: MusicScope?, localSong: (FileRef, URL)? = nil) {
         self.generation = generation
         self.scope = scope
+        self.localSong = localSong
     }
     func retire() { retired.withLock { $0 = true } }
     func isCurrent(in cache: MediaDetailsCache) -> Bool {
@@ -144,7 +146,8 @@ enum MediaLoader {
                                  network: MediaNetwork = .system, musicRead: MusicRead?) async -> MediaLoadResult? {
         func current() -> Bool { musicRead?.isCurrent(in: cache) ?? true }
         guard current() else { return nil }
-        if var record = cache.record(for: key), record.details.dateOnly != true {
+        if var record = cache.record(for: key), record.details.dateOnly != true,
+           musicRead?.localSong.map({ record.details.matchesLocalSong($0.file, root: $0.root) }) != false {
             guard current() else { return nil }
             guard kind == .photos, record.details.previewPending == true, network.allowsWholePhotos(), let base = source.rangeSource else {
                 return MediaLoadResult(record: record, bytes: 0, requests: 0, cacheHit: true)
@@ -166,7 +169,7 @@ enum MediaLoader {
         case (_, .remote), (_, .range): slots = remoteSlots
         }
         guard await slots.acquire() else { return nil }
-        let produced = current() ? await produce(kind: kind, source: source, network: network) : nil
+        let produced = current() ? await produce(kind: kind, source: source, network: network, read: musicRead) : nil
         await slots.release()
         guard var produced, current() else { return nil }
         if let whole = produced.whole {
@@ -270,10 +273,10 @@ enum MediaLoader {
         var whole: (source: BoundedSource, head: [UInt8])?
     }
 
-    private static func produce(kind: MediaKind, source: MediaSourceRef, network: MediaNetwork) async -> Produced? {
+    private static func produce(kind: MediaKind, source: MediaSourceRef, network: MediaNetwork, read: MusicRead?) async -> Produced? {
         switch source {
         case .local(let url):
-            return await local(kind: kind, url: url)
+            return await local(kind: kind, url: url, read: read)
         case .remote, .range:
             if kind == .videos {
                 guard case .remote(let spec, let name) = source else { return Produced(record: MediaRecord(details: MediaDetails())) }
@@ -324,7 +327,7 @@ enum MediaLoader {
         return error is MediaReadError
     }
 
-    private static func local(kind: MediaKind, url: URL) async -> Produced {
+    private static func local(kind: MediaKind, url: URL, read: MusicRead?) async -> Produced {
         var record = MediaRecord(details: MediaDetails())
         switch kind {
         case .photos:
@@ -334,7 +337,11 @@ enum MediaLoader {
             record.thumbnail = await systemThumbnail(url, pixels: videoPixels)
             record.details.duration = await duration(AVURLAsset(url: url))
         case .music:
-            let asset = AVURLAsset(url: url)
+            let song = read?.localSong
+            let version = song.flatMap { HistoryFile.version($0.file, root: $0.root) }
+            if song != nil && version == nil { return Produced(record: record, cacheable: false) }
+            let options: [String: Any]? = song == nil ? nil : [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)]
+            let asset = AVURLAsset(url: url, options: options)
             let metadata = await SongMetadata.load(from: asset)
             // Track and disc numbers come from the same header; SongMetadata
             // reads only the common keys.
@@ -344,6 +351,17 @@ enum MediaLoader {
             details.artist = AudioTags.cleaned(metadata.artist) ?? details.artist
             details.album = AudioTags.cleaned(metadata.album) ?? details.album
             details.duration = await duration(asset) ?? details.duration
+            // Use only this already-open local asset. A playlist command must
+            // never start its own media read or trust a rounded listing date.
+            if let version, !Task.isCancelled,
+               (try? await asset.load(.hasProtectedContent)) == false,
+               (try? await asset.load(.isPlayable)) == true,
+               (try? await asset.loadTracks(withMediaCharacteristic: .visual))?.isEmpty == true {
+                details.playlistVersion = version
+            }
+            if let song, HistoryFile.version(song.file, root: song.root) != version {
+                return Produced(record: record, cacheable: false)
+            }
             record.details = details
             record.thumbnail = MusicArtwork.catalogThumbnail(embedded: metadata.artwork, tags: tags, pixels: artworkPixels)
         }
@@ -596,24 +614,33 @@ final class MediaFolderStore {
         reconcileMusic(items, active: kind == .music)
         let request = listing
         let generation = musicGeneration
-        let pending = items.compactMap { item -> (String, String)? in
-            guard known[item.path] == nil,
+        let localRoot = kind == .music && location == .local ? model?.localRoot : nil
+        let pending = items.compactMap { item -> (String, String, FileRef?, MediaDetails?)? in
+            let prior = known[item.path]
+            guard prior == nil || (localRoot != nil && prior?.playlistVersion != nil),
                   kind == .music ? item.matchesMusic(musicItems?[item.path]) : MediaKind.of(item) == kind else { return nil }
-            return (item.path, key(for: item, kind: kind))
+            let file = localRoot == nil ? nil : FileRef(item, location: location, directory: path)
+            return (item.path, key(for: item, kind: kind), file, prior)
         }
         guard !pending.isEmpty else { return }
         let scope = musicScope
-        let found = await Task.detached(priority: .userInitiated) {
-            var result: [String: MediaDetails] = [:]
-            for (path, key) in pending {
+        let (found, stale) = await Task.detached(priority: .userInitiated) {
+            var result: [String: MediaDetails] = [:], stale: [String: MediaDetails] = [:]
+            for (path, key, file, prior) in pending {
                 if scope?.isCurrent == false { break }
-                if let details = MediaDetailsCache.shared.details(for: key, touch: false) { result[path] = details }
+                guard let details = prior ?? MediaDetailsCache.shared.details(for: key, touch: false) else { continue }
+                if let file, let localRoot, !details.matchesLocalSong(file, root: localRoot) {
+                    stale[path] = prior
+                } else if prior == nil { result[path] = details }
             }
-            return result
+            return (result, stale)
         }.value
         guard request == listing, !Task.isCancelled,
               kind != .music || (generation != nil && generation == MediaDetailsCache.shared.musicGeneration
                 && model?.placeRevisions[location] == placeRevision) else { return }
+        // Drop just the outdated slot; the normal visible-row loader will
+        // reprobe it. Never open an asset from the folder's cache-only pass.
+        for (path, old) in stale where known[path] == old { retireMusic(path) }
         known.merge(found) { current, _ in current }
     }
 
@@ -683,7 +710,8 @@ final class MediaFolderStore {
         let source: MediaSourceRef = spec.kind == "local"
             ? .local(URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(item.name))
             : .remote(spec, name: item.name)
-        let read = kind == .music ? MusicRead(generation: musicGeneration, scope: musicScope) : nil
+        let localSong = kind == .music && location == .local ? (FileRef(item, location: location, directory: path), model.localRoot) : nil
+        let read = kind == .music ? MusicRead(generation: musicGeneration, scope: musicScope, localSong: localSong) : nil
         slot.musicRead = read
         let result = await MediaLoader.load(kind: kind, source: source, key: key(for: item, kind: kind), cache: .shared, musicRead: read)
         meter.loadFinished(bytes: result?.bytes ?? 0, requests: result?.requests ?? 0, cacheHit: result?.cacheHit ?? false)

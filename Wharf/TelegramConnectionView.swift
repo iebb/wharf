@@ -564,9 +564,11 @@ struct TelegramSettingsView: View {
             }
             Section {
                 Button("Sign Out", role: .destructive) { confirmSignOut = true }
+                    .disabled(model.localPlaylists.isRestoring || model.localPlaylists.isSaving)
             }
             Section {
                 Button("Remove Connection", role: .destructive) { confirmRemove = true }
+                    .disabled(model.localPlaylists.isRestoring || model.localPlaylists.isSaving)
             }
         }
         .disabled(working)
@@ -577,13 +579,21 @@ struct TelegramSettingsView: View {
             Button("Sign Out", role: .destructive) { Task { await signOut(removing: false) } }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
+            if model.localPlaylists.hasTracks(from: connection.id) {
+                Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there. Your playlists will no longer include tracks from this account.")
+            } else {
+                Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
+            }
         }
         .confirmationDialog("Remove “\(connection.name)”?", isPresented: $confirmRemove, titleVisibility: .visible) {
             Button("Remove Connection", role: .destructive) { Task { await signOut(removing: true) } }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
+            if model.localPlaylists.hasTracks(from: connection.id) {
+                Text("This removes the saved connection from Wharf. Files stored there stay where they are. Your playlists will no longer include tracks from this account.")
+            } else {
+                Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
+            }
         }
         .alert("Couldn't Sign Out", isPresented: $failed) {
             Button("OK", role: .cancel) { }

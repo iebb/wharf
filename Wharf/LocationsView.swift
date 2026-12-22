@@ -175,7 +175,12 @@ struct LocationsView: View {
                 iconEdit = makeIconEdit(place)
             }
             if connection.service == .telegram {
-                Button("Sign Out", role: .destructive) { telegramSignOut = connection }
+                Button("Sign Out", role: .destructive) {
+                    Task {
+                        await model.localPlaylists.waitForPersistence()
+                        if model.connections.contains(connection) { telegramSignOut = connection }
+                    }
+                }
             } else {
                 Button("Remove Connection", role: .destructive) {
                     guard model.allowsFolderRoute(.connection(connection.id)) else { return }
@@ -611,7 +616,11 @@ struct LocationsView: View {
             }
             Button("Cancel", role: .cancel) { telegramSignOut = nil }
         } message: {
-            Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
+            if let connection = telegramSignOut, model.localPlaylists.hasTracks(from: connection.id) {
+                Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there. Your playlists will no longer include tracks from this account.")
+            } else {
+                Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
+            }
         }
         .alert("Couldn't Sign Out", isPresented: Binding(get: { telegramError != nil }, set: { if !$0 { telegramError = nil } })) {
             Button("OK", role: .cancel) { telegramError = nil }

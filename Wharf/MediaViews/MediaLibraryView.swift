@@ -32,6 +32,9 @@ struct MediaLibraryView: View {
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var type
     @AccessibilityFocusState(for: .voiceOver) private var focused: UUID?
+    @AccessibilityFocusState(for: .voiceOver) private var focusedOptions: UUID?
+    @State private var playlistRequest: PlaylistTrackRequest?
+    @State private var playlistReturn: UUID?
     @State private var browsing = false
     @State private var chosenFolder: FolderRoute?
     @State private var showTransfers = false
@@ -40,6 +43,7 @@ struct MediaLibraryView: View {
     @State private var opening: Task<Void, Never>?
     @State private var issue: OpenIssue?
     @State private var leadPreview: MediaLibraryArtwork.Preview?
+    @State private var playlistRowHeight: CGFloat = 55
     @State private var cacheRowHeight: CGFloat = 55 // CachedMusicSection's minimum until measured.
 
     private enum OpenIssue { case changed, unavailable }
@@ -77,7 +81,10 @@ struct MediaLibraryView: View {
         }
         .navigationTitle(library.title)
         .navigationBarTitleDisplayMode(.large)
-        .toolbar { options(showBrowse: hasHistory || cacheAvailable, hasEntries: hasHistory) }
+        .toolbar {
+            options(showBrowse: hasHistory || cacheAvailable || (library == .music && !query.isEmpty),
+                    hasEntries: hasHistory)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             BrowserDock(query: $query,
                         prompt: library == .music ? String(localized: "Search Music History") : String(localized: "Search Video History"),
@@ -95,6 +102,13 @@ struct MediaLibraryView: View {
             MediaLibraryFolderBrowser(library: library) { chosenFolder = $0 }
         }
         .sheet(isPresented: $showTransfers) { TransfersView() }
+        .onChange(of: playlistRequest?.id) { _, id in
+            if id != nil { playlistReturn = playlistRequest?.track?.id }
+        }
+        .playlistTrackSheet($playlistRequest) {
+            focusedOptions = playlistReturn
+            playlistReturn = nil
+        }
         .alert(library == .music ? Text("Clear Music History?") : Text("Clear Video History?"), isPresented: $clearing) {
             Button(library.clearTitle, role: .destructive) {
                 model.mediaHistory.clear(library.kind)
@@ -149,6 +163,10 @@ struct MediaLibraryView: View {
                 if let entry = sections.lastPlayed {
                     row(entry, featured: true, sections: sections, layout: layout)
                 }
+                if library == .music {
+                    LocalPlaylistSection()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { playlistRowHeight = $0 }
+                }
                 // The sheet presenter must outlive removal of the last copy,
                 // a history clear, and changes to the history search.
                 if cacheAvailable {
@@ -175,13 +193,13 @@ struct MediaLibraryView: View {
                             row(entry, featured: false, sections: sections, layout: layout)
                         }
                     }
-                    if cacheAvailable && empty {
-                        // Mirror the cache row's height below the message to match Videos' center.
-                        // A minimum lets the row grow and scroll in shorter panes.
+                    if library == .music && empty {
+                        // Keep Music’s shortcuts visible above the scrollable empty state.
+                        let shortcuts = playlistRowHeight + (cacheAvailable ? cacheRowHeight : 0)
                         let center = layout.wide && query.isEmpty && !type.isAccessibilitySize
                         emptyContent.fixedSize(horizontal: false, vertical: true)
                             .padding(.vertical, 24)
-                            .frame(minHeight: center ? max(0, layout.size.height - 2 * cacheRowHeight) : nil)
+                            .frame(minHeight: center ? max(0, layout.size.height - 2 * shortcuts) : nil)
                             .listRowInsets(center ? EdgeInsets() : nil)
                             .listRowSeparator(.hidden)
                     } else if library == .music && playerActive && !cacheAvailable && sections.history.isEmpty && query.isEmpty {
@@ -192,7 +210,7 @@ struct MediaLibraryView: View {
             .listStyle(.plain)
             .disabled(opening != nil)
             .scrollDismissesKeyboard(.immediately)
-            .wharfEmptyState(when: empty && !cacheAvailable, listIsEmpty: true) {
+            .wharfEmptyState(when: empty && library == .videos, listIsEmpty: true) {
                 if type.isAccessibilitySize {
                     ScrollView { emptyContent }.scrollBounceBehavior(.basedOnSize)
                 } else {
@@ -233,7 +251,7 @@ struct MediaLibraryView: View {
         return library == .music ? Text("Track Has Changed") : Text("Video Has Changed")
     }
 
-    // This can also be a List row beneath Cached Music. Only the standalone
+    // This can also be a List row beneath the Music shortcuts. Only the standalone
     // overlay needs its own scrolling container at accessibility sizes.
     private var emptyContent: some View {
         ContentUnavailableView {
@@ -267,6 +285,7 @@ struct MediaLibraryView: View {
                      layout: MediaLibraryLayout) -> some View {
         MediaLibraryRow(library: library, entry: entry, source: sections.source(for: entry, device: model.deviceName),
                         featured: featured, layout: layout, leadPreview: featured ? leadPreview : nil, focus: $focused,
+                        optionsFocus: $focusedOptions, playlistRequest: $playlistRequest,
                         play: { startOver in play([entry], startOver: startOver) },
                         remove: { model.mediaHistory.remove(entry.id) })
             .id(entry.id)

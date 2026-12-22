@@ -216,7 +216,8 @@ extension TelegramService {
                 let title = tag(audio?.title), artist = tag(audio?.performer)
                 let fields: [String] = [String(doc.id), String(doc.size), String(doc.date), String(message.date),
                               message.editDate.map(String.init) ?? "", tag(original) ?? "", tag(mime) ?? "",
-                              audio.map { String($0.duration) } ?? "", title ?? "", artist ?? "", coverKey ?? ""]
+                              audio.map { String($0.duration) } ?? "", title ?? "", artist ?? "", coverKey ?? "",
+                              protected || message.noforwards ? "protected" : "open"]
                 let revision = SHA256.hash(data: Data(fields.joined(separator: "\u{0}").utf8)).description
                 // Preserve the descriptor in the revision, but a plain document
                 // only exposes art already present in this message. No new RPC.
