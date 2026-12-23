@@ -1,5 +1,4 @@
 #if DEBUG && targetEnvironment(simulator)
-import Darwin
 import UIKit
 import XCTest
 
@@ -285,19 +284,14 @@ final class LocalPlaylistScreens: XCTestCase {
     func openingPlayer(size: UIContentSizeCategory, prefix: String) throws {
         try launch(playing: true, delayedAt: size)
         defer { app.terminate() }
-        let id = try XCTUnwrap(app.launchEnvironment["WHARF_SAMPLE_PLAYLIST_ROOT"])
-        func releaseRead(_ phase: String) { _ = notify_post("wharf.sample.\(id).\(phase)") }
-
-        // Look at all three sections before letting the first asset open.
+        // Look at all three sections while the first asset is still opening.
         current(remote, state: "Loading track…", timeout: 75)
         try playerFrame("\(prefix)-01-Opening-Lyrics", .first, "Lyrics", .opening)
         tap("Up Next")
         try playerFrame("\(prefix)-02-Opening-Queue", .first, "Up Next", .opening)
         tap("Cover")
         let cover = try playerFrame("\(prefix)-03-Opening-Cover", .first, "Cover", .opening)
-        releaseRead("open")
         try playerFrame("\(prefix)-04-Playing-Cover", .first, "Cover", .listening, alignedWith: cover)
-        releaseRead("lyrics")
         if size == .extraExtraExtraLarge {
             // A compact Cover omits the excerpt. Observe real words in the
             // reader first, then compare Cover after their arrival.
@@ -316,9 +310,7 @@ final class LocalPlaylistScreens: XCTestCase {
         // No tab reselection or seek. Check the new recording while the
         // provider is still blocked, then while only the tag read is blocked.
         let lyrics = try playerFrame("\(prefix)-07-Next-Opening", .second, "Lyrics", .opening)
-        releaseRead("open")
         try playerFrame("\(prefix)-08-Next-Playing", .second, "Lyrics", .listening, alignedWith: lyrics)
-        releaseRead("lyrics")
         try playerFrame("\(prefix)-09-Next-Words", .second, "Lyrics", .words, alignedWith: lyrics)
         tap("Pause Crosswind")
         current(remote, title: "Crosswind", state: "Paused")
