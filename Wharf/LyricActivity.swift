@@ -51,7 +51,12 @@ final class LyricActivity: ObservableObject {
     typealias Live = Activity<WharfLyricsAttributes>
     typealias Content = ActivityContent<WharfLyricsAttributes.ContentState>
     enum Issue: Equatable { case off, unavailable, unsupported, limit, startFailed, changed, untimed }
-    @Published private(set) var showing = false
+    @Published private var activityID: String?
+    var showing: Bool { activityID != nil }
+    #if DEBUG && targetEnvironment(simulator)
+    // Substitute only the system surface, not the session or its writer.
+    var testOutput: ((LyricActivityFrame.State) -> Void)?
+    #endif
     @Published private(set) var unsupported = false
     @Published var issue: Issue?
     private var activity: Live?
@@ -70,7 +75,7 @@ final class LyricActivity: ObservableObject {
     }
     private var ending = false
     private var last: LyricActivityFrame?
-    private var pending: Content?
+    private var pending: (content: Content, authorized: () -> Bool)?
     private var writer: Task<Void, Never>?
     private var observer: Task<Void, Never>?
     private var authorization: Task<Void, Never>?
@@ -96,7 +101,7 @@ final class LyricActivity: ObservableObject {
         guard let handle = Live.activities.first(where: { $0.id == id }) else { return }
         let content = Content(state: state, staleDate: expires)
         if ending { await handle.end(content, dismissalPolicy: .immediate) }
-        else { await handle.update(content) }
+        else if !Task.isCancelled { await handle.update(content) }
     }
 
     static func recovery(for error: Error) -> Issue {
@@ -111,6 +116,14 @@ final class LyricActivity: ObservableObject {
     func start(_ frame: LyricActivityFrame) {
         guard !showing else { return }
         guard !ending else { issue = .unavailable; return }
+        #if DEBUG && targetEnvironment(simulator)
+        if let testOutput {
+            last = frame
+            activityID = UUID().uuidString
+            testOutput(frame.state)
+            return
+        }
+        #endif
         // False may mean the device or service is unavailable. Only a denied
         // request justifies directing someone to change their settings.
         do {
@@ -118,7 +131,7 @@ final class LyricActivity: ObservableObject {
                                         content: Content(state: frame.state, staleDate: frame.staleDate), pushType: nil)
             activity = live
             last = frame
-            showing = true
+            activityID = live.id
             observer = Task { [weak self] in
                 for await state in live.activityStateUpdates {
                     guard let self, self.activity?.id == live.id else { break }
@@ -142,47 +155,53 @@ final class LyricActivity: ObservableObject {
     /// same activity only while the player resolves the next eligible track.
     func clearForTransition() {
         reconcile()
-        guard let live = activity, handoverDeadline == nil else { return }
+        guard let id = activityID, handoverDeadline == nil else { return }
         last = nil
-        enqueue(Self.empty, on: live)
+        enqueue(Self.empty, on: id) { true }
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         handoverDeadline = deadline
         handover = Task { [weak self] in
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-            guard let self, self.activity?.id == live.id, self.handoverDeadline == deadline else { return }
+            guard let self, self.activityID == id, self.handoverDeadline == deadline else { return }
             self.stop()
         }
     }
 
-    func display(_ frame: LyricActivityFrame, force: Bool = false) {
+    func display(_ frame: LyricActivityFrame, force: Bool = false, authorized: @escaping () -> Bool) {
         reconcile()
-        guard let live = activity else { return }
+        guard let id = activityID else { return }
         guard force || frame.needsUpdate(after: last) else { return }
         handover?.cancel()
         handover = nil
         handoverDeadline = nil
         last = frame
-        enqueue(Content(state: frame.state, staleDate: frame.staleDate), on: live)
+        enqueue(Content(state: frame.state, staleDate: frame.staleDate), on: id, authorized: authorized)
     }
 
     // One in-flight update and at most one queued replacement. Never replay a
     // backlog of lines when a seek or a slow system render skips several cues.
-    private func enqueue(_ content: Content, on live: Live) {
-        pending = content
+    private func enqueue(_ content: Content, on id: String, authorized: @escaping () -> Bool) {
+        pending = (content, authorized)
         guard writer == nil else { return }
         writer = Task { [weak self] in
-            while let self, self.activity?.id == live.id {
+            while let self, self.activityID == id {
                 guard let update = self.pending else { self.writer = nil; return }
                 self.pending = nil
-                await Self.send(id: live.id, state: update.state, expires: update.staleDate)
+                // Account or rendition permission can change while a previous
+                // system update is in flight. Never send a stale queued frame.
+                guard update.authorized() else { self.stop(); return }
+                #if DEBUG && targetEnvironment(simulator)
+                if let testOutput = self.testOutput { testOutput(update.content.state); continue }
+                #endif
+                await Self.send(id: id, state: update.content.state, expires: update.content.staleDate)
             }
         }
     }
 
     func stop() {
-        guard let old = activity else { return }
+        guard let id = activityID else { return }
         activity = nil
-        showing = false
+        activityID = nil
         last = nil
         pending = nil
         handover?.cancel(); handover = nil; handoverDeadline = nil
@@ -190,8 +209,10 @@ final class LyricActivity: ObservableObject {
         authorization?.cancel(); authorization = nil
         writer?.cancel()
         writer = nil
+        #if DEBUG && targetEnvironment(simulator)
+        if let testOutput { testOutput(Self.empty.state); return }
+        #endif
         ending = true
-        let id = old.id
         // Give only the final clear/end call time to finish if the audio session
         // ends in the background. Never keep the app alive for lyric updates.
         finishingTask = UIApplication.shared.beginBackgroundTask(withName: "End lyrics") { [weak self] in

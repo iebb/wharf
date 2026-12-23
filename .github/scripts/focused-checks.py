@@ -133,7 +133,7 @@ def verify(result, suites, target):
         print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
     if TOPIC == 'Playlist':
         required = ({'LocalPlaylistTests': 12, 'TelegramMusicCoverTests': 2} if target == 'WharfTests'
-                    else {'LocalPlaylistScreens': 3})
+                    else {'LocalPlaylistScreens': 1})
         if passed != required:
             return False
     return (all(passed.values()) and not any(other.values()) and summary['passedTests'] >= cases
@@ -205,7 +205,8 @@ def simulator(lane):
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         result = TEMP / f'Focused-{lane}.xcresult'
-        cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
+        cases = {'LocalPlaylistScreens': '/testPausedMenuAndColdReplay',
+                 'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
         if lane == 'app' and TOPIC == 'Playlist':

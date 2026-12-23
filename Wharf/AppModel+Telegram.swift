@@ -294,12 +294,15 @@ struct TelegramMusicCoverID: Hashable {
 /// is dropped on sign-out; nothing here is persisted.
 @MainActor
 final class TelegramCache {
+    // A paused player has no media clock ticks. Recheck external display
+    // permissions synchronously after the new cache values are visible.
+    let permissionsChanged = PassthroughSubject<Void, Never>()
     /// Connections being signed out: no new operation may start.
-    var closing: Set<UUID> = []
-    var revoked: Set<UUID> = []
+    var closing: Set<UUID> = [] { didSet { permissionsChanged.send() } }
+    var revoked: Set<UUID> = [] { didSet { permissionsChanged.send() } }
     var revocationObserver: AnyCancellable?
     var titles: [String: String] = [:]
-    var chats: [String: TelegramChat] = [:]
+    var chats: [String: TelegramChat] = [:] { didSet { permissionsChanged.send() } }
     var thumbnails: [UUID: [String: UIImage]] = [:]
     var musicCovers: [TelegramMusicCoverID: (binding: TelegramMusicBinding, path: String, image: UIImage)] = [:]
     var loadingMusicCovers: [TelegramMusicCoverID: (gate: AsyncLimiter, waiting: Int)] = [:]

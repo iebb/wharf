@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Combine
 import MediaPlayer
 import os
 import SwiftUI
@@ -199,6 +200,7 @@ final class PlaybackController: ObservableObject {
     private var lyricSeek: (id: UUID, previous: Double)?
     private(set) var lyricsAtEnd = false
     private var lyricProtectionCheck: Task<Void, Never>?
+    private var telegramPermissions: AnyCancellable?
     @Published private var mayDisplayOutside = false
     var lyricPosition: Double { lyricSeek?.previous ?? elapsed }
     private let model: AppModel
@@ -223,6 +225,8 @@ final class PlaybackController: ObservableObject {
     var beforeEmbeddedArtworkRead: (@MainActor () async -> Void)?
     var holdEmbeddedArtworkResult: (@MainActor () async -> Void)?
     var pendingArtworkUpdate: Task<Void, Never>? { enrichmentTask }
+    var pendingLyricCheck: Task<Void, Never>? { lyricProtectionCheck }
+    var holdLyricCheck: (@MainActor () async -> Void)?
     #endif
     typealias TelegramOpen = @Sendable (EngineSpec, String, TelegramBrowseSession, EngineAudioMetadata?) async throws -> StreamSession
     private let telegramOpen: TelegramOpen
@@ -256,6 +260,15 @@ final class PlaybackController: ObservableObject {
         self.telegramCoverFetch = telegramCoverFetch
         self.telegramOpen = telegramOpen
         lyrics.stateChanged = { [weak self] in self?.lyricsChanged() }
+        telegramPermissions = model.telegramCache.permissionsChanged.sink { [weak self] in
+            guard let self, self.telegramLogin != nil, self.phase == .ready,
+                  self.mayDisplayOutside || self.liveLyrics.showing || self.lyricProtectionCheck != nil,
+                  !self.sourceAllowsLiveLyrics else { return }
+            self.lyricProtectionCheck?.cancel()
+            self.lyricProtectionCheck = nil
+            self.mayDisplayOutside = false
+            self.liveLyrics.stop()
+        }
         player.automaticallyWaitsToMinimizeStalling = true
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -904,6 +917,7 @@ final class PlaybackController: ObservableObject {
                     return verifiedAudio?.matches(session: login, directory: file.directory, handle: file.openPath) != false
                 }
                 guard verifiedLogin() else { close(); return }
+                if telegramLogin != nil, verifiedAudio?.allowsPlaylist != true { liveLyrics.stop() }
                 if let opened { capture?.attach(opened) }
                 seekable = opened?.seekable ?? true
                 // An AirPlay receiver can't reach this device's loopback bridge,
@@ -1499,13 +1513,30 @@ extension PlaybackController {
         return track
     }
 
+    // DRM clearance is necessary but not sufficient. Only streamOpen can
+    // grant message/chat permission; listing data can never substitute for it.
+    private var sourceAllowsLiveLyrics: Bool {
+        guard let file = current else { return isOfflinePlayback }
+        guard let login = telegramLogin else {
+            return !model.isTelegram(file.location) && file.audio?.binding == nil && session?.openedAudio == nil
+        }
+        guard login.ownerID != nil, login == model.telegramBrowseSession(file.location),
+              let audio = session?.openedAudio, audio.allowsPlaylist, file.audio == audio,
+              file.audio?.binding?.isCurrent() == true, file.musicScope?.isCurrent != false,
+              audio.matches(session: login, directory: file.directory, handle: file.openPath),
+              file.telegramSource != nil, let media = try? TelegramRoute.decode(file.openPath)?.media,
+              media.attachment.hasPrefix("document:") else { return false }
+        return model.telegramCachedChat(file.location, path: file.directory)?.isProtected != true
+    }
+
     var canShowLiveLyrics: Bool {
-        guard mayDisplayOutside, !lyricsAtEnd, let track = timedLyrics else { return false }
+        guard mayDisplayOutside, !lyricsAtEnd, let track = timedLyrics, sourceAllowsLiveLyrics else { return false }
         return LyricExcerpt(lyrics: track, elapsed: lyricPosition) != nil
     }
 
     func startLiveLyrics(for id: UUID) {
         guard itemID == id else { liveLyrics.issue = .changed; return }
+        guard sourceAllowsLiveLyrics else { liveLyrics.stop(); liveLyrics.issue = .unavailable; return }
         guard scenePhase == .active, UIApplication.shared.applicationState == .active,
               lyricSeek == nil else { liveLyrics.issue = .unavailable; return }
         let time = player.currentTime().seconds
@@ -1539,6 +1570,7 @@ extension PlaybackController {
             return
         }
         samplePlaybackTime()
+        guard sourceAllowsLiveLyrics else { liveLyrics.stop(); return }
         // Query only the currently open AVAsset. Never reopen the source or
         // perform a second lookup. Unknown protection fails closed for export.
         let id = itemID
@@ -1547,8 +1579,14 @@ extension PlaybackController {
             let allowed: Bool
             if offline { allowed = true }
             else { allowed = (try? await asset.load(.hasProtectedContent)) == false }
+            #if DEBUG && targetEnvironment(simulator)
+            await self?.holdLyricCheck?()
+            #endif
             guard !Task.isCancelled, let self, self.itemID == id, self.phase == .ready else { return }
-            if !allowed { self.liveLyrics.stop(); return }
+            guard allowed, self.player.currentItem?.asset === asset, self.sourceAllowsLiveLyrics else {
+                self.liveLyrics.stop()
+                return
+            }
             self.mayDisplayOutside = true
             self.samplePlaybackTime()
         }
@@ -1563,7 +1601,9 @@ extension PlaybackController {
     }
 
     private func samplePlaybackTime(force: Bool = false) {
-        guard phase == .ready, lyricSeek == nil else { return }
+        guard phase == .ready else { return }
+        if liveLyrics.showing, !sourceAllowsLiveLyrics { liveLyrics.stop() }
+        guard lyricSeek == nil else { return }
         let time = player.currentTime()
         guard time.isNumeric else { return }
         elapsed = time.seconds
@@ -1573,7 +1613,12 @@ extension PlaybackController {
             return
         }
         armBoundary(cue.nextBoundary)
-        if liveLyrics.showing, mayDisplayOutside { liveLyrics.display(frame(cue, at: elapsed), force: force) }
+        if liveLyrics.showing, mayDisplayOutside {
+            liveLyrics.display(frame(cue, at: elapsed), force: force) { [weak self, id = itemID] in
+                guard let self, self.itemID == id, self.lyricSeek == nil else { return false }
+                return self.canShowLiveLyrics
+            }
+        }
     }
 
     private func armBoundary(_ target: Double?) {

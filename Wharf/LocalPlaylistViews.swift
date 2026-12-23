@@ -437,6 +437,7 @@ struct LocalPlaylistSection: View {
     @Environment(\.scenePhase) private var phase
     @AccessibilityFocusState(for: .voiceOver) private var focused: Bool
     @State private var showing = false
+    @State private var selectedList: UUID?
     @State private var selection: Selection?
     @State private var opening: Selection?
     @State private var issue: PlaylistIssue?
@@ -453,7 +454,7 @@ struct LocalPlaylistSection: View {
     }
 
     var body: some View {
-        Button { showing = true } label: {
+        Button { selectedList = nil; showing = true } label: {
             HStack(spacing: 12) {
                 Image(systemName: "music.note.list").font(.title3).frame(width: 24)
                 Text("Playlists").font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
@@ -486,7 +487,7 @@ struct LocalPlaylistSection: View {
                 self.selection = nil
             } else { focused = true }
         }) {
-            PlaylistIndex { playlist, trackID in
+            PlaylistIndex(selected: $selectedList) { playlist, trackID in
                 guard showing, selection == nil, phase == .active else { return }
                 selection = Selection(playlist: playlist.id, order: playlist.tracks.map(\.id), start: trackID)
                 showing = false
@@ -541,34 +542,38 @@ private struct PlaylistLabel: View {
 }
 
 private struct PlaylistIndex: View {
+    @Binding var selected: UUID?
     let play: (LocalPlaylist, UUID?) -> Void
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @State private var path: [UUID] = []
     @State private var creating = false
     @State private var created: UUID?
     @AccessibilityFocusState(for: .voiceOver) private var focused: UUID?
     @AccessibilityFocusState(for: .voiceOver) private var createFocused: Bool
 
     var body: some View {
-        NavigationStack(path: $path) {
+        // Selection belongs to the presenting row. The native path can pop
+        // during a live playback refresh; only Back or deletion should do that.
+        NavigationStack {
             PlaylistLoadGate {
-                index
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { dismiss() }.accessibilityIdentifier("playlist-index-done")
+                if let selected {
+                    PlaylistDetail(id: selected, goBack: { self.selected = nil }, goToMusic: { dismiss() }, play: play)
+                        .id(selected)
+                } else {
+                    index
+                        .navigationTitle("Playlists")
+                        .navigationBarTitleDisplayMode(.large)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { dismiss() }.accessibilityIdentifier("playlist-index-done")
+                            }
                         }
-                    }
-            }
-            .navigationTitle("Playlists")
-            .navigationBarTitleDisplayMode(.large)
-            .navigationDestination(for: UUID.self) { id in
-                PlaylistDetail(id: id, goToMusic: { dismiss() }, play: play)
+                }
             }
         }
         .sheet(isPresented: $creating, onDismiss: {
             if let created {
-                path = [created]
+                selected = created
                 self.created = nil
             } else { createFocused = true }
         }) {
@@ -580,8 +585,8 @@ private struct PlaylistIndex: View {
             }
             .modifier(PlaylistPrivacy())
         }
-        .onChange(of: path) { old, current in
-            guard current.isEmpty, let previous = old.last else { return }
+        .onChange(of: selected) { previous, current in
+            guard current == nil, let previous else { return }
             let lists = model.localPlaylists.playlists
             focused = lists.first(where: { $0.id == previous })?.id ?? lists.first?.id
             createFocused = lists.isEmpty
@@ -600,12 +605,21 @@ private struct PlaylistIndex: View {
                     .accessibilityFocused($createFocused)
             }
             ForEach(lists) { list in
-                NavigationLink(value: list.id) { PlaylistLabel(playlist: list) }
-                    .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-                    .accessibilityLabel(Text(verbatim: list.name))
-                    .accessibilityValue(Text(verbatim: list.trackCount))
-                    .accessibilityIdentifier("playlist-row-\(list.id.uuidString)")
-                    .accessibilityFocused($focused, equals: list.id)
+                Button { selected = list.id } label: {
+                    HStack(spacing: 8) {
+                        PlaylistLabel(playlist: list)
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+                .accessibilityLabel(Text(verbatim: list.name))
+                .accessibilityValue(Text(verbatim: list.trackCount))
+                .accessibilityIdentifier("playlist-row-\(list.id.uuidString)")
+                .accessibilityFocused($focused, equals: list.id)
             }
         }
         .listStyle(.plain)
@@ -626,10 +640,10 @@ private struct PlaylistIndex: View {
 
 private struct PlaylistDetail: View {
     let id: UUID
+    let goBack: () -> Void
     let goToMusic: () -> Void
     let play: (LocalPlaylist, UUID?) -> Void
     @EnvironmentObject private var model: AppModel
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var editing = false
     @State private var renaming = false
@@ -637,6 +651,7 @@ private struct PlaylistDetail: View {
     @State private var writing = false
     @State private var issue: PlaylistIssue?
     @State private var available: Set<UUID>?
+    @State private var permissionRevision: UInt = 0
     @AccessibilityFocusState(for: .voiceOver) private var focused: UUID?
     @AccessibilityFocusState(for: .voiceOver) private var goFocused: Bool
 
@@ -646,11 +661,13 @@ private struct PlaylistDetail: View {
     private struct Check: Equatable {
         let playlist: LocalPlaylist
         let offline: Bool
+        let permissionRevision: UInt
     }
 
     var body: some View {
         if let playlist {
-            let check = phase == .active ? Check(playlist: playlist, offline: model.offline) : nil
+            let check = phase == .active ? Check(playlist: playlist, offline: model.offline,
+                                                 permissionRevision: permissionRevision) : nil
             List {
                 header(playlist)
                     .environment(\.editMode, .constant(.inactive))
@@ -686,17 +703,31 @@ private struct PlaylistDetail: View {
             .onChange(of: playlist.tracks.isEmpty) { _, empty in
                 if empty { editing = false; goFocused = true }
             }
+            .onReceive(model.telegramCache.permissionsChanged) { _ in
+                // A browse can finish in a different pane while this detail stays visible.
+                guard playlist.tracks.contains(where: { $0.isTelegram }) else { return }
+                available = nil
+                permissionRevision &+= 1
+            }
             .task(id: check) {
-                guard let check else { available = nil; return }
+                // Recheck on each return, even if browsing changed only the in-memory peer cache.
+                available = nil
+                guard let check else { return }
                 let result = await model.localPlaylists.availability(in: check.playlist)
                 if !Task.isCancelled { available = result }
             }
         } else {
-            Color.clear.onAppear { dismiss() }
+            Color.clear.onAppear(perform: goBack)
         }
     }
 
     @ToolbarContentBuilder private func options(_ list: LocalPlaylist) -> some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button("Playlists", systemImage: "chevron.backward", action: goBack)
+                .labelStyle(.iconOnly)
+                .accessibilityIdentifier("playlist-back")
+                .disabled(writing)
+        }
         ToolbarItemGroup(placement: .topBarTrailing) {
             if writing {
                 ProgressView()
@@ -812,13 +843,23 @@ private struct PlaylistDetail: View {
                 song.accessibilityFocused($focused, equals: track.id)
                     .accessibilityIdentifier("playlist-track-\(track.id.uuidString)")
             } else {
-                Button { play(list, track.id) } label: { song }
-                    .buttonStyle(.plain)
-                    .disabled(unavailable || available == nil)
-                    .accessibilityLabel(current ? Text("Play \(track.title)") : Text("Unavailable"))
-                    .accessibilityHint(unavailable ? Text("") : Text("Plays from this track in playlist order."))
-                    .accessibilityIdentifier("playlist-track-\(track.id.uuidString)")
-                    .accessibilityFocused($focused, equals: track.id)
+                VStack(alignment: .leading, spacing: 0) {
+                    Button { play(list, track.id) } label: { song }
+                        .buttonStyle(.plain)
+                        .disabled(unavailable || available == nil)
+                        .accessibilityLabel(current ? Text("Play \(track.title)") : Text("Unavailable"))
+                        .accessibilityHint(unavailable ? Text("") : Text("Plays from this track in playlist order."))
+                        .accessibilityIdentifier("playlist-track-\(track.id.uuidString)")
+                        .accessibilityFocused($focused, equals: track.id)
+                    // Keep the guidance readable independently of the disabled Play button.
+                    if unavailable && track.needsSourceChat(in: model) {
+                        Text("Open the source chat in Wharf, then return here.")
+                            .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.bottom, 8)
+                            .accessibilityIdentifier("playlist-open-source-chat-\(track.id.uuidString)")
+                    }
+                }
             }
         }
         .swipeActions(allowsFullSwipe: false) {
