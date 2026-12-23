@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import Wharf
@@ -126,12 +127,25 @@ struct TelegramMusicDownloadTests {
         }
         await model.refreshTransfers()
         let restored = AppModel(isolatedRoot: root)
+        restored.revokeTelegramMusic(connection, peer: media.folder.peer)
+        restored.telegramCache.closing.insert(connection)
         restored.connections = []
         let completed = try #require(restored.transfers.first)
         let local = try #require(DownloadDestination.completedFile(completed, root: restored.localRoot))
         #expect(local.lastPathComponent == saved)
         #expect(try Data(contentsOf: local) == payload)
         #expect(try Data(contentsOf: existing) == Data([55]))
+        let localTrack = FileRef(location: .local, directory: "Music", name: saved, size: item.size)
+        let player = PlaybackController(model: restored)
+        player.player.isMuted = true
+        defer { player.close() }
+        try #require(player.start([localTrack], at: 0))
+        let deadline = ContinuousClock.now + .seconds(10)
+        while player.elapsed < 0.3, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(player.elapsed >= 0.3 && player.current?.location == .local && player.offlineEntryID == nil)
+        #expect(DownloadDestination.completedFile(completed, root: restored.localRoot) == local)
+        player.close()
+        await restored.mediaHistory.waitForPersistence()
     }
 
     @Test func pickerCannotSubstituteASecondMessageOrAReusedLogin() async throws {
@@ -236,6 +250,28 @@ struct TelegramMusicDownloadTests {
             }
         }
         #expect(calls == 0)
+    }
+
+    @Test func onlyNewSendsToThisExactTopicCanRefreshItsSongListing() throws {
+        let place = LocationRef.connection(connection)
+        let path = try TelegramRoute.folder(media.folder).component()
+        var sent = TransferJob(id: "sent", action: "copy", name: name, source: .local,
+                               sourcePath: name, sourceLabel: "Local", destination: place,
+                               destinationDirectory: path, destinationName: name, destinationLabel: "Example",
+                               state: "completed", bytes: 100, message: "", code: "", newNames: [], replace: false)
+        var downloaded = sent
+        downloaded.id = "downloaded"
+        downloaded.destination = .local
+        var differentLogin = sent
+        differentLogin.id = "other-login"
+        differentLogin.destination = .connection(UUID())
+        var anotherTopic = sent
+        anotherTopic.id = "other-topic"
+        anotherTopic.destinationDirectory = try TelegramRoute.folder(TelegramFolder(peer: media.folder.peer, topicID: 19)).component()
+        let unrelated = [downloaded, differentLogin, anotherTopic]
+        #expect(TelegramListingRequest.completedSends(unrelated + [sent], to: place, path: path) == Set([sent.id]))
+        sent.state = "waiting"
+        #expect(TelegramListingRequest.completedSends(unrelated + [sent], to: place, path: path).isEmpty)
     }
 
     @Test func queuedNonMusicDownloadCanRetryOnlyUnderOriginalAccount() async throws {

@@ -24,7 +24,15 @@ SUITES = {
 
 MESSAGE = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['head_commit']['message']
 CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
-if CACHE:
+MUSIC = TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]')
+COLD = CACHE or (MUSIC and sys.argv[1:] == ['cold'])
+if MUSIC:
+    SUITES[TOPIC] = {
+        'app': ('PlayerSectionTests', 'TelegramMusicCacheTests', 'TelegramMusicOwnerTests',
+                'TelegramMusicDownloadTests', 'CachedMusicReleaseUITests'),
+        'ui': ('LocalPlaylistScreens',),
+    }
+if COLD:
     SUITES[TOPIC] = {
         'app': ('TelegramMusicCacheTests', 'TelegramMusicOwnerTests', 'TelegramMusicDownloadTests', 'CachedMusicReleaseUITests'),
         'ui': ('OfflineMusicScreens',),
@@ -78,16 +86,16 @@ def failure_locations(output, files):
 def package():
     if TOPIC != 'Directory':
         raise SystemExit('Unexpected package check')
-    if '[export-only]' in json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['head_commit']['message']:
+    if MUSIC or '[export-only]' in MESSAGE:
         options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
         build('swift', 'build', '--build-tests', *options)
         tests = subprocess.run(['swift', 'test', '--skip-build', *options, '--filter', 'MusicExportTests'], capture_output=True)
         output = tests.stdout + b'\n' + tests.stderr
         counts = re.findall(rb'Test run with (\d{1,6}) tests?(?: in \d+ suites?)? passed\b', output)
-        if tests.returncode or not counts or int(counts[-1]) != 3:
+        if tests.returncode or not counts or int(counts[-1]) != 5:
             failure_locations(output, {'MusicExportTests.swift'})
             raise SystemExit('Telegram music export permission tests failed or incomplete')
-        print('Music export: all three permission tests passed, including all six fresh permission scenarios')
+        print('Music export: all five permission tests passed, including refresh and protected playback')
         return
     options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
     build('swift', 'build', '--build-tests', *options)
@@ -151,15 +159,23 @@ def verify(result, suites, target):
     cases = sum(visit(root) for root in report('tests')['testNodes'])
     for suite in suites:
         print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
-    if TOPIC == 'Playlist':
+    if MUSIC and not COLD:
+        if target == 'WharfTests':
+            if (passed['TelegramMusicOwnerTests'], passed['TelegramMusicDownloadTests']) not in ((9, 8), (17, 17)):
+                return False
+            if passed != {**passed, 'PlayerSectionTests': 6, 'TelegramMusicCacheTests': 9, 'CachedMusicReleaseUITests': 3}:
+                return False
+        elif passed != {'LocalPlaylistScreens': 3}:
+            return False
+    elif COLD or TOPIC == 'Playlist':
         required = ({'PlayerSectionTests': 6} if target == 'WharfTests'
                     else {'LocalPlaylistScreens': 2})
-        if CACHE:
+        if COLD:
             # Some Xcode versions group Swift Testing arguments under their method.
             if target == 'WharfTests':
-                if (passed['TelegramMusicOwnerTests'], passed['TelegramMusicDownloadTests']) not in ((8, 7), (16, 16)):
+                if (passed['TelegramMusicOwnerTests'], passed['TelegramMusicDownloadTests']) not in ((9, 8), (17, 17)):
                     return False
-                required = {**passed, 'TelegramMusicCacheTests': 8, 'CachedMusicReleaseUITests': 3}
+                required = {**passed, 'TelegramMusicCacheTests': 9, 'CachedMusicReleaseUITests': 3}
             else:
                 required = {'OfflineMusicScreens': 1}
         if passed != required:
@@ -169,7 +185,7 @@ def verify(result, suites, target):
 
 
 def screens(result, suites):
-    source = TEMP / 'FocusedAttachments'
+    source = TEMP / ('ColdAttachments' if COLD else 'FocusedAttachments')
     export = subprocess.run(['xcrun', 'xcresulttool', 'export', 'attachments', '--path', result,
                              '--output-path', source], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     manifest = source / 'manifest.json'
@@ -177,7 +193,8 @@ def screens(result, suites):
         print('No attachment manifest')
         return False
     output = TEMP / 'WharfExamples'
-    output.mkdir()
+    output.mkdir(exist_ok=True)
+    labels = set()
     seen = set()
     count = 0
     for test in json.loads(manifest.read_text()):
@@ -188,7 +205,7 @@ def screens(result, suites):
         if suite not in suites:
             continue
         for item in test['attachments']:
-            if CACHE:
+            if COLD:
                 checkpoint = re.fullmatch(r'Proof7324-([A-Za-z]{2,24})(?:_\d+_[A-Fa-f0-9-]+)?(?:\.txt)?',
                                           item.get('suggestedHumanReadableName') or '')
                 if checkpoint and checkpoint[1] in (
@@ -206,7 +223,7 @@ def screens(result, suites):
             if image.is_symlink() or not image.is_file():
                 continue
             label, ext = match.groups()
-            if CACHE and label not in {'Offline-' + key for key in ('01-Telegram-actions', '03-Cached-Music',
+            if COLD and label not in {'Offline-' + key for key in ('01-Telegram-actions', '03-Cached-Music',
                         '04-Download-action', '05-Download-To', '08-Empty-cache', '09-On-My-iPhone',
                         'cache-advancing', 'document-advancing')}:
                 continue
@@ -216,12 +233,20 @@ def screens(result, suites):
                     continue
             count += 1
             shutil.copyfile(image, output / f'WharfExample-{count:02d}-{label}.{ext}')
+            labels.add(label)
             seen.add(suite)
     print(f'Validated example screens: {count}')
     if count:
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             print('screens=true', file=outputs)
-    return export.returncode == 0 and seen == set(suites) and (not CACHE or count == 8)
+    if MUSIC and not COLD:
+        for prefix in ('Player-', 'Player-XXXL-'):
+            if not all(any(label.startswith(f'{prefix}{i:02d}-') for label in labels) for i in range(1, 10)):
+                return False
+        if not {'09a4-Detail-Playing', '09b-Edit-During-Second', '09c-Back-To-Playlists',
+                '09d-Second-Still-Playing', '11-Queue-After-Deletion', '13-Second-Replayed'} <= labels:
+            return False
+    return export.returncode == 0 and seen == set(suites) and (not COLD or count == len(labels) == 8)
 
 
 def simulator(lane):
@@ -245,15 +270,17 @@ def simulator(lane):
         if lane == 'ui':
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        result = TEMP / f'Focused-{lane}.xcresult'
+        result = TEMP / ('Cold.xcresult' if COLD else f'Focused-{lane}.xcresult')
         cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
-        if CACHE and lane == 'ui':
+        if COLD and lane == 'ui':
             selected = [f'-only-testing:{target}/OfflineMusicScreens/testColdCopies']
-        elif lane == 'ui' and TOPIC == 'Playlist':
+        elif lane == 'ui' and (MUSIC or TOPIC == 'Playlist'):
             selected = [f'-only-testing:{target}/LocalPlaylistScreens/{method}' for method in (
                 'testOpeningPlayer', 'testOpeningPlayerXXXL')]
+            if MUSIC:
+                selected.append(f'-only-testing:{target}/LocalPlaylistScreens/testPausedMenuAndColdReplay')
         tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
                                 '-skipPackageUpdates', '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics',
                                 'never', '-resultBundlePath', result, *selected],
@@ -269,28 +296,62 @@ def simulator(lane):
             subprocess.run(['xcrun', 'simctl', action, device], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def overlay(name, reverse=False):
+    subprocess.run(['git', 'apply', '--index', *(['--reverse'] if reverse else []),
+                    f'.github/scripts/{name}.patch'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 try:
-    if sys.argv[1] == 'package':
+    lane = sys.argv[1]
+    if lane == 'package':
         package()
+    elif MUSIC and lane == 'ui':
+        # Separate simulator installations and result bundles. The deliberately
+        # delayed sample and the network-denied copy probe never run together.
+        overlay('player-waits')
+        failed = False
+        try:
+            simulator('ui')
+        except SystemExit as error:
+            if str(error) == 'Compilation failed':
+                raise
+            print('Player or playlist walkthrough incomplete')
+            failed = True
+        finally:
+            overlay('player-waits', reverse=True)
+        if '[cold]' in MESSAGE:
+            if subprocess.run([sys.executable, '-I', '-B', __file__, 'cold']).returncode:
+                failed = True
+        if failed:
+            raise SystemExit('At least one iPhone walkthrough is incomplete')
     else:
-        if CACHE and sys.argv[1] == 'ui':
-            # No fixtures in the reviewed app tree. Instrument the disposable
-            # simulator checkout only. Never used for the app or upgrade job.
-            subprocess.run(['git', 'apply', '--index', '.github/scripts/cold-copies.patch'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        simulator(sys.argv[1])
-        if CACHE and sys.argv[1] == 'app' and '[upgrade]' in MESSAGE:
+        if COLD and lane in ('cold', 'ui'):
+            overlay('cold-copies')
+            lane = 'ui'
+        if lane not in ('app', 'ui'):
+            raise SystemExit('Unknown lane')
+        incomplete = False
+        try:
+            simulator(lane)
+        except SystemExit as error:
+            if lane != 'app' or '[upgrade]' not in MESSAGE or str(error) == 'Compilation failed':
+                raise
+            print('App checks incomplete; continuing with isolated upgrade')
+            incomplete = True
+        if (CACHE or MUSIC) and lane == 'app' and '[upgrade]' in MESSAGE:
             # Complete the recent public lineage from the literal public URL.
             # No private repository, persisted token or untrusted revision input.
             sha = os.environ['GITHUB_SHA']
             if not re.fullmatch('[a-f0-9]{40}', sha):
                 raise SystemExit('Invalid public commit')
-            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=4',
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=5',
                             'https://github.com/iebb/wharf.git', sha], check=True,
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if subprocess.run([sys.executable, '-I', '-B', '.github/scripts/cache-upgrade.py'],
                               stderr=subprocess.DEVNULL).returncode:
                 raise SystemExit('In-place cache upgrade incomplete')
+        if incomplete:
+            raise SystemExit('Selected app checks failed or incomplete')
 except Exception:
     raise SystemExit('Unable to verify focused checks')

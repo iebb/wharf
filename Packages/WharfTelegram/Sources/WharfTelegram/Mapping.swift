@@ -259,7 +259,8 @@ extension TelegramService {
             forgetMusic(item.id)
         }
         if let revision = item.audio?.revisionKey, let owner = state.account?.userID, owner > 0 {
-            let token = musicRenditions[key]?.value ?? TelegramAudioRendition(accountID: owner, generation: generation, revision: revision)
+            let token = musicRenditions[key]?.value ?? TelegramAudioRendition(accountID: owner, generation: generation,
+                                                                               revision: revision, canExport: !item.isProtected)
             musicRenditions[key] = MusicLease(value: token)
             reference.item.audio?.rendition = token
             if musicRenditions.count > 2000 && musicRenditions.count.isMultiple(of: 512) {

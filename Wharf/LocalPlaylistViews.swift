@@ -431,22 +431,19 @@ private extension LocalPlaylist {
     }
 }
 
+/// The history list can recycle a shortcut while the current song changes.
+/// The library, not its cell, owns the presentation through dismissal.
+struct PlaylistLibraryPresentation {
+    struct Session: Identifiable { let id = UUID() }
+    var session: Session?
+    var startingPlayback = false
+}
+
 struct LocalPlaylistSection: View {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.scenePhase) private var phase
-    @AccessibilityFocusState(for: .voiceOver) private var focused: Bool
-    @State private var showing = false
-    @State private var selectedList: UUID?
-    @State private var selection: Selection?
-    @State private var opening: Selection?
-    @State private var issue: PlaylistIssue?
-
-    private struct Selection: Equatable {
-        let playlist: UUID
-        let order: [UUID]
-        let start: UUID?
-    }
+    @Binding var presentation: PlaylistLibraryPresentation
+    let focused: AccessibilityFocusState<Bool>.Binding
 
     private var count: Int? {
         let store = model.localPlaylists
@@ -454,12 +451,15 @@ struct LocalPlaylistSection: View {
     }
 
     var body: some View {
-        Button { selectedList = nil; showing = true } label: {
+        Button {
+            guard presentation.session == nil, !presentation.startingPlayback else { return }
+            presentation.session = .init()
+        } label: {
             HStack(spacing: 12) {
                 Image(systemName: "music.note.list").font(.title3).frame(width: 24)
                 Text("Playlists").font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                if opening != nil || selection != nil { ProgressView() }
+                if presentation.startingPlayback { ProgressView() }
                 else {
                     if let count {
                         Text(count, format: .number).font(.subheadline.monospacedDigit())
@@ -475,33 +475,64 @@ struct LocalPlaylistSection: View {
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
         .listRowSeparator(.visible, edges: .all)
-        .disabled(opening != nil || selection != nil)
+        .disabled(presentation.startingPlayback)
         .accessibilityLabel("Playlists")
         .accessibilityValue(count.map { $0 == 1 ? Text("1 playlist") : Text("\($0) playlists") } ?? Text(""))
         .accessibilityIdentifier("playlists")
-        .accessibilityFocused($focused)
-        .sheet(isPresented: $showing, onDismiss: {
-            guard !showing, phase == .active else { return }
+        .accessibilityFocused(focused)
+    }
+}
+
+struct PlaylistLibraryPresenter: ViewModifier {
+    @Binding var presentation: PlaylistLibraryPresentation
+    let focused: AccessibilityFocusState<Bool>.Binding
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
+    @Environment(\.scenePhase) private var phase
+    @State private var selection: Selection?
+    @State private var opening: Selection?
+    @State private var issue: PlaylistIssue?
+
+    private struct Selection: Equatable {
+        let playlist: UUID
+        let order: [UUID]
+        let start: UUID?
+    }
+
+    func body(content: Content) -> some View {
+        content.sheet(item: $presentation.session, onDismiss: {
+            guard presentation.session == nil, phase == .active else { return }
             if let selection {
                 opening = selection
                 self.selection = nil
-            } else { focused = true }
-        }) {
-            PlaylistIndex(selected: $selectedList) { playlist, trackID in
-                guard showing, selection == nil, phase == .active else { return }
+            } else { focused.wrappedValue = true }
+        }) { session in
+            PlaylistIndex { playlist, trackID in
+                guard presentation.session?.id == session.id, selection == nil, phase == .active else { return }
                 selection = Selection(playlist: playlist.id, order: playlist.tracks.map(\.id), start: trackID)
-                showing = false
+                presentation.startingPlayback = true
+                presentation.session = nil
             }
+            .id(session.id)
             .modifier(PlaylistPrivacy())
         }
         .onChange(of: phase) { _, new in
-            if new != .active { selection = nil; opening = nil }
+            if new != .active {
+                selection = nil
+                opening = nil
+                presentation.startingPlayback = false
+            }
         }
         .task(id: opening) { [opening] in
             // The phone player needs this sheet dismissed. On iPad it replaces
             // the column, so never begin an open from a playlist row's task.
             guard let opening else { return }
-            defer { if self.opening == opening { self.opening = nil } }
+            defer {
+                if self.opening == opening {
+                    self.opening = nil
+                    presentation.startingPlayback = false
+                }
+            }
             guard phase == .active, viewer.surface == nil else { return }
             do {
                 try Task.checkCancellation()
@@ -542,7 +573,7 @@ private struct PlaylistLabel: View {
 }
 
 private struct PlaylistIndex: View {
-    @Binding var selected: UUID?
+    @State private var selected: UUID?
     let play: (LocalPlaylist, UUID?) -> Void
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -552,8 +583,7 @@ private struct PlaylistIndex: View {
     @AccessibilityFocusState(for: .voiceOver) private var createFocused: Bool
 
     var body: some View {
-        // Selection belongs to the presenting row. The native path can pop
-        // during a live playback refresh; only Back or deletion should do that.
+        // Only Back or deletion closes the detail within this session.
         NavigationStack {
             PlaylistLoadGate {
                 if let selected {

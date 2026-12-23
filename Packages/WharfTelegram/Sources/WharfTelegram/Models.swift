@@ -108,6 +108,8 @@ public struct TelegramChat: Sendable, Hashable, Identifiable {
     public var isForum: Bool
     /// `noforwards` on the chat: content may be viewed but never exported.
     public var isProtected: Bool
+    /// A partial or inaccessible dialog can prevent export without proving a restriction.
+    public internal(set) var protectionKnown = true
     /// Whether the account may post media here (rights, bans, default rights).
     public var canSendMedia: Bool
     public var lastMessageDate: Date?
@@ -190,12 +192,14 @@ public final class TelegramAudioRendition: Sendable, Hashable {
     public let accountID: Int64
     let generation: UInt64
     let revision: String
+    let canExport: Bool
     private let valid = Mutex(true)
 
-    init(accountID: Int64, generation: UInt64, revision: String) {
+    init(accountID: Int64, generation: UInt64, revision: String, canExport: Bool = true) {
         self.accountID = accountID
         self.generation = generation
         self.revision = revision
+        self.canExport = canExport
     }
 
     public static func == (lhs: TelegramAudioRendition, rhs: TelegramAudioRendition) -> Bool { lhs === rhs }
@@ -206,7 +210,7 @@ public final class TelegramAudioRendition: Sendable, Hashable {
     /// Do not perform reads, suspend, or re-enter this lease from `commit`.
     public func commitExportIfCurrent(_ commit: () throws -> Void) throws {
         try valid.withLock { current in
-            guard current else { throw CancellationError() }
+            guard current, canExport else { throw CancellationError() }
             try Task.checkCancellation()
             try commit()
         }
