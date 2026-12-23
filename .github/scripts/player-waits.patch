@@ -1,5 +1,5 @@
 diff --git a/Wharf/DebugPlaylistSample.swift b/Wharf/DebugPlaylistSample.swift
-index b02c8c9..4de06ce 100644
+index b02c8c9..a3e2627 100644
 --- a/Wharf/DebugPlaylistSample.swift
 +++ b/Wharf/DebugPlaylistSample.swift
 @@ -1,6 +1,7 @@
@@ -107,12 +107,28 @@ index b02c8c9..4de06ce 100644
          try Task.checkCancellation()
          guard let session = viewer.model.telegramBrowseSession(location), let version = DownloadDestination.version(at: local) else { return }
          let first = try Self.first.item(in: root, session: session)
-@@ -97,20 +140,26 @@ struct DebugPlaylistSample: Sendable {
+@@ -97,20 +140,42 @@ struct DebugPlaylistSample: Sendable {
          viewer.open(first, location: location, directory: try TelegramRoute.folder(Self.folder).component(), siblings: [first, next])
          guard viewer.surface == .nowPlaying else { return }
          viewer.playback.addToQueue(FileRef(location: .local, directory: "", name: Self.first.name, size: version.size))
 +        if delayed { viewer.playerSection = .lyrics }
          if paused { viewer.playback.pause() }
++        guard delayed, ProcessInfo.processInfo.environment["WHARF_SAMPLE_PLAYER_STALL"] == "1" else { return }
++        // Simulate one provider stall on the second fixture, after its words
++        // are visible. Never run this on a live account or an unrelated item.
++        let playback = viewer.playback
++        let deadline = ProcessInfo.processInfo.systemUptime + 420
++        while !Task.isCancelled && ProcessInfo.processInfo.systemUptime < deadline {
++            if viewer.surface == .nowPlaying, viewer.playerSection == .lyrics,
++               playback.title == Self.next.title, playback.elapsed >= 64,
++               case .loaded = playback.lyrics.state, playback.player.timeControlStatus == .playing,
++               let asset = playback.player.currentItem?.asset as? AVURLAsset,
++               asset.url.standardizedFileURL == root.appending(path: Self.next.name).standardizedFileURL {
++                await playback.interruptSample()
++                return
++            }
++            try await Task.sleep(for: .milliseconds(250))
++        }
      }
 
 -    private static func tone(_ message: Message, at url: URL, frequency: Double, seconds: Int? = nil) async throws {
@@ -130,14 +146,14 @@ index b02c8c9..4de06ce 100644
 -        lyrics.value = "[00:00.00]Lights along the water\n[00:08.00]The last ferry home" as NSString
 +        let verse = "[00:00.00]Lights along the water\n[00:08.00]The last ferry home"
 +        if delayed && message.id == Self.next.id {
-+            lyrics.value = "[00:00.00]Wind across the bay\n[00:10.00]Silver in the sails\n[00:22.00]Turn into the breeze\n[00:50.00]Follow the tide" as NSString
++            lyrics.value = "[00:00.00]Wind across the bay\n[00:10.00]Silver in the sails\n[00:22.00]Turn into the breeze\n[01:40.00]Follow the tide" as NSString
 +        } else {
 +            lyrics.value = (delayed ? verse + "\n[00:23.00]Quiet on the river\n[00:45.00]Morning at the quay" : verse) as NSString
 +        }
          let art = AVMutableMetadataItem()
          art.identifier = .iTunesMetadataCoverArt
          art.dataType = kCMMetadataBaseDataType_JPEG as String
-@@ -125,6 +174,7 @@ struct DebugPlaylistSample: Sendable {
+@@ -125,6 +190,7 @@ struct DebugPlaylistSample: Sendable {
  struct DebugPlaylistRoot: View {
      let sample: DebugPlaylistSample
      @EnvironmentObject private var viewer: ViewerCenter
@@ -145,7 +161,7 @@ index b02c8c9..4de06ce 100644
      @AppStorage("appearance") private var appearance = "light"
      @State private var path: [FolderRoute] = []
      @State private var playerReturn: UUID?
-@@ -147,7 +197,9 @@ struct DebugPlaylistRoot: View {
+@@ -147,7 +213,9 @@ struct DebugPlaylistRoot: View {
          .task {
              guard !started else { return }
              started = true
@@ -155,6 +171,52 @@ index b02c8c9..4de06ce 100644
          }
      }
  }
+diff --git a/Wharf/PlaybackController.swift b/Wharf/PlaybackController.swift
+index c73b7ef..8f64483 100644
+--- a/Wharf/PlaybackController.swift
++++ b/Wharf/PlaybackController.swift
+@@ -142,6 +142,28 @@ final class PlaybackController: ObservableObject {
+     @Published private(set) var phase: Phase = .idle
+     @Published private(set) var isPlaying = false
+     @Published private(set) var isBuffering = false
++    #if DEBUG && targetEnvironment(simulator)
++    // Applied only to the disposable sample. Hold its real AVPlayer clock and
++    // substitute a waiting input at observation, not in the view or its labels.
++    private var heldSampleID: UUID?
++    func interruptSample() async {
++        guard phase == .ready, case .loaded = lyrics.state,
++              player.timeControlStatus == .playing, let item = player.currentItem else { return }
++        let id = itemID
++        heldSampleID = id
++        defer { heldSampleID = nil }
++        player.pause()
++        do {
++            try await Task.sleep(for: .milliseconds(500))
++            let held = player.currentTime().seconds
++            try await Task.sleep(for: .seconds(35))
++            guard held.isFinite, abs(player.currentTime().seconds - held) < 0.05,
++                  player.timeControlStatus == .paused, id == itemID, player.currentItem === item,
++                  phase == .ready, transportIntent.playing, isBuffering, isPlaying else { return }
++            player.playImmediately(atRate: rate)
++        } catch { return }
++    }
++    #endif
+     @Published private(set) var elapsed: Double = 0
+     @Published private(set) var duration: Double?
+     @Published private(set) var seekable = false
+@@ -282,7 +304,12 @@ final class PlaybackController: ObservableObject {
+             Task { @MainActor in
+                 guard let self else { return }
+                 // Read the current status, not a notification from a prior item.
++                #if DEBUG && targetEnvironment(simulator)
++                let status: AVPlayer.TimeControlStatus = self.heldSampleID == self.itemID && self.player.timeControlStatus == .paused
++                    ? .waitingToPlayAtSpecifiedRate : self.player.timeControlStatus
++                #else
+                 let status = self.player.timeControlStatus
++                #endif
+                 if status == .playing, self.phase == .ready, !self.hasVideo { self.capture?.playing() }
+                 if status != .playing { self.capture?.interruptRefill() }
+                 if status == .playing, self.phase == .ready, let id = self.offlineEntryID, !self.recordedOfflineStart {
 diff --git a/Wharf/PlayerCoordinator.swift b/Wharf/PlayerCoordinator.swift
 index e04333b..9c3484b 100644
 --- a/Wharf/PlayerCoordinator.swift
