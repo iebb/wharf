@@ -366,10 +366,10 @@ index 0000000..e59c554
 +}
 +#endif
 diff --git a/Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift b/Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift
-index a945257..893fe52 100644
+index 007ed5e..5044fd2 100644
 --- a/Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift
 +++ b/Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift
-@@ -78,6 +78,9 @@ public actor TelegramService {
+@@ -115,6 +115,9 @@ public actor TelegramService {
      var namedItems: [TelegramFolder: [String: TelegramMediaID]] = [:]
 
      public init(store: TelegramSessionStore) {
@@ -379,7 +379,7 @@ index a945257..893fe52 100644
          keychain = SessionKeychain(store)
          state = keychain.snapshot()
      }
-@@ -175,6 +178,18 @@ public actor TelegramService {
+@@ -221,6 +224,18 @@ public actor TelegramService {
          if let cached = connections[dc] { return cached }
          if let pending = connecting[dc] { return try await pending.value }
          guard let credentials else { throw TelegramError.notConfigured }
@@ -398,7 +398,7 @@ index a945257..893fe52 100644
          guard let fallback = Self.seeds[dc] else { throw TelegramError.network }
          let epoch = generation
          let store = keychain
-@@ -238,6 +253,7 @@ public actor TelegramService {
+@@ -284,6 +299,7 @@ public actor TelegramService {
              if generation == epoch { connecting[dc] = nil }
              throw error
          }
@@ -427,10 +427,10 @@ index 34555ef..8238105 100644
                  guard shouldRun() else { continuation.resume(throwing: CancellationError()); return }
                  do {
 diff --git a/Wharf/AppModel.swift b/Wharf/AppModel.swift
-index c81928c..e2c43c1 100644
+index b4f9ace..811bb73 100644
 --- a/Wharf/AppModel.swift
 +++ b/Wharf/AppModel.swift
-@@ -631,17 +631,27 @@ final class AppModel: ObservableObject {
+@@ -634,17 +634,28 @@ final class AppModel: ObservableObject {
          self.oneDriveSample = oneDriveSample
          self.dropboxSample = dropboxSample
          if let isolatedRoot {
@@ -446,6 +446,7 @@ index c81928c..e2c43c1 100644
 -            musicOwners = MusicCacheOwners(parent: support, telegramOwner: { Int64($0.user) })
 +            #if DEBUG && targetEnvironment(simulator)
 +            let proof = isolatedRoot == Proof7324.root
++            if proof { offline = ProcessInfo.processInfo.environment["WHARF_PROOF"] == "offline" }
 +            #else
 +            let proof = false
 +            #endif
@@ -504,10 +505,10 @@ index 7e0f6f4..cc8ef90 100644
 
 diff --git a/Wharf/Proof7324.swift b/Wharf/Proof7324.swift
 new file mode 100644
-index 0000000..5de5411
+index 0000000..dd3119b
 --- /dev/null
 +++ b/Wharf/Proof7324.swift
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,175 @@
 +#if DEBUG && targetEnvironment(simulator)
 +import AVFoundation
 +import CryptoKit
@@ -656,10 +657,11 @@ index 0000000..5de5411
 +
 +    @MainActor static func monitor(_ model: AppModel, _ playback: PlaybackController) async {
 +        guard enabled else { return }
-+        let mode = OfflineProof7324.online ? "online" : "offline"
++        let mode = model.offline ? "offline" : "online"
 +        let prefix = "proof7324;mode=\(mode);pid=\(ProcessInfo.processInfo.processIdentifier)"
 +        var tick = 0
 +        while !Task.isCancelled {
++            guard model.offline != OfflineProof7324.online else { Darwin.exit(EXIT_FAILURE) }
 +            tick += 1
 +            let player = playback.player
 +            let url = (player.currentItem?.asset as? AVURLAsset)?.url
@@ -709,7 +711,7 @@ index 4439862..1d4535a 100644
 
      static func embeddedCredentials() -> TelegramAPICredentials? {
 diff --git a/Wharf/TelegramEngineAdapter.swift b/Wharf/TelegramEngineAdapter.swift
-index 51d3dc9..49160c1 100644
+index c078f65..560d6d5 100644
 --- a/Wharf/TelegramEngineAdapter.swift
 +++ b/Wharf/TelegramEngineAdapter.swift
 @@ -627,7 +627,13 @@ actor TelegramEngineAdapter {
