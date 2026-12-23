@@ -1,15 +1,8 @@
 diff --git a/Wharf/DebugPlaylistSample.swift b/Wharf/DebugPlaylistSample.swift
-index b02c8c9..9ed4a6b 100644
+index b02c8c9..0635646 100644
 --- a/Wharf/DebugPlaylistSample.swift
 +++ b/Wharf/DebugPlaylistSample.swift
-@@ -1,5 +1,6 @@
- #if DEBUG && targetEnvironment(simulator)
- import AVFoundation
-+import Darwin
- import SwiftUI
- import WharfTelegram
-
-@@ -10,19 +11,39 @@ struct DebugPlaylistSample: Sendable {
+@@ -10,19 +10,21 @@ struct DebugPlaylistSample: Sendable {
          let environment = ProcessInfo.processInfo.environment
          guard let mode = environment["WHARF_SAMPLE_PLAYLIST"], ["playing", "paused", "music"].contains(mode),
                let key = environment["WHARF_SAMPLE_PLAYLIST_ROOT"], let id = UUID(uuidString: key) else { return nil }
@@ -30,28 +23,10 @@ index b02c8c9..9ed4a6b 100644
 
 -    static func isolatedPlayer() -> Self { Self(id: UUID(), playing: true, paused: false) }
 +    static func isolatedPlayer() -> Self { Self(id: UUID(), playing: true, paused: false, delayed: false) }
-+
-+    // The UI runner can end each wait as soon as it has the picture. Only one
-+    // read is pending at a time. No payload, shared files or player state here.
-+    private func waitForCapture(_ phase: String) async throws {
-+        var token: Int32 = 0
-+        guard notify_register_check("wharf.sample.\(id.uuidString).\(phase)", &token) == 0 else {
-+            try await Task.sleep(for: .seconds(20))
-+            return
-+        }
-+        defer { _ = notify_cancel(token) }
-+        var changed: Int32 = 0
-+        _ = notify_check(token, &changed) // Discard the initial registration event.
-+        let deadline = ContinuousClock.now.advanced(by: .seconds(55))
-+        repeat {
-+            try await Task.sleep(for: .milliseconds(100))
-+            if notify_check(token, &changed) == 0, changed != 0 { return }
-+        } while ContinuousClock.now < deadline
-+    }
 
      func discard() {
          try? FileManager.default.removeItem(at: root)
-@@ -69,27 +90,30 @@ struct DebugPlaylistSample: Sendable {
+@@ -69,27 +71,31 @@ struct DebugPlaylistSample: Sendable {
 
      @MainActor func playback(model: AppModel) -> PlaybackController {
          let session = model.telegramBrowseSession(.connection(id))
@@ -65,11 +40,12 @@ index b02c8c9..9ed4a6b 100644
              let item = try message.item(in: root, session: login)
              guard let audio = item.audio, audio.matches(session: login, directory: spec.root, handle: handle),
                    expected == nil || expected == audio else { throw CancellationError() }
-+            if delayed { try await waitForCapture("open") }
++            // Delay only the fictional inputs, never player state or the real provider.
++            if delayed { try await Task.sleep(for: .seconds(message.id == Self.first.id ? 40 : 22)) }
              return StreamSession(id: "telegram-stream-" + UUID().uuidString, url: root.appending(path: item.name),
                                   size: item.size, seekable: true, openedAudio: audio)
          })
-+        if delayed { playback.lyrics.beforeEmbeddedRead = { try await waitForCapture("lyrics") } }
++        if delayed { playback.lyrics.beforeEmbeddedRead = { try await Task.sleep(for: .seconds(25)) } }
 +        return playback
      }
 
@@ -87,7 +63,7 @@ index b02c8c9..9ed4a6b 100644
          try Task.checkCancellation()
          guard let session = viewer.model.telegramBrowseSession(location), let version = DownloadDestination.version(at: local) else { return }
          let first = try Self.first.item(in: root, session: session)
-@@ -97,20 +121,26 @@ struct DebugPlaylistSample: Sendable {
+@@ -97,20 +103,26 @@ struct DebugPlaylistSample: Sendable {
          viewer.open(first, location: location, directory: try TelegramRoute.folder(Self.folder).component(), siblings: [first, next])
          guard viewer.surface == .nowPlaying else { return }
          viewer.playback.addToQueue(FileRef(location: .local, directory: "", name: Self.first.name, size: version.size))

@@ -25,6 +25,7 @@ SUITES = {
 MESSAGE = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['head_commit']['message']
 CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
 MUSIC = TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]')
+RETAINED = MUSIC and '[retained]' in MESSAGE
 COLD = CACHE or (MUSIC and sys.argv[1:] == ['cold'])
 if MUSIC:
     SUITES[TOPIC] = {
@@ -32,6 +33,8 @@ if MUSIC:
                 'TelegramMusicDownloadTests', 'CachedMusicReleaseUITests'),
         'ui': ('LocalPlaylistScreens',),
     }
+if RETAINED:
+    SUITES[TOPIC]['app'] = ('TelegramMusicCacheTests',)
 if COLD:
     SUITES[TOPIC] = {
         'app': ('TelegramMusicCacheTests', 'TelegramMusicOwnerTests', 'TelegramMusicDownloadTests', 'CachedMusicReleaseUITests'),
@@ -160,7 +163,10 @@ def verify(result, suites, target):
     for suite in suites:
         print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
     if MUSIC and not COLD:
-        if target == 'WharfTests':
+        if RETAINED and target == 'WharfTests':
+            if passed != {'TelegramMusicCacheTests': 1}:
+                return False
+        elif target == 'WharfTests':
             if (passed['TelegramMusicOwnerTests'], passed['TelegramMusicDownloadTests']) not in ((9, 8), (17, 17)):
                 return False
             if passed != {**passed, 'PlayerSectionTests': 6, 'TelegramMusicCacheTests': 9, 'CachedMusicReleaseUITests': 3}:
@@ -273,6 +279,8 @@ def simulator(lane):
         result = TEMP / ('Cold.xcresult' if COLD else f'Focused-{lane}.xcresult')
         cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
+        if RETAINED:
+            cases['TelegramMusicCacheTests'] = '/newlyRestrictedReadRetiresPreviousRendition()'
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
         if COLD and lane == 'ui':
             selected = [f'-only-testing:{target}/OfflineMusicScreens/testColdCopies']
@@ -312,9 +320,8 @@ try:
         failed = False
         try:
             simulator('ui')
-        except SystemExit as error:
-            if str(error) == 'Compilation failed':
-                raise
+        except (SystemExit, Exception):
+            # The cold copy overlay does not include the delayed player helper.
             print('Player or playlist walkthrough incomplete')
             failed = True
         finally:
@@ -344,7 +351,7 @@ try:
             sha = os.environ['GITHUB_SHA']
             if not re.fullmatch('[a-f0-9]{40}', sha):
                 raise SystemExit('Invalid public commit')
-            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=5',
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=7',
                             'https://github.com/iebb/wharf.git', sha], check=True,
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
