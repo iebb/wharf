@@ -511,7 +511,10 @@ try:
             sha = os.environ['GITHUB_SHA']
             if not re.fullmatch('[a-f0-9]{40}', sha):
                 raise SystemExit('Invalid public commit')
-            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=14',
+            # The depth includes HEAD. Leave room for test-only changes without
+            # switching to full history. The upgrade preflight still pins the old
+            # commit and rejects missing or merged ancestry before either build.
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=24',
                             'https://github.com/iebb/wharf.git', sha], check=True,
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
