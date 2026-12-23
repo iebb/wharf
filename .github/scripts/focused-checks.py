@@ -27,6 +27,7 @@ CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
 COMBINED = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [combined] [music]')
 MUSIC = COMBINED or (TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]'))
 RETAINED = MUSIC and '[retained]' in MESSAGE
+PLAY = MUSIC and '[play]' in MESSAGE
 CONTROL = MUSIC and '[compare]' in MESSAGE and sys.argv[1:] == ['control']
 ALLOWED = CONTROL or MUSIC and '[allowed]' in MESSAGE
 SAVES = MUSIC and '[saves]' in MESSAGE and not CONTROL
@@ -54,7 +55,7 @@ if MUSIC:
     }
 if ALLOWED or SAVES:
     SUITES[TOPIC]['app'] = tuple(SAVE_METHODS)
-if RETAINED:
+if RETAINED or PLAY:
     SUITES[TOPIC]['app'] = ('TelegramMusicCacheTests',)
 if COLD:
     SUITES[TOPIC] = {
@@ -223,6 +224,10 @@ def verify(result, suites, target):
         elif ALLOWED and target == 'WharfTests':
             if passed != {'TelegramMusicCacheTests': 1, 'TelegramMusicDownloadTests': 1}:
                 return False
+        elif PLAY and target == 'WharfTests':
+            if (passed != {'TelegramMusicCacheTests': 1} or methods != {
+                    'TelegramMusicCacheTests': {SAVE_METHODS['TelegramMusicCacheTests'][0]}}):
+                return False
         elif RETAINED and target == 'WharfTests':
             if passed != {'TelegramMusicCacheTests': 1}:
                 return False
@@ -368,6 +373,8 @@ def simulator(lane):
             cases['TelegramMusicDownloadTests'] = '/exactSelectionThroughKeepBothQueueAndColdLocalReadback()'
         if RETAINED:
             cases['TelegramMusicCacheTests'] = '/newlyRestrictedReadRetiresPreviousRendition()'
+        if PLAY:
+            cases['TelegramMusicCacheTests'] = '/' + SAVE_METHODS['TelegramMusicCacheTests'][0]
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
         if SAVES and lane == 'app':
             selected = [f'-only-testing:{target}/{suite}/{method}' for suite, methods in SAVE_METHODS.items()
@@ -402,6 +409,8 @@ def simulator(lane):
             failure_locations(tests.stdout, {suite + '.swift' for suite in suites})
         if not verify(result, suites, target) or tests.returncode or not complete:
             raise SystemExit('Selected tests or example screens failed or incomplete')
+        if PLAY and lane == 'app':
+            print('Ordinary play passed: original item advancing, two playlist entries, no cache transfer', flush=True)
     finally:
         for action in ('shutdown', 'delete'):
             subprocess.run(['xcrun', 'simctl', action, device], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -488,7 +497,7 @@ try:
             sha = os.environ['GITHUB_SHA']
             if not re.fullmatch('[a-f0-9]{40}', sha):
                 raise SystemExit('Invalid public commit')
-            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=10',
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=12',
                             'https://github.com/iebb/wharf.git', sha], check=True,
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

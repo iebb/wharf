@@ -187,13 +187,23 @@ struct TelegramMusicCacheTests {
         try #require(playback.current == played)
         let player = playback.player
         let item = try #require(player.currentItem)
-        let playDeadline = ContinuousClock.now + .seconds(8)
+        // A cold simulator can still be preparing an AVPlayerItem after the
+        // controller has installed it. Stop immediately for either kind of error.
+        let playDeadline = ContinuousClock.now + .seconds(30)
         while playback.phase == .ready, player.currentItem === item, ContinuousClock.now < playDeadline {
+            if item.status == .failed || player.status == .failed || item.error != nil || player.error != nil { break }
             if item.status == .readyToPlay, player.timeControlStatus == .playing, player.currentTime().seconds > 0.1 { break }
             try await Task.sleep(for: .milliseconds(25))
         }
+        // Keep each checkpoint distinct: only these line numbers, never a URL
+        // or an error description, are returned by the simulator check.
+        try #require(item.status != .failed)
+        try #require(player.status != .failed)
+        try #require(item.error == nil)
+        try #require(player.error == nil)
         try #require(playback.phase == .ready)
         try #require(player.currentItem === item)
+        try #require(player.timeControlStatus != .waitingToPlayAtSpecifiedRate)
         try #require(item.status == .readyToPlay)
         try #require(player.timeControlStatus == .playing)
         try #require(player.currentTime().seconds > 0.1)
