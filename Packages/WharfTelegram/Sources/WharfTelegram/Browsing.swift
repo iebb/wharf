@@ -91,6 +91,33 @@ extension TelegramService {
         restrictExports(peer, messageID: message.id)
     }
 
+    /// A cancelled reply must not populate the ordinary caches, but a restriction
+    /// already received for this login still fences exports. Live replies take
+    /// the normal cachePeers/refreshedReference path instead, never both.
+    private func checkReply(_ owner: UploadOwner?, session: UUID, peer: TelegramPeer, messageID: Int32? = nil,
+                            chats: [TL.ChatType], messages: [TL.MessageType]) throws {
+        if let owner, !isCurrent(owner) { throw TelegramUploadFailure.accountNotVerified }
+        guard session == chatLists.session else { throw CancellationError() }
+        guard Task.isCancelled else { return }
+        let protected = chats.contains { raw in
+            switch raw {
+            case let .chat(c): peer.kind == .basicGroup && c.id == peer.id && c.noforwards
+            case let .channel(c): peer.kind == .channel && c.id == peer.id && !c.min && c.noforwards
+            default: false
+            }
+        }
+        if protected {
+            restrictExports(peer)
+        } else {
+            var seen = Set<Int32>()
+            for case let .message(m) in messages where m.noforwards && peer.matches(m.peerId) {
+                guard messageID == nil || messageID == m.id, seen.insert(m.id).inserted else { continue }
+                restrictExports(peer, messageID: m.id)
+            }
+        }
+        throw CancellationError()
+    }
+
     /// Keeps the dialog state a peer refresh doesn't carry.
     func store(_ value: TelegramChat) {
         var chat = value
@@ -142,17 +169,16 @@ extension TelegramService {
     }
 
     func refreshChat(_ peer: TelegramPeer, uploadOwner: UploadOwner? = nil, musicExport: Bool = false) async throws -> TelegramChat {
-        let epoch = generation
+        let session = chatLists.session
         let api = try await primary(uploadOwner: uploadOwner)
         if let uploadOwner { try checkUpload(uploadOwner) }
         let result: TL.Messages.PeerDialogs
         do { result = try await api.messages.getPeerDialogs(peers: [.inputDialogPeer(TL.InputDialogPeer(peer: input(peer)))]) }
         catch let error where (TelegramError.map(error) as? TelegramError) == .protectedContent {
-            if let uploadOwner, isCurrent(uploadOwner) { restrictExports(peer) }
+            if let uploadOwner, isCurrent(uploadOwner), session == chatLists.session { restrictExports(peer) }
             throw TelegramError.protectedContent
         }
-        if let uploadOwner { try checkUpload(uploadOwner) }
-        try check(epoch)
+        try checkReply(uploadOwner, session: session, peer: peer, chats: result.chats, messages: result.messages)
         cachePeers(chats: result.chats, users: result.users, messages: result.messages)
         // A cached entry can survive an omitted or minimal peer response. It
         // is enough to label a row, not fresh permission to save a recording.
@@ -190,10 +216,11 @@ extension TelegramService {
 
     public func topics(in peer: TelegramPeer, after: TelegramPageCursor? = nil) async throws -> TelegramPage<TelegramTopic> {
         try await performRead(accountID: nil) { owner in
+            let session = self.chatLists.session
             let api = try await self.primary(uploadOwner: owner)
             let result = try await api.messages.getForumTopics(peer: self.input(peer), offsetDate: after?.offsetDate ?? 0,
                 offsetId: after?.offsetID ?? 0, offsetTopic: after?.topicID ?? 0, limit: 100)
-            if let owner { try self.checkUpload(owner) }
+            try self.checkReply(owner, session: session, peer: peer, chats: result.chats, messages: result.messages)
             self.cachePeers(chats: result.chats, users: result.users, messages: result.messages)
             var values: [TelegramTopic] = []
             var next: TelegramPageCursor?
@@ -218,7 +245,7 @@ extension TelegramService {
     public func search(_ query: String, in folder: TelegramFolder, filter: TelegramMediaFilter = .all, after: TelegramPageCursor? = nil, limit: Int = 100,
                       expectedAccountID: Int64? = nil) async throws -> TelegramPage<TelegramMediaItem> {
         try await performRead(accountID: expectedAccountID) { owner in
-            let epoch = self.generation
+            let session = self.chatLists.session
             let api = try await self.primary(uploadOwner: owner)
             let size = max(1, min(limit, 100))
             let chat = try await self.refreshChat(folder.peer, uploadOwner: owner)
@@ -241,9 +268,8 @@ extension TelegramService {
                     filter: filter.input, minDate: 0, maxDate: 0, offsetId: after?.offsetID ?? 0,
                     addOffset: 0, limit: Int32(size), maxId: 0, minId: 0, hash: 0)
             }
-            if let owner { try self.checkUpload(owner) }
             let result = Self.messages(raw)
-            try self.check(epoch)
+            try self.checkReply(owner, session: session, peer: folder.peer, chats: result.chats, messages: result.messages)
             self.cachePeers(chats: result.chats, users: result.users, messages: result.messages)
             let protected = chat.isProtected || self.chatCache[folder.peer.key]?.isProtected == true
             var items: [TelegramMediaItem] = []
@@ -279,17 +305,16 @@ extension TelegramService {
     }
 
     func refreshReference(_ id: TelegramMediaID, owner: UploadOwner? = nil, musicExport: Bool = false) async throws -> MediaReference {
-        let epoch = generation
+        let session = chatLists.session
         let api = try await primary(uploadOwner: owner)
         if let owner { try checkUpload(owner) }
         let ids: [TL.InputMessageType] = [.inputMessageID(TL.InputMessageID(id: id.messageID))]
         let response: TL.Messages.MessagesType
         if id.folder.peer.kind == .channel { response = try await api.channels.getMessages(channel: id.folder.peer.channel, id: ids) }
         else { response = try await api.messages.getMessages(id: ids) }
-        if let owner { try checkUpload(owner) }
-        try check(epoch)
         let result = Self.messages(response)
-        try check(epoch)
+        try checkReply(owner, session: session, peer: id.folder.peer, messageID: id.messageID,
+                       chats: result.chats, messages: result.messages)
         cachePeers(chats: result.chats, users: result.users)
         return try refreshedReference(id, from: result.messages, musicExport: musicExport)
     }

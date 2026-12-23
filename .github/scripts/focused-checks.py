@@ -92,10 +92,10 @@ def package():
         tests = subprocess.run(['swift', 'test', '--skip-build', *options, '--filter', 'MusicExportTests'], capture_output=True)
         output = tests.stdout + b'\n' + tests.stderr
         counts = re.findall(rb'Test run with (\d{1,6}) tests?(?: in \d+ suites?)? passed\b', output)
-        if tests.returncode or not counts or int(counts[-1]) != 5:
+        if tests.returncode or not counts or int(counts[-1]) != 6:
             failure_locations(output, {'MusicExportTests.swift'})
             raise SystemExit('Telegram music export permission tests failed or incomplete')
-        print('Music export: all five permission tests passed, including refresh and protected playback')
+        print('Music export: all six tests passed, including the nine cancellation and login combinations')
         return
     options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
     build('swift', 'build', '--build-tests', *options)

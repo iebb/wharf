@@ -325,13 +325,38 @@ struct TelegramMusicCacheTests {
         let original = track(bytes.count)
         let first = try request(original, in: model)
         let allowed = MusicExportProbe(original, chat: chat, bytes: bytes)
-        _ = try await first.save(in: model, resolve: { allowed }) { _, _ in }
+        let saved = try await first.save(in: model, resolve: { allowed }) { _, _ in }
         #expect(first.isCached(in: model))
 
         var edited = original
         edited.audio?.revisionKey = "second edition"
         edited.audio?.rendition = TelegramAudioRendition(accountID: 101, generation: 1, revision: "second edition")
         let next = try request(edited, in: model)
+        // Cancel a permitted replacement after writing to its private stage.
+        // No positive restriction: the previously verified copy must survive.
+        let permitted = MusicExportProbe(edited, chat: chat, bytes: bytes)
+        let replacement = Task { @MainActor in
+            try await next.save(in: model, resolve: { permitted }) { written, _ in
+                if written > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        await #expect(throws: CancellationError.self) { _ = try await replacement.value }
+        #expect(await permitted.offsets == [0])
+        #expect(model.telegramMusicStage == nil && !model.offlinePlayback.hasAdmittedWriter)
+        #expect(first.isCached(in: model) && !next.isCached(in: model))
+        let cold = try self.model()
+        try #require(cold.cachedMusicEntries.map(\.id) == [saved.id])
+        let lease = try cold.offlinePlayback.acquire(saved.id)
+        let url = try lease.validatedURL()
+        #expect(try Data(contentsOf: url) == bytes)
+        let decoder = try AVAudioFile(forReading: url)
+        let samples = try #require(AVAudioPCMBuffer(pcmFormat: decoder.processingFormat, frameCapacity: 1024))
+        try decoder.read(into: samples)
+        #expect(samples.frameLength > 0)
+        decoder.close()
+        lease.release()
+
+        // The same item with a confirmed restriction must retire the old copy.
         let restricted = MusicExportProbe(edited, chat: chat, bytes: bytes, change: .restrictedRead)
         await #expect(throws: TelegramError.protectedContent) {
             _ = try await next.save(in: model, resolve: { restricted }) { _, _ in }
