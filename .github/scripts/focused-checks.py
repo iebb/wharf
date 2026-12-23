@@ -27,6 +27,7 @@ CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
 COMBINED = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [combined] [music]')
 MUSIC = COMBINED or (TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]'))
 RETAINED = MUSIC and '[retained]' in MESSAGE
+ALLOWED = MUSIC and '[allowed]' in MESSAGE
 COLD = CACHE or (MUSIC and sys.argv[1:] == ['cold'])
 if MUSIC:
     SUITES[TOPIC] = {
@@ -34,6 +35,8 @@ if MUSIC:
                 'TelegramMusicDownloadTests', 'CachedMusicReleaseUITests'),
         'ui': ('LocalPlaylistScreens',),
     }
+if ALLOWED:
+    SUITES[TOPIC]['app'] = ('TelegramMusicCacheTests', 'TelegramMusicDownloadTests')
 if RETAINED:
     SUITES[TOPIC]['app'] = ('TelegramMusicCacheTests',)
 if COLD:
@@ -177,7 +180,10 @@ def verify(result, suites, target):
     for suite in suites:
         print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
     if MUSIC and not COLD:
-        if RETAINED and target == 'WharfTests':
+        if ALLOWED and target == 'WharfTests':
+            if passed != {'TelegramMusicCacheTests': 1, 'TelegramMusicDownloadTests': 1}:
+                return False
+        elif RETAINED and target == 'WharfTests':
             if passed != {'TelegramMusicCacheTests': 1}:
                 return False
         elif target == 'WharfTests':
@@ -269,6 +275,26 @@ def screens(result, suites):
     return export.returncode == 0 and seen == set(suites) and (not COLD or count == len(labels) == 8)
 
 
+def save_steps(device, output):
+    # Render only fixed labels. Simulator output, errors and paths stay private.
+    folder = None
+    root = subprocess.run(['xcrun', 'simctl', 'get_app_container', device, 'ad.neko.wharf', 'data'], capture_output=True)
+    if root.returncode == 0:
+        data = Path(root.stdout.decode().strip())
+        if data.is_absolute() and device.upper() in data.as_posix().upper().split('/'):
+            folder = data / 'Library/Caches'
+    for mode in ('cache', 'download'):
+        seen = []
+        for step in ('admission', 'permission', 'written', 'inspectStart', 'loaded', 'tracks', 'tags', 'inspected',
+                     'decodeStart', 'opened', 'buffer', 'readFailedEarly', 'readFailedNearEnd', 'readFailedAtLength',
+                     'readFailedAfterLength', 'endOfFile', 'length', 'decoded', 'digest', 'rechecked',
+                     'identity', 'published'):
+            name = 'SaveStage-' + mode + '-' + step
+            if (folder and (folder / name).is_file()) or name.encode() in output.splitlines():
+                seen.append(step)
+        print('Save checkpoints: ' + mode + ': ' + (', '.join(seen) or 'none'))
+
+
 def simulator(lane):
     suites = SUITES[TOPIC][lane]
     if not suites:
@@ -293,6 +319,9 @@ def simulator(lane):
         result = TEMP / ('Cold.xcresult' if COLD else f'Focused-{lane}.xcresult')
         cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
+        if ALLOWED:
+            cases['TelegramMusicCacheTests'] = '/exactExportVerifiedReadbackAndDuplicateAcrossProjections()'
+            cases['TelegramMusicDownloadTests'] = '/exactSelectionThroughKeepBothQueueAndColdLocalReadback()'
         if RETAINED:
             cases['TelegramMusicCacheTests'] = '/newlyRestrictedReadRetiresPreviousRendition()'
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
@@ -307,6 +336,8 @@ def simulator(lane):
                                 '-skipPackageUpdates', '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics',
                                 'never', '-resultBundlePath', result, *selected],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if ALLOWED and lane == 'app':
+            save_steps(device, tests.stdout)
         # Export first, even after a failed test or if the result tree cannot be verified.
         complete = lane != 'ui' or screens(result, suites)
         if tests.returncode:
@@ -354,6 +385,9 @@ try:
         if lane not in ('app', 'ui'):
             raise SystemExit('Unknown lane')
         incomplete = False
+        tracing = ALLOWED and lane == 'app'
+        if tracing:
+            overlay('save-stages')
         try:
             simulator(lane)
         except SystemExit as error:
@@ -361,13 +395,16 @@ try:
                 raise
             print('App checks incomplete; continuing with isolated upgrade')
             incomplete = True
+        finally:
+            if tracing:
+                overlay('save-stages', reverse=True)
         if (CACHE or MUSIC) and lane == 'app' and '[upgrade]' in MESSAGE:
             # Complete the recent public lineage from the literal public URL.
             # No private repository, persisted token or untrusted revision input.
             sha = os.environ['GITHUB_SHA']
             if not re.fullmatch('[a-f0-9]{40}', sha):
                 raise SystemExit('Invalid public commit')
-            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=7',
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=9',
                             'https://github.com/iebb/wharf.git', sha], check=True,
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

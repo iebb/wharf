@@ -8,12 +8,16 @@ import WharfTelegram
 
 @MainActor
 enum CacheUpgradeProbe {
-    private struct Mismatch: Error {}
+    private struct Mismatch: Error {
+        let line: UInt8
+        init(line: UInt = #line) { self.line = UInt8(clamping: line) }
+    }
     private static let account = TelegramAccount(userID: 42, displayName: "Example")
     private static let folders = [TelegramDialogFilter(id: 3, title: "Example")]
     private static let song = "Tone.m4a"
     private static let limit = "offlinePlaybackCacheLimitBytes"
     private static var started = false
+    static var polled = false
 
     static func run(_ model: AppModel) async {
         let env = ProcessInfo.processInfo.environment
@@ -33,14 +37,15 @@ enum CacheUpgradeProbe {
             // Wait for activation and the initial transfer poll, then check
             // restored objects, not just the existence of their backing files.
             for _ in 0..<100 {
-                if UIApplication.shared.applicationState == .active && !model.isPollingTransfers { break }
+                if polled && UIApplication.shared.applicationState == .active && !model.isPollingTransfers { break }
                 try await Task.sleep(for: .milliseconds(100))
             }
+            guard polled && !model.isPollingTransfers else { throw Mismatch() }
             try await Task.sleep(for: .seconds(3))
             try await verify(model, seed: seed)
             try Data([1]).write(to: result, options: .atomic)
         } catch {
-            try? Data([0]).write(to: result, options: .atomic)
+            try? Data([(error as? Mismatch)?.line ?? 0]).write(to: result, options: .atomic)
         }
     }
 
@@ -128,16 +133,16 @@ enum CacheUpgradeProbe {
               defaults.string(forKey: "appearance") == "dark", defaults.string(forKey: "home.view") == "grid",
               (defaults.object(forKey: limit) as? NSNumber)?.int64Value == 0, cache.limitBytes == 0,
               !cache.loadFailed, !cache.hasAdmittedWriter, cache.usedBytes == 0, cache.entries.isEmpty,
-              model.offlineCacheJob == nil, model.activeTransferCount == 0, !model.transfersNeedSaving,
-              model.connections.count == 1, let place = model.connections.first, place.service == .telegram,
+              model.offlineCacheJob == nil, model.activeTransferCount == 0, !model.transfersNeedSaving else { throw Mismatch() }
+        guard model.connections.count == 1, let place = model.connections.first, place.service == .telegram,
               place.address == account.displayName, let login = model.telegramBrowseSession(.connection(place.id)),
               login.ownerID == account.userID, model.telegramCache.cachedFolders(login) == folders,
-              defaults.string(forKey: TelegramFolderTabs.key(place.id)) == "3",
-              model.transfers.count == 2, let job = model.transfers.first, job.source == .connection(place.id),
-              let saved = DownloadDestination.completedFile(job, root: model.localRoot), saved.lastPathComponent == song,
-              history.entries.count == 1, let row = history.entries.first, history.isPlayable(row), row.elapsed == 1,
-              row.version == DownloadDestination.version(at: saved), !lists.loadFailed,
-              lists.playlists.count == 1, let list = lists.playlists.first, list.name == "Example",
+              defaults.string(forKey: TelegramFolderTabs.key(place.id)) == "3" else { throw Mismatch() }
+        guard model.transfers.count == 2, let job = model.transfers.first, job.source == .connection(place.id),
+              let saved = DownloadDestination.completedFile(job, root: model.localRoot), saved.lastPathComponent == song else { throw Mismatch() }
+        guard history.entries.count == 1, let row = history.entries.first, history.isPlayable(row), row.elapsed == 1,
+              row.version == DownloadDestination.version(at: saved) else { throw Mismatch() }
+        guard !lists.loadFailed, lists.playlists.count == 1, let list = lists.playlists.first, list.name == "Example",
               list.tracks.count == 2, list.tracks[0].localVersion == row.version,
               list.tracks[1].connection == place.id, !list.tracks[1].ownerChanged(in: model) else { throw Mismatch() }
         guard let interrupted = model.transfers.last, interrupted.state == "failed",

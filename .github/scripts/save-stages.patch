@@ -1,0 +1,175 @@
+diff --git a/Wharf/PlayedMusicCapture.swift b/Wharf/PlayedMusicCapture.swift
+index 87127a7..b4a80d9 100644
+--- a/Wharf/PlayedMusicCapture.swift
++++ b/Wharf/PlayedMusicCapture.swift
+@@ -135,4 +135,5 @@ enum MusicPayload {
+     @concurrent static func inspectAudio(at url: URL, observed: SongMetadata?) async -> CachedMusicInfo? {
+         guard url.isFileURL, !Task.isCancelled else { return nil }
++        saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "inspectStart")
+         let asset = AVURLAsset(url: url, options: [
+             AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)
+@@ -140,4 +141,5 @@ enum MusicPayload {
+         do {
+             let (playable, protected, time) = try await asset.load(.isPlayable, .hasProtectedContent, .duration)
++            saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "loaded")
+             guard playable, !protected, time.isNumeric, time.seconds > 0,
+                   try await asset.loadTracks(withMediaType: .video).isEmpty,
+@@ -145,7 +147,9 @@ enum MusicPayload {
+             // Bounded, local only, once per finished snapshot. Keep these
+             // tags with the same atomic index instead of the folder cache.
++            saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "tracks")
+             let source = BoundedSource(LocalFileSource(url: url))
+             let tags = try? await MediaHeaderReader.audio(source, fileExtension: url.pathExtension)
+             guard !Task.isCancelled else { return nil }
++            saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "tags")
+             return CachedMusicInfo.make(tags: tags, observed: observed, duration: time.seconds)
+         } catch { return nil }
+diff --git a/Wharf/TelegramMusicCache.swift b/Wharf/TelegramMusicCache.swift
+index 18b7a97..1411d12 100644
+--- a/Wharf/TelegramMusicCache.swift
++++ b/Wharf/TelegramMusicCache.swift
+@@ -137,8 +137,10 @@ struct TelegramMusicSave {
+         }
+
++        saveCheckpoint("cache", "admission")
+         let service = try await resolve()
+         try check()
+         let item = try await verify(service, in: model, check: check)
+         guard let rendition = item.audio?.rendition else { throw TelegramError.mediaUnavailable }
++        saveCheckpoint("cache", "permission")
+         progress(0, size)
+         try check()
+@@ -156,4 +158,5 @@ struct TelegramMusicSave {
+         }
+         try check()
++        saveCheckpoint("cache", "written")
+         let observed = SongMetadata(title: file.audio?.title ?? item.originalName.map { MusicTitle.display(metadata: nil, filename: $0) },
+                                     artist: file.audio?.artist)
+@@ -164,6 +167,8 @@ struct TelegramMusicSave {
+         }
+         try check()
++        saveCheckpoint("cache", "inspected")
+         try await Self.validate(ticket.file, duration: item.duration)
+         try check()
++        saveCheckpoint("cache", "decoded")
+         guard await MusicPayload.matches(url: ticket.file, size: size, digest: digest) else {
+             try check()
+@@ -171,7 +176,9 @@ struct TelegramMusicSave {
+         }
+         try check()
++        saveCheckpoint("cache", "digest")
+         let current = try await verify(service, in: model, check: check)
+         guard current.audio?.rendition === rendition, rendition.isCurrent,
+               model.musicOwner(session.connection, refresh: true) == owner else { throw TelegramError.mediaUnavailable }
++        saveCheckpoint("cache", "rechecked")
+         guard DownloadDestination.version(at: ticket.file) == version else { throw OfflinePlaybackStoreError.invalidPayload }
+         try check()
+@@ -179,8 +186,10 @@ struct TelegramMusicSave {
+         // check() reads the same lease, so it must stay outside this closure.
+         var published: OfflinePlaybackEntry?
++        saveCheckpoint("cache", "identity")
+         try rendition.commitExportIfCurrent {
+             published = try store.finish(ticket.id, verifiedBytes: size, contentDigest: digest, musicInfo: info)
+         }
+         guard let published else { throw OfflinePlaybackStoreError.cancelled }
++        saveCheckpoint("cache", "published")
+         return published
+     }
+@@ -192,6 +201,8 @@ struct TelegramMusicSave {
+         guard url.isFileURL else { throw OfflinePlaybackStoreError.invalidPayload }
+         do {
++            saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "decodeStart")
+             let audio = try AVAudioFile(forReading: url)
+             defer { audio.close() }
++            saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "opened")
+             let format = audio.processingFormat
+             let expected = audio.length
+@@ -200,8 +211,18 @@ struct TelegramMusicSave {
+                 throw OfflinePlaybackStoreError.invalidPayload
+             }
++            saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "buffer")
+             var frames: AVAudioFramePosition = 0
+             while true {
+                 try Task.checkCancellation()
+-                try audio.read(into: buffer, frameCount: buffer.frameCapacity)
++                let mode = url.pathExtension == "wav" ? "download" : "cache"
++                do {
++                    try audio.read(into: buffer, frameCount: buffer.frameCapacity)
++                } catch {
++                    if frames == expected { saveCheckpoint(mode, "readFailedAtLength") }
++                    else if frames > expected { saveCheckpoint(mode, "readFailedAfterLength") }
++                    else if expected - frames <= 4096 { saveCheckpoint(mode, "readFailedNearEnd") }
++                    else { saveCheckpoint(mode, "readFailedEarly") }
++                    throw error
++                }
+                 if buffer.frameLength == 0 { break }
+                 frames += AVAudioFramePosition(buffer.frameLength)
+@@ -210,8 +231,10 @@ struct TelegramMusicSave {
+             // Compressed stream lengths can include encoder priming and tail
+             // padding. Never accept a missing block or a short PCM recording.
++            saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "endOfFile")
+             let codec = audio.fileFormat.streamDescription.pointee.mFormatID
+             let padding: AVAudioFramePosition = codec == kAudioFormatMPEG4AAC || codec == kAudioFormatMPEGLayer3 ? 4096 : 0
+             guard frames > 0, abs(frames - expected) <= padding else { throw OfflinePlaybackStoreError.invalidPayload }
+             // Telegram reports whole seconds, sometimes rounded down.
++            saveCheckpoint(url.pathExtension == "wav" ? "download" : "cache", "length")
+             if let duration {
+                 guard duration > 0, abs(Double(frames) / format.sampleRate - duration) < 1 else {
+@@ -301,2 +324,11 @@ private enum TelegramMusicStage {
+     }
+ }
++
++#if DEBUG && targetEnvironment(simulator)
++// Disposable simulator only: no identifiers, filenames, audio, metadata or errors.
++nonisolated func saveCheckpoint(_ operation: String, _ step: String) {
++    let marker = "SaveStage-" + operation + "-" + step
++    try? Data().write(to: URL.cachesDirectory.appending(path: marker))
++    print(marker)
++}
++#endif
+diff --git a/Wharf/TelegramMusicDownload.swift b/Wharf/TelegramMusicDownload.swift
+index 5592376..4aafced 100644
+--- a/Wharf/TelegramMusicDownload.swift
++++ b/Wharf/TelegramMusicDownload.swift
+@@ -113,4 +113,5 @@ struct TelegramMusicDownload: Sendable {
+               let token = item.audio?.rendition, token.id == source.binding.token, token.accountID == source.owner,
+               item.audio?.revisionKey == source.binding.revision else { throw TelegramError.mediaUnavailable }
++        saveCheckpoint("download", "permission")
+         let fd = Darwin.open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+         guard fd >= 0 else { throw CocoaError(errno == ENOSPC ? .fileWriteOutOfSpace : .fileWriteUnknown) }
+@@ -133,4 +134,5 @@ struct TelegramMusicDownload: Sendable {
+         try handle.close()
+         // Pure local readback; neither verifier saves a cache entry or consults a provider.
++        saveCheckpoint("download", "written")
+         let expected = digest.finalize().map { String(format: "%02x", $0) }.joined()
+         guard let version = DownloadDestination.version(at: file), version.size == source.size,
+@@ -141,4 +143,5 @@ struct TelegramMusicDownload: Sendable {
+         }
+         do {
++            saveCheckpoint("download", "inspected")
+             try await TelegramMusicSave.validate(file, duration: item.duration)
+         } catch {
+@@ -147,4 +150,5 @@ struct TelegramMusicDownload: Sendable {
+         }
+         try await source.check()
++        saveCheckpoint("download", "decoded")
+         return version
+     }
+@@ -154,4 +158,5 @@ struct TelegramMusicDownload: Sendable {
+         let item = try await source.item(using: service)
+         guard let token = item.audio?.rendition else { throw Self.invalid }
++        saveCheckpoint("download", "rechecked")
+         let fd = directory.fileDescriptor
+         let now = Darwin.open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+@@ -164,4 +169,5 @@ struct TelegramMusicDownload: Sendable {
+         // No suspension from the final login/cancellation check to the exclusive commit.
+         try source.check()
++        saveCheckpoint("download", "identity")
+         try token.commitExportIfCurrent {
+             guard renameatx_np(AT_FDCWD, file.path, fd, name, UInt32(RENAME_EXCL)) == 0 else {
+@@ -180,4 +186,5 @@ struct TelegramMusicDownload: Sendable {
+             throw EngineFailure(code: "download-unconfirmed", message: "", data: nil)
+         }
++        saveCheckpoint("download", "published")
+         return saved.identity
+     }
