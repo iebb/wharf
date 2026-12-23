@@ -24,7 +24,8 @@ SUITES = {
 
 MESSAGE = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['head_commit']['message']
 CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
-MUSIC = TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]')
+COMBINED = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [combined] [music]')
+MUSIC = COMBINED or (TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]'))
 RETAINED = MUSIC and '[retained]' in MESSAGE
 COLD = CACHE or (MUSIC and sys.argv[1:] == ['cold'])
 if MUSIC:
@@ -87,6 +88,19 @@ def failure_locations(output, files):
 
 
 def package():
+    if COMBINED and '[cancel]' in MESSAGE:
+        # Only the unfinished cancellation matrix; other permissions already passed.
+        options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
+        build('swift', 'build', '--build-tests', *options)
+        tests = subprocess.run(['swift', 'test', '--skip-build', *options, '--filter',
+                                'cancelledReplyRetiresOnlyCurrentLoginExports'], capture_output=True)
+        output = tests.stdout + b'\n' + tests.stderr
+        counts = re.findall(rb'Test run with (\d{1,6}) tests?(?: in \d+ suites?)? passed\b', output)
+        if tests.returncode or not counts or int(counts[-1]) != 1:
+            failure_locations(output, {'MusicExportTests.swift'})
+            raise SystemExit('Permission cancellation matrix failed or incomplete')
+        print('Permission cancellation matrix passed: 3 responses across 3 login states')
+        return
     if TOPIC != 'Directory':
         raise SystemExit('Unexpected package check')
     if MUSIC or '[export-only]' in MESSAGE:
@@ -311,7 +325,9 @@ def overlay(name, reverse=False):
 
 try:
     lane = sys.argv[1]
-    if lane == 'package':
+    if lane == 'package' or (COMBINED and lane == 'app' and '[cancel]' in MESSAGE):
+        # Reuse the combined runner's first step only for the outstanding
+        # permission matrix. The retained-copy app and upgrade are separate.
         package()
     elif MUSIC and lane == 'ui':
         # Separate simulator installations and result bundles. The deliberately
