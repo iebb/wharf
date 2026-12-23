@@ -4,6 +4,7 @@ Prerequisites on this runner: Engine/build-library.sh and the pinned SwiftPM che
 in $RUNNER_TEMP/WharfDD/SourcePackages (the existing focused build's package path).
 No fetch, signing, test runner, artifacts or logs. Never use an existing simulator.
 """
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -171,24 +172,35 @@ def build(lab, rev, device, engine, packages):
 
 
 def sim(action, device, *args, **kwargs):
+    kwargs.setdefault('timeout', 300)
     return run('xcrun', 'simctl', action, device, *args, **kwargs)
 
 
-def container(store, device, kind):
-    # CoreSimulator may use an alias for its device-set root. Match the booted
-    # device's actual data directory, not a spelling of its absolute path.
-    devices = json.loads(run('xcrun', 'simctl', 'list', 'devices', '-j'))['devices']
+@lru_cache(maxsize=1)
+def device_root(device):
+    # Pin this freshly created simulator once, before either build. Never use
+    # another booted device, a name, a stale path, or a guessed directory.
+    devices = json.loads(run('xcrun', 'simctl', 'list', 'devices', '-j', timeout=300))['devices']
     match, = (row for row in devices['com.apple.CoreSimulator.SimRuntime.iOS-27-2']
               if row['udid'].upper() == device.upper() and row['isAvailable'] and row['state'] == 'Booted')
-    base = Path(match['dataPath']).resolve(strict=True)
-    deadline = time.monotonic() + 15
+    path = Path(match['dataPath'])
+    require(path.is_absolute() and '..' not in path.parts)
+    base = path.resolve(strict=True)
+    require(base.is_dir() and base.name == 'data' and base.parent.name.upper() == device.upper())
+    return base
+
+
+def container(store, device, kind):
+    base = device_root(device)
+    deadline = time.monotonic() + 30
     while True:
         try:
             path = Path(sim('get_app_container', device, store.APP, kind))
             require(path.is_absolute() and '..' not in path.parts)
             actual = path.resolve(strict=True)
             require(actual != base and base in actual.parents)
-            return store.directory(path)
+            store.directory(path)
+            return store.directory(base, *actual.relative_to(base).parts)
         except (FileNotFoundError, subprocess.CalledProcessError):
             if time.monotonic() >= deadline:
                 raise
@@ -209,14 +221,15 @@ def image(store, app):
 
 def launch(store, device, seed=False):
     nonce = str(uuid.uuid4())
-    receipt = container(store, device, 'data') / 'Library/Caches' / ('upgrade-' + nonce)
+    data = container(store, device, 'data')
+    receipt = data / 'Library/Caches' / ('upgrade-' + nonce)
     require(not os.path.lexists(receipt))
     child = {'WHARF_UPGRADE_CHECK': nonce}
     if seed:
         child['WHARF_UPGRADE_SEED'] = '1'
-    pid = int(sim('launch', device, store.APP, child=child, timeout=180).rsplit(':', 1)[1])
+    pid = int(sim('launch', device, store.APP, child=child).rsplit(':', 1)[1])
     require(pid > 1)
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 180
     while not receipt.exists():
         os.kill(pid, 0)
         require(time.monotonic() < deadline)
@@ -225,6 +238,22 @@ def launch(store, device, seed=False):
     if len(value) == 1 and value[0] > 1:
         print('Upgrade probe failed at line ' + str(value[0]), flush=True)
     require(value == b'\x01')
+    if seed:
+        # Wait read-only for the OLD installation's own asynchronous defaults
+        # flush. Neither synthesize defaults nor rebase the comparison later.
+        folder = store.directory(data, 'Library', 'Application Support', 'Wharf')
+        place, = store.read_json(folder / 'connections.json')
+        end = time.monotonic() + 120
+        while True:
+            os.kill(pid, 0)
+            settings = store.preferences(data / 'Library/Preferences' / (store.APP + '.plist'))
+            limit = settings.get('offlinePlaybackCacheLimitBytes')
+            if (type(limit) is int and limit == 0 and store.configured(settings)
+                    and settings.get('telegram.folderTab.' + place['id']) == '3'):
+                break
+            require(time.monotonic() < end)
+            time.sleep(.5)
+        print('Upgrade checkpoint: original preferences persisted', flush=True)
     time.sleep(1)
     os.kill(pid, 0)
     sim('terminate', device, store.APP, discard=True)
@@ -283,11 +312,8 @@ def exercise(store, device, original, candidate):
     global PHASE
     old, new = image(store, original), image(store, candidate)
     require(old[-1] != new[-1])
-    PHASE = 'simulator boot'
-    sim('boot', device, timeout=180, discard=True)
-    PHASE = 'simulator ready'
+    PHASE = 'ready for install'
     sim('bootstatus', device, timeout=600, discard=True)
-    print('Upgrade checkpoint: simulator ready', flush=True)
     PHASE = 'original install'
     sim('install', device, original, timeout=600, discard=True)
     print('Upgrade checkpoint: original installed', flush=True)
@@ -336,6 +362,14 @@ def main():
                      'com.apple.CoreSimulator.SimRuntime.iOS-27-2')
         require(str(uuid.UUID(device)) == device.lower())
         try:
+            PHASE = 'simulator boot'
+            sim('boot', device, discard=True)
+            PHASE = 'simulator ready'
+            sim('bootstatus', device, timeout=600, discard=True)
+            print('Upgrade checkpoint: simulator ready', flush=True)
+            PHASE = 'booted device lookup'
+            device_root(device)
+            print('Upgrade checkpoint: device and data root verified before builds', flush=True)
             PHASE = 'original build'
             original = build(Path(root), BASE, device, engine, packages)
             PHASE = 'candidate build'
@@ -372,5 +406,8 @@ if __name__ == '__main__':
             if frame.tb_frame.f_code.co_filename == __file__:
                 lines.append(str(frame.tb_lineno))
             frame = frame.tb_next
-        print('Upgrade failed: ' + PHASE + ' at ' + ','.join(lines))
+        reason = ('timeout' if isinstance(failure, subprocess.TimeoutExpired) else
+                  'command exit ' + str(failure.returncode) if isinstance(failure, subprocess.CalledProcessError) else
+                  'file error ' + str(failure.errno) if isinstance(failure, OSError) else 'validation')
+        print('Upgrade failed: ' + PHASE + ' at ' + ','.join(lines) + ' (' + reason + ')')
         sys.exit(1)
