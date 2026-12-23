@@ -5,6 +5,35 @@ import TelegramAPI
 import MTProtoClientKit
 
 extension TelegramService {
+    /// Metadata-only check for a deliberate save, including the final check
+    /// after staging. Never acquire a new lease on behalf of a stale listing.
+    public func musicExportItem(_ id: TelegramMediaID, expectedAccountID: Int64, expectedAudioRevision: String,
+                                renditionID: UUID) async throws -> TelegramMediaItem {
+        guard let token = musicRenditions[musicKey(id)]?.value, token.id == renditionID else {
+            throw TelegramError.mediaUnavailable
+        }
+        return try await performRead(accountID: expectedAccountID) { owner in
+            try await self.musicExportReference(id, owner: owner, expected: expectedAudioRevision, token: token).item
+        }
+    }
+
+    private func musicExportReference(_ id: TelegramMediaID, owner: UploadOwner?, expected: String?,
+                                      token: TelegramAudioRendition) async throws -> MediaReference {
+        try checkRendition(token, for: id)
+        guard let owner, owner.accountID == token.accountID, token.revision == expected, !token.revision.isEmpty,
+              id.messageID > 0, id.folder.peer.id > 0, id.attachment.hasPrefix("document:") else { throw TelegramError.mediaUnavailable }
+        let chat = try await refreshChat(id.folder.peer, uploadOwner: owner, musicExport: true)
+        try checkRendition(token, for: id)
+        guard !chat.isProtected else { throw TelegramError.protectedContent }
+        guard id.folder.topicID == nil || chat.isForum else { throw TelegramError.mediaUnavailable }
+        let reference = try await refreshReference(id, owner: owner, musicExport: true)
+        guard !reference.item.isProtected else { throw TelegramError.protectedContent }
+        try checkRendition(token, for: id)
+        try Self.checkAudioRevision(reference.item, expected: expected, rendition: token)
+        guard reference.item.id == id, reference.item.size > 0 else { throw TelegramError.mediaUnavailable }
+        return reference
+    }
+
     /// Reads only requested bytes. Arbitrary byte ranges are aligned internally
     /// to 512 KiB upload.getFile blocks; no plaintext full-file cache is made.
     public func read(_ id: TelegramMediaID, offset: Int64, length: Int, purpose: TelegramReadPurpose,
@@ -14,7 +43,9 @@ extension TelegramService {
             try self.checkRendition(rendition, for: id)
             guard offset >= 0, length >= 0, length <= 64 * 1024 * 1024 else { throw TelegramError.mediaUnavailable }
             var reference: MediaReference
-            if purpose == .export {
+            if purpose == .export, let rendition {
+                reference = try await self.musicExportReference(id, owner: owner, expected: expectedAudioRevision, token: rendition)
+            } else if purpose == .export {
                 // Recheck current chat/message restrictions before an export.
                 _ = try await self.refreshChat(id.folder.peer, uploadOwner: owner)
                 reference = try await self.refreshReference(id, owner: owner)
@@ -38,7 +69,11 @@ extension TelegramService {
                                                      owner: owner, rendition: rendition)
                 } catch let error as MTProtoRPCError where Self.expiredReference(error.message) && !refreshed {
                     try self.checkRendition(rendition, for: id)
-                    reference = try await self.refreshReference(reference.item.id, owner: owner)
+                    if purpose == .export, let rendition {
+                        reference = try await self.musicExportReference(id, owner: owner, expected: expectedAudioRevision, token: rendition)
+                    } else {
+                        reference = try await self.refreshReference(reference.item.id, owner: owner)
+                    }
                     try self.checkRendition(rendition, for: id)
                     try Self.checkAudioRevision(reference.item, expected: expectedAudioRevision, rendition: rendition)
                     guard purpose != .export || !reference.item.isProtected else { throw TelegramError.protectedContent }

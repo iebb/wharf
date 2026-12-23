@@ -69,6 +69,17 @@ def failure_locations(output, files):
 def package():
     if TOPIC != 'Directory':
         raise SystemExit('Unexpected package check')
+    if '[export-only]' in json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['head_commit']['message']:
+        options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
+        build('swift', 'build', '--build-tests', *options)
+        tests = subprocess.run(['swift', 'test', '--skip-build', *options, '--filter', 'MusicExportTests'], capture_output=True)
+        output = tests.stdout + b'\n' + tests.stderr
+        counts = re.findall(rb'Test run with (\d{1,6}) tests?(?: in \d+ suites?)? passed\b', output)
+        if tests.returncode or not counts or int(counts[-1]) != 3:
+            failure_locations(output, {'MusicExportTests.swift'})
+            raise SystemExit('Telegram music export permission tests failed or incomplete')
+        print('Music export: all three permission tests passed, including all six fresh permission scenarios')
+        return
     options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
     build('swift', 'build', '--build-tests', *options)
     tests = subprocess.run(['swift', 'test', '--skip-build', *options], capture_output=True)

@@ -125,7 +125,7 @@ extension TelegramService {
         }
     }
 
-    func refreshChat(_ peer: TelegramPeer, uploadOwner: UploadOwner? = nil) async throws -> TelegramChat {
+    func refreshChat(_ peer: TelegramPeer, uploadOwner: UploadOwner? = nil, musicExport: Bool = false) async throws -> TelegramChat {
         let epoch = generation
         let api = try await primary(uploadOwner: uploadOwner)
         if let uploadOwner { try checkUpload(uploadOwner) }
@@ -133,8 +133,38 @@ extension TelegramService {
         if let uploadOwner { try checkUpload(uploadOwner) }
         try check(epoch)
         cachePeers(chats: result.chats, users: result.users)
+        // A cached entry can survive an omitted or minimal peer response. It
+        // is enough to label a row, not fresh permission to save a recording.
+        if musicExport { try Self.checkMusicExportPeer(peer, chats: result.chats, users: result.users) }
         guard let chat = chatCache[peer.key] else { throw TelegramError.mediaUnavailable }
         return chat
+    }
+
+    /// An incomplete reply blocks this save but is not a known revocation.
+    /// Only an affirmative restriction should retire a previously allowed copy.
+    static func checkMusicExportPeer(_ peer: TelegramPeer, chats: [TL.ChatType], users: [TL.UserType]) throws {
+        var found = false
+        switch peer.kind {
+        case .user:
+            for case let .user(user) in users where user.id == peer.id {
+                guard !found, !user.min, !user.deleted else { throw TelegramError.mediaUnavailable }
+                found = true
+            }
+        case .basicGroup:
+            for case let .chat(chat) in chats where chat.id == peer.id {
+                guard !chat.noforwards else { throw TelegramError.protectedContent }
+                guard !found, !chat.left, !chat.deactivated, chat.migratedTo == nil else { throw TelegramError.mediaUnavailable }
+                found = true
+            }
+        case .channel:
+            for case let .channel(chat) in chats where chat.id == peer.id {
+                guard !chat.min else { throw TelegramError.mediaUnavailable }
+                guard !chat.noforwards else { throw TelegramError.protectedContent }
+                guard !found, !chat.left else { throw TelegramError.mediaUnavailable }
+                found = true
+            }
+        }
+        guard found else { throw TelegramError.mediaUnavailable }
     }
 
     public func topics(in peer: TelegramPeer, after: TelegramPageCursor? = nil) async throws -> TelegramPage<TelegramTopic> {
@@ -227,7 +257,7 @@ extension TelegramService {
         }
     }
 
-    func refreshReference(_ id: TelegramMediaID, owner: UploadOwner? = nil) async throws -> MediaReference {
+    func refreshReference(_ id: TelegramMediaID, owner: UploadOwner? = nil, musicExport: Bool = false) async throws -> MediaReference {
         let epoch = generation
         let api = try await primary(uploadOwner: owner)
         if let owner { try checkUpload(owner) }
@@ -240,15 +270,22 @@ extension TelegramService {
         let result = Self.messages(response)
         try check(epoch)
         cachePeers(chats: result.chats, users: result.users)
-        return try refreshedReference(id, from: result.messages)
+        return try refreshedReference(id, from: result.messages, musicExport: musicExport)
     }
 
-    func refreshedReference(_ id: TelegramMediaID, from messages: [TL.MessageType]) throws -> MediaReference {
+    func refreshedReference(_ id: TelegramMediaID, from messages: [TL.MessageType], musicExport: Bool = false) throws -> MediaReference {
         guard let raw = messages.first(where: { Self.matches($0, peer: id.folder.peer, id: id.messageID) }),
               case let .message(message) = raw,
               let reference = Self.mapMedia(message, folder: id.folder, protected: chatCache[id.folder.peer.key]?.isProtected ?? true) else {
             forgetMusic(id)
             throw TelegramError.mediaUnavailable
+        }
+        // getMessages takes no topic parameter. mapMedia projects the passed
+        // folder, so that projected ID by itself cannot prove membership.
+        if musicExport, let topic = id.folder.topicID {
+            guard topic > 0, case let .messageReplyHeader(reply)? = message.replyTo, reply.forumTopic,
+                  reply.replyToPeerId.map({ id.folder.peer.matches($0) }) ?? true,
+                  (reply.replyToTopId ?? reply.replyToMsgId) == topic else { throw TelegramError.mediaUnavailable }
         }
         // Edits can replace media without changing the message. Only legacy
         // message-only routes lack an attachment ID; pin them on first lookup.
