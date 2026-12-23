@@ -115,6 +115,9 @@ def instrument(src, original):
             '            guard canRetry(prior), prior.source == source, prior.sourcePath == sourcePath, prior.name == name,')
     transfer = (src / 'Wharf/AppModel.swift').read_text()
     require(transfer.count(declaration) == 1 and transfer.count(body) == 1)
+    poll = '                await self.refreshTransfers()\n                if Task.isCancelled { return }'
+    require(transfer.count(poll) == 1)
+    (src / 'Wharf/AppModel.swift').write_text(transfer.replace(poll, poll + '\n                CacheUpgradeProbe.polled = true'))
     require(transfer.split(declaration, 1)[1].split('{', 1)[1].startswith('\n        ' + body))
     gates = {
         'Shared/EngineClient.swift': [
@@ -157,7 +160,8 @@ def build(lab, rev, device, engine, packages):
         '-configuration', 'Debug', '-jobs', '3', '-destination', 'platform=iOS Simulator,id=' + device,
         '-derivedDataPath', dd, '-clonedSourcePackagesDirPath', packages, '-scmProvider', 'system',
         '-disableAutomaticPackageResolution', '-onlyUsePackageVersionsFromResolvedFile', '-skipPackageUpdates',
-        'CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=', 'DEVELOPMENT_TEAM=',
+        # Use only Xcode's local simulator identity, never a team, profile or certificate.
+        'CODE_SIGN_IDENTITY=-', 'DEVELOPMENT_TEAM=',
         'WHARF_SIM_APP_SWIFT_CONDITION=' + conditions, cwd=src, timeout=2700, discard=True)
     require((src / PINS).read_bytes() == Path(PINS).read_bytes())
     # Keep only the app, not two sets of package and compiler intermediates.
@@ -171,18 +175,33 @@ def sim(action, device, *args, **kwargs):
 
 
 def container(store, device, kind):
-    path = Path(sim('get_app_container', device, store.APP, kind))
-    require(path.is_absolute() and device.upper() in path.as_posix().upper().split('/'))
-    return store.directory(path)
+    # CoreSimulator may use an alias for its device-set root. Match the booted
+    # device's actual data directory, not a spelling of its absolute path.
+    devices = json.loads(run('xcrun', 'simctl', 'list', 'devices', '-j'))['devices']
+    match, = (row for row in devices['com.apple.CoreSimulator.SimRuntime.iOS-27-2']
+              if row['udid'].upper() == device.upper() and row['isAvailable'] and row['state'] == 'Booted')
+    base = Path(match['dataPath']).resolve(strict=True)
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            path = Path(sim('get_app_container', device, store.APP, kind))
+            require(path.is_absolute() and '..' not in path.parts)
+            actual = path.resolve(strict=True)
+            require(actual != base and base in actual.parents)
+            return store.directory(path)
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.3)
 
 
 def image(store, app):
     info = plistlib.loads(store.regular(app / 'Info.plist').read_bytes())
     require(info['CFBundleIdentifier'] == store.APP and info['WharfAppGroup'] == store.GROUP
             and info['CFBundleExecutable'] == 'Wharf' and info['DTPlatformName'] == 'iphonesimulator'
-            and not (app / 'embedded.mobileprovision').exists())
+            and not os.path.lexists(app / 'embedded.mobileprovision'))
     images = [store.digest(app / 'Wharf')]
-    if (app / 'Wharf.debug.dylib').exists():
+    if os.path.lexists(app / 'Wharf.debug.dylib'):
         images.append(store.digest(app / 'Wharf.debug.dylib'))
     require(all(size > 0 for size, _ in images))
     return images
@@ -202,10 +221,21 @@ def launch(store, device, seed=False):
         os.kill(pid, 0)
         require(time.monotonic() < deadline)
         time.sleep(.2)
-    require(store.regular(receipt).read_bytes() == b'\x01')
+    value = store.regular(receipt).read_bytes()
+    if len(value) == 1 and value[0] > 1:
+        print('Upgrade probe failed at line ' + str(value[0]), flush=True)
+    require(value == b'\x01')
     time.sleep(1)
     os.kill(pid, 0)
-    sim('terminate', device, store.APP)
+    sim('terminate', device, store.APP, discard=True)
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        require(time.monotonic() < deadline)
+        time.sleep(.2)
 
 
 def snapshot(store, device, expected):
@@ -253,21 +283,36 @@ def exercise(store, device, original, candidate):
     global PHASE
     old, new = image(store, original), image(store, candidate)
     require(old[-1] != new[-1])
+    PHASE = 'simulator boot'
+    sim('boot', device, timeout=180, discard=True)
+    PHASE = 'simulator ready'
+    sim('bootstatus', device, timeout=600, discard=True)
+    print('Upgrade checkpoint: simulator ready', flush=True)
     PHASE = 'original install'
-    sim('bootstatus', device, '-b', timeout=600)
-    sim('install', device, original, timeout=600)
-    require(image(store, container(store, device, 'app')) == old)
+    sim('install', device, original, timeout=600, discard=True)
+    print('Upgrade checkpoint: original installed', flush=True)
+    PHASE = 'original app container'
+    installed = container(store, device, 'app')
+    PHASE = 'original app identity'
+    require(image(store, installed) == old)
+    print('Upgrade checkpoint: original identity verified', flush=True)
     PHASE = 'seed'
     launch(store, device, seed=True)
+    PHASE = 'seed snapshot'
     baseline = snapshot(store, device, old)
     PHASE = 'baseline'
     launch(store, device)
+    PHASE = 'baseline snapshot'
     require(snapshot(store, device, old) == baseline)
+    print('Upgrade checkpoint: original data verified across relaunch', flush=True)
     PHASE = 'in-place install'
-    sim('install', device, candidate, timeout=600)
+    sim('install', device, candidate, timeout=600, discard=True)
+    PHASE = 'candidate identity and data before launch'
     require(snapshot(store, device, new) == baseline)
+    print('Upgrade checkpoint: in-place install and data verified', flush=True)
     for PHASE in ('first launch', 'cold relaunch'):
         launch(store, device)
+        PHASE += ' snapshot'
         require(snapshot(store, device, new) == baseline)
     return baseline[0] is not None
 
@@ -298,10 +343,15 @@ def main():
             group = exercise(store, device, original, candidate)
             PHASE = 'cleanup'
         finally:
-            try:
-                sim('shutdown', device)
-            finally:
-                sim('delete', device)
+            cleaning = sys.exc_info()[0] is None
+            errors = False
+            for action in ('shutdown', 'delete'):
+                try:
+                    sim(action, device, discard=True)
+                except Exception:
+                    errors = True
+            if cleaning:
+                require(not errors)
     print('Upgrade passed: 2 candidate launches, 0 unexpected transfers, retained state matched; ' +
           ('group root' if group else 'Documents fallback'))
 
@@ -314,6 +364,13 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, stop)
     try:
         main()
-    except (Exception, KeyboardInterrupt):
-        print('Upgrade failed: ' + PHASE)
+    except (Exception, KeyboardInterrupt) as failure:
+        # Only this script's own line numbers, not exception messages or paths.
+        frame = failure.__traceback__
+        lines = []
+        while frame:
+            if frame.tb_frame.f_code.co_filename == __file__:
+                lines.append(str(frame.tb_lineno))
+            frame = frame.tb_next
+        print('Upgrade failed: ' + PHASE + ' at ' + ','.join(lines))
         sys.exit(1)
