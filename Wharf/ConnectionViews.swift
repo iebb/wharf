@@ -244,7 +244,7 @@ struct ConnectionFormView: View {
     /// Changed only after someone edits the form, not when load() fills it in.
     private var dirty: Bool { original.map { $0 != fields } ?? false }
 
-    private var connectionForm: some View {
+    var body: some View {
         Form {
             Section {
                 labeled("Name", hint: "Choose a name for this connection.") {
@@ -345,10 +345,6 @@ struct ConnectionFormView: View {
                 }
             }
         }
-    }
-
-    private var configuredForm: some View {
-        connectionForm
         .disabled(testing)
         .navigationTitle(existing == nil ? service.title : "Edit Connection")
         .navigationBarTitleDisplayMode(.inline)
@@ -378,17 +374,22 @@ struct ConnectionFormView: View {
         .onChange(of: usesPrivateKey) { _, _ in invalidateTest() }
         .onChange(of: passphrase) { _, _ in invalidateTest() }
         .onChange(of: testMessage) { _, message in ConnectionTestAnnouncement.post(message) }
-    }
-
-    var body: some View {
-        configuredForm
         .interactiveDismissDisabled(dirty)
         .confirmationDialog("Discard Changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("Discard Changes", role: .destructive) { dismiss() }
             Button("Keep Editing", role: .cancel) {}
         }
         .fileImporter(isPresented: $chooseKey, allowedContentTypes: [.data, .item]) { result in
-            handleKeyImport(result)
+            guard let url = try? result.get() else { return }
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            if let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) {
+                keyPEM = text
+                keyChosen = true
+                keyReplaced = true
+                usesPrivateKey = true
+                testOK = false
+            }
         }
         .sheet(isPresented: $showTrust) {
             FingerprintSheet(
@@ -403,19 +404,6 @@ struct ConnectionFormView: View {
                 },
                 onCancel: { showTrust = false }
             )
-        }
-    }
-
-    private func handleKeyImport(_ result: Result<URL, any Error>) {
-        guard let url = try? result.get() else { return }
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-        if let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) {
-            keyPEM = text
-            keyChosen = true
-            keyReplaced = true
-            usesPrivateKey = true
-            testOK = false
         }
     }
 
