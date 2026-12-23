@@ -354,6 +354,7 @@ final class LocalPlaylistScreens: XCTestCase {
     }
 
     func openingPlayer(size: UIContentSizeCategory, prefix: String) throws {
+        app.launchEnvironment["WHARF_SAMPLE_PLAYER_STALL"] = "1"
         try launch(playing: true, delayedAt: size)
         defer { app.terminate() }
         // Look at all three sections while the first asset is still opening.
@@ -384,6 +385,19 @@ final class LocalPlaylistScreens: XCTestCase {
         let lyrics = try playerFrame("\(prefix)-07-Next-Opening", .second, "Lyrics", .opening)
         try playerFrame("\(prefix)-08-Next-Playing", .second, "Lyrics", .listening, alignedWith: lyrics)
         try playerFrame("\(prefix)-09-Next-Words", .second, "Lyrics", .words, alignedWith: lyrics)
+        // A sample provider simulates a wait with the actual media clock held.
+        // Never accept a disappearing or masked verse, or a mere state change
+        // without advancement after the wait clears.
+        try playerFrame("\(prefix)-10-Buffered-Words", .second, "Lyrics", .buffering, alignedWith: lyrics)
+        let stopped = try clock()
+        XCTAssertEqual(stopped.length, 135)
+        XCTAssertGreaterThanOrEqual(stopped.position, 63)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        current(remote, title: "Crosswind", state: "Buffering…")
+        XCTAssertTrue(app.buttons["Turn into the breeze"].firstMatch.isSelected)
+        XCTAssertEqual(try clock().position, stopped.position)
+        try playerFrame("\(prefix)-11-Resumed-Words", .second, "Lyrics", .words, alignedWith: lyrics,
+                        after: stopped.position)
         tap("Pause Crosswind")
         current(remote, title: "Crosswind", state: "Paused")
         tap("Play Crosswind")
@@ -400,16 +414,19 @@ final class LocalPlaylistScreens: XCTestCase {
         }
     }
 
-    enum Stage { case opening, listening, words }
+    enum Stage { case opening, listening, words, buffering }
 
     // Match everything in one AX tree: a later query may refer to another
     // second, lyric or item. Don't attach a browser, alert or unknown song.
     @discardableResult
     func playerFrame(_ name: String, _ song: Recording, _ pane: String, _ stage: Stage,
-                     alignedWith baseline: [CGRect]? = nil, requireExcerpt: Bool = true) throws -> [CGRect] {
+                     alignedWith baseline: [CGRect]? = nil, requireExcerpt: Bool = true,
+                     after stoppedTime: Double? = nil) throws -> [CGRect] {
         let opening = stage == .opening
+        let hasWords = stage == .words || stage == .buffering
         let identity = "\(song.rawValue), Quay Lines"
-        let state = opening ? "Loading track…" : "Playing"
+        let wait: String? = opening ? "Loading track…" : (stage == .buffering ? "Buffering…" : nil)
+        let state = wait ?? "Playing"
         let finding = stage == .listening && pane == "Lyrics"
         let deadline = Date().addingTimeInterval(115)
         var matched: (CGRect, [any XCUIElementSnapshot])?
@@ -436,7 +453,8 @@ final class LocalPlaylistScreens: XCTestCase {
                     nodes.contains { $0.elementType == .button && $0.label == "Edit Up Next" && $0.isEnabled } &&
                     nodes.contains { $0.elementType == .button && $0.label.hasPrefix("Crosswind") && $0.value as? String == "1 of 2" }
                 )
-                if queueReady, (opening || elapsed >= 2), stage != .words || words || (pane == "Cover" && !requireExcerpt),
+                if queueReady, (opening || elapsed >= 2), !hasWords || words || (pane == "Cover" && !requireExcerpt),
+                   elapsed >= (stoppedTime.map { $0 + 2 } ?? 0),
                    !finding || nodes.contains(where: { $0.label == "Finding lyrics…" }) {
                     matched = (root.frame, nodes)
                     break
@@ -454,9 +472,9 @@ final class LocalPlaylistScreens: XCTestCase {
         continueAfterFailure = true
         defer { continueAfterFailure = false }
         let speech = nodes.flatMap { [$0.label, $0.value as? String ?? ""] }
-        checkWaits(nodes, identity: identity, opening: opening, finding: finding, name: name)
+        checkWaits(nodes, identity: identity, wait: wait, finding: finding, name: name)
         XCTAssertFalse(nodes.contains { $0.elementType == .activityIndicator || $0.elementType == .progressIndicator })
-        for recording in [Recording.first, .second] where recording != song || stage != .words {
+        for recording in [Recording.first, .second] where recording != song || !hasWords {
             XCTAssertFalse(speech.contains { text in recording.lines.contains { text.contains($0) } }, "Stale or early words at \(name)")
         }
 
@@ -503,22 +521,27 @@ final class LocalPlaylistScreens: XCTestCase {
             let wait = try XCTUnwrap(nodes.first { $0.label == "Finding lyrics…" })
             XCTAssertTrue(bounds.contains(wait.frame) && wait.frame.minY > tabs[1].maxY)
         }
-        try checkTimeRow(shot, bounds: bounds, slider: position.frame, action: action, opening: opening)
+        XCTAssertEqual(nodes.filter { $0.label == "Playback Position" }.count, 1)
+        if song == .second && hasWords {
+            let cue = try XCTUnwrap(nodes.first { $0.elementType == .button && $0.isSelected && $0.label == "Turn into the breeze" })
+            XCTAssertTrue(bounds.contains(cue.frame) && cue.frame.minY > tabs[1].maxY)
+        }
+        try checkTimeRow(shot, bounds: bounds, slider: position.frame, action: action, opening: opening, waiting: wait != nil)
         return controls
     }
 
     // Inspect the same snapshot as the visible control check. In particular,
     // never assume VoiceOver lost the compact bar just because a sheet opened.
     // Count independent nodes, not an identical static text label/value twice.
-    func checkWaits(_ nodes: [any XCUIElementSnapshot], identity: String, opening: Bool, finding: Bool, name: String) {
-        let expected = opening ? ["Loading track…"] : finding ? ["Finding lyrics…"] : []
+    func checkWaits(_ nodes: [any XCUIElementSnapshot], identity: String, wait: String?, finding: Bool, name: String) {
+        let expected = wait.map { [$0] } ?? (finding ? ["Finding lyrics…"] : [])
         let waitLabels = ["Loading track…", "Loading…", "Finding lyrics…", "Buffering…"]
         let largeType = name.hasPrefix("Player-XXXL-")
         let frame = name.split(separator: "-")[largeType ? 2 : 1]
         let slider = nodes.first(where: { $0.label == "Playback Position" })?.frame
         let controls = nodes.first(where: { $0.label == "Forward 15 Seconds" })?.frame
         let tabs = nodes.first(where: { $0.label == "Lyrics" && $0.elementType == .button })?.frame
-        var records: [String: Int] = ["mini": 0, "all": 0]
+        var records: [String: Int] = ["mini": 0, "all": 0, "spinner": 0, "title": 0, "words": 0, "clock": 0]
         var fields: [String] = []
         for node in nodes {
             let label = node.label, value = node.value as? String ?? ""
@@ -552,7 +575,7 @@ final class LocalPlaylistScreens: XCTestCase {
             add(note)
         }
         XCTAssertEqual(records["mini"], 0, "Compact player exposed beneath the sheet")
-        XCTAssertEqual(records["title", default: 0], opening ? 1 : 0, "Unexpected title state")
+        XCTAssertEqual(records["title", default: 0], wait == nil ? 0 : 1, "Unexpected title state")
         XCTAssertEqual(records["words", default: 0], finding ? 1 : 0, "Unexpected lyric wait")
         XCTAssertEqual(fields, expected, "Unexpected or duplicate wait")
     }
@@ -560,7 +583,7 @@ final class LocalPlaylistScreens: XCTestCase {
     // The clock endpoints and spinner are intentionally hidden from VoiceOver.
     // Check the actual dark time strip between the 44-point slider and transport,
     // not a duplicate text node. The middle may be only an indicator at XXXL.
-    func checkTimeRow(_ shot: XCUIScreenshot, bounds: CGRect, slider: CGRect, action: CGRect, opening: Bool) throws {
+    func checkTimeRow(_ shot: XCUIScreenshot, bounds: CGRect, slider: CGRect, action: CGRect, opening: Bool, waiting: Bool) throws {
         let image = try XCTUnwrap(shot.image.cgImage)
         let scale = CGFloat(image.height) / bounds.height
         let top = slider.midY + 22
@@ -578,7 +601,7 @@ final class LocalPlaylistScreens: XCTestCase {
         }
         XCTAssertGreaterThan(gray.filter { $0 < 80 }.count, gray.count / 2, "Expected dark appearance")
         XCTAssertTrue(hasInk(0..<(width / 4)), "Elapsed time missing")
-        XCTAssertEqual(hasInk((width / 3)..<(width * 2 / 3)), opening, "Unexpected playback wait placement")
+        XCTAssertEqual(hasInk((width / 3)..<(width * 2 / 3)), waiting, "Unexpected playback wait placement")
         XCTAssertEqual(hasInk((width * 3 / 4)..<width), !opening, "Remaining time requires a known duration")
     }
 

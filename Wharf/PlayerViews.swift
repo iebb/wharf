@@ -378,16 +378,18 @@ private struct PlaybackTimeRow: View {
     let wait: String?
 
     var body: some View {
-        let start = Text(PlaybackText.time(elapsed)).monospacedDigit().fixedSize()
+        // ViewThatFits can expose the children of both clock layouts, even
+        // when its container is hidden. The slider and title own this speech.
+        let start = Text(PlaybackText.time(elapsed)).monospacedDigit().fixedSize().accessibilityHidden(true)
         let remaining = total > 0 && total.isFinite ? Text("−\(PlaybackText.time(total - elapsed))") : Text(verbatim: "")
-        let end = remaining.monospacedDigit().fixedSize()
+        let end = remaining.monospacedDigit().fixedSize().accessibilityHidden(true)
         ViewThatFits(in: .horizontal) {
             if let wait {
-                let spinner = ProgressView().controlSize(.mini).frame(width: 18, height: 18)
+                let spinner = ProgressView().controlSize(.mini).accessibilityHidden(true).frame(width: 18, height: 18)
                 // Mirror the wider clock to center the label even before we know the duration.
                 HStack(spacing: 8) {
                     ZStack(alignment: .leading) { start; end.hidden() }
-                    HStack(spacing: 6) { spinner; Text(wait) }
+                    HStack(spacing: 6) { spinner; Text(wait).accessibilityHidden(true) }
                         .fixedSize().frame(maxWidth: .infinity)
                     ZStack(alignment: .trailing) { start.hidden(); end }
                 }

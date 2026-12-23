@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+from urllib.parse import unquote
 
 TOPIC = os.environ['TOPIC']
 TEMP = Path(os.environ['RUNNER_TEMP'])
@@ -23,6 +24,8 @@ SUITES = {
 
 
 MESSAGE = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['head_commit']['message']
+PLAYER_ONLY = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [player-only] [no-app]')
+PLAYER_METHODS = {'testOpeningPlayer': 'L', 'testOpeningPlayerXXXL': 'XXXL'}
 CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
 COMBINED = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [combined] [music]')
 MUSIC = COMBINED or (TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]'))
@@ -186,6 +189,12 @@ def verify(result, suites, target):
         if len(parents) != 1:
             raise SystemExit('Unexpected test suite')
         suite, = parents
+        if PLAYER_ONLY:
+            names = {unquote(node[key]).split('/')[-1].removesuffix('()')
+                     for key in ('nodeIdentifier', 'nodeIdentifierURL') if node.get(key)}
+            if children or len(names) != 1 or not names.issubset(PLAYER_METHODS):
+                raise SystemExit('Unexpected player test or repetition')
+            methods[suite].update(names)
         if suite in SAVE_METHODS:
             label = ' '.join(node.get(key) or '' for key in ('name', 'nodeIdentifier', 'nodeIdentifierURL'))
             for method in SAVE_METHODS[suite]:
@@ -206,6 +215,9 @@ def verify(result, suites, target):
     cases = sum(visit(root) for root in report('tests')['testNodes'])
     for suite in suites:
         print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
+    if PLAYER_ONLY and (methods != {'LocalPlaylistScreens': set(PLAYER_METHODS)} or cases != 2
+                        or summary['passedTests'] != 2 or summary['totalTestCount'] != 2):
+        return False
     if MUSIC and not COLD:
         if CONTROL:
             return (cases == 2 and summary['failedTests'] == 2 and not summary['passedTests']
@@ -255,6 +267,15 @@ def verify(result, suites, target):
             and not summary['failedTests'] and not summary['skippedTests'] and not summary.get('expectedFailures', 0))
 
 
+def player_frames(size):
+    # Compact Cover at XXXL visits the reader first. Bind each frame to its test.
+    prefix = 'Player' if size == 'L' else 'Player-XXXL'
+    words = ('Words-Cover', 'Words-Lyrics') if size == 'L' else ('Words-Lyrics', 'Words-Cover')
+    stages = ('Opening-Lyrics', 'Opening-Queue', 'Opening-Cover', 'Playing-Cover', *words,
+              'Next-Opening', 'Next-Playing', 'Next-Words', 'Buffered-Words', 'Resumed-Words')
+    return {f'{prefix}-{i:02d}-{stage}' for i, stage in enumerate(stages, 1)}
+
+
 def screens(result, suites):
     source = TEMP / ('ColdAttachments' if COLD else 'FocusedAttachments')
     export = subprocess.run(['xcrun', 'xcresulttool', 'export', 'attachments', '--path', result,
@@ -264,7 +285,9 @@ def screens(result, suites):
         print('No attachment manifest')
         return False
     output = TEMP / 'WharfExamples'
-    output.mkdir(exist_ok=True)
+    output.mkdir(exist_ok=not PLAYER_ONLY)
+    player_files = set()
+    valid_frames = True
     labels = set()
     seen = set()
     count = 0
@@ -275,13 +298,18 @@ def screens(result, suites):
         suite = parts[-2].removeprefix('HomeShareCaptures.')
         if suite not in suites:
             continue
+        if PLAYER_ONLY:
+            size = PLAYER_METHODS.get(unquote(parts[-1]).removesuffix('()'))
+            if not size:
+                continue
+            allowed_frames = player_frames(size)
         for item in test['attachments']:
             # No raw tree, paths, IDs, text, screenshot contents or arbitrary
             # attachments. Only known control categories and counts.
-            if MUSIC and not COLD and suite == 'LocalPlaylistScreens':
-                status = re.fullmatch(r'CueCheck-(L|XXXL)-(0[1-9])-(mini|title|caption|earlier|later|spinner|container|other|clock|echo|mirror|mixed|words|all)-([0-9]{1,2})(?:_\d+_[A-Fa-f0-9-]+)?(?:\.txt)?',
+            if (PLAYER_ONLY or MUSIC) and not COLD and suite == 'LocalPlaylistScreens':
+                status = re.fullmatch(r'CueCheck-(L|XXXL)-(0[1-9]|10|11)-(mini|title|caption|earlier|later|spinner|container|other|clock|echo|mirror|mixed|words|all)-([0-9]{1,2})(?:_\d+_[A-Fa-f0-9-]+)?(?:\.txt)?',
                                       item.get('suggestedHumanReadableName') or '')
-                if status:
+                if status and (status[1] == size if PLAYER_ONLY else status[2] <= '09'):
                     print('Player status: ' + ' '.join(status.groups()))
             if COLD:
                 checkpoint = re.fullmatch(r'Proof7324-([A-Za-z]{2,24})(?:_\d+_[A-Fa-f0-9-]+)?(?:\.txt)?',
@@ -301,6 +329,11 @@ def screens(result, suites):
             if image.is_symlink() or not image.is_file():
                 continue
             label, ext = match.groups()
+            if PLAYER_ONLY:
+                if label not in allowed_frames or label in labels or filename in player_files:
+                    valid_frames = False
+                    continue
+                player_files.add(filename)
             if COLD and label not in {'Offline-' + key for key in ('01-Telegram-actions', '03-Cached-Music',
                         '04-Download-action', '05-Download-To', '08-Empty-cache', '09-On-My-iPhone',
                         'cache-advancing', 'document-advancing')}:
@@ -317,6 +350,8 @@ def screens(result, suites):
     if count:
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             print('screens=true', file=outputs)
+    if PLAYER_ONLY and (not valid_frames or count != 22 or labels != player_frames('L') | player_frames('XXXL')):
+        return False
     if MUSIC and not COLD:
         for prefix in ('Player-', 'Player-XXXL-'):
             if not all(any(label.startswith(f'{prefix}{i:02d}-') for label in labels) for i in range(1, 10)):
@@ -388,8 +423,7 @@ def simulator(lane):
         if COLD and lane == 'ui':
             selected = [f'-only-testing:{target}/OfflineMusicScreens/testColdCopies']
         elif lane == 'ui' and (MUSIC or TOPIC == 'Playlist'):
-            selected = [f'-only-testing:{target}/LocalPlaylistScreens/{method}' for method in (
-                'testOpeningPlayer', 'testOpeningPlayerXXXL')]
+            selected = [f'-only-testing:{target}/LocalPlaylistScreens/{method}' for method in PLAYER_METHODS]
             if MUSIC:
                 selected.append(f'-only-testing:{target}/LocalPlaylistScreens/testDeletePausedPlaylist')
         tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
@@ -437,7 +471,17 @@ try:
             raise SystemExit('Unexpected test selection')
         subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True)
         print('Independent simulator: ' + ('Play then upgrade' if lane == 'app' else 'player and deletion'), flush=True)
-    if CONTROL:
+    if TOPIC == 'Playlist' and MESSAGE.lower().startswith('playlist checks: [player-only]'):
+        # One initial UI job only. Do not fall back to a broader selection on a malformed opt-in.
+        if not PLAYER_ONLY or sys.argv[1:] != ['ui'] or os.getenv('GITHUB_RUN_ATTEMPT') != '1':
+            raise SystemExit('Expected the initial player-only UI selection')
+        subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True, stderr=subprocess.DEVNULL)
+        overlay('player-waits')
+        try:
+            simulator('ui')
+        finally:
+            overlay('player-waits', reverse=True)
+    elif CONTROL:
         overlay('previous-reader')
         try:
             original = subprocess.check_output(['git', 'rev-parse', ':Wharf/TelegramMusicCache.swift']).strip()
