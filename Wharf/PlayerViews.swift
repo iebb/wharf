@@ -377,30 +377,91 @@ private struct PlaybackTimeRow: View {
     let total: Double
     let wait: String?
 
+    // Read the actual gap after both native clocks have taken their ideal widths.
+    // The overlay never participates in sizing the time row or the transport.
+    private struct ClockGap: PreferenceKey {
+        static var defaultValue: Anchor<CGRect>? { nil }
+        static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+            value = nextValue() ?? value
+        }
+    }
+
     var body: some View {
-        // ViewThatFits can expose the children of both clock layouts, even
-        // when its container is hidden. The slider and title own this speech.
-        let start = Text(PlaybackText.time(elapsed)).monospacedDigit().fixedSize().accessibilityHidden(true)
-        let remaining = total > 0 && total.isFinite ? Text("−\(PlaybackText.time(total - elapsed))") : Text(verbatim: "")
-        let end = remaining.monospacedDigit().fixedSize().accessibilityHidden(true)
-        ViewThatFits(in: .horizontal) {
-            if let wait {
-                let spinner = ProgressView().controlSize(.mini).accessibilityHidden(true).frame(width: 18, height: 18)
-                // Mirror the wider clock to center the label even before we know the duration.
-                HStack(spacing: 8) {
-                    ZStack(alignment: .leading) { start; end.hidden() }
-                    HStack(spacing: 6) { spinner; Text(wait).accessibilityHidden(true) }
-                        .fixedSize().frame(maxWidth: .infinity)
-                    ZStack(alignment: .trailing) { start.hidden(); end }
-                }
-                HStack(spacing: 8) { start; spinner.frame(maxWidth: .infinity); end }
+        HStack(spacing: 0) {
+            Text(PlaybackText.time(elapsed)).monospacedDigit().fixedSize().accessibilityHidden(true)
+            Spacer(minLength: 4)
+                .frame(height: 1)
+                .anchorPreference(key: ClockGap.self, value: .bounds) { $0 }
+            if total > 0 && total.isFinite {
+                Text("−\(PlaybackText.time(total - elapsed))").monospacedDigit().fixedSize().accessibilityHidden(true)
             }
-            HStack(spacing: 0) { start; Spacer(minLength: 4); end }
         }
         .font(.footnote)
         .frame(minHeight: 18)
+        .overlayPreferenceValue(ClockGap.self) { anchor in
+            if let wait, let anchor {
+                GeometryReader { proxy in
+                    let gap = proxy[anchor]
+                    let clearance: CGFloat = 8
+                    let inset = max(gap.minX, proxy.size.width - gap.maxX) + clearance
+                    if gap.width >= PlaybackWaitCue.box + 2 * clearance {
+                        PlaybackWaitCue(message: wait, centeredWidth: proxy.size.width - 2 * inset,
+                                        gapCenter: gap.midX)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+        }
         // The scrubber speaks position; the track summary speaks the complete wait.
+        .accessibilityElement(children: .ignore)
         .accessibilityHidden(true)
+    }
+}
+
+/// One drawing, not two competing progress controls or a second accessible label.
+private struct PlaybackWaitCue: View {
+    static let box: CGFloat = 18
+    let message: String
+    let centeredWidth: CGFloat
+    let gapCenter: CGFloat
+    @Environment(\.layoutDirection) private var direction
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @ScaledMetric(relativeTo: .footnote) private var diameter: CGFloat = 14
+    @State private var visible = false
+
+    var body: some View {
+        let box = Self.box
+        let spacing: CGFloat = 6
+        let sign: CGFloat = direction == .rightToLeft ? -1 : 1
+        let radius = min(diameter, box) / 2
+        let still = reduceMotion || !visible || scenePhase != .active
+        TimelineView(.animation(minimumInterval: 0.125, paused: still)) { tick in
+            let step = still ? 0 : Int(tick.date.timeIntervalSinceReferenceDate * 8) % 8
+            Canvas { context, size in
+                let label = context.resolve(Text(verbatim: message).font(.footnote))
+                let unconstrained = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                let measured = label.measure(in: unconstrained)
+                let mid = CGPoint(x: size.width / 2, y: size.height / 2)
+                var x = centeredWidth >= box ? mid.x : gapCenter
+                // Keep the whole localized phrase or just the indicator, never a fragment.
+                if box + spacing + ceil(measured.width) <= centeredWidth, measured.height <= ceil(size.height) {
+                    let labelX = mid.x + sign * (box + spacing) / 2
+                    context.draw(label, at: CGPoint(x: labelX, y: mid.y), anchor: .center)
+                    x = mid.x - sign * (measured.width + spacing) / 2
+                }
+                let rect = CGRect(x: -1, y: -radius, width: 2, height: radius * 0.56)
+                let spoke = Path(roundedRect: rect, cornerRadius: 1)
+                context.translateBy(x: x, y: mid.y)
+                for index in 0..<8 {
+                    context.opacity = 1 - 0.1 * Double((step - index + 8) % 8)
+                    context.fill(spoke, with: .foreground)
+                    context.rotate(by: .degrees(45))
+                }
+            }
+        }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
     }
 }
 
