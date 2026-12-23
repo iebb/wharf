@@ -276,6 +276,13 @@ def screens(result, suites):
         if suite not in suites:
             continue
         for item in test['attachments']:
+            # No raw tree, paths, IDs, text, screenshot contents or arbitrary
+            # attachments. Only known control categories and counts.
+            if MUSIC and not COLD and suite == 'LocalPlaylistScreens':
+                status = re.fullmatch(r'CueCheck-(L|XXXL)-(0[1-9])-(mini|title|caption|earlier|later|spinner|container|other|clock|echo|mirror|mixed|words|all)-([0-9]{1,2})(?:_\d+_[A-Fa-f0-9-]+)?(?:\.txt)?',
+                                      item.get('suggestedHumanReadableName') or '')
+                if status:
+                    print('Player status: ' + ' '.join(status.groups()))
             if COLD:
                 checkpoint = re.fullmatch(r'Proof7324-([A-Za-z]{2,24})(?:_\d+_[A-Fa-f0-9-]+)?(?:\.txt)?',
                                           item.get('suggestedHumanReadableName') or '')
@@ -314,8 +321,7 @@ def screens(result, suites):
         for prefix in ('Player-', 'Player-XXXL-'):
             if not all(any(label.startswith(f'{prefix}{i:02d}-') for label in labels) for i in range(1, 10)):
                 return False
-        if not {'09-Telegram-Next', '09a4-Detail-Playing', '09b-Edit-During-Second', '09c-Back-To-Playlists',
-                '09d-Second-Still-Playing', '11-Queue-After-Deletion', '12-Second-Paused-After-Deletion',
+        if not {'10-Delete-Only-Playlist', '11-Queue-After-Deletion', '12-Second-Paused-After-Deletion',
                 '13-Second-Replayed'} <= labels:
             return False
     return export.returncode == 0 and seen == set(suites) and (not COLD or count == len(labels) == 8)
@@ -385,7 +391,7 @@ def simulator(lane):
             selected = [f'-only-testing:{target}/LocalPlaylistScreens/{method}' for method in (
                 'testOpeningPlayer', 'testOpeningPlayerXXXL')]
             if MUSIC:
-                selected.append(f'-only-testing:{target}/LocalPlaylistScreens/testPausedMenuAndColdReplay')
+                selected.append(f'-only-testing:{target}/LocalPlaylistScreens/testDeletePausedPlaylist')
         tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
                                 '-skipPackageUpdates', '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics',
                                 'never', '-resultBundlePath', result, *selected],
@@ -497,7 +503,7 @@ try:
             sha = os.environ['GITHUB_SHA']
             if not re.fullmatch('[a-f0-9]{40}', sha):
                 raise SystemExit('Invalid public commit')
-            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=12',
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=13',
                             'https://github.com/iebb/wharf.git', sha], check=True,
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

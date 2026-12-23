@@ -49,11 +49,11 @@ index b02c8c9..4de06ce 100644
              guard let audio = item.audio, audio.matches(session: login, directory: spec.root, handle: handle),
                    expected == nil || expected == audio else { throw CancellationError() }
 +            // Delay only the fictional inputs, never player state or the real provider.
-+            if delayed { try await Task.sleep(for: .seconds(message.id == Self.first.id ? 40 : 22)) }
++            if delayed { try await Task.sleep(for: .seconds(message.id == Self.first.id ? 65 : 35)) }
              return StreamSession(id: "telegram-stream-" + UUID().uuidString, url: root.appending(path: item.name),
                                   size: item.size, seekable: true, openedAudio: audio)
          })
-+        if delayed { playback.lyrics.beforeEmbeddedRead = { try await Task.sleep(for: .seconds(25)) } }
++        if delayed { playback.lyrics.beforeEmbeddedRead = { try await Task.sleep(for: .seconds(40)) } }
 +        return playback
 +    }
 +

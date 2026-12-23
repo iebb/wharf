@@ -133,6 +133,46 @@ final class LocalPlaylistScreens: XCTestCase {
         capture("09d-Second-Still-Playing")
         tap("Minimize Player")
         openList()
+        try checkDeletion()
+    }
+
+    // The earlier trail separately proved persistence, Edit and Back. Build
+    // just its two-item list in the real UI and start at the local recording.
+    @MainActor func testDeletePausedPlaylist() throws {
+        try launch(playing: true, paused: true)
+        defer { app.terminate() }
+        current(remote, state: "Paused", timeout: 75)
+        tap("player-options")
+        tapMenu("Create a Local Playlist", id: "playlist-create")
+        let field = visible(app.textFields["playlist-name"].firstMatch)
+        field.tap()
+        field.typeText(playlistName)
+        tap("playlist-save")
+        current(remote, state: "Paused")
+        tap("Next")
+        current(remote, title: "Crosswind", state: "Paused")
+        tap("Next")
+        current(local, state: "Paused")
+        tap("Play Lantern Row")
+        current(local)
+        tap("Pause Lantern Row")
+        current(local, state: "Paused")
+        tap("player-options")
+        tapMenu("Add to Playlist", id: "playlist-add")
+        let row = visible(buttons("playlist-add-destination-").firstMatch)
+        XCTAssertEqual(row.label, playlistName)
+        XCTAssertEqual(row.value as? String, "1 track")
+        row.tap()
+        current(local, state: "Paused")
+        tap("Minimize Player")
+        openList()
+        let original = order()
+        reorder()
+        XCTAssertTrue(original.reversed().elementsEqual(order()))
+        try checkDeletion()
+    }
+
+    @MainActor private func checkDeletion() throws {
         let start = visible(buttons("playlist-track-").firstMatch)
         XCTAssertTrue(start.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         start.tap()
@@ -147,9 +187,20 @@ final class LocalPlaylistScreens: XCTestCase {
         XCTAssertEqual(buttons("playlist-track-").count, 1)
         tap("playlist-options")
         tapMenu("Delete Playlist")
-        visible(app.buttons["Cancel"].firstMatch)
+        // The anchored iPhone confirmation has no separate Cancel row. Its
+        // title, unlike the original menu command, names the selected list.
+        let prompt = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@", "Delete “\(playlistName)”?")
+        ).firstMatch
+        guard prompt.waitForExistence(timeout: 10) else {
+            capture("Missing-Delete-Title")
+            return XCTFail("Missing named deletion confirmation")
+        }
+        let confirm = visible(menuItem("Delete Playlist"))
+        XCTAssertEqual(confirm.label, "Delete Playlist")
+        XCTAssertTrue(confirm.isEnabled)
         capture("10-Delete-Only-Playlist")
-        tap("Delete Playlist")
+        confirm.tap()
         text("No Playlists")
         tap("playlist-index-done")
         tap("Open Now Playing")
@@ -169,6 +220,18 @@ final class LocalPlaylistScreens: XCTestCase {
         XCTAssertFalse(app.buttons["Next"].firstMatch.isEnabled)
         capture("12-Second-Paused-After-Deletion")
         tap("Play Lantern Row")
+        current(remote)
+        let resumed = try clock()
+        XCTAssertEqual(resumed.length, 150)
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        var advanced = false
+        repeat {
+            let latest = try clock()
+            XCTAssertEqual(latest.length, resumed.length)
+            if latest.position > resumed.position { advanced = true; break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        XCTAssertTrue(advanced)
         current(remote)
         capture("13-Second-Replayed")
     }
@@ -348,7 +411,7 @@ final class LocalPlaylistScreens: XCTestCase {
         let identity = "\(song.rawValue), Quay Lines"
         let state = opening ? "Loading track…" : "Playing"
         let finding = stage == .listening && pane == "Lyrics"
-        let deadline = Date().addingTimeInterval(70)
+        let deadline = Date().addingTimeInterval(115)
         var matched: (CGRect, [any XCUIElementSnapshot])?
         repeat {
             let root = try app.snapshot()
@@ -369,7 +432,11 @@ final class LocalPlaylistScreens: XCTestCase {
                 }
                 var elapsed: Double = 0
                 if time.contains(" of ") { elapsed = try clock(from: time).position }
-                if (opening || elapsed >= 2), stage != .words || words || (pane == "Cover" && !requireExcerpt),
+                let queueReady = pane != "Up Next" || (
+                    nodes.contains { $0.elementType == .button && $0.label == "Edit Up Next" && $0.isEnabled } &&
+                    nodes.contains { $0.elementType == .button && $0.label.hasPrefix("Crosswind") && $0.value as? String == "1 of 2" }
+                )
+                if queueReady, (opening || elapsed >= 2), stage != .words || words || (pane == "Cover" && !requireExcerpt),
                    !finding || nodes.contains(where: { $0.label == "Finding lyrics…" }) {
                     matched = (root.frame, nodes)
                     break
@@ -380,11 +447,14 @@ final class LocalPlaylistScreens: XCTestCase {
 
         let (bounds, nodes) = try XCTUnwrap(matched, "Expected the player at \(name)")
         XCTAssertFalse(nodes.contains { $0.elementType == .alert || $0.elementType == .keyboard })
+        // Capture only a recognized, unobscured sample. A failed status must
+        // stay a failure, but shouldn't erase the evidence for later panes.
+        let shot = app.screenshot()
+        capture(name, shot: shot)
+        continueAfterFailure = true
+        defer { continueAfterFailure = false }
         let speech = nodes.flatMap { [$0.label, $0.value as? String ?? ""] }
-        let waits = speech.filter { text in
-            ["Loading track…", "Loading…", "Finding lyrics…", "Buffering…"].contains { text.contains($0) }
-        }
-        XCTAssertTrue(waits == (opening ? [state] : finding ? ["Finding lyrics…"] : []), "Unexpected or duplicate wait at \(name)")
+        checkWaits(nodes, identity: identity, opening: opening, finding: finding, name: name)
         XCTAssertFalse(nodes.contains { $0.elementType == .activityIndicator || $0.elementType == .progressIndicator })
         for recording in [Recording.first, .second] where recording != song || stage != .words {
             XCTAssertFalse(speech.contains { text in recording.lines.contains { text.contains($0) } }, "Stale or early words at \(name)")
@@ -433,10 +503,58 @@ final class LocalPlaylistScreens: XCTestCase {
             let wait = try XCTUnwrap(nodes.first { $0.label == "Finding lyrics…" })
             XCTAssertTrue(bounds.contains(wait.frame) && wait.frame.minY > tabs[1].maxY)
         }
-        let shot = app.screenshot()
-        capture(name, shot: shot)
         try checkTimeRow(shot, bounds: bounds, slider: position.frame, action: action, opening: opening)
         return controls
+    }
+
+    // Inspect the same snapshot as the visible control check. In particular,
+    // never assume VoiceOver lost the compact bar just because a sheet opened.
+    // Count independent nodes, not an identical static text label/value twice.
+    func checkWaits(_ nodes: [any XCUIElementSnapshot], identity: String, opening: Bool, finding: Bool, name: String) {
+        let expected = opening ? ["Loading track…"] : finding ? ["Finding lyrics…"] : []
+        let waitLabels = ["Loading track…", "Loading…", "Finding lyrics…", "Buffering…"]
+        let largeType = name.hasPrefix("Player-XXXL-")
+        let frame = name.split(separator: "-")[largeType ? 2 : 1]
+        let slider = nodes.first(where: { $0.label == "Playback Position" })?.frame
+        let controls = nodes.first(where: { $0.label == "Forward 15 Seconds" })?.frame
+        let tabs = nodes.first(where: { $0.label == "Lyrics" && $0.elementType == .button })?.frame
+        var records: [String: Int] = ["mini": 0, "all": 0]
+        var fields: [String] = []
+        for node in nodes {
+            let label = node.label, value = node.value as? String ?? ""
+            if label == "Open Now Playing" { records["mini", default: 0] += 1 }
+            if node.elementType == .activityIndicator || node.elementType == .progressIndicator {
+                records["spinner", default: 0] += 1
+            }
+            let parts = [label, value].filter { part in waitLabels.contains { part.contains($0) } }
+            if parts.isEmpty { continue }
+            let mirror = node.elementType == .staticText && parts.count == 2 && label == value
+            if mirror { records["mirror", default: 0] += 1 }
+            if mirror { fields.append(label) } else { fields += parts }
+            records["all", default: 0] += 1
+            if label == identity { records["title", default: 0] += 1 }
+            else if label == "Open Now Playing" { records["earlier", default: 0] += 1 }
+            else if label == "Finding lyrics…" { records["words", default: 0] += 1 }
+            else if !node.children.isEmpty { records["container", default: 0] += 1 }
+            else if node.elementType == .staticText { records["caption", default: 0] += 1 }
+            else { records["other", default: 0] += 1 }
+            if let slider, let controls, node.frame.midY > slider.midY, node.frame.midY < controls.midY {
+                records["clock", default: 0] += 1
+            }
+            if let tabs, node.frame.minY > tabs.maxY { records["later", default: 0] += 1 }
+            if parts.contains(where: { !waitLabels.contains($0) }) { records["mixed", default: 0] += 1 }
+        }
+        // Keep counts only. No text, hierarchy or arbitrary labels go to CI.
+        for (kind, count) in records {
+            let note = XCTAttachment(string: "Player status")
+            note.name = "CueCheck-\(largeType ? "XXXL" : "L")-\(frame)-\(kind)-\(count)"
+            note.lifetime = .keepAlways
+            add(note)
+        }
+        XCTAssertEqual(records["mini"], 0, "Compact player exposed beneath the sheet")
+        XCTAssertEqual(records["title", default: 0], opening ? 1 : 0, "Unexpected title state")
+        XCTAssertEqual(records["words", default: 0], finding ? 1 : 0, "Unexpected lyric wait")
+        XCTAssertEqual(fields, expected, "Unexpected or duplicate wait")
     }
 
     // The clock endpoints and spinner are intentionally hidden from VoiceOver.
