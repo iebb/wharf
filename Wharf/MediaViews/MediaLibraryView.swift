@@ -34,6 +34,8 @@ struct MediaLibraryView: View {
     @AccessibilityFocusState(for: .voiceOver) private var focused: UUID?
     @AccessibilityFocusState(for: .voiceOver) private var focusedOptions: UUID?
     @State private var playlistRequest: PlaylistTrackRequest?
+    @State private var playlistLibrary = PlaylistLibraryPresentation()
+    @AccessibilityFocusState(for: .voiceOver) private var playlistFocus: Bool
     @State private var playlistReturn: UUID?
     @State private var browsing = false
     @State private var chosenFolder: FolderRoute?
@@ -102,6 +104,7 @@ struct MediaLibraryView: View {
             MediaLibraryFolderBrowser(library: library) { chosenFolder = $0 }
         }
         .sheet(isPresented: $showTransfers) { TransfersView() }
+        .modifier(PlaylistLibraryPresenter(presentation: $playlistLibrary, focused: $playlistFocus))
         .onChange(of: playlistRequest?.id) { _, id in
             if id != nil { playlistReturn = playlistRequest?.track?.id }
         }
@@ -164,7 +167,7 @@ struct MediaLibraryView: View {
                     row(entry, featured: true, sections: sections, layout: layout)
                 }
                 if library == .music {
-                    LocalPlaylistSection()
+                    LocalPlaylistSection(presentation: $playlistLibrary, focused: $playlistFocus)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { playlistRowHeight = $0 }
                 }
                 // The sheet presenter must outlive removal of the last copy,

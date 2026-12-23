@@ -123,7 +123,8 @@ def instrument(src, original):
         'Wharf/AppModel.swift': ['expectedTelegramAccountID: Int64? = nil) async throws {' if original else body],
         'Wharf/OfflinePlaybackStore.swift': ['guard active == nil else { throw OfflinePlaybackStoreError.busy }'],
         'Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift': [
-            'func performRead<T: Sendable>(accountID: Int64?, _ operation: (UploadOwner?) async throws -> T) async throws -> T {',
+            ('func performRead<T: Sendable>(accountID: Int64?, _ operation: (UploadOwner?) async throws -> T) async throws -> T {'
+             if original else 'func performRead<T: Sendable>(accountID: Int64?, media: TelegramMediaID? = nil,\n                                  _ operation: (UploadOwner?) async throws -> T) async throws -> T {'),
             'func connection(_ dc: Int32, uploadOwner: UploadOwner? = nil) async throws -> Connection {'],
     }
     stop = 'if ProcessInfo.processInfo.environment["WHARF_UPGRADE_CHECK"] != nil { Darwin._exit(70) }'

@@ -50,6 +50,7 @@ struct TelegramFolderView: View {
     @State private var transferPlan: TransferPlan?
     @State private var fileListing: (BrowseRoute, TelegramListingRequest)?
     @State private var musicSave = TelegramCacheAction()
+    @State private var deferredSendRefresh: UUID?
     @State private var downloadCheck: Task<Void, Never>?
     @State private var downloadProblem: DownloadProblem?
     @State private var downloadProtected: Set<String> = []
@@ -239,8 +240,11 @@ struct TelegramFolderView: View {
                 await reload()
             } catch { }
         }
-        .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) {
-            if isChat { Task { await reload() } }
+        .onChange(of: completedSends) { before, after in
+            if !after.isSubset(of: before) { refreshAfterSend() }
+        }
+        .onChange(of: musicSave.busy) { _, busy in
+            if !busy, deferredSendRefresh == requestID { refreshAfterSend() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { notification in
             if let id = notification.object as? UUID, model.telegramConnectionID(location) == id {
@@ -1032,7 +1036,26 @@ struct TelegramFolderView: View {
         }
     }
 
+    /// Downloading a file elsewhere or clearing history doesn't change this
+    /// listing. A send to this exact chat can wait until a deliberate save
+    /// finishes: replacing the listing earlier would cancel its request.
+    private var completedSends: Set<String> {
+        guard isChat else { return [] }
+        return TelegramListingRequest.completedSends(model.transfers, to: location, path: path)
+    }
+
+    private func refreshAfterSend() {
+        let id = requestID, route = browseRoute
+        Task { @MainActor in
+            guard id == requestID, route == browseRoute, route.session != nil else { return }
+            if musicSave.busy { deferredSendRefresh = id; return }
+            deferredSendRefresh = nil
+            await reload()
+        }
+    }
+
     private func clear() {
+        deferredSendRefresh = nil
         musicSave.reset()
         downloadCheck?.cancel(); tabLoad?.cancel(); tabLoad = nil
         fileListing = nil; downloadProtected = []; downloadProblem = nil
@@ -1203,6 +1226,12 @@ struct TelegramListingRequest: Equatable {
     let id: UUID
     let tab: TelegramTab
     let serverQuery: String?
+
+    static func completedSends(_ jobs: [TransferJob], to location: LocationRef, path: String) -> Set<String> {
+        Set(jobs.lazy.filter {
+            $0.state == "completed" && $0.destination == location && $0.destinationDirectory == path
+        }.map(\.id))
+    }
 
     init(id: UUID, tab: TelegramTab, scope: TelegramScope, query: String) {
         self.id = id

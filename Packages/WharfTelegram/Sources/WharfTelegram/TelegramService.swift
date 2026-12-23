@@ -38,6 +38,43 @@ public actor TelegramService {
         public let owner: Int64
     }
 
+    /// Positive no-forwards evidence only. No access hash, topic, document or
+    /// file reference: a message restriction covers all of its projections.
+    public struct ContentRestriction: Sendable {
+        public static let notification = Notification.Name("WharfTelegram.ContentRestricted")
+        public let connection: UUID
+        public let owner: Int64
+        public let peerKind: TelegramPeer.Kind
+        public let peerID: Int64
+        public let messageID: Int32?
+        fileprivate let session: UUID
+    }
+
+    /// The directory session is unique to this service, account and generation.
+    public func isCurrent(_ restriction: ContentRestriction) -> Bool {
+        restriction.session == chatLists.session && restriction.owner == state.account?.userID
+    }
+
+    func restrictExports(_ peer: TelegramPeer, messageID: Int32? = nil) {
+        guard peer.id > 0, (messageID ?? 1) > 0, let owner = state.account?.userID, owner > 0 else { return }
+        // Fence publication before handing off to the app. A protected
+        // preview already has a non-exportable lease; leave it playing.
+        let prefix = peer.key + ":"
+        let keys = messageID.map { [prefix + String($0)] } ?? musicRenditions.keys.filter { $0.hasPrefix(prefix) }
+        var changed = false
+        for key in keys {
+            guard let token = musicRenditions[key]?.value, token.canExport else { continue }
+            token.invalidate(notify: false)
+            musicRenditions[key] = nil
+            changed = true
+        }
+        if changed { NotificationCenter.default.post(name: TelegramAudioRendition.invalidated, object: nil) }
+        guard let connection = UUID(uuidString: keychain.config.connectionID) else { return }
+        NotificationCenter.default.post(name: ContentRestriction.notification,
+            object: ContentRestriction(connection: connection, owner: owner, peerKind: peer.kind,
+                                       peerID: peer.id, messageID: messageID, session: chatLists.session))
+    }
+
     let keychain: SessionKeychain
     var credentials: TelegramAPICredentials?
     var state: SessionKeychain.Snapshot {
@@ -146,12 +183,21 @@ public actor TelegramService {
 
     /// Reuse the same guarded login boundary as sends, including failure
     /// paths: an old 401 must not remove a replacement session's keys.
-    func performRead<T: Sendable>(accountID: Int64?, _ operation: (UploadOwner?) async throws -> T) async throws -> T {
+    func performRead<T: Sendable>(accountID: Int64?, media: TelegramMediaID? = nil,
+                                  _ operation: (UploadOwner?) async throws -> T) async throws -> T {
         let owner = (accountID ?? state.account?.userID).map { UploadOwner(accountID: $0, generation: generation) }
         do {
             return try await perform(uploadOwner: owner) {
                 if let owner { try self.checkUpload(owner) }
-                let value = try await operation(owner)
+                let value: T
+                do { value = try await operation(owner) }
+                catch let rpc as MTProtoRPCError where rpc.message == "CHAT_FORWARDS_RESTRICTED" {
+                    // A file refusal alone doesn't establish peer-wide protection.
+                    if let media, let owner, self.isCurrent(owner) {
+                        self.restrictExports(media.folder.peer, messageID: media.messageID)
+                    }
+                    throw rpc
+                }
                 if let owner { try self.checkUpload(owner) }
                 return value
             }

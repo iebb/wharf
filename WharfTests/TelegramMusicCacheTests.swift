@@ -86,10 +86,13 @@ struct TelegramMusicCacheTests {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func model(free: Int64 = 1_000_000_000) throws -> AppModel {
+    private func model(free: Int64 = 1_000_000_000, onCapacityCheck: @escaping @MainActor () -> Void = {}) throws -> AppModel {
         let model = AppModel(isolatedRoot: root)
         let defaults = try #require(UserDefaults(suiteName: id.uuidString))
-        model.offlinePlayback = OfflinePlaybackStore(root: cache, defaults: defaults, capacity: { _ in free })
+        model.offlinePlayback = OfflinePlaybackStore(root: cache, defaults: defaults, capacity: { _ in
+            onCapacityCheck()
+            return free
+        })
         model.connections = [Connection(id: id, name: "Fixture", service: .telegram, address: "Test listener", port: nil,
                                         user: "101", share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
         model.rememberTelegramChat(chat, connection: id)
@@ -124,6 +127,69 @@ struct TelegramMusicCacheTests {
     private func request(_ item: TelegramMediaItem, in model: AppModel) throws -> TelegramMusicSave {
         let listed = try file(item, in: model)
         return try #require(TelegramMusicSave(file: listed, in: model))
+    }
+
+    @Test func playPlaylistAddAndUnplayedQueueEntriesNeverStartCacheTransfers() async throws {
+        defer { clean() }
+        // Count even aborted reservations. Zero capacity stops any regression before service lookup.
+        var capacityChecks = 0
+        let model = try model(free: 0) { capacityChecks += 1 }
+        model.transferStart = { _ in Issue.record("Unexpected transfer"); throw CancellationError() }
+        let store = model.offlinePlayback
+
+        let url = root.appending(path: "Synthetic.m4a")
+        try await DebugMediaFixtures.writeAudio(to: url, seconds: 9, frequency: 330, tags: [])
+        let size = try #require(url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        try #require(!model.offline && !store.loadFailed && store.limitBytes >= Int64(size))
+        @MainActor func listed(_ message: Int32) throws -> FileRef {
+            var item = track(size, message: message)
+            item.id.attachment = "document:\(message)"
+            return try request(item, in: model).file
+        }
+        let played = try listed(21), queued = try listed(22), later = try listed(23)
+
+        actor Opens {
+            private(set) var handles: [String] = []
+            func record(_ handle: String) { handles.append(handle) }
+        }
+        let opens = Opens()
+        let open: PlaybackController.TelegramOpen = { _, handle, _, expected in
+            await opens.record(handle)
+            return StreamSession(id: "telegram-stream-" + UUID().uuidString, url: url, size: Int64(size),
+                                 seekable: true, openedAudio: expected)
+        }
+        let playback = PlaybackController(model: model, telegramNetwork: .unmetered,
+                                          telegramCoverFetch: { _, _, _, _, _ in nil }, telegramOpen: open)
+        defer { playback.close() }
+        playback.player.isMuted = true
+        try #require(playback.start([played, queued], at: 0))
+        playback.addToQueue(later)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while playback.player.timeControlStatus != .playing && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try #require(playback.phase == .ready && playback.player.timeControlStatus == .playing)
+
+        let playlists = model.localPlaylists
+        let selected = try #require(playback.playlistTrack)
+        let waiting = try #require(playlists.track(for: queued))
+        let list = try await playlists.create(name: "Test Tones", adding: selected)
+        try await playlists.add(waiting, to: list)
+        await playlists.waitForPersistence()
+        let saved = try #require(playlists.playlists.first)
+        #expect(saved.tracks.map(\.recordingKey) == [selected.recordingKey, waiting.recordingKey])
+        #expect(playback.current == played && playback.queue == [played, queued, later])
+        #expect(await opens.handles == [played.openPath])
+
+        #expect(capacityChecks == 0)
+        #expect(model.transfers.isEmpty && model.offlineCacheJob == nil)
+        #expect(model.telegramMusicStage == nil && model.musicCapture == nil)
+        #expect(model.musicOwners.generation(id, refresh: true) == nil)
+        #expect(!store.hasAdmittedWriter && !store.pendingRemoval)
+        #expect(store.entries.isEmpty && store.usedBytes == 0)
+        for directory in [".staging", "entries"] {
+            #expect(try FileManager.default.contentsOfDirectory(atPath: cache.appending(path: directory).path).isEmpty)
+        }
     }
 
     @Test func exactExportVerifiedReadbackAndDuplicateAcrossProjections() async throws {

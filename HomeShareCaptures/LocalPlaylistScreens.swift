@@ -97,14 +97,27 @@ final class LocalPlaylistScreens: XCTestCase {
         capture("08-Local-First")
         tap("Next")
         current(remote)
-        XCTAssertEqual(try clock().length, 150)
+        let beforeEdit = try clock()
+        XCTAssertEqual(beforeEdit.length, 150)
         capture("09-Telegram-Next")
 
         // Start again from the row, then remove the upcoming track and the
         // entire list. Neither operation may rewrite the paused player queue.
         tap("Minimize Player")
-        openList()
+        visible(app.buttons["playlists"].firstMatch)
+        capture("09a1-Music-Playing")
+        tap("playlists")
+        let entry = visible(buttons("playlist-row-").firstMatch)
+        XCTAssertEqual(entry.label, playlistName)
+        XCTAssertEqual(entry.value as? String, "2 tracks")
+        capture("09a2-Before-Row-Tap")
+        entry.tap()
+        capture("09a3-After-Row-Tap")
+        checkPlaylistTitle()
+        visible(app.buttons["playlist-edit"].firstMatch)
+        capture("09a4-Detail-Playing")
         tap("playlist-edit")
+        visible(app.buttons["playlist-done-editing"].firstMatch)
         XCTAssertEqual(buttons("playlist-remove-").count, 2)
         capture("09b-Edit-During-Second")
         tap("playlist-done-editing")
@@ -116,7 +129,7 @@ final class LocalPlaylistScreens: XCTestCase {
         current(remote)
         let advanced = try clock()
         XCTAssertEqual(advanced.length, 150)
-        XCTAssertGreaterThan(advanced.position, 0)
+        XCTAssertGreaterThan(advanced.position, beforeEdit.position)
         capture("09d-Second-Still-Playing")
         tap("Minimize Player")
         openList()
@@ -482,7 +495,16 @@ final class LocalPlaylistScreens: XCTestCase {
         XCTAssertEqual(row.label, playlistName)
         XCTAssertEqual(row.value as? String, count == 1 ? "1 track" : "\(count) tracks")
         row.tap()
-        visible(app.buttons["playlist-play-all"].firstMatch)
+        checkPlaylistTitle()
+    }
+
+    func checkPlaylistTitle() {
+        let title = app.staticTexts["playlist-title"].firstMatch
+        guard title.waitForExistence(timeout: 10) else {
+            capture("Missing-Playlist-Title")
+            return XCTFail("Missing playlist title after a single tap")
+        }
+        XCTAssertEqual(title.label, playlistName)
     }
 
     func order() -> [String] {
@@ -507,7 +529,7 @@ final class LocalPlaylistScreens: XCTestCase {
         start.press(forDuration: 0.4, thenDragTo: start.withOffset(CGVector(dx: 0, dy: top - bottom - 12)),
                     withVelocity: .slow, thenHoldForDuration: 0.4)
         tap("playlist-done-editing")
-        visible(app.buttons["playlist-play-all"].firstMatch)
+        visible(app.buttons["playlist-edit"].firstMatch)
     }
 
     // Native menus may expose a menu item rather than a button. An explicit
@@ -535,8 +557,13 @@ final class LocalPlaylistScreens: XCTestCase {
     }
 
     @discardableResult func visible(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
-        XCTAssertTrue(element.waitForExistence(timeout: 10) && element.wait(for: \.isHittable, toEqual: true, timeout: 5),
-                      "Expected a visible target", file: file, line: line)
+        if !element.waitForExistence(timeout: 10) {
+            capture("Missing-Control-\(line)")
+            XCTFail("Expected a visible target", file: file, line: line)
+        } else if !element.wait(for: \.isHittable, toEqual: true, timeout: 5) {
+            capture("Blocked-Control-\(line)")
+            XCTFail("Expected a hittable target", file: file, line: line)
+        }
         return element
     }
 

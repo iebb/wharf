@@ -2,13 +2,14 @@ import Foundation
 import TelegramAPI
 
 extension TelegramService {
-    func peer(_ raw: TL.PeerType) -> TelegramPeer? {
+    private static func identity(_ raw: TL.PeerType) -> TelegramPeer {
         switch raw {
-        case let .peerUser(p): return chatCache["user:\(p.userId)"]?.peer
-        case let .peerChat(p): return chatCache["basicGroup:\(p.chatId)"]?.peer
-        case let .peerChannel(p): return chatCache["channel:\(p.channelId)"]?.peer
+        case let .peerUser(p): TelegramPeer(kind: .user, id: p.userId)
+        case let .peerChat(p): TelegramPeer(kind: .basicGroup, id: p.chatId)
+        case let .peerChannel(p): TelegramPeer(kind: .channel, id: p.channelId)
         }
     }
+    func peer(_ raw: TL.PeerType) -> TelegramPeer? { chatCache[Self.identity(raw).key]?.peer }
     var savedPeer: TelegramPeer? { state.account.map { TelegramPeer(kind: .user, id: $0.userID) } }
     func input(_ peer: TelegramPeer) -> TL.InputPeerType {
         if peer.kind == .user && peer.id == state.account?.userID { return .inputPeerSelf(TL.InputPeerSelf()) }
@@ -30,7 +31,8 @@ extension TelegramService {
         return TelegramChatPhoto(id: p.photoId, dc: p.dcId)
     }
 
-    func cachePeers(chats: [TL.ChatType], users: [TL.UserType], onPeer: (TelegramPeer) -> Void = { _ in }) {
+    func cachePeers(chats: [TL.ChatType], users: [TL.UserType], messages: [TL.MessageType] = [],
+                    onPeer: (TelegramPeer) -> Void = { _ in }) {
         for raw in users {
             guard case let .user(u) = raw else { continue }
             let p = TelegramPeer(kind: .user, id: u.id, accessHash: u.accessHash ?? 0)
@@ -49,6 +51,7 @@ extension TelegramService {
             case let .chat(c):
                 let p = TelegramPeer(kind: .basicGroup, id: c.id)
                 onPeer(p)
+                if c.noforwards { restrictExports(p) }
                 store(TelegramChat(peer: p, kind: .group, title: c.title.isEmpty ? "Group" : c.title,
                     isArchived: chatCache[p.key]?.isArchived ?? false, isForum: false, isProtected: c.noforwards,
                     canSendMedia: !c.left && !c.deactivated && c.migratedTo == nil && (c.creator || c.adminRights != nil || !Self.documentsBanned(c.defaultBannedRights)),
@@ -57,22 +60,35 @@ extension TelegramService {
                 let p = TelegramPeer(kind: .channel, id: c.id, accessHash: c.accessHash ?? 0)
                 onPeer(p)
                 if c.min && chatCache[p.key] != nil { continue }
+                if !c.min && c.noforwards { restrictExports(p) }
                 let admin = c.creator || (c.broadcast ? c.adminRights?.postMessages == true : c.adminRights != nil)
                 let allowed = c.broadcast ? admin : (admin || (!Self.documentsBanned(c.bannedRights) && !Self.documentsBanned(c.defaultBannedRights)))
                 store(TelegramChat(peer: p, kind: c.broadcast ? .channel : .supergroup, title: c.title.isEmpty ? (c.broadcast ? "Channel" : "Group") : c.title,
                     isArchived: chatCache[p.key]?.isArchived ?? false, isForum: c.forum, isProtected: c.noforwards,
                     canSendMedia: !c.left && allowed, lastMessageDate: chatCache[p.key]?.lastMessageDate, photo: Self.photo(c.photo)))
+                chatCache[p.key]?.protectionKnown = !c.min
             case let .chatForbidden(c):
                 let p = TelegramPeer(kind: .basicGroup, id: c.id)
                 onPeer(p)
                 chatCache[p.key] = TelegramChat(peer: p, kind: .group, title: c.title, isArchived: false, isForum: false, isProtected: true, canSendMedia: false, lastMessageDate: nil)
+                chatCache[p.key]?.protectionKnown = false
             case let .channelForbidden(c):
                 let p = TelegramPeer(kind: .channel, id: c.id, accessHash: c.accessHash)
                 onPeer(p)
                 chatCache[p.key] = TelegramChat(peer: p, kind: c.broadcast ? .channel : .supergroup, title: c.title, isArchived: false, isForum: false, isProtected: true, canSendMedia: false, lastMessageDate: nil)
+                chatCache[p.key]?.protectionKnown = false
             default: break
             }
         }
+        for case let .message(message) in messages { noteProtectedMessage(message) }
+    }
+
+    func noteProtectedMessage(_ message: TL.Message) {
+        guard message.noforwards else { return }
+        let peer = Self.identity(message.peerId)
+        // Avoid a second purge per row when the entire peer is protected.
+        if let chat = chatCache[peer.key], chat.protectionKnown && chat.isProtected { return }
+        restrictExports(peer, messageID: message.id)
     }
 
     /// Keeps the dialog state a peer refresh doesn't carry.
@@ -111,7 +127,7 @@ extension TelegramService {
     }
 
     public func chat(_ peer: TelegramPeer) async throws -> TelegramChat {
-        try await perform { try await self.refreshChat(peer) }
+        try await performRead(accountID: nil) { owner in try await self.refreshChat(peer, uploadOwner: owner) }
     }
 
     /// Send preflight must not even look up the chosen peer through a new login.
@@ -129,14 +145,19 @@ extension TelegramService {
         let epoch = generation
         let api = try await primary(uploadOwner: uploadOwner)
         if let uploadOwner { try checkUpload(uploadOwner) }
-        let result = try await api.messages.getPeerDialogs(peers: [.inputDialogPeer(TL.InputDialogPeer(peer: input(peer)))])
+        let result: TL.Messages.PeerDialogs
+        do { result = try await api.messages.getPeerDialogs(peers: [.inputDialogPeer(TL.InputDialogPeer(peer: input(peer)))]) }
+        catch let error where (TelegramError.map(error) as? TelegramError) == .protectedContent {
+            if let uploadOwner, isCurrent(uploadOwner) { restrictExports(peer) }
+            throw TelegramError.protectedContent
+        }
         if let uploadOwner { try checkUpload(uploadOwner) }
         try check(epoch)
-        cachePeers(chats: result.chats, users: result.users)
+        cachePeers(chats: result.chats, users: result.users, messages: result.messages)
         // A cached entry can survive an omitted or minimal peer response. It
         // is enough to label a row, not fresh permission to save a recording.
         if musicExport { try Self.checkMusicExportPeer(peer, chats: result.chats, users: result.users) }
-        guard let chat = chatCache[peer.key] else { throw TelegramError.mediaUnavailable }
+        guard let chat = chatCache[peer.key], !chat.isProtected || chat.protectionKnown else { throw TelegramError.mediaUnavailable }
         return chat
     }
 
@@ -168,13 +189,12 @@ extension TelegramService {
     }
 
     public func topics(in peer: TelegramPeer, after: TelegramPageCursor? = nil) async throws -> TelegramPage<TelegramTopic> {
-        try await perform {
-            let epoch = self.generation
-            let api = try await self.primary()
+        try await performRead(accountID: nil) { owner in
+            let api = try await self.primary(uploadOwner: owner)
             let result = try await api.messages.getForumTopics(peer: self.input(peer), offsetDate: after?.offsetDate ?? 0,
                 offsetId: after?.offsetID ?? 0, offsetTopic: after?.topicID ?? 0, limit: 100)
-            try self.check(epoch)
-            self.cachePeers(chats: result.chats, users: result.users)
+            if let owner { try self.checkUpload(owner) }
+            self.cachePeers(chats: result.chats, users: result.users, messages: result.messages)
             var values: [TelegramTopic] = []
             var next: TelegramPageCursor?
             for raw in result.topics {
@@ -224,7 +244,8 @@ extension TelegramService {
             if let owner { try self.checkUpload(owner) }
             let result = Self.messages(raw)
             try self.check(epoch)
-            self.cachePeers(chats: result.chats, users: result.users)
+            self.cachePeers(chats: result.chats, users: result.users, messages: result.messages)
+            let protected = chat.isProtected || self.chatCache[folder.peer.key]?.isProtected == true
             var items: [TelegramMediaItem] = []
             for raw in result.messages {
                 guard Self.matches(raw, peer: folder.peer, id: Self.messageID(raw)) else { continue }
@@ -232,7 +253,7 @@ extension TelegramService {
                     self.forgetMusic(TelegramMediaID(folder: folder, messageID: Self.messageID(raw)))
                     continue
                 }
-                guard let reference = Self.mapMedia(message, folder: folder, protected: chat.isProtected) else {
+                guard let reference = Self.mapMedia(message, folder: folder, protected: protected) else {
                     self.forgetMusic(TelegramMediaID(folder: folder, messageID: message.id))
                     continue
                 }
@@ -252,7 +273,7 @@ extension TelegramService {
     }
 
     public func item(_ id: TelegramMediaID, expectedAccountID: Int64? = nil) async throws -> TelegramMediaItem {
-        try await performRead(accountID: expectedAccountID) { owner in
+        try await performRead(accountID: expectedAccountID, media: id) { owner in
             try await self.refreshReference(id, owner: owner).item
         }
     }
@@ -275,8 +296,14 @@ extension TelegramService {
 
     func refreshedReference(_ id: TelegramMediaID, from messages: [TL.MessageType], musicExport: Bool = false) throws -> MediaReference {
         guard let raw = messages.first(where: { Self.matches($0, peer: id.folder.peer, id: id.messageID) }),
-              case let .message(message) = raw,
-              let reference = Self.mapMedia(message, folder: id.folder, protected: chatCache[id.folder.peer.key]?.isProtected ?? true) else {
+              case let .message(message) = raw else {
+            forgetMusic(id)
+            throw TelegramError.mediaUnavailable
+        }
+        noteProtectedMessage(message)
+        let chat = chatCache[id.folder.peer.key]
+        if musicExport, !message.noforwards, chat?.protectionKnown == false { throw TelegramError.mediaUnavailable }
+        guard let reference = Self.mapMedia(message, folder: id.folder, protected: chat?.isProtected ?? true) else {
             forgetMusic(id)
             throw TelegramError.mediaUnavailable
         }

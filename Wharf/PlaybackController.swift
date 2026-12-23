@@ -147,10 +147,11 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var seekable = false
     @Published private(set) var embeddedTitle: String?
     @Published private(set) var artist: String?
+    private var nowPlayingArtworkScope: MusicScope?
     @Published private(set) var artwork: UIImage? {
         didSet {
-            telegramArtworkScope?.retire()
-            telegramArtworkScope = nil
+            nowPlayingArtworkScope?.retire()
+            nowPlayingArtworkScope = nil
         }
     }
     @Published private(set) var hasVideo = false
@@ -236,7 +237,6 @@ final class PlaybackController: ObservableObject {
     private var telegramImageGeneration: UUID?
     private var usingTelegramThumbnail = false
     private var telegramDisplayTitle: String?
-    private var telegramArtworkScope: MusicScope?
     private var stagedEmail: (fileID: UUID, preview: EmailPreviewFile)?
     var isPlayingEmail: Bool { stagedEmail != nil }
 
@@ -1398,12 +1398,19 @@ final class PlaybackController: ObservableObject {
         if let position = isOfflinePlayback ? 0 : index { info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = position }
         if let artist { info[MPMediaItemPropertyArtist] = artist }
         if let duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        if let artwork {
-            if telegramLogin != nil, telegramArtworkScope == nil { telegramArtworkScope = MusicScope() }
-            info[MPMediaItemPropertyArtwork] = Self.nowPlayingArtwork(artwork, scope: telegramArtworkScope ?? current?.musicScope,
-                                                                      binding: session?.openedAudio?.binding)
-        }
+        if let image = artworkForNowPlaying() { info[MPMediaItemPropertyArtwork] = image }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    func artworkForNowPlaying() -> MPMediaItemArtwork? {
+        guard let artwork else { return nil }
+        // Offline playback has no FileRef. Its cover follows the active play,
+        // not the cache row. Replacement and teardown retire all callbacks.
+        if nowPlayingArtworkScope == nil, telegramLogin != nil || isOfflinePlayback {
+            nowPlayingArtworkScope = MusicScope()
+        }
+        return Self.nowPlayingArtwork(artwork, scope: nowPlayingArtworkScope ?? current?.musicScope,
+                                      binding: session?.openedAudio?.binding)
     }
 
     /// MediaPlayer asks for the image off the main thread; a handler made in

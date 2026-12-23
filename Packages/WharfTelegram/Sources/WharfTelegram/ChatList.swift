@@ -171,7 +171,7 @@ private struct DialogPages {
 /// Owned by one service login. Replacing pages is transactional; a failed
 /// refresh neither erases usable rows nor advances a continuation.
 struct ChatListCache {
-    fileprivate let session = UUID()
+    let session = UUID()
     fileprivate var pages = DialogPages()
     // A superseding refresh retires in-flight work immediately, while the
     // previous page revisions remain valid until we commit the replacement.
@@ -333,7 +333,7 @@ extension TelegramService {
         }
         if let owner { try checkUpload(owner) }
         var supplied: Set<String> = []
-        cachePeers(chats: chats, users: users) { _ = supplied.insert($0.key) }
+        cachePeers(chats: chats, users: users, messages: messages) { _ = supplied.insert($0.key) }
         let byID = Dictionary(grouping: messages, by: Self.messageID)
         for raw in dialogs {
             guard case let .dialog(d) = raw, let peer = peer(d.peer), supplied.contains(peer.key),

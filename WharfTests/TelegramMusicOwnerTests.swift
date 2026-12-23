@@ -1,5 +1,7 @@
 import AVFoundation
 import CryptoKit
+import MediaPlayer
+import UIKit
 import Foundation
 import Testing
 import WharfTelegram
@@ -207,7 +209,14 @@ struct TelegramMusicOwnerTests {
         #expect(scoped == scope(owner, peer: TelegramPeer(kind: peer.kind, id: peer.id, accessHash: 987)))
         #expect(scoped.utf8.count <= 128)
         try seed(first, scope: scoped)
-        let other = try seed(first, scope: scope(owner, peer: TelegramPeer(kind: .user, id: peer.id)))
+        let otherChat = TelegramPeer(kind: .user, id: peer.id)
+        #if DEBUG
+        let tone = root.appending(path: "Other.m4a")
+        try await DebugMediaFixtures.writeAudio(to: tone, seconds: 8, frequency: 330, tags: [])
+        let other = try seed(first, scope: scope(owner, peer: otherChat), bytes: Data(contentsOf: tone))
+        #else
+        let other = try seed(first, scope: scope(owner, peer: otherChat))
+        #endif
         let cold = try model()
         #expect(cold.cachedMusicEntries.count == 2)
         var chat = TelegramChat(peer: peer, kind: .channel, title: "Fiction", isArchived: false,
@@ -219,6 +228,52 @@ struct TelegramMusicOwnerTests {
         #expect(cold.cachedMusicEntries.map(\.id) == [other.id])
         let next = try model()
         #expect(next.cachedMusicEntries.map(\.id) == [other.id])
+        #if DEBUG
+        let player = PlaybackController(model: next)
+        player.player.isMuted = true
+        defer { player.close() }
+        let viewer = ViewerCenter(model: next, playback: player)
+        try await viewer.openCachedMusic(other.id)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while player.elapsed < 0.3, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(player.elapsed >= 0.3 && player.offlineEntryID == other.id)
+        next.revokeTelegramMusic(id, peer: peer)
+        #expect(player.isActive && player.offlineEntryID == other.id)
+        #endif
+    }
+
+    @Test func transportRestrictionsMatchTheOriginalLoginAndExactScope() async throws {
+        defer { clean() }
+        let app = try model()
+        app.connections = [connection]
+        app.saveConnections()
+        let old = try #require(app.telegramBrowseSession(.connection(id)))
+        var replacement: OfflinePlaybackEntry?
+        await app.confirmTelegramRestriction(old, peer: peer, messageID: nil) {
+            app.telegramCache.invalidateBrowseSession(id)
+            if let owner = app.musicOwner(id, create: true) {
+                replacement = try? seed(app, scope: scope(owner, peer: peer))
+            }
+            return true
+        }
+        let neighbor = try #require(replacement)
+        let login = try #require(app.telegramBrowseSession(.connection(id)))
+        let owner = try #require(app.musicOwner(id, create: true))
+        let message = TelegramMediaID(folder: TelegramFolder(peer: peer, topicID: 4), messageID: 18, attachment: "document:9")
+        let key = PlayedMusicPolicy.telegramScope(owner: owner, media: message, revision: "original")
+        try seed(app, scope: key)
+        let other = try seed(app, scope: scope(owner, peer: TelegramPeer(kind: .user, id: peer.id)))
+        await app.confirmTelegramRestriction(old, peer: peer, messageID: nil) { true }
+        await app.confirmTelegramRestriction(login, peer: peer, messageID: nil) { false }
+        let mismatch = TelegramBrowseSession(connection: id, account: "71050008", generation: login.generation)
+        await app.confirmTelegramRestriction(mismatch, peer: peer, messageID: nil) { true }
+        #expect(app.cachedMusicEntries.count == 3)
+        await app.confirmTelegramRestriction(login, peer: peer, messageID: message.messageID) { true }
+        #expect(Set(app.cachedMusicEntries.map(\.id)) == [neighbor.id, other.id])
+        await app.confirmTelegramRestriction(login, peer: peer, messageID: nil) { true }
+        #expect(app.cachedMusicEntries.map(\.id) == [other.id])
+        let cold = try model()
+        #expect(cold.cachedMusicEntries.map(\.id) == [other.id])
     }
 
     @Test func protectedMessageRetiresAllItsVersionsAndFencesItsStageButKeepsNeighbors() throws {
@@ -262,7 +317,11 @@ struct TelegramMusicOwnerTests {
         app.connections = [connection]
         let owner = try #require(app.musicOwner(id, create: true))
         let audio = root.appending(path: "Tone.m4a")
-        try await DebugMediaFixtures.writeAudio(to: audio, seconds: 8, frequency: 440, tags: [])
+        let cover = AVMutableMetadataItem()
+        cover.identifier = .iTunesMetadataCoverArt
+        cover.dataType = kCMMetadataBaseDataType_JPEG as String
+        cover.value = DebugMediaFixtures.albumArt(title: "Tone", hue: 0.6) as NSData
+        try await DebugMediaFixtures.writeAudio(to: audio, seconds: 8, frequency: 440, tags: [cover])
         let media = TelegramMediaID(folder: TelegramFolder(peer: peer), messageID: 15, attachment: "document:9")
         let key = PlayedMusicPolicy.telegramScope(owner: owner, media: media, revision: "first")
         let saved = try seed(app, scope: key, bytes: Data(contentsOf: audio))
@@ -272,26 +331,35 @@ struct TelegramMusicOwnerTests {
         let viewer = ViewerCenter(model: app, playback: player)
         try await viewer.openCachedMusic(saved.id)
         let deadline = ContinuousClock.now + .seconds(8)
-        while player.phase == .loading, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
-        try #require(player.phase == .ready)
-        player.pause()
+        while player.artwork == nil || player.elapsed < 0.25, player.isActive, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try #require(player.phase == .ready && player.player.timeControlStatus == .playing)
+        let retained = try #require(player.artworkForNowPlaying())
+        if event == "message" { player.pause() }
         viewer.surface = nil
         app.offlinePlayback.clear()
         await #expect(throws: OfflinePlaybackStoreError.notCached) { try await viewer.openCachedMusic(saved.id) }
         #expect(player.offlineEntryID == saved.id)
+        #expect(retained.image(at: CGSize(width: 64, height: 64))?.cgImage != nil)
         switch event {
         case "end":
             let item = try #require(player.player.currentItem)
-            NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
-            await Task.yield()
+            let start = player.elapsed, limit = ContinuousClock.now + .seconds(3)
+            while player.elapsed < start + 0.25, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(25)) }
+            #expect(player.elapsed >= start + 0.25 && player.player.currentItem === item)
+            // Observe real EOF rather than injecting a notification into a paused player.
+            let finish = ContinuousClock.now + .seconds(12)
+            while player.isActive, ContinuousClock.now < finish { try await Task.sleep(for: .milliseconds(50)) }
+            #expect(CMTimeGetSeconds(item.currentTime()) >= 7.5)
         case "peer": app.revokeTelegramMusic(id, peer: peer)
         case "message": app.revokeTelegramMessage(id, media: media)
         default: app.telegramCache.closing.insert(id)
         }
-        let limit = ContinuousClock.now + .seconds(3)
-        while player.isActive, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(25)) }
         #expect(!player.isActive && player.offlineEntryID == nil)
-        player.play()
+        #expect(player.player.currentItem == nil && player.artwork == nil)
+        #expect(retained.image(at: CGSize(width: 32, height: 32))?.cgImage == nil)
+        viewer.playback.play()
         #expect(!player.isActive)
     }
     #endif

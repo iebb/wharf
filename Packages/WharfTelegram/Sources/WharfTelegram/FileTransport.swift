@@ -12,7 +12,7 @@ extension TelegramService {
         guard let token = musicRenditions[musicKey(id)]?.value, token.id == renditionID else {
             throw TelegramError.mediaUnavailable
         }
-        return try await performRead(accountID: expectedAccountID) { owner in
+        return try await performRead(accountID: expectedAccountID, media: id) { owner in
             try await self.musicExportReference(id, owner: owner, expected: expectedAudioRevision, token: token).item
         }
     }
@@ -20,7 +20,7 @@ extension TelegramService {
     private func musicExportReference(_ id: TelegramMediaID, owner: UploadOwner?, expected: String?,
                                       token: TelegramAudioRendition) async throws -> MediaReference {
         try checkRendition(token, for: id)
-        guard let owner, owner.accountID == token.accountID, token.revision == expected, !token.revision.isEmpty,
+        guard token.canExport, let owner, owner.accountID == token.accountID, token.revision == expected, !token.revision.isEmpty,
               id.messageID > 0, id.folder.peer.id > 0, id.attachment.hasPrefix("document:") else { throw TelegramError.mediaUnavailable }
         let chat = try await refreshChat(id.folder.peer, uploadOwner: owner, musicExport: true)
         try checkRendition(token, for: id)
@@ -39,7 +39,7 @@ extension TelegramService {
     public func read(_ id: TelegramMediaID, offset: Int64, length: Int, purpose: TelegramReadPurpose,
                      expectedAccountID: Int64? = nil, expectedAudioRevision: String? = nil,
                      rendition: TelegramAudioRendition? = nil) async throws -> Data {
-        try await performRead(accountID: expectedAccountID ?? rendition?.accountID) { owner in
+        try await performRead(accountID: expectedAccountID ?? rendition?.accountID, media: id) { owner in
             try self.checkRendition(rendition, for: id)
             guard offset >= 0, length >= 0, length <= 64 * 1024 * 1024 else { throw TelegramError.mediaUnavailable }
             var reference: MediaReference
@@ -177,7 +177,7 @@ extension TelegramService {
     func loadMusicArtwork(_ id: TelegramMediaID, matching key: String, allowsRemote: Bool,
                           fetch: @Sendable (TL.InputFileLocationType, Int32, Int32) async throws -> Data) async throws -> Data? {
         guard let token = mediaCache[id]?.item.audio?.rendition else { return nil }
-        return try await performRead(accountID: token.accountID) { _ in
+        return try await performRead(accountID: token.accountID, media: id) { _ in
             try Task.checkCancellation()
             try self.checkRendition(token, for: id)
             guard let reference = self.mediaCache[id], reference.item.kind == .audio || reference.item.kind == .document,
@@ -198,8 +198,8 @@ extension TelegramService {
     }
 
     public func thumbnail(_ id: TelegramMediaID) async throws -> Data? {
-        try await perform {
-            var reference = try await self.cachedReference(id)
+        try await performRead(accountID: nil, media: id) { owner in
+            var reference = try await self.cachedReference(id, owner: owner)
             // Songs require the exact, bounded, owner-checked music path.
             guard reference.item.kind != .audio, reference.item.audio == nil else { return nil }
             if let bytes = reference.thumbnailBytes { return bytes }
@@ -219,7 +219,7 @@ extension TelegramService {
                     return output
                 }
                 catch let e as MTProtoRPCError where Self.expiredReference(e.message) && attempt == 0 {
-                    reference = try await self.refreshReference(reference.item.id)
+                    reference = try await self.refreshReference(reference.item.id, owner: owner)
                     guard reference.item.kind != .audio, reference.item.audio == nil else { return nil }
                     if let bytes = reference.thumbnailBytes { return bytes }
                     guard let refreshed = reference.thumbnailLocation else { return nil }
@@ -287,6 +287,7 @@ extension TelegramService {
                 try self.checkUpload(owner)
                 let result = try await api.messages.getForumTopicsByID(peer: self.input(folder.peer), topics: [topic])
                 try self.checkUpload(owner)
+                self.cachePeers(chats: result.chats, users: result.users, messages: result.messages)
                 guard result.topics.contains(where: { if case let .forumTopic(t) = $0 { return t.id == topic && !t.closed && !t.hidden }; return false }) else { throw TelegramError.sendMediaForbidden }
             }
             let file = try FileHandle(forReadingFrom: fileURL)
@@ -377,8 +378,12 @@ extension TelegramService {
                 case let .updateNewChannelMessage(v): raw = v.message
                 default: raw = nil
                 }
-                if let raw, case let .message(message) = raw, folder.peer.matches(message.peerId),
-                   let reference = Self.mapMedia(message, folder: folder, protected: chat.isProtected) { return self.isCurrent(owner) ? self.remember(reference) : reference.item }
+                guard let raw, case let .message(message) = raw, folder.peer.matches(message.peerId) else { continue }
+                if self.isCurrent(owner) { self.noteProtectedMessage(message) }
+                let protected = chat.isProtected || (self.isCurrent(owner) && self.chatCache[folder.peer.key]?.isProtected == true)
+                if let reference = Self.mapMedia(message, folder: folder, protected: protected) {
+                    return self.isCurrent(owner) ? self.remember(reference) : reference.item
+                }
             }
             for update in raws {
                 if case let .updateMessageID(v) = update, v.randomId == randomID {
