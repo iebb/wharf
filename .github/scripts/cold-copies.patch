@@ -1,9 +1,9 @@
 diff --git a/HomeShareCaptures/OfflineMusicScreens.swift b/HomeShareCaptures/OfflineMusicScreens.swift
 new file mode 100644
-index 0000000..1dcb72c
+index 0000000..3101045
 --- /dev/null
 +++ b/HomeShareCaptures/OfflineMusicScreens.swift
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,243 @@
 +#if DEBUG && targetEnvironment(simulator)
 +import UIKit
 +import XCTest
@@ -170,11 +170,22 @@ index 0000000..1dcb72c
 +    }
 +
 +    @MainActor private func provePlayback(_ route: String, _ digest: String) throws {
-+        let start = try observe(.start) { $0["av"] == route && $0["playing"] == "1" }
++        let ready = try observe(.start) { $0["av"] == route && $0["playing"] == "1" }
++        let forward = visible(app.buttons["Forward 15 Seconds"].firstMatch)
++        // Exclude discovery time; even a slow tap or snapshot cannot pass by
++        // simply letting normal playback run for another fifteen seconds.
++        let start = try observe(.start) {
++            $0["tick"] != ready["tick"] && $0["av"] == route && $0["playing"] == "1"
++        }
 +        let initial = try XCTUnwrap(Int(start["time"] ?? ""))
-+        visible(app.buttons["Forward 15 Seconds"].firstMatch).tap()
-+        let seek = try observe(.seek, timeout: 9) { (Int($0["time"] ?? "") ?? -1) >= initial + 12 }
++        let clock = ProcessInfo.processInfo.systemUptime
++        forward.tap()
++        let seek = try observe(.seek, timeout: 9) {
++            $0["av"] == route && $0["playing"] == "1" && (Int($0["time"] ?? "") ?? -1) >= initial + 12
++        }
 +        let at = try XCTUnwrap(Int(seek["time"] ?? ""))
++        let jump = Double(at - initial) - (ProcessInfo.processInfo.systemUptime - clock)
++        XCTAssertEqual(jump, 15, accuracy: 3)
 +        let later = try observe(.advancing, timeout: 10) { (Int($0["time"] ?? "") ?? -1) >= at + 2 }
 +        XCTAssertTrue(later["playing"] == "1")
 +        XCTAssertTrue(later["av"] == route)

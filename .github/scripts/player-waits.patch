@@ -1,8 +1,16 @@
 diff --git a/Wharf/DebugPlaylistSample.swift b/Wharf/DebugPlaylistSample.swift
-index b02c8c9..0635646 100644
+index b02c8c9..4de06ce 100644
 --- a/Wharf/DebugPlaylistSample.swift
 +++ b/Wharf/DebugPlaylistSample.swift
-@@ -10,19 +10,21 @@ struct DebugPlaylistSample: Sendable {
+@@ -1,6 +1,7 @@
+ #if DEBUG && targetEnvironment(simulator)
+ import AVFoundation
+ import SwiftUI
++import UIKit
+ import WharfTelegram
+
+ /// One isolated installation per UI test. A second launch uses the same files
+@@ -10,19 +11,21 @@ struct DebugPlaylistSample: Sendable {
          let environment = ProcessInfo.processInfo.environment
          guard let mode = environment["WHARF_SAMPLE_PLAYLIST"], ["playing", "paused", "music"].contains(mode),
                let key = environment["WHARF_SAMPLE_PLAYLIST_ROOT"], let id = UUID(uuidString: key) else { return nil }
@@ -26,7 +34,7 @@ index b02c8c9..0635646 100644
 
      func discard() {
          try? FileManager.default.removeItem(at: root)
-@@ -69,27 +71,31 @@ struct DebugPlaylistSample: Sendable {
+@@ -69,27 +72,67 @@ struct DebugPlaylistSample: Sendable {
 
      @MainActor func playback(model: AppModel) -> PlaybackController {
          let session = model.telegramBrowseSession(.connection(id))
@@ -47,6 +55,42 @@ index b02c8c9..0635646 100644
          })
 +        if delayed { playback.lyrics.beforeEmbeddedRead = { try await Task.sleep(for: .seconds(25)) } }
 +        return playback
++    }
++
++    /// The delayed samples may only be captured at the requested native size.
++    @MainActor func checkType(_ type: DynamicTypeSize) {
++        guard delayed else { return }
++        let expected = UserDefaults.standard.string(forKey: "UIPreferredContentSizeCategoryName")
++        guard (expected == UIContentSizeCategory.large.rawValue && type == .large) ||
++                (expected == UIContentSizeCategory.extraExtraExtraLarge.rawValue && type == .xxxLarge) else {
++            Darwin.exit(EXIT_FAILURE)
++        }
++    }
++
++    /// A sheet hides the normal position control. Observe, never command, the
++    /// sample's AVPlayer while the editor is actually on screen. No media IDs,
++    /// names, player changes or spoken labels are used by this clock.
++    @MainActor func observeEditor(_ playback: PlaybackController) async {
++        guard !playing else { return }
++        weak var live: AVPlayerItem?
++        var sequence = 0
++        while !Task.isCancelled {
++            let player = playback.player
++            if player.currentItem !== live {
++                live = player.currentItem
++                sequence += 1
++            }
++            let time = player.currentTime().seconds
++            let advancing = live != nil && player.timeControlStatus == .playing &&
++                playback.current?.telegramSource != nil && time.isFinite && time >= 0 && time < 151
++            let stamp = advancing ? "playlistClock:\(sequence):\(Int(time))" : "playlistClock:idle"
++            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
++                for window in scene.windows where window.windowLevel == .normal {
++                    window.accessibilityIdentifier = stamp
++                }
++            }
++            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
++        }
      }
 
      @MainActor func open(viewer: ViewerCenter) async throws {
@@ -63,7 +107,7 @@ index b02c8c9..0635646 100644
          try Task.checkCancellation()
          guard let session = viewer.model.telegramBrowseSession(location), let version = DownloadDestination.version(at: local) else { return }
          let first = try Self.first.item(in: root, session: session)
-@@ -97,20 +103,26 @@ struct DebugPlaylistSample: Sendable {
+@@ -97,20 +140,26 @@ struct DebugPlaylistSample: Sendable {
          viewer.open(first, location: location, directory: try TelegramRoute.folder(Self.folder).component(), siblings: [first, next])
          guard viewer.surface == .nowPlaying else { return }
          viewer.playback.addToQueue(FileRef(location: .local, directory: "", name: Self.first.name, size: version.size))
@@ -93,6 +137,24 @@ index b02c8c9..0635646 100644
          let art = AVMutableMetadataItem()
          art.identifier = .iTunesMetadataCoverArt
          art.dataType = kCMMetadataBaseDataType_JPEG as String
+@@ -125,6 +174,7 @@ struct DebugPlaylistSample: Sendable {
+ struct DebugPlaylistRoot: View {
+     let sample: DebugPlaylistSample
+     @EnvironmentObject private var viewer: ViewerCenter
++    @Environment(\.dynamicTypeSize) private var type
+     @AppStorage("appearance") private var appearance = "light"
+     @State private var path: [FolderRoute] = []
+     @State private var playerReturn: UUID?
+@@ -147,7 +197,9 @@ struct DebugPlaylistRoot: View {
+         .task {
+             guard !started else { return }
+             started = true
++            sample.checkType(type)
+             try? await sample.open(viewer: viewer)
++            await sample.observeEditor(viewer.playback)
+         }
+     }
+ }
 diff --git a/Wharf/PlayerCoordinator.swift b/Wharf/PlayerCoordinator.swift
 index e04333b..9c3484b 100644
 --- a/Wharf/PlayerCoordinator.swift

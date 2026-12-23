@@ -309,8 +309,9 @@ def screens(result, suites):
         for prefix in ('Player-', 'Player-XXXL-'):
             if not all(any(label.startswith(f'{prefix}{i:02d}-') for label in labels) for i in range(1, 10)):
                 return False
-        if not {'09a4-Detail-Playing', '09b-Edit-During-Second', '09c-Back-To-Playlists',
-                '09d-Second-Still-Playing', '11-Queue-After-Deletion', '13-Second-Replayed'} <= labels:
+        if not {'09-Telegram-Next', '09a4-Detail-Playing', '09b-Edit-During-Second', '09c-Back-To-Playlists',
+                '09d-Second-Still-Playing', '11-Queue-After-Deletion', '12-Second-Paused-After-Deletion',
+                '13-Second-Replayed'} <= labels:
             return False
     return export.returncode == 0 and seen == set(suites) and (not COLD or count == len(labels) == 8)
 
@@ -434,7 +435,7 @@ try:
         # Separate simulator installations and result bundles. The deliberately
         # delayed sample and the network-denied copy probe never run together.
         failed = False
-        if SAVES and '[cancel]' in MESSAGE:
+        if '[cancel]' in MESSAGE and not COMBINED:
             try:
                 package()
             except (SystemExit, Exception):
