@@ -140,7 +140,9 @@ struct TelegramMusicCacheTests {
         let url = root.appending(path: "Synthetic.m4a")
         try await DebugMediaFixtures.writeAudio(to: url, seconds: 9, frequency: 330, tags: [])
         let size = try #require(url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
-        try #require(!model.offline && !store.loadFailed && store.limitBytes >= Int64(size))
+        try #require(!model.offline)
+        try #require(!store.loadFailed)
+        try #require(store.limitBytes >= Int64(size))
         @MainActor func listed(_ message: Int32) throws -> FileRef {
             var item = track(size, message: message)
             item.id.attachment = "document:\(message)"
@@ -153,10 +155,17 @@ struct TelegramMusicCacheTests {
             func record(_ handle: String) { handles.append(handle) }
         }
         let opens = Opens()
-        let open: PlaybackController.TelegramOpen = { _, handle, _, expected in
+        let login = try #require(model.telegramBrowseSession(played.location))
+        let audio = try #require(played.audio)
+        let open: PlaybackController.TelegramOpen = { spec, handle, session, expected in
             await opens.record(handle)
+            try #require(spec.kind == "telegram")
+            try #require(session == login)
+            try #require(spec.user == login.connection.uuidString)
+            try #require(audio.matches(session: session, directory: spec.root, handle: handle))
+            try #require(expected == audio)
             return StreamSession(id: "telegram-stream-" + UUID().uuidString, url: url, size: Int64(size),
-                                 seekable: true, openedAudio: expected)
+                                 seekable: true, openedAudio: audio)
         }
         let playback = PlaybackController(model: model, telegramNetwork: .unmetered,
                                           telegramCoverFetch: { _, _, _, _, _ in nil }, telegramOpen: open)
@@ -164,11 +173,30 @@ struct TelegramMusicCacheTests {
         playback.player.isMuted = true
         try #require(playback.start([played, queued], at: 0))
         playback.addToQueue(later)
-        let deadline = ContinuousClock.now + .seconds(8)
-        while playback.player.timeControlStatus != .playing && ContinuousClock.now < deadline {
+
+        // Opening and validating the song precedes AVPlayerItem preparation. Give
+        // playback its own deadline and require progress on the original item.
+        let loadDeadline = ContinuousClock.now + .seconds(8)
+        while playback.phase == .loading, ContinuousClock.now < loadDeadline {
             try await Task.sleep(for: .milliseconds(25))
         }
-        try #require(playback.phase == .ready && playback.player.timeControlStatus == .playing)
+        try #require(playback.phase != .loading)
+        try #require(model.telegramBrowseSession(played.location) == login)
+        try #require(await opens.handles == [played.openPath])
+        try #require(playback.phase == .ready)
+        try #require(playback.current == played)
+        let player = playback.player
+        let item = try #require(player.currentItem)
+        let playDeadline = ContinuousClock.now + .seconds(8)
+        while playback.phase == .ready, player.currentItem === item, ContinuousClock.now < playDeadline {
+            if item.status == .readyToPlay, player.timeControlStatus == .playing, player.currentTime().seconds > 0.1 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try #require(playback.phase == .ready)
+        try #require(player.currentItem === item)
+        try #require(item.status == .readyToPlay)
+        try #require(player.timeControlStatus == .playing)
+        try #require(player.currentTime().seconds > 0.1)
 
         let playlists = model.localPlaylists
         let selected = try #require(playback.playlistTrack)
@@ -178,15 +206,20 @@ struct TelegramMusicCacheTests {
         await playlists.waitForPersistence()
         let saved = try #require(playlists.playlists.first)
         #expect(saved.tracks.map(\.recordingKey) == [selected.recordingKey, waiting.recordingKey])
-        #expect(playback.current == played && playback.queue == [played, queued, later])
+        #expect(playback.current == played)
+        #expect(playback.queue == [played, queued, later])
         #expect(await opens.handles == [played.openPath])
 
         #expect(capacityChecks == 0)
-        #expect(model.transfers.isEmpty && model.offlineCacheJob == nil)
-        #expect(model.telegramMusicStage == nil && model.musicCapture == nil)
+        #expect(model.transfers.isEmpty)
+        #expect(model.offlineCacheJob == nil)
+        #expect(model.telegramMusicStage == nil)
+        #expect(model.musicCapture == nil)
         #expect(model.musicOwners.generation(id, refresh: true) == nil)
-        #expect(!store.hasAdmittedWriter && !store.pendingRemoval)
-        #expect(store.entries.isEmpty && store.usedBytes == 0)
+        #expect(!store.hasAdmittedWriter)
+        #expect(!store.pendingRemoval)
+        #expect(store.entries.isEmpty)
+        #expect(store.usedBytes == 0)
         for directory in [".staging", "entries"] {
             #expect(try FileManager.default.contentsOfDirectory(atPath: cache.appending(path: directory).path).isEmpty)
         }

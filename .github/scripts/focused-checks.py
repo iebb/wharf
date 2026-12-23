@@ -27,7 +27,24 @@ CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
 COMBINED = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [combined] [music]')
 MUSIC = COMBINED or (TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]'))
 RETAINED = MUSIC and '[retained]' in MESSAGE
-ALLOWED = MUSIC and '[allowed]' in MESSAGE
+CONTROL = MUSIC and '[compare]' in MESSAGE and sys.argv[1:] == ['control']
+ALLOWED = CONTROL or MUSIC and '[allowed]' in MESSAGE
+SAVES = MUSIC and '[saves]' in MESSAGE and not CONTROL
+SAVE_METHODS = {
+    'TelegramMusicCacheTests': (
+        'playPlaylistAddAndUnplayedQueueEntriesNeverStartCacheTransfers()',
+        'exactExportVerifiedReadbackAndDuplicateAcrossProjections()',
+        'newlyRestrictedReadRetiresPreviousRendition()',
+        'refusedMissingOrChangedReleaseNeverPublishes()',
+        'completeButShorterRecordingNeverPublishes()',
+        'invalidAudioAndSameLengthStageCorruptionNeverPublish()',
+    ),
+    'TelegramMusicDownloadTests': (
+        'exactSelectionThroughKeepBothQueueAndColdLocalReadback()',
+        'revalidatesAfterStagingAndNeverOverwrites(_:)',
+        'damagedBytesAreNotMusicEvenWithMatchingSizeAndTitle()',
+    ),
+}
 COLD = CACHE or (MUSIC and sys.argv[1:] == ['cold'])
 if MUSIC:
     SUITES[TOPIC] = {
@@ -35,8 +52,8 @@ if MUSIC:
                 'TelegramMusicDownloadTests', 'CachedMusicReleaseUITests'),
         'ui': ('LocalPlaylistScreens',),
     }
-if ALLOWED:
-    SUITES[TOPIC]['app'] = ('TelegramMusicCacheTests', 'TelegramMusicDownloadTests')
+if ALLOWED or SAVES:
+    SUITES[TOPIC]['app'] = tuple(SAVE_METHODS)
 if RETAINED:
     SUITES[TOPIC]['app'] = ('TelegramMusicCacheTests',)
 if COLD:
@@ -91,7 +108,7 @@ def failure_locations(output, files):
 
 
 def package():
-    if COMBINED and '[cancel]' in MESSAGE:
+    if MUSIC and '[cancel]' in MESSAGE:
         # Only the unfinished cancellation matrix; other permissions already passed.
         options = ['--package-path', 'Packages/WharfTelegram', '--disable-automatic-resolution', '-j', '3']
         build('swift', 'build', '--build-tests', *options)
@@ -102,7 +119,7 @@ def package():
         if tests.returncode or not counts or int(counts[-1]) != 1:
             failure_locations(output, {'MusicExportTests.swift'})
             raise SystemExit('Permission cancellation matrix failed or incomplete')
-        print('Permission cancellation matrix passed: 3 responses across 3 login states')
+        print('Permission cancellation: selected parameterized method passed')
         return
     if TOPIC != 'Directory':
         raise SystemExit('Unexpected package check')
@@ -150,6 +167,8 @@ def verify(result, suites, target):
 
     passed = dict.fromkeys(suites, 0)
     other = dict.fromkeys(suites, 0)
+    methods = {suite: set() for suite in suites}
+    expanded = set()
 
     def visit(node, parents=frozenset()):
         kind = (node.get('nodeType') or '').lower()
@@ -166,6 +185,13 @@ def verify(result, suites, target):
         if len(parents) != 1:
             raise SystemExit('Unexpected test suite')
         suite, = parents
+        if suite in SAVE_METHODS:
+            label = ' '.join(node.get(key) or '' for key in ('name', 'nodeIdentifier', 'nodeIdentifierURL'))
+            for method in SAVE_METHODS[suite]:
+                if method.partition('(')[0] in label:
+                    methods[suite].add(method)
+            if kind == 'test case run' and suite == 'TelegramMusicDownloadTests' and not children:
+                expanded.add(label)
         # Count parameterized runs once, at the leaves.
         outcome = (node.get('result') or '').lower()
         if outcome == 'passed':
@@ -180,7 +206,21 @@ def verify(result, suites, target):
     for suite in suites:
         print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
     if MUSIC and not COLD:
-        if ALLOWED and target == 'WharfTests':
+        if CONTROL:
+            return (cases == 2 and summary['failedTests'] == 2 and not summary['passedTests']
+                    and not summary['skippedTests'] and not summary.get('expectedFailures', 0)
+                    and not any(passed.values()) and all(n == 1 for n in other.values())
+                    and methods == {'TelegramMusicCacheTests': {SAVE_METHODS['TelegramMusicCacheTests'][1]},
+                                    'TelegramMusicDownloadTests': {SAVE_METHODS['TelegramMusicDownloadTests'][0]}})
+        if SAVES and target == 'WharfTests':
+            if methods != {suite: set(expected) for suite, expected in SAVE_METHODS.items()}:
+                return False
+            if passed['TelegramMusicCacheTests'] != len(SAVE_METHODS['TelegramMusicCacheTests']):
+                return False
+            # Xcode can group the nine post-write mutation cases under the same method.
+            if (passed['TelegramMusicDownloadTests'], len(expanded)) not in ((3, 0), (11, 9)):
+                return False
+        elif ALLOWED and target == 'WharfTests':
             if passed != {'TelegramMusicCacheTests': 1, 'TelegramMusicDownloadTests': 1}:
                 return False
         elif RETAINED and target == 'WharfTests':
@@ -283,6 +323,7 @@ def save_steps(device, output):
         data = Path(root.stdout.decode().strip())
         if data.is_absolute() and device.upper() in data.as_posix().upper().split('/'):
             folder = data / 'Library/Caches'
+    checkpoints = {}
     for mode in ('cache', 'download'):
         seen = []
         for step in ('admission', 'permission', 'written', 'inspectStart', 'loaded', 'tracks', 'tags', 'inspected',
@@ -293,6 +334,8 @@ def save_steps(device, output):
             if (folder and (folder / name).is_file()) or name.encode() in output.splitlines():
                 seen.append(step)
         print('Save checkpoints: ' + mode + ': ' + (', '.join(seen) or 'none'))
+        checkpoints[mode] = set(seen)
+    return checkpoints
 
 
 def simulator(lane):
@@ -316,7 +359,7 @@ def simulator(lane):
         if lane == 'ui':
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        result = TEMP / ('Cold.xcresult' if COLD else f'Focused-{lane}.xcresult')
+        result = TEMP / ('Control.xcresult' if CONTROL else 'Cold.xcresult' if COLD else f'Focused-{lane}.xcresult')
         cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
         if ALLOWED:
@@ -325,6 +368,9 @@ def simulator(lane):
         if RETAINED:
             cases['TelegramMusicCacheTests'] = '/newlyRestrictedReadRetiresPreviousRendition()'
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
+        if SAVES and lane == 'app':
+            selected = [f'-only-testing:{target}/{suite}/{method}' for suite, methods in SAVE_METHODS.items()
+                        for method in methods]
         if COLD and lane == 'ui':
             selected = [f'-only-testing:{target}/OfflineMusicScreens/testColdCopies']
         elif lane == 'ui' and (MUSIC or TOPIC == 'Playlist'):
@@ -337,7 +383,18 @@ def simulator(lane):
                                 'never', '-resultBundlePath', result, *selected],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if ALLOWED and lane == 'app':
-            save_steps(device, tests.stdout)
+            stages = save_steps(device, tests.stdout)
+            if CONTROL:
+                print('Previous reader only; not a candidate test result')
+                # A red control is useful only when both selected operations actually crossed
+                # authorization, completed the file and failed at the end of the old read loop.
+                if not verify(result, suites, target) or not tests.returncode or not all(
+                        {'permission', 'written', 'inspected', 'buffer'} <= path and
+                        {'readFailedAtLength', 'readFailedAfterLength'} & path and
+                        'published' not in path for path in stages.values()):
+                    raise SystemExit('Prior end-of-file failure not established')
+                print('Previous reader reproduced both final read errors')
+                return
         # Export first, even after a failed test or if the result tree cannot be verified.
         complete = lane != 'ui' or screens(result, suites)
         if tests.returncode:
@@ -356,15 +413,34 @@ def overlay(name, reverse=False):
 
 try:
     lane = sys.argv[1]
-    if lane == 'package' or (COMBINED and lane == 'app' and '[cancel]' in MESSAGE):
+    if CONTROL:
+        overlay('previous-reader')
+        try:
+            original = subprocess.check_output(['git', 'rev-parse', ':Wharf/TelegramMusicCache.swift']).strip()
+            if original != b'18b7a97703d7ddc36a92c728455c9aaff9cdc675':
+                raise SystemExit('Unexpected control reader')
+            overlay('save-stages')
+            try:
+                simulator('app')
+            finally:
+                overlay('save-stages', reverse=True)
+        finally:
+            overlay('previous-reader', reverse=True)
+    elif lane == 'package' or (COMBINED and not SAVES and lane == 'app' and '[cancel]' in MESSAGE):
         # Reuse the combined runner's first step only for the outstanding
         # permission matrix. The retained-copy app and upgrade are separate.
         package()
     elif MUSIC and lane == 'ui':
         # Separate simulator installations and result bundles. The deliberately
         # delayed sample and the network-denied copy probe never run together.
-        overlay('player-waits')
         failed = False
+        if SAVES and '[cancel]' in MESSAGE:
+            try:
+                package()
+            except (SystemExit, Exception):
+                print('Cancellation matrix incomplete')
+                failed = True
+        overlay('player-waits')
         try:
             simulator('ui')
         except (SystemExit, Exception):
@@ -385,6 +461,13 @@ try:
         if lane not in ('app', 'ui'):
             raise SystemExit('Unknown lane')
         incomplete = False
+        if SAVES and lane == 'app' and '[compare]' in MESSAGE:
+            print('Previous reader: one permitted song through each option', flush=True)
+            if subprocess.run([sys.executable, '-I', '-B', __file__, 'control']).returncode:
+                print('Previous reader comparison incomplete')
+                incomplete = True
+            subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True)
+            print('Candidate reader: fresh installation without probes', flush=True)
         tracing = ALLOWED and lane == 'app'
         if tracing:
             overlay('save-stages')
@@ -404,7 +487,7 @@ try:
             sha = os.environ['GITHUB_SHA']
             if not re.fullmatch('[a-f0-9]{40}', sha):
                 raise SystemExit('Invalid public commit')
-            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=9',
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=10',
                             'https://github.com/iebb/wharf.git', sha], check=True,
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

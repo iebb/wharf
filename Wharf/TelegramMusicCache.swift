@@ -199,10 +199,16 @@ struct TelegramMusicSave {
                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_384) else {
                 throw OfflinePlaybackStoreError.invalidPayload
             }
+            // A read starting at EOF can throw instead of yielding an empty
+            // buffer. Never request frames beyond the declared recording, or
+            // treat a read error within it as normal completion.
             var frames: AVAudioFramePosition = 0
-            while true {
+            while frames < expected {
                 try Task.checkCancellation()
-                try audio.read(into: buffer, frameCount: buffer.frameCapacity)
+                let remaining = expected - frames
+                let count = AVAudioFrameCount(min(remaining, AVAudioFramePosition(buffer.frameCapacity)))
+                try audio.read(into: buffer, frameCount: count)
+                guard buffer.frameLength <= count else { throw OfflinePlaybackStoreError.invalidPayload }
                 if buffer.frameLength == 0 { break }
                 frames += AVAudioFramePosition(buffer.frameLength)
             }
