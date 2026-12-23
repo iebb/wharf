@@ -118,6 +118,7 @@ final class LocalPlaylistScreens: XCTestCase {
         tap("playlist-edit")
         visible(app.buttons["playlist-done-editing"].firstMatch)
         XCTAssertEqual(buttons("playlist-remove-").count, 2)
+        try verifyPlayingInEditor()
         capture("09b-Edit-During-Second")
         tap("playlist-done-editing")
         tap("playlist-back")
@@ -153,11 +154,19 @@ final class LocalPlaylistScreens: XCTestCase {
         tap("playlist-index-done")
         tap("Open Now Playing")
         current(local, state: "Paused")
+        XCTAssertEqual(try clock().length, 112)
         tap("Up Next")
+        XCTAssertTrue(app.buttons["Up Next"].firstMatch.isSelected)
+        visible(app.buttons["Edit Up Next"].firstMatch)
+        let remaining = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Lantern Row' AND value == '1 of 1'"))
+        visible(remaining.firstMatch)
+        XCTAssertEqual(remaining.count, 1)
         capture("11-Queue-After-Deletion")
         tap("Cover")
         tap("Next")
         current(remote, state: "Paused")
+        XCTAssertEqual(try clock().length, 150)
+        XCTAssertFalse(app.buttons["Next"].firstMatch.isEnabled)
         capture("12-Second-Paused-After-Deletion")
         tap("Play Lantern Row")
         current(remote)
@@ -488,6 +497,31 @@ final class LocalPlaylistScreens: XCTestCase {
         XCTAssertEqual(row.value as? String, count == 1 ? "1 track" : "\(count) tracks")
         row.tap()
         checkPlaylistTitle()
+    }
+
+    func verifyPlayingInEditor() throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
+        var first: (item: Int, second: Int)?
+        repeat {
+            let tree = try app.snapshot()
+            @MainActor func containsDone(_ node: any XCUIElementSnapshot) -> Bool {
+                if node.identifier == "playlist-done-editing", node.isEnabled, !node.frame.isEmpty { return true }
+                for child in node.children where containsDone(child) { return true }
+                return false
+            }
+            guard containsDone(tree) else { return XCTFail("Editor closed before progress was confirmed") }
+            if let stamp = tree.children.first(where: { $0.identifier.hasPrefix("playlistClock:") })?.identifier {
+                let fields = stamp.split(separator: ":")
+                if fields.count == 3, let item = Int(fields[1]), let second = Int(fields[2]) {
+                    if let first {
+                        XCTAssertEqual(item, first.item)
+                        if second >= first.second + 2 { return }
+                    } else { first = (item, second) }
+                } else if first != nil { return XCTFail("Playback stopped during Edit") }
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        XCTFail("No advancing playback during Edit")
     }
 
     func checkPlaylistTitle() {
