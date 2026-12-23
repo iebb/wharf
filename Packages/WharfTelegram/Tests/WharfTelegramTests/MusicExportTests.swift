@@ -26,9 +26,14 @@ private actor ExportProbe: TLClientTransport {
     private(set) var peers = 0
     private(set) var files = 0
 
-    init(_ change: Change, message: TL.Message) { self.change = change; original = message }
+    let beforeReply: (@Sendable () async -> Void)?
+
+    init(_ change: Change, message: TL.Message, beforeReply: (@Sendable () async -> Void)? = nil) {
+        self.change = change; original = message; self.beforeReply = beforeReply
+    }
 
     func send(_ requestBody: Data) async throws -> Data {
+        await beforeReply?()
         let method = requestBody.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         switch UInt32(littleEndian: method) {
         case 0xe470bcfd: // messages.getPeerDialogs
@@ -117,6 +122,45 @@ private extension TelegramService {
         let peers = await probe.peers
         #expect(files == (change == .none || change == .expiredThenProtected || change == .fileRefused ? 1 : 0))
         #expect(peers == (change == .none || change == .expiredThenProtected ? 2 : 1))
+    }
+
+    enum Login: CaseIterable, Sendable { case current, switched, relinked }
+
+    @Test(arguments: [ExportProbe.Change.protectedPeer, .protectedMessage, .none], Login.allCases)
+    func cancelledReplyRetiresOnlyCurrentLoginExports(_ change: ExportProbe.Change, _ login: Login) async throws {
+        let service = SessionBoundaryTests().service()
+        await service.testMusicOwner(42)
+        let peer = CoreTests().peer
+        let message = CoreTests().document([.documentAttributeAudio(TL.DocumentAttributeAudio(duration: 6))])
+        let reference = try #require(TelegramService.mapMedia(message, folder: TelegramFolder(peer: peer), protected: false))
+        let song = await service.remember(reference)
+        let log = Restrictions()
+        let observer = log.observe(await service.fixtureConnectionID)
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let probe = ExportProbe(change, message: message) { [weak service] in
+            if login != .current {
+                await service?.testMusicOwner(login == .switched ? 43 : 42, advance: login == .relinked)
+                _ = await service?.remember(reference)
+            }
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        await service.installExportProbe(probe, peer: peer)
+        let task = Task {
+            if change == .protectedPeer { _ = try await service.chat(peer) }
+            else { _ = try await service.item(song.id, expectedAccountID: 42) }
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        let cached = await service.mediaCache[song.id]?.item
+        let chat = await service.chatCache[peer.key]
+        #expect(cached?.isProtected == false && chat?.isProtected != true)
+        if login == .current && change != .none {
+            #expect(log.events.count == 1 && song.audio?.rendition?.isCurrent == false)
+            let event = try #require(log.events.first)
+            #expect(event.owner == 42 && event.messageID == (change == .protectedPeer ? nil : song.id.messageID))
+        } else {
+            #expect(log.events.isEmpty && cached?.audio?.rendition?.isCurrent == true)
+            if login == .current { #expect(cached?.audio?.rendition === song.audio?.rendition) }
+        }
     }
 
     @Test func ordinaryOpenWithdrawsOldCopiesButKeepsProtectedPreviewAndAllowsANewListing() async throws {
