@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,7 @@ const (
 // removes the stream. Concurrent End callers must join the same fd owner.
 var musicSlot *musicCapture
 
-// Only the disposable simulator capture phase requests refusal diagnostics.
+// Only host-side capture tests collect refusal diagnostics.
 // The observer never participates in a capture decision or retains a request.
 type musicReplay struct {
 	first atomic.Pointer[musicRefusal]
@@ -112,7 +113,8 @@ func MusicCaptureBegin(id string, fd int, size int64) bool {
 		return false
 	}
 	var replay *musicReplay
-	if os.Getenv("WHARF_REPLAY_PHASE") == "capture" {
+	// GOOS is constant: neither iOS archive includes the test environment probe.
+	if runtime.GOOS != "ios" && os.Getenv("WHARF_REPLAY_PHASE") == "capture" {
 		if device := os.Getenv("SIMULATOR_UDID"); device != "" && strings.EqualFold(device, os.Getenv("WHARF_REPLAY_DEVICE")) {
 			replay = &musicReplay{}
 		}

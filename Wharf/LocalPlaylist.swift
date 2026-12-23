@@ -203,6 +203,14 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
         return draftBinding.session == login && draftBinding.isCurrent()
     }
 
+    /// A channel or supergroup can regain its peer through ordinary browsing.
+    /// Never suggest a source for a masked row or infer one from a failed open.
+    @MainActor func needsSourceChat(in model: AppModel) -> Bool {
+        guard case .telegram(let message) = source, message.kind == .channel,
+              draftBinding == nil, !model.offline, isCurrent(in: model) else { return false }
+        return message.chat(in: model) == nil
+    }
+
     @MainActor func saved(in model: AppModel) throws -> Self {
         guard valid, isCurrent(in: model), isTelegram ? draftBinding != nil : localIssue(root: model.localRoot) == nil else {
             throw LocalPlaylistError.unavailable
