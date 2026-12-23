@@ -531,14 +531,77 @@ struct TelegramPasswordStep: View {
 
 // MARK: - Settings
 
+/// Locations and account settings confirm the same login, not just a reusable
+/// connection UUID. A notice never needs a track title, path or chat name.
+@MainActor
+struct TelegramDeparture {
+    let connection: Connection
+    let removing: Bool
+    let session: TelegramBrowseSession?
+
+    init(_ connection: Connection, removing: Bool, in model: AppModel) {
+        self.connection = connection
+        self.removing = removing
+        session = model.telegramBrowseSession(.connection(connection.id))
+    }
+
+    func isCurrent(in model: AppModel) -> Bool {
+        connection.service == .telegram && model.connections.filter({ $0.id == connection.id }) == [connection]
+            && !model.telegramCache.closing.contains(connection.id)
+            && model.telegramBrowseSession(.connection(connection.id)) == session
+    }
+
+    var title: Text { removing ? Text("Remove “\(connection.name)”?") : Text("Sign Out of Telegram?") }
+    var action: LocalizedStringKey { removing ? "Remove Connection" : "Sign Out" }
+
+    func message(in model: AppModel) -> String {
+        guard isCurrent(in: model) else { return "" }
+        var sentences = [removing
+            ? String(localized: "This removes the saved connection from Wharf.")
+            : String(localized: "You'll need to sign in again to browse this account in Wharf.")]
+        if PlayedMusicPolicy.manualAvailable,
+           let owner = model.musicOwner(connection.id, create: false, refresh: false),
+           model.offlinePlayback.entries.contains(where: { $0.mediaKind == .audio && $0.scope.hasPrefix(owner) }) {
+            sentences.append(String(localized: "Wharf will remove this account’s cached tracks from this device."))
+        }
+        if model.localPlaylists.hasTracks(from: connection.id) {
+            sentences.append(String(localized: "Your playlists will no longer include tracks from this account."))
+        }
+        sentences.append(String(localized: "Files you downloaded or copied elsewhere will stay there."))
+        return sentences.joined(separator: " ")
+    }
+}
+
+extension View {
+    @MainActor func telegramDepartureDialog(_ request: Binding<TelegramDeparture?>, in model: AppModel,
+                                            confirm: @escaping @MainActor (TelegramDeparture) async -> Void) -> some View {
+        let presented = Binding(get: { request.wrappedValue?.isCurrent(in: model) == true },
+                                set: { if !$0 { request.wrappedValue = nil } })
+        return confirmationDialog(request.wrappedValue?.title ?? Text(""), isPresented: presented,
+                                  titleVisibility: .visible, presenting: request.wrappedValue) { departure in
+            Button(departure.action, role: .destructive) {
+                Task { @MainActor in
+                    guard departure.isCurrent(in: model) else { return }
+                    await confirm(departure)
+                }
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: { departure in
+            Text(verbatim: departure.message(in: model))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSessionChanged)) { note in
+            if let id = note.object as? UUID, request.wrappedValue?.connection.id == id { request.wrappedValue = nil }
+        }
+    }
+}
+
 struct TelegramSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dismiss) private var dismiss
     let connection: Connection
     let account: TelegramAccount
-    @State private var confirmSignOut = false
-    @State private var confirmRemove = false
+    @State private var departure: TelegramDeparture?
     @State private var working = false
     @State private var failed = false
 
@@ -563,11 +626,11 @@ struct TelegramSettingsView: View {
                     .foregroundStyle(WharfColor.mutedForeground)
             }
             Section {
-                Button("Sign Out", role: .destructive) { confirmSignOut = true }
+                Button("Sign Out", role: .destructive) { confirm(removing: false) }
                     .disabled(model.localPlaylists.isRestoring || model.localPlaylists.isSaving)
             }
             Section {
-                Button("Remove Connection", role: .destructive) { confirmRemove = true }
+                Button("Remove Connection", role: .destructive) { confirm(removing: true) }
                     .disabled(model.localPlaylists.isRestoring || model.localPlaylists.isSaving)
             }
         }
@@ -575,29 +638,18 @@ struct TelegramSettingsView: View {
         .navigationTitle(connection.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-        .confirmationDialog("Sign Out of Telegram?", isPresented: $confirmSignOut, titleVisibility: .visible) {
-            Button("Sign Out", role: .destructive) { Task { await signOut(removing: false) } }
-            Button("Cancel", role: .cancel) { }
-        } message: {
-            if model.localPlaylists.hasTracks(from: connection.id) {
-                Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there. Your playlists will no longer include tracks from this account.")
-            } else {
-                Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
-            }
-        }
-        .confirmationDialog("Remove “\(connection.name)”?", isPresented: $confirmRemove, titleVisibility: .visible) {
-            Button("Remove Connection", role: .destructive) { Task { await signOut(removing: true) } }
-            Button("Cancel", role: .cancel) { }
-        } message: {
-            if model.localPlaylists.hasTracks(from: connection.id) {
-                Text("This removes the saved connection from Wharf. Files stored there stay where they are. Your playlists will no longer include tracks from this account.")
-            } else {
-                Text("This removes the saved connection from Wharf. Files stored there stay where they are.")
-            }
+        .telegramDepartureDialog($departure, in: model) { request in
+            await signOut(removing: request.removing)
         }
         .alert("Couldn't Sign Out", isPresented: $failed) {
             Button("OK", role: .cancel) { }
         } message: { Text("Couldn't sign out of Telegram. Try again.") }
+    }
+
+    private func confirm(removing: Bool) {
+        let request = TelegramDeparture(connection, removing: removing, in: model)
+        guard request.isCurrent(in: model), request.session?.ownerID == account.userID else { dismiss(); return }
+        departure = request
     }
 
     private func signOut(removing: Bool) async {

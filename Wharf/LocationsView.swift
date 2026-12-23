@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct LocationsView: View {
-    @State private var telegramSignOut: Connection?
+    @State private var telegramSignOut: TelegramDeparture?
     @State private var telegramError: String?
     @State private var showRemovalError = false
     @State private var showSampleRemovalError = false
@@ -176,9 +176,10 @@ struct LocationsView: View {
             }
             if connection.service == .telegram {
                 Button("Sign Out", role: .destructive) {
+                    let request = TelegramDeparture(connection, removing: false, in: model)
                     Task {
                         await model.localPlaylists.waitForPersistence()
-                        if model.connections.contains(connection) { telegramSignOut = connection }
+                        if request.isCurrent(in: model) { telegramSignOut = request }
                     }
                 }
             } else {
@@ -605,22 +606,10 @@ struct LocationsView: View {
 
     private func withTelegramDialogs(_ content: some View) -> some View {
         content
-        .confirmationDialog("Sign Out of Telegram?", isPresented: Binding(get: { telegramSignOut != nil }, set: { if !$0 { telegramSignOut = nil } }), titleVisibility: .visible) {
-            Button("Sign Out", role: .destructive) {
-                guard let connection = telegramSignOut else { return }
-                telegramSignOut = nil
-                Task {
-                    do { viewer.forget(.connection(connection.id)); try await model.signOutTelegram(connection, removing: false) }
-                    catch { telegramError = "Couldn't sign out of Telegram. Try again." }
-                }
-            }
-            Button("Cancel", role: .cancel) { telegramSignOut = nil }
-        } message: {
-            if let connection = telegramSignOut, model.localPlaylists.hasTracks(from: connection.id) {
-                Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there. Your playlists will no longer include tracks from this account.")
-            } else {
-                Text("You'll need to sign in again to browse this account in Wharf. Files you've copied to other locations will stay there.")
-            }
+        .telegramDepartureDialog($telegramSignOut, in: model) { request in
+            viewer.forget(.connection(request.connection.id))
+            do { try await model.signOutTelegram(request.connection, removing: false) }
+            catch { telegramError = "Couldn't sign out of Telegram. Try again." }
         }
         .alert("Couldn't Sign Out", isPresented: Binding(get: { telegramError != nil }, set: { if !$0 { telegramError = nil } })) {
             Button("OK", role: .cancel) { telegramError = nil }

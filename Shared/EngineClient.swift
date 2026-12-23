@@ -52,9 +52,12 @@ struct EngineRequest: Codable, Sendable {
     /// Native Telegram sends only. Never serialize the confirmed owner into
     /// engine JSON, transfer history or any diagnostics from the Go bridge.
     var expectedTelegramAccountID: Int64? = nil
-    /// Native listing and playback only. Never cross the Go/JSON boundary.
+    /// Native Telegram operations only. Never cross the Go/JSON boundary.
     var telegramBrowseSession: TelegramBrowseSession? = nil
     var expectedAudio: EngineAudioMetadata? = nil
+    #if !WHARF_SHARE_EXTENSION
+    var telegramMusicDownload: TelegramMusicDownload? = nil
+    #endif
 
     enum CodingKeys: String, CodingKey {
         case op, spec, path, newPath, isDir, action, src, dst, srcPath, dstPath, replace, id
@@ -197,6 +200,10 @@ struct EngineData: Codable, Sendable {
     var mailboxes: [String]?
     var emailAttachments: [EmailEngineItem]?
     var openedAudio: EngineAudioMetadata? = nil
+    #if !WHARF_SHARE_EXTENSION
+    /// File actually installed by the native no-replace commit, not a later occupant.
+    var telegramDownloadIdentity: DownloadFileIdentity? = nil
+    #endif
 
     enum CodingKeys: String, CodingKey {
         case items, fingerprint, hostKey, algorithm, id, state, bytes, total, hasTotal, error, code

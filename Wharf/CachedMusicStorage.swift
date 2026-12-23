@@ -4,11 +4,11 @@ import SwiftUI
 /// Asking for a change never writes through the picker. In particular, querying
 /// the effect of a lower limit must not fence a writer or evict any tracks.
 enum CachedMusicConfirmation: Equatable {
-    case turnOff, reduce(Int64), clear
+    case turnOff, reduce(Int64), stopTransfer(Int64), clear
 
-    @MainActor static func changingLimit(to bytes: Int64, in store: OfflinePlaybackStore) -> Self? {
+    @MainActor static func changingLimit(to bytes: Int64, in store: OfflinePlaybackStore, stopsTransfer: Bool = false) -> Self? {
         guard bytes < store.limitBytes else { return nil }
-        if bytes == 0 { return store.canClear || store.pendingRemoval ? .turnOff : nil }
+        if bytes == 0 { return store.canClear || store.pendingRemoval || stopsTransfer ? .turnOff : nil }
         // The store trims published copies, not the reported usage (which can
         // include a stage or an already retired copy held by the player).
         if store.loadFailed { return .reduce(bytes) }
@@ -17,13 +17,15 @@ enum CachedMusicConfirmation: Equatable {
             if entry.byteCount > remaining { return .reduce(bytes) }
             remaining -= entry.byteCount
         }
-        return nil
+        // Lowering the limit also fences a transfer even when all published
+        // tracks fit. Don't tell the user we'll be removing tracks in this case.
+        return stopsTransfer ? .stopTransfer(bytes) : nil
     }
 
     var title: Text {
         switch self {
         case .turnOff: Text("Turn Off Music Caching?")
-        case .reduce(let bytes): Text("Reduce Music Cache to \(PlaybackCacheLimit.formattedBytes(bytes))?")
+        case .reduce(let bytes), .stopTransfer(let bytes): Text("Reduce Music Cache to \(PlaybackCacheLimit.formattedBytes(bytes))?")
         case .clear: Text("Clear Music Cache?")
         }
     }
@@ -31,24 +33,26 @@ enum CachedMusicConfirmation: Equatable {
     var action: LocalizedStringKey {
         switch self {
         case .turnOff: "Turn Off and Clear"
-        case .reduce: "Reduce Limit"
+        case .reduce, .stopTransfer: "Reduce Limit"
         case .clear: "Clear Music Cache"
         }
     }
 
-    func message(playing: Bool) -> Text {
-        switch self {
+    func message(playing: Bool, stopsTransfer: Bool) -> String {
+        let message: String = switch self {
         case .turnOff:
-            playing
-                ? Text("Wharf will clear cached music and stop caching tracks. Your files and downloads won’t change. The current track will keep playing.")
-                : Text("Wharf will clear cached music and stop caching tracks. Your files and downloads won’t change.")
+            String(localized: "Wharf will clear cached music. Your downloads, original files, history and playlists won’t change.")
         case .reduce:
-            Text("Wharf will remove some cached tracks to make room. Your files and downloads won’t change.")
+            String(localized: "Wharf will remove some cached tracks to make room. Your downloads won’t change.")
+        case .stopTransfer:
+            String(localized: "Your downloads won’t change.")
         case .clear:
-            playing
-                ? Text("This removes temporary copies, not your files or downloads. Music caching stays on. The current track will keep playing.")
-                : Text("This removes temporary copies, not your files or downloads. Music caching stays on.")
+            String(localized: "This removes only cached music. Your downloads, original files, history and playlists won’t change.")
         }
+        var sentences = [message]
+        if stopsTransfer { sentences.append(String(localized: "This also stops the current cache transfer.")) }
+        if playing { sentences.append(String(localized: "The current track will keep playing.")) }
+        return sentences.joined(separator: " ")
     }
 }
 
@@ -70,7 +74,7 @@ struct CachedMusicStorage: View {
             if placement != .list {
                 settingsHeader("Music Cache")
                 limitPicker
-                footnote("Wharf can cache music you stream from WebDAV servers. If the copy is incomplete, Wharf may fetch the current track once more over Wi-Fi. It skips this extra transfer on cellular and in Low Data Mode.")
+                footnote("Playing a track doesn’t cache it. Choose Cache for Offline Playback in the track’s menu.")
                 settingsSeparator()
             }
             usage
@@ -98,6 +102,7 @@ struct CachedMusicStorage: View {
                             .foregroundStyle(.tertiary).accessibilityHidden(true)
                     }
                     .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
@@ -111,6 +116,7 @@ struct CachedMusicStorage: View {
                         .foregroundStyle(WharfColor.error)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
                 }
@@ -118,7 +124,7 @@ struct CachedMusicStorage: View {
                 .accessibilityIdentifier("clear-music-cache")
             }
             if placement != .list {
-                footnote("Wharf may remove tracks you haven’t played recently to make room. Your device can also clear the cache. To keep a file, choose Download… in its original folder.")
+                footnote("Wharf or your device may remove cached tracks to free up space. To keep a file, choose Download… in the original track’s menu.")
             }
         }
         .onAppear { model.reconcileCachedMusic() }
@@ -127,7 +133,8 @@ struct CachedMusicStorage: View {
             Button("Cancel", role: .cancel) { }
         } message: { request in
             let playback = viewer.playback
-            request.message(playing: !playback.isRoutedVideo && playback.player.timeControlStatus == .playing)
+            let playing = playback.offlineEntryID != nil && !playback.isRoutedVideo && playback.player.timeControlStatus == .playing
+            Text(verbatim: request.message(playing: playing, stopsTransfer: store.hasAdmittedWriter))
         }
     }
 
@@ -143,7 +150,7 @@ struct CachedMusicStorage: View {
 
     private var limitPicker: some View {
         Menu {
-            Picker("Cache Played Music", selection: limit) {
+            Picker("Music Cache Limit", selection: limit) {
                 ForEach(PlaybackCacheLimit.choices, id: \.self) { bytes in
                     PlaybackCacheLimit.label(bytes).tag(bytes)
                 }
@@ -152,12 +159,12 @@ struct CachedMusicStorage: View {
         } label: {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    Text("Cache Played Music").fixedSize()
+                    Text("Music Cache Limit").fixedSize()
                     Spacer(minLength: 8)
                     limitValue.fixedSize()
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Cache Played Music")
+                    Text("Music Cache Limit")
                     limitValue
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -169,10 +176,10 @@ struct CachedMusicStorage: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Cache Played Music")
+        .accessibilityLabel("Music Cache Limit")
         .accessibilityValue(PlaybackCacheLimit.label(store.limitBytes))
-        .accessibilityHint("Choose how much space Wharf can use for streamed music, or turn caching off.")
-        .accessibilityIdentifier("cache-played-music")
+        .accessibilityHint("Sets a space limit or turns music caching off.")
+        .accessibilityIdentifier("music-cache-limit")
     }
 
     private var limitValue: some View {
@@ -194,7 +201,7 @@ struct CachedMusicStorage: View {
 
     private var usage: some View {
         Group {
-            if let bytes = store.usedBytes {
+            if !store.loadFailed, let bytes = store.usedBytes {
                 if store.limitBytes > 0 {
                     Text("\(usageAmount(bytes)) of \(usageAmount(store.limitBytes)) used")
                         .accessibilityLabel("\(spoken(bytes)) of \(spoken(store.limitBytes)) used")
@@ -210,6 +217,7 @@ struct CachedMusicStorage: View {
         .foregroundStyle(SettingsColor.value)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 16)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .accessibilityFocused($usageFocused)
         .accessibilityIdentifier("music-cache-usage")
@@ -229,7 +237,7 @@ struct CachedMusicStorage: View {
     private var limit: Binding<Int64> {
         Binding(get: { store.limitBytes }, set: { bytes in
             guard bytes != store.limitBytes else { return }
-            if let request = CachedMusicConfirmation.changingLimit(to: bytes, in: store) {
+            if let request = CachedMusicConfirmation.changingLimit(to: bytes, in: store, stopsTransfer: store.hasAdmittedWriter) {
                 confirmation = request
             } else {
                 store.setLimit(bytes)
@@ -245,6 +253,17 @@ struct CachedMusicStorage: View {
         switch request {
         case .turnOff: store.setLimit(0)
         case .reduce(let bytes): store.setLimit(bytes)
+        case .stopTransfer(let bytes):
+            // A transfer can finish while its confirmation is on screen.
+            // Consent to stop it isn't consent to evict a published track.
+            if let eviction = CachedMusicConfirmation.changingLimit(to: bytes, in: store) {
+                Task { @MainActor in
+                    await Task.yield()
+                    if confirmation == nil { confirmation = eviction }
+                }
+                return
+            }
+            store.setLimit(bytes)
         case .clear:
             guard canClear else { return }
             store.clear()

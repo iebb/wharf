@@ -1,0 +1,358 @@
+#if DEBUG
+import AVFoundation
+import CryptoKit
+import Foundation
+import Testing
+@testable import Wharf
+@testable import WharfTelegram
+
+/// No registry, credential, preview, network or real session. The service
+/// receives the very same pinned arguments as the release transport.
+private actor MusicExportProbe: TelegramMusicExportService {
+    enum Change { case none, chat, message, topic, voice, absentToken, truncated, interrupted, restrictedRead, lateChat, lateItem, lateOwner, lateToken, lateRevision }
+    let chatValue: TelegramChat
+    let track: TelegramMediaItem
+    let bytes: Data
+    let change: Change
+    private(set) var chats = 0
+    private(set) var lookups = 0
+    private(set) var offsets: [Int64] = []
+
+    init(_ track: TelegramMediaItem, chat: TelegramChat, bytes: Data, change: Change = .none) {
+        self.track = track
+        self.chatValue = chat
+        self.bytes = bytes
+        self.change = change
+    }
+
+    func authorizationState() async -> TelegramAuthorizationState {
+        let owner: Int64 = change == .lateOwner && !offsets.isEmpty ? 202 : 101
+        return .signedIn(TelegramAccount(userID: owner, displayName: "Fixture"))
+    }
+
+    func chat(_ peer: TelegramPeer, expectedAccountID: Int64) async throws -> TelegramChat {
+        #expect(peer == track.id.folder.peer && expectedAccountID == 101)
+        chats += 1
+        var value = chatValue
+        value.isProtected = change == .chat || (change == .lateChat && chats > 1)
+        return value
+    }
+
+    func musicExportItem(_ id: TelegramMediaID, expectedAccountID: Int64, expectedAudioRevision: String,
+                         renditionID: UUID) async throws -> TelegramMediaItem {
+        #expect(id == track.id && expectedAccountID == 101)
+        #expect(expectedAudioRevision == track.audio?.revisionKey && renditionID == track.audio?.rendition?.id)
+        lookups += 1
+        var result = track
+        switch change {
+        case .message: result.isProtected = true
+        case .topic: result.id.folder.topicID = 99
+        case .voice: result.kind = .voice
+        case .absentToken: result.audio?.rendition = nil
+        case .lateItem where lookups > 1: result.id.messageID += 1
+        case .lateRevision where lookups > 1: result.audio?.revisionKey = "new edition"
+        case .lateToken where lookups > 1:
+            result.audio?.rendition = TelegramAudioRendition(accountID: 101, generation: 2, revision: expectedAudioRevision)
+        default: break
+        }
+        return result
+    }
+
+    func read(_ id: TelegramMediaID, offset: Int64, length: Int, purpose: TelegramReadPurpose,
+              expectedAccountID: Int64?, expectedAudioRevision: String?, rendition: TelegramAudioRendition?) async throws -> Data {
+        #expect(id == track.id && purpose == .export && expectedAccountID == 101)
+        #expect(expectedAudioRevision == track.audio?.revisionKey && rendition === track.audio?.rendition)
+        #expect(rendition?.isCurrent == true && lookups == 1)
+        #expect(length > 0 && length <= TelegramRangeServer.chunkSize)
+        offsets.append(offset)
+        if change == .interrupted && offset > 0 { throw TelegramError.network }
+        if change == .restrictedRead { throw TelegramError.protectedContent }
+        let count = change == .truncated ? length - 1 : length
+        return bytes.subdata(in: Int(offset)..<(Int(offset) + count))
+    }
+}
+
+@MainActor @Suite(.serialized, .timeLimit(.minutes(1)))
+struct TelegramMusicCacheTests {
+    private let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    private let id = UUID()
+    private var cache: URL { root.appending(path: "Private") }
+    private let chat = TelegramChat(peer: TelegramPeer(kind: .channel, id: 71622001, accessHash: 528910071),
+                                    kind: .supergroup, title: "Fictional room", isArchived: false, isForum: true,
+                                    isProtected: false, canSendMedia: false)
+
+    private func clean() {
+        UserDefaults.standard.removePersistentDomain(forName: id.uuidString)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func model(free: Int64 = 1_000_000_000) throws -> AppModel {
+        let model = AppModel(isolatedRoot: root)
+        let defaults = try #require(UserDefaults(suiteName: id.uuidString))
+        model.offlinePlayback = OfflinePlaybackStore(root: cache, defaults: defaults, capacity: { _ in free })
+        model.connections = [Connection(id: id, name: "Fixture", service: .telegram, address: "Test listener", port: nil,
+                                        user: "101", share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
+        model.rememberTelegramChat(chat, connection: id)
+        return model
+    }
+
+    private func song(seconds: Int = 2) async throws -> Data {
+        let file = root.appending(path: "Generated.m4a")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await DebugMediaFixtures.writeAudio(to: file, seconds: seconds, frequency: 330, tags: [])
+        return try Data(contentsOf: file)
+    }
+
+    private func track(_ count: Int, message: Int32 = 82159002, topic: Int32? = 11) -> TelegramMediaItem {
+        let folder = TelegramFolder(peer: chat.peer, topicID: topic)
+        let media = TelegramMediaID(folder: folder, messageID: message, attachment: "document:71293002")
+        let revision = "fixture first revision"
+        var audio = TelegramAudioMetadata(title: "Westward", artist: "Test Tones", revisionKey: revision)
+        audio.rendition = TelegramAudioRendition(accountID: 101, generation: 1, revision: revision)
+        return TelegramMediaItem(id: media, kind: .audio, fileName: "Same.m4a", originalName: "Same.m4a",
+                                 size: Int64(count), mimeType: "audio/mp4", date: Date(timeIntervalSince1970: 100),
+                                 hasThumbnail: false, isProtected: false, audio: audio)
+    }
+
+    private func file(_ item: TelegramMediaItem, in model: AppModel) throws -> FileRef {
+        let path = try TelegramRoute.folder(item.id.folder).component()
+        let location = LocationRef.connection(id)
+        let row = try TelegramEngineAdapter.engineItem(item, root: path, session: model.telegramBrowseSession(location))
+        return FileRef(row, location: location, directory: path)
+    }
+
+    private func request(_ item: TelegramMediaItem, in model: AppModel) throws -> TelegramMusicSave {
+        let listed = try file(item, in: model)
+        return try #require(TelegramMusicSave(file: listed, in: model))
+    }
+
+    @Test func exactExportVerifiedReadbackAndDuplicateAcrossProjections() async throws {
+        defer { clean() }
+        let model = try model()
+        let bytes = try await song(seconds: 45)
+        try #require(bytes.count > TelegramRangeServer.chunkSize)
+        var item = track(bytes.count)
+        item.duration = 45
+        item.fileName = "Same - \(item.id.messageID).m4a" // the listing disambiguated a duplicate label
+        let action = try request(item, in: model)
+        let provider = MusicExportProbe(item, chat: chat, bytes: bytes)
+        var progress: [Int64] = []
+        let saved = try await action.save(in: model, resolve: { provider }) { written, total in
+            #expect(!action.isCached(in: model) && total == Int64(bytes.count))
+            progress.append(written)
+        }
+        let offsets = stride(from: 0, to: bytes.count, by: TelegramRangeServer.chunkSize).map { Int64($0) }
+        #expect(await provider.offsets == offsets)
+        #expect(await provider.chats == 2)
+        #expect(await provider.lookups == 2)
+        #expect(progress == offsets + [Int64(bytes.count)])
+        #expect(saved.revision == SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        #expect(saved.musicInfo?.title == "Westward" && saved.musicInfo?.artist == "Test Tones")
+        #expect(action.isCached(in: model))
+        let encoded = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
+        for forbidden in ["tg1-", "71622001", "528910071", "82159002", "document:", "71293002", "fixture first revision", chat.title] {
+            #expect(!encoded.contains(forbidden))
+        }
+        let cold = try self.model()
+        #expect(cold.cachedMusicEntries.map(\.id) == [saved.id])
+        let lease = try cold.offlinePlayback.acquire(saved.id)
+        let url = try lease.validatedURL()
+        #expect(try Data(contentsOf: url) == bytes)
+        let decoded = try AVAudioFile(forReading: url)
+        decoded.framePosition = decoded.length / 2
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: decoded.processingFormat, frameCapacity: 1024))
+        try decoded.read(into: buffer)
+        #expect(buffer.frameLength > 0)
+        decoded.close()
+        lease.release()
+        let same = try request(track(bytes.count, topic: nil), in: cold)
+        #expect(same.isCached(in: cold))
+        await #expect(throws: OfflinePlaybackStoreError.duplicate) {
+            _ = try await same.save(in: cold, resolve: { Issue.record("Duplicate opened the service"); return provider }) { _, _ in }
+        }
+        let otherItem = track(bytes.count, message: 33)
+        let other = try request(otherItem, in: cold)
+        #expect(!other.isCached(in: cold))
+        let second = MusicExportProbe(otherItem, chat: chat, bytes: bytes)
+        let distinct = try await other.save(in: cold, resolve: { second }) { _, _ in }
+        #expect(distinct.scope != saved.scope && cold.cachedMusicEntries.count == 2)
+        try FileManager.default.removeItem(at: url)
+        #expect(!same.isCached(in: cold) && other.isCached(in: cold))
+        #expect(await provider.offsets == offsets)
+    }
+
+    @Test func listingNeedsPositiveChatAndMessagePermissionAndCurrentBinding() throws {
+        defer { clean() }
+        let model = try model()
+        var item = track(4096)
+        let listed = try file(item, in: model)
+        let action = try #require(TelegramMusicSave(file: listed, in: model))
+        model.telegramCache.chats.removeAll()
+        #expect(TelegramMusicSave(file: listed, in: model) == nil)
+        #expect(!action.isCurrent(in: model))
+        model.rememberTelegramChat(chat, connection: id)
+        item.isProtected = true
+        let denied = try file(item, in: model)
+        #expect(TelegramMusicSave(file: denied, in: model) == nil)
+        let nameOnly = FileRef(location: listed.location, directory: listed.directory, name: listed.name, size: listed.size)
+        #expect(TelegramMusicSave(file: nameOnly, in: model) == nil)
+        item.audio?.rendition?.invalidate(notify: false)
+        #expect(!action.isCurrent(in: model) && TelegramMusicSave(file: listed, in: model) == nil)
+    }
+
+    @Test func admissionRejectsBeforeOpeningService() async throws {
+        defer { clean() }
+        let low = try model(free: PlayedMusicPolicy.headroom)
+        let item = track(100)
+        let probe = MusicExportProbe(item, chat: chat, bytes: Data(count: 100))
+        func rejected(_ model: AppModel, _ reason: OfflinePlaybackStoreError, clear: Bool = false) async throws {
+            let action = try request(item, in: model)
+            if clear { model.offlinePlayback.clear() }
+            await #expect(throws: reason) {
+                _ = try await action.save(in: model, resolve: { Issue.record("Failed admission opened the service"); return probe }) { _, _ in }
+            }
+        }
+        try await rejected(low, .insufficientSpace)
+        low.offlinePlayback.setLimit(0)
+        try await rejected(low, .disabled)
+        #expect(low.offlinePlayback.limitBytes == 0)
+        low.offlinePlayback.setLimit(1_000_000_000)
+        let active = try low.offlinePlayback.begin(name: "Busy.m4a", mediaKind: .audio, scope: "busy",
+                                                   revision: String(repeating: "a", count: 64), expectedBytes: 1)
+        try await rejected(low, .busy)
+        low.offlinePlayback.abort(active.id)
+        try await rejected(low, .cancelled, clear: true)
+        #expect(await probe.chats == 0)
+    }
+
+    @Test func refusedMissingOrChangedReleaseNeverPublishes() async throws {
+        defer { clean() }
+        let model = try model()
+        let data = try await song()
+        for change in [MusicExportProbe.Change.chat, .message, .voice, .topic, .absentToken, .truncated,
+                       .lateChat, .lateItem, .lateToken, .lateRevision, .lateOwner] {
+            model.rememberTelegramChat(chat, connection: id)
+            let item = track(data.count)
+            let action = try request(item, in: model)
+            let probe = MusicExportProbe(item, chat: chat, bytes: data, change: change)
+            do {
+                _ = try await action.save(in: model, resolve: { probe }) { _, _ in }
+                Issue.record("A rejected export was published")
+            } catch {
+                switch change {
+                case .chat, .message, .lateChat: #expect(error as? TelegramError == .protectedContent)
+                case .truncated: #expect(error as? OfflinePlaybackStoreError == .invalidPayload)
+                case .lateOwner: #expect(error as? TelegramError == .notSignedIn)
+                default: #expect(error as? TelegramError == .mediaUnavailable)
+                }
+            }
+            let preflight = [.chat, .message, .voice, .topic, .absentToken] as [MusicExportProbe.Change]
+            #expect(await probe.offsets.isEmpty == preflight.contains(change))
+            #expect(model.offlinePlayback.entries.isEmpty && model.offlinePlayback.usedBytes == 0)
+        }
+    }
+
+    @Test func newlyRestrictedReadRetiresPreviousRendition() async throws {
+        defer { clean() }
+        let model = try model()
+        let bytes = try await song()
+        let original = track(bytes.count)
+        let first = try request(original, in: model)
+        let allowed = MusicExportProbe(original, chat: chat, bytes: bytes)
+        _ = try await first.save(in: model, resolve: { allowed }) { _, _ in }
+        #expect(first.isCached(in: model))
+
+        var edited = original
+        edited.audio?.revisionKey = "second edition"
+        edited.audio?.rendition = TelegramAudioRendition(accountID: 101, generation: 1, revision: "second edition")
+        let next = try request(edited, in: model)
+        let restricted = MusicExportProbe(edited, chat: chat, bytes: bytes, change: .restrictedRead)
+        await #expect(throws: TelegramError.protectedContent) {
+            _ = try await next.save(in: model, resolve: { restricted }) { _, _ in }
+        }
+        #expect(!first.isCached(in: model) && model.offlinePlayback.entries.isEmpty)
+        #expect(model.telegramMusicStage == nil)
+    }
+
+    @Test func completeButShorterRecordingNeverPublishes() async throws {
+        defer { clean() }
+        let model = try model()
+        let bytes = try await song(seconds: 2)
+        var item = track(bytes.count)
+        item.duration = 45
+        let action = try request(item, in: model)
+        let probe = MusicExportProbe(item, chat: chat, bytes: bytes)
+        await #expect(throws: OfflinePlaybackStoreError.invalidPayload) {
+            _ = try await action.save(in: model, resolve: { probe }) { _, _ in }
+        }
+        #expect(await probe.offsets == [0])
+        #expect(!model.offlinePlayback.hasAdmittedWriter && model.offlinePlayback.entries.isEmpty)
+    }
+
+    @Test func invalidAudioAndSameLengthStageCorruptionNeverPublish() async throws {
+        defer { clean() }
+        let model = try model()
+        let valid = try await song()
+        let item = track(valid.count)
+        let action = try request(item, in: model)
+        let invalid = MusicExportProbe(item, chat: chat, bytes: Data(count: valid.count))
+        await #expect(throws: OfflinePlaybackStoreError.invalidPayload) {
+            _ = try await action.save(in: model, resolve: { invalid }) { _, _ in }
+        }
+        let probe = MusicExportProbe(item, chat: chat, bytes: valid)
+        var changed = false
+        await #expect(throws: OfflinePlaybackStoreError.invalidPayload) {
+            _ = try await action.save(in: model, resolve: { probe }) { written, total in
+                guard written == total else { return }
+                do {
+                    let dirs = try FileManager.default.contentsOfDirectory(at: self.cache.appending(path: ".staging"), includingPropertiesForKeys: nil)
+                    let stage = try #require(dirs.first)
+                    var replacement = valid
+                    replacement[replacement.count - 1] ^= 1
+                    try replacement.write(to: stage.appending(path: "payload.m4a"))
+                    changed = true
+                } catch { Issue.record(error) }
+            }
+        }
+        #expect(changed && model.offlinePlayback.entries.isEmpty && !action.isCached(in: model))
+    }
+
+    @Test func interruptedCancelledClearedAndRevokedWritersCloseTheirStage() async throws {
+        defer { clean() }
+        let model = try model()
+        let data = Data(count: TelegramRangeServer.chunkSize + 1)
+        enum Stop { case interrupted, cancel, clear, message, owner, session }
+        for stop in [Stop.interrupted, .cancel, .clear, .message, .owner, .session] {
+            let item = track(data.count)
+            let action = try request(item, in: model)
+            let probe = MusicExportProbe(item, chat: chat, bytes: data, change: stop == .interrupted ? .interrupted : .none)
+            let task = Task { @MainActor in
+                try await action.save(in: model, resolve: { probe }) { written, _ in
+                    guard written > 0 else { return }
+                    switch stop {
+                    case .interrupted: break
+                    case .cancel: withUnsafeCurrentTask { $0?.cancel() }
+                    case .clear: model.offlinePlayback.clear()
+                    case .message: model.revokeTelegramMessage(self.id, media: item.id)
+                    case .owner: try? model.invalidateCachedMusic(self.id)
+                    case .session: model.telegramCache.invalidateBrowseSession(self.id)
+                    }
+                }
+            }
+            do {
+                _ = try await task.value
+                Issue.record("An interrupted export was published")
+            } catch {
+                switch stop {
+                case .interrupted: #expect(error as? TelegramError == .network)
+                case .cancel: #expect(error is CancellationError)
+                case .clear, .message: #expect(error as? OfflinePlaybackStoreError == .cancelled)
+                case .owner, .session: #expect(error as? TelegramError == .mediaUnavailable)
+                }
+            }
+            #expect(!model.offlinePlayback.hasAdmittedWriter && model.offlinePlayback.entries.isEmpty)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: cache.appending(path: ".staging").path).isEmpty)
+        }
+    }
+}
+#endif

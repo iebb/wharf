@@ -1,0 +1,756 @@
+diff --git a/HomeShareCaptures/OfflineMusicScreens.swift b/HomeShareCaptures/OfflineMusicScreens.swift
+new file mode 100644
+index 0000000..1dcb72c
+--- /dev/null
++++ b/HomeShareCaptures/OfflineMusicScreens.swift
+@@ -0,0 +1,232 @@
++#if DEBUG && targetEnvironment(simulator)
++import UIKit
++import XCTest
++
++/// Disposable iPhone only. No account access, service calls from the runner,
++/// direct storage operations, injected actions, replacement views or clocks.
++final class OfflineMusicScreens: XCTestCase {
++    @MainActor private lazy var app = XCUIApplication()
++    private let installation = UUID().uuidString
++    private typealias Reading = [String: String]
++    private enum Failure: Error { case observationFailed }
++    // The only diagnostic attachments are fixed ASCII names, never readings.
++    private enum Step: String {
++        case online, offline, idle, connection, chat, menu, preAction, cache, committed
++        case music, cached, play, start, seek, advancing, downloadTo, destination
++        case preDownload, publish, installed, verified, back, clear, cleared, empty, local, done
++        case noWindow, timeout, seedFailed, sourceFailed, external, denied, provider
++        case fileRPC, publicationFailed, unreadable, unavailable, notHittable
++    }
++
++    @MainActor private func mark(_ step: Step) {
++        let attachment = XCTAttachment(string: "checkpoint")
++        attachment.name = "Proof7324-" + step.rawValue
++        attachment.lifetime = .keepAlways
++        add(attachment)
++    }
++
++    @MainActor private func fail(_ step: Step) throws -> Never {
++        mark(step)
++        throw Failure.observationFailed
++    }
++
++    override func setUp() { continueAfterFailure = false }
++
++    @MainActor func testColdCopies() throws {
++        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
++        XCUIDevice.shared.orientation = .portrait
++        defer { app.terminate() }
++        let first = try launch("online")
++        XCTAssertTrue(first["local"] == "0")
++        XCTAssertTrue(first["history"] == "absent")
++        XCTAssertTrue(first["entries"] == "0")
++        let source = try XCTUnwrap(first["source"])
++        XCTAssertTrue(source.split(separator: ":").last?.count == 64)
++        try fileMenu("01-Telegram-actions")
++        mark(.cache)
++        visible(label("Cache for Offline Playback")).tap()
++        let cached = try observe(.committed) { $0["cacheStage"] == source && $0["cache"] == source }
++        XCTAssertTrue(cached["entries"] == "1")
++        XCTAssertTrue(cached["local"] == "0")
++        XCTAssertTrue(cached["history"] == "absent")
++        XCTAssertTrue((Int(cached["files"] ?? "") ?? 0) > 1)
++        XCTAssertTrue((Int(cached["messages"] ?? "") ?? 0) > 1)
++        XCTAssertTrue(cached["transferStage"] == nil)
++
++        let cold = try launch("offline")
++        XCTAssertTrue(cold["pid"] != first["pid"])
++        XCTAssertTrue(cold["local"] == "0")
++        XCTAssertTrue(cold["cache"] == source)
++        XCTAssertTrue(cold["history"] == "absent")
++        openCachedMusic()
++        mark(.play)
++        let track = visible(app.buttons["Play Lantern Ferry"].firstMatch)
++        XCTAssertTrue((track.value as? String ?? "").contains("Quay Lines"))
++        screenshot("03-Cached-Music")
++        track.tap()
++        try provePlayback("cache", source)
++
++        let again = try launch("online")
++        XCTAssertTrue(again["source"] == source)
++        XCTAssertTrue(again["local"] == "0")
++        try fileMenu("04-Download-action")
++        mark(.downloadTo)
++        visible(label("Download\u{2026}")).tap()
++        visible(app.navigationBars["Download To"].firstMatch)
++        mark(.destination)
++        let download = visible(app.buttons["Download Here"].firstMatch)
++        XCTAssertTrue(download.wait(for: \.isEnabled, toEqual: true, timeout: 10))
++        screenshot("05-Download-To")
++        // Wait for a fresh sample with the destination picker fully presented.
++        let prior = try observe(.destination) { $0["tick"] != nil }
++        let before = try observe(.preDownload) { $0["tick"] != prior["tick"] }
++        guard before["files"] == "0" else { try fail(.fileRPC) }
++        XCTAssertTrue(before["local"] == "0" && before["document"] == "none" && before["cache"] == source)
++        XCTAssertTrue(before["transferStage"] == nil && before["published"] == "0")
++        mark(.publish)
++        download.tap()
++        let saved = try observe(.installed) {
++            $0["transferStage"] == source && $0["document"] == source && $0["job"] == "completed"
++        }
++        guard saved["published"] == "1", saved["same"] == "1", saved["distinct"] == "1" else {
++            try fail(.publicationFailed)
++        }
++        XCTAssertTrue(saved["cache"] == source)
++        XCTAssertTrue(saved["local"] == "1")
++        XCTAssertTrue(saved["cacheStage"] == nil)
++        XCTAssertTrue((Int(saved["files"] ?? "") ?? 0) > 1)
++        mark(.verified)
++        mark(.back)
++        visible(app.navigationBars["Glass Harbor"].buttons.firstMatch).tap()
++        visible(app.navigationBars["Telegram"].buttons.firstMatch).tap()
++        openCachedMusic()
++        mark(.clear)
++        visible(app.buttons["clear-music-cache"].firstMatch).tap()
++        visible(app.alerts.buttons["Clear Music Cache"].firstMatch).tap()
++        let cleared = try observe(.cleared) { $0["entries"] == "0" && $0["cache"] == "none" }
++        XCTAssertTrue(cleared["document"] == source)
++
++        let final = try launch("offline")
++        XCTAssertTrue(final["pid"] != again["pid"])
++        XCTAssertTrue(final["entries"] == "0")
++        XCTAssertTrue(final["document"] == source)
++        openCachedMusic()
++        mark(.empty)
++        visible(label("No Cached Music"))
++        XCTAssertFalse(app.buttons["Play Lantern Ferry"].exists)
++        screenshot("08-Empty-cache")
++        mark(.local)
++        visible(app.buttons["Done"].firstMatch).tap()
++        visible(app.navigationBars["Music"].buttons.firstMatch).tap()
++        visible(app.buttons["on-my-device"].firstMatch).tap()
++        let local = visible(song)
++        screenshot("09-On-My-iPhone")
++        local.tap()
++        try provePlayback("document", source)
++        mark(.done)
++    }
++
++    @MainActor private func launch(_ mode: String) throws -> Reading {
++        if app.state != .notRunning {
++            app.terminate()
++            XCTAssertTrue(app.wait(for: .notRunning, timeout: 10))
++        }
++        app.launchEnvironment = ["WHARF_PROOF_ROOT": installation, "WHARF_PROOF": mode]
++        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-lyrics.onlineConsent.v1", "disabled"]
++        mark(mode == "offline" ? .offline : .online)
++        app.launch()
++        let idle = try observe(.idle) {
++            $0["mode"] == mode && (Int($0["tick"] ?? "") ?? 0) >= 3 && (mode == "offline" || $0["source"] != nil)
++        }
++        guard noProviderCalls(idle) else { try fail(.provider) }
++        return idle
++    }
++
++    @MainActor private func fileMenu(_ name: String) throws {
++        mark(.connection)
++        visible(app.descendants(matching: .any)["connection-Telegram"].firstMatch).tap()
++        mark(.chat)
++        visible(app.descendants(matching: .any)["telegram-chat-Glass Harbor"].firstMatch).tap()
++        mark(.menu)
++        visible(song).press(forDuration: 1.1)
++        visible(label("Download\u{2026}"))
++        let before = try observe(.preAction) { (Int($0["peers"] ?? "") ?? 0) > 0 }
++        guard before["files"] == "0" else { try fail(.fileRPC) }
++        XCTAssertTrue(before["local"] == "0")
++        screenshot(name)
++    }
++
++    @MainActor private func openCachedMusic() {
++        mark(.music)
++        visible(app.buttons["media-music"].firstMatch).tap()
++        mark(.cached)
++        visible(app.buttons["cached-music"].firstMatch).tap()
++    }
++
++    @MainActor private func provePlayback(_ route: String, _ digest: String) throws {
++        let start = try observe(.start) { $0["av"] == route && $0["playing"] == "1" }
++        let initial = try XCTUnwrap(Int(start["time"] ?? ""))
++        visible(app.buttons["Forward 15 Seconds"].firstMatch).tap()
++        let seek = try observe(.seek, timeout: 9) { (Int($0["time"] ?? "") ?? -1) >= initial + 12 }
++        let at = try XCTUnwrap(Int(seek["time"] ?? ""))
++        let later = try observe(.advancing, timeout: 10) { (Int($0["time"] ?? "") ?? -1) >= at + 2 }
++        XCTAssertTrue(later["playing"] == "1")
++        XCTAssertTrue(later["av"] == route)
++        XCTAssertTrue(later[route] == digest)
++        XCTAssertTrue(later[route == "cache" ? "document" : "cache"] == "none")
++        screenshot(route + "-advancing")
++    }
++
++    @MainActor private var song: XCUIElement {
++        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Lantern Ferry' OR label BEGINSWITH 'Play Lantern Ferry'")).firstMatch
++    }
++
++    @MainActor private func label(_ prefix: String) -> XCUIElement {
++        app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).firstMatch
++    }
++
++    @discardableResult @MainActor private func visible(_ element: XCUIElement) -> XCUIElement {
++        if !element.waitForExistence(timeout: 15) { mark(.unavailable); XCTFail("Missing control") }
++        if !element.wait(for: \.isHittable, toEqual: true, timeout: 8) { mark(.notHittable); XCTFail("Blocked control") }
++        return element
++    }
++
++    private func noProviderCalls(_ fields: Reading) -> Bool {
++        ["dial", "rpc", "files", "services", "messages", "peers"].allSatisfy { fields[$0] == "0" }
++    }
++
++    @MainActor private func observe(_ step: Step, timeout: TimeInterval = 45, when: (Reading) -> Bool) throws -> Reading {
++        let deadline = Date().addingTimeInterval(timeout)
++        var seen = false
++        mark(step)
++        repeat {
++            if let root = try? app.snapshot(), let status = root.children.first(where: { $0.identifier.hasPrefix("proof7324;") })?.identifier {
++                seen = true
++                var fields: Reading = [:]
++                for field in status.split(separator: ";") {
++                    let pair = field.split(separator: "=", maxSplits: 1)
++                    if pair.count == 2 { fields[String(pair[0])] = String(pair[1]) }
++                }
++                guard fields["external"] == "0" else { try fail(.external) }
++                guard fields["denied"] == "0" else { try fail(.denied) }
++                guard fields["seed"] != "failed" else { try fail(.seedFailed) }
++                guard fields["source"] != "failed" else { try fail(.sourceFailed) }
++                guard fields["cacheStage"] != "unreadable", fields["transferStage"] != "unreadable" else { try fail(.unreadable) }
++                if app.launchEnvironment["WHARF_PROOF"] == "offline" {
++                    guard noProviderCalls(fields), fields["source"] == nil else { try fail(.provider) }
++                }
++                if when(fields) { return fields }
++            }
++            RunLoop.current.run(until: Date().addingTimeInterval(0.35))
++        } while Date() < deadline
++        try fail(seen ? .timeout : .noWindow)
++    }
++
++    @MainActor private func screenshot(_ name: String) {
++        let attachment = XCTAttachment(screenshot: app.screenshot())
++        attachment.name = "WharfExample-Offline-" + name
++        attachment.lifetime = .keepAlways
++        add(attachment)
++    }
++}
++#endif
+diff --git a/Packages/WharfTelegram/Sources/WharfTelegram/OfflineProof7324.swift b/Packages/WharfTelegram/Sources/WharfTelegram/OfflineProof7324.swift
+new file mode 100644
+index 0000000..e59c554
+--- /dev/null
++++ b/Packages/WharfTelegram/Sources/WharfTelegram/OfflineProof7324.swift
+@@ -0,0 +1,123 @@
++#if DEBUG && targetEnvironment(simulator)
++import Foundation
++import Security
++import Synchronization
++import TelegramAPI
++import TLCoding
++
++/// Disposable simulator target only. No auth keys, endpoints or socket transport.
++/// Uses the same boxed RPC seam as ChatListTests, including for upload.getFile.
++public enum OfflineProof7324 {
++    public static let id = UUID(uuidString: ProcessInfo.processInfo.environment["WHARF_PROOF_ROOT"] ?? "")
++    public static let online = ProcessInfo.processInfo.environment["WHARF_PROOF"] == "online"
++    public static let account = TelegramAccount(userID: 42, displayName: "Quay Lines")
++    public static let title = "Lantern Ferry"
++    public static let artist = "Quay Lines"
++    private struct State: Sendable {
++        var media: Task<Data, Error>?
++        var connects = 0, rpc = 0, files = 0, peers = 0, messages = 0, rejected = 0, local = 0
++    }
++    private static let state = Mutex(State())
++
++    /// A brand-new test UUID only. Never replace an existing session, even
++    /// a signed-out one. No DC session or network authentication is created.
++    public static func seed() throws {
++        guard online, let id else { throw TelegramError.notSignedIn }
++        let store = SessionKeychain(TelegramSessionStore(keychainService: "ad.neko.wharf.telegram", connectionID: id.uuidString))
++        guard SecItemCopyMatching(store.query("state") as CFDictionary, nil) == errSecItemNotFound else {
++            throw TelegramError.sessionPersistenceFailed
++        }
++        var snapshot = SessionKeychain.Snapshot()
++        snapshot.account = account
++        try store.saveSnapshot(snapshot)
++        guard store.snapshot().account == account else { throw TelegramError.sessionPersistenceFailed }
++    }
++
++    public static func serve(_ task: Task<Data, Error>) { state.withLock { $0.media = task } }
++    static func localLookup() { state.withLock { $0.local += 1 } }
++    static func connect() { state.withLock { $0.connects += 1 } }
++    static func rejected() { state.withLock { $0.rejected += 1 } }
++    public static var counts: String {
++        state.withLock { "dial=\($0.connects);rpc=\($0.rpc);files=\($0.files);peers=\($0.peers);messages=\($0.messages);denied=\($0.rejected);services=\($0.local)" }
++    }
++
++    struct Wire: TLClientTransport {
++        private let group: Int64 = 7
++        private let date: Int32 = 1_730_000_000
++        private let messageID: Int32 = 27
++        private let documentID: Int64 = 93
++        private let reference = Data([1])
++        private var peer: TL.PeerType { .peerChat(TL.PeerChat(chatId: group)) }
++        private var input: TL.InputPeerType { .inputPeerChat(TL.InputPeerChat(chatId: group)) }
++
++        func send(_ body: Data) async throws -> Data {
++            let method: UInt32 = body.count >= 4 ? body.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) } : 0
++            let task = OfflineProof7324.state.withLock { value in
++                value.rpc += 1
++                if method == 0xbe5335be { value.files += 1 }
++                if method == 0xe470bcfd { value.peers += 1 }
++                if method == 0x63c66506 { value.messages += 1 }
++                return value.media
++            }
++            do {
++                guard OfflineProof7324.online, let task else { throw TelegramError.network }
++                let bytes = try await task.value
++                try Task.checkCancellation()
++                return try respond(method, body, bytes)
++            } catch {
++                OfflineProof7324.rejected()
++                throw error
++            }
++        }
++
++        private func respond(_ method: UInt32, _ body: Data, _ bytes: Data) throws -> Data {
++            let chat = TL.ChatType.chat(TL.Chat(id: group, title: "Glass Harbor", photo: .chatPhotoEmpty(TL.ChatPhotoEmpty()),
++                                              participantsCount: 2, date: date, version: 1))
++            let dialog = TL.DialogType.dialog(TL.Dialog(peer: peer, topMessage: messageID, readInboxMaxId: messageID,
++                readOutboxMaxId: 0, unreadCount: 0, unreadMentionsCount: 0, unreadReactionsCount: 0, unreadPollVotesCount: 0,
++                notifySettings: TL.PeerNotifySettings(), folderId: 0))
++            let doc = TL.Document(id: documentID, accessHash: 5, fileReference: reference, date: date, mimeType: "audio/mp4",
++                size: Int64(bytes.count), dcId: 2, attributes: [
++                    .documentAttributeAudio(TL.DocumentAttributeAudio(duration: 90, title: OfflineProof7324.title, performer: OfflineProof7324.artist)),
++                    .documentAttributeFilename(TL.DocumentAttributeFilename(fileName: OfflineProof7324.title + ".m4a"))
++                ])
++            let message = TL.MessageType.message(TL.Message(id: messageID, peerId: peer, date: date, message: "",
++                media: .messageMediaDocument(TL.MessageMediaDocument(document: .document(doc)))))
++            func exact(_ expected: Data) throws {
++                guard expected == body else { throw TelegramError.mediaUnavailable }
++            }
++            switch method {
++            case 0xefd48c89:
++                try exact(TL.Messages.GetDialogFilters().tlSerialized())
++                return try TL.Messages.DialogFilters(filters: []).tlSerialized()
++            case 0xa0f4cb4f:
++                try exact(TL.Messages.GetDialogs(folderId: 0, offsetDate: 0, offsetId: 0,
++                    offsetPeer: .inputPeerEmpty(TL.InputPeerEmpty()), limit: 100, hash: 0).tlSerialized())
++                return try TL.Messages.Dialogs(dialogs: [dialog], messages: [message], chats: [chat], users: []).tlSerialized()
++            case 0xe470bcfd:
++                try exact(TL.Messages.GetPeerDialogs(peers: [.inputDialogPeer(TL.InputDialogPeer(peer: input))]).tlSerialized())
++                let status = TL.Updates.State(pts: 0, qts: 0, date: date, seq: 0, unreadCount: 0)
++                return try TL.Messages.PeerDialogs(dialogs: [dialog], messages: [message], chats: [chat], users: [], state: status).tlSerialized()
++            case 0x4423e6c5:
++                try exact(TL.Messages.GetHistory(peer: input, offsetId: 0, offsetDate: 0, addOffset: 0, limit: 100,
++                                                maxId: 0, minId: 0, hash: 0).tlSerialized())
++            case 0x63c66506:
++                try exact(TL.Messages.GetMessages(id: [.inputMessageID(TL.InputMessageID(id: messageID))]).tlSerialized())
++            case 0xbe5335be:
++                let location = TL.InputFileLocationType.inputDocumentFileLocation(TL.InputDocumentFileLocation(
++                    id: documentID, accessHash: 5, fileReference: reference, thumbSize: ""))
++                for offset in stride(from: 0, to: bytes.count, by: 524_288) {
++                    let expected = TL.Upload.GetFile(location: location, offset: Int64(offset), limit: 524_288)
++                    if try expected.tlSerialized() == body {
++                        let chunk = bytes.subdata(in: offset..<min(offset + 524_288, bytes.count))
++                        return try TL.Upload.File(type: .fileMp4(TL.Storage.FileMp4()), mtime: date, bytes: chunk).tlSerialized()
++                    }
++                }
++                throw TelegramError.mediaUnavailable
++            default: throw TelegramError.network
++            }
++            return try TL.Messages.Messages(messages: [message], topics: [], chats: [chat], users: []).tlSerialized()
++        }
++    }
++}
++#endif
+diff --git a/Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift b/Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift
+index a945257..893fe52 100644
+--- a/Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift
++++ b/Packages/WharfTelegram/Sources/WharfTelegram/TelegramService.swift
+@@ -78,6 +78,9 @@ public actor TelegramService {
+     var namedItems: [TelegramFolder: [String: TelegramMediaID]] = [:]
+
+     public init(store: TelegramSessionStore) {
++        #if DEBUG && targetEnvironment(simulator)
++        OfflineProof7324.localLookup()
++        #endif
+         keychain = SessionKeychain(store)
+         state = keychain.snapshot()
+     }
+@@ -175,6 +178,18 @@ public actor TelegramService {
+         if let cached = connections[dc] { return cached }
+         if let pending = connecting[dc] { return try await pending.value }
+         guard let credentials else { throw TelegramError.notConfigured }
++        #if DEBUG && targetEnvironment(simulator)
++        // No socket-backed fallback in a proof build, including on reconnect.
++        OfflineProof7324.connect()
++        guard let id = OfflineProof7324.id, keychain.config.connectionID == id.uuidString,
++              state.account == OfflineProof7324.account, dc == 2, credentials.apiID == 1 else {
++            OfflineProof7324.rejected()
++            throw TelegramError.network
++        }
++        let wire = Connection(api: TLClient(transport: OfflineProof7324.Wire()), disconnect: {})
++        connections[dc] = wire
++        return wire
++        #else
+         guard let fallback = Self.seeds[dc] else { throw TelegramError.network }
+         let epoch = generation
+         let store = keychain
+@@ -238,6 +253,7 @@ public actor TelegramService {
+             if generation == epoch { connecting[dc] = nil }
+             throw error
+         }
++        #endif
+     }
+
+     func fileConnection(_ dc: Int32, owner: UploadOwner? = nil) async throws -> TLClient {
+diff --git a/Shared/EngineClient.swift b/Shared/EngineClient.swift
+index 34555ef..8238105 100644
+--- a/Shared/EngineClient.swift
++++ b/Shared/EngineClient.swift
+@@ -305,7 +305,14 @@ enum EngineClient {
+     #endif
+
+     private static func run(_ request: EngineRequest, on queue: DispatchQueue, shouldRun: @escaping @Sendable () -> Bool = { true }) async throws -> EngineResponse {
+-        try await withCheckedThrowingContinuation { continuation in
++        #if DEBUG && targetEnvironment(simulator) && !WHARF_SHARE_EXTENSION
++        guard request.host == nil, !request.op.hasPrefix("email"),
++              [request.spec, request.src, request.dst].compactMap({ $0 }).allSatisfy({ $0.kind == "local" }) else {
++            Proof7324.rejectExternal()
++            throw EngineFailure(code: "denied", message: "", data: nil)
++        }
++        #endif
++        return try await withCheckedThrowingContinuation { continuation in
+             queue.async {
+                 guard shouldRun() else { continuation.resume(throwing: CancellationError()); return }
+                 do {
+diff --git a/Wharf/AppModel.swift b/Wharf/AppModel.swift
+index c81928c..e2c43c1 100644
+--- a/Wharf/AppModel.swift
++++ b/Wharf/AppModel.swift
+@@ -631,17 +631,27 @@ final class AppModel: ObservableObject {
+         self.oneDriveSample = oneDriveSample
+         self.dropboxSample = dropboxSample
+         if let isolatedRoot {
+-            #if DEBUG
+-            isolatedPlaylistOwner = { Int64($0.user) }
+-            #endif
+             self.localRoot = isolatedRoot.appendingPathComponent("Files", isDirectory: true)
+             self.shareInbox = isolatedRoot.appendingPathComponent("ShareInbox", isDirectory: true)
+             self.support = isolatedRoot.appendingPathComponent("Support", isDirectory: true)
++            publishesSharedPlaces = false
+             #if DEBUG || targetEnvironment(simulator)
+-            // Synthetic installations must never consult a real device session.
+-            musicOwners = MusicCacheOwners(parent: support, telegramOwner: { Int64($0.user) })
++            #if DEBUG && targetEnvironment(simulator)
++            let proof = isolatedRoot == Proof7324.root
++            #else
++            let proof = false
++            #endif
++            if proof {
++                // Use the normal local snapshot check from the very first load.
++                musicOwners = MusicCacheOwners(parent: support, revocations: support)
++                observeTelegramRevocations()
++            } else {
++                #if DEBUG
++                isolatedPlaylistOwner = { Int64($0.user) }
++                #endif
++                musicOwners = MusicCacheOwners(parent: support, telegramOwner: { Int64($0.user) })
++            }
+             #endif
+-            publishesSharedPlaces = false
+             try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
+             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+             load()
+diff --git a/Wharf/LyricsService.swift b/Wharf/LyricsService.swift
+index b8aef3a..d19b6d9 100644
+--- a/Wharf/LyricsService.swift
++++ b/Wharf/LyricsService.swift
+@@ -411,6 +411,11 @@ private final class LyricsURLSessionTransport: NSObject, URLSessionDataDelegate,
+
+     @MainActor
+     static func start(_ request: URLRequest, completion: @escaping @Sendable (Result<LyricsHTTPResponse, any Error>) -> Void) -> @MainActor () -> Void {
++        #if DEBUG && targetEnvironment(simulator)
++        Proof7324.rejectExternal()
++        completion(.failure(URLError(.notConnectedToInternet)))
++        return {}
++        #else
+         // No app cookies, stored credentials or shared cache accompany a lookup.
+         let configuration = URLSessionConfiguration.ephemeral
+         configuration.httpCookieStorage = nil
+@@ -421,6 +426,7 @@ private final class LyricsURLSessionTransport: NSObject, URLSessionDataDelegate,
+         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+         session.dataTask(with: request).resume()
+         return { session.invalidateAndCancel() }
++        #endif
+     }
+
+     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+diff --git a/Wharf/OfflinePlaybackStore.swift b/Wharf/OfflinePlaybackStore.swift
+index 7e0f6f4..cc8ef90 100644
+--- a/Wharf/OfflinePlaybackStore.swift
++++ b/Wharf/OfflinePlaybackStore.swift
+@@ -707,6 +707,9 @@ final class OfflinePlaybackStore {
+     }
+
+     private func moveExclusively(_ source: URL, to destination: URL) throws {
++        #if DEBUG && targetEnvironment(simulator)
++        if source.lastPathComponent.hasPrefix("payload") { Proof7324.stage(source, key: "cacheStage") }
++        #endif
+         guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
+     }
+
+diff --git a/Wharf/Proof7324.swift b/Wharf/Proof7324.swift
+new file mode 100644
+index 0000000..5de5411
+--- /dev/null
++++ b/Wharf/Proof7324.swift
+@@ -0,0 +1,174 @@
++#if DEBUG && targetEnvironment(simulator)
++import AVFoundation
++import CryptoKit
++import Darwin
++import Synchronization
++import UIKit
++import WharfTelegram
++
++/// Private proof only. Normal RootView, stores, cache policy, provider registry,
++/// player and download engine. No presentation, playback or transfer injection.
++enum Proof7324 {
++    private static let details = Mutex<[String: String]>(["external": "0"])
++    static let root: URL? = {
++        let env = ProcessInfo.processInfo.environment
++        guard let id = OfflineProof7324.id, ["online", "offline"].contains(env["WHARF_PROOF"] ?? ""),
++              !env.keys.contains(where: { $0.hasPrefix("WHARF_") && !["WHARF_PROOF", "WHARF_PROOF_ROOT"].contains($0) }) else { return nil }
++        return URL.applicationSupportDirectory.appending(path: "Proof7324/\(id.uuidString)", directoryHint: .isDirectory)
++    }()
++    private static var enabled: Bool { root != nil }
++    private static func set(_ key: String, _ value: String) { details.withLock { $0[key] = value } }
++    static func rejectExternal() { details.withLock { $0["external"] = String((Int($0["external"] ?? "0") ?? 0) + 1) } }
++
++    @MainActor static func model() -> AppModel? {
++        // An invalid proof launch cannot fall back to another sample or the real app.
++        guard let root, let id = OfflineProof7324.id else { Darwin.exit(EXIT_FAILURE) }
++        let model = AppModel(isolatedRoot: root)
++        if OfflineProof7324.online {
++            do {
++                // One registration only. Do not repair a missing session, reset
++                // store preferences or add back a removed connection on relaunch.
++                let marker = root.appending(path: "installed")
++                if !FileManager.default.fileExists(atPath: marker.path), model.connections.isEmpty {
++                    try OfflineProof7324.seed()
++                    try model.saveTelegramConnection(id: id, account: OfflineProof7324.account)
++                    try Data().write(to: marker, options: .withoutOverwriting)
++                    model.savedConnectionID = nil
++                }
++                OfflineProof7324.serve(Task.detached(priority: .userInitiated) {
++                    do { return try await source(root) }
++                    catch { set("source", "failed"); throw error }
++                })
++            } catch { set("seed", "failed") }
++        }
++        return model
++    }
++
++    /// The only source is a generated AAC file outside both the cache and
++    /// On My iPhone. The offline process neither opens nor regenerates it.
++    private static func source(_ root: URL) async throws -> Data {
++        let file = root.appending(path: "wire.m4a")
++        if !FileManager.default.fileExists(atPath: file.path) {
++            let title = AVMutableMetadataItem()
++            title.identifier = .commonIdentifierTitle
++            title.value = OfflineProof7324.title as NSString
++            let artist = AVMutableMetadataItem()
++            artist.identifier = .commonIdentifierArtist
++            artist.value = OfflineProof7324.artist as NSString
++            let tmp = root.appending(path: "\(UUID().uuidString).m4a")
++            defer { try? FileManager.default.removeItem(at: tmp) }
++            try await DebugMediaFixtures.writeAudio(to: tmp, seconds: 90, frequency: 330, tags: [title, artist])
++            try FileManager.default.moveItem(at: tmp, to: file)
++        }
++        let data = try Data(contentsOf: file)
++        guard !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
++        set("source", digest(data))
++        return data
++    }
++
++    private static func digest(_ data: Data) -> String {
++        String(data.count) + ":" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
++    }
++
++    // Compare file identities locally. Never expose inode or device numbers.
++    private struct Node: Equatable, Sendable {
++        let device: Int32
++        let inode: UInt64
++        init(_ info: stat) { device = info.st_dev; inode = info.st_ino }
++        init(_ identity: DownloadFileIdentity) { device = identity.device; inode = identity.inode }
++    }
++    private struct Publication: Sendable {
++        var descriptor: Node?
++        var staged: Node?
++        var installed: Node?
++    }
++    private static let publication = Mutex(Publication())
++
++    static func published(_ installed: DownloadFileIdentity, staged: DownloadFileIdentity) {
++        guard enabled else { return }
++        publication.withLock {
++            $0.staged = Node(staged)
++            $0.installed = Node(installed)
++        }
++    }
++
++    /// Capture the real stage descriptor pre-rename/removal. No sleeps, extra
++    /// writes, simulated completion or changes to a decision by the worker.
++    static func stage(_ url: URL, key: String) {
++        guard enabled else { return }
++        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
++        guard descriptor >= 0 else { set(key, "unreadable"); return }
++        if key == "transferStage" {
++            var info = stat()
++            let node = Darwin.fstat(descriptor, &info) == 0 ? Node(info) : nil
++            publication.withLock { $0.descriptor = node }
++        }
++        DispatchQueue.global(qos: .utility).async {
++            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
++            defer { try? handle.close() }
++            guard let data = try? handle.readToEnd() else { set(key, "unreadable"); return }
++            set(key, digest(data))
++        }
++    }
++
++    private static func disk(_ local: URL, asset: URL?) async -> String {
++        let manager = FileManager.default
++        let support = local.deletingLastPathComponent().appending(path: "Support", directoryHint: .isDirectory)
++        let entries = support.appending(path: "OfflinePlayback/entries", directoryHint: .isDirectory)
++        let history = support.appending(path: "MediaHistory/recent-v1.json")
++        let document = local.appending(path: OfflineProof7324.title + ".m4a")
++        func children(_ directory: URL) -> [URL]? {
++            do { return try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) }
++            catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return [] }
++            catch { return nil }
++        }
++        var playing = asset == nil ? "none" : "other"
++        func measure(_ url: URL, kind: String) -> String {
++            if asset?.isFileURL == true, asset?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path { playing = kind }
++            guard let bytes = try? Data(contentsOf: url) else { return "unreadable" }
++            return digest(bytes)
++        }
++        let folders = children(entries)
++        let saved = children(local)
++        let cached = folders?.map { measure($0.appending(path: "media.m4a"), kind: "cache") }.joined(separator: ",") ?? "unknown"
++        let downloaded = saved?.contains(where: { $0.lastPathComponent == document.lastPathComponent }) == true
++            ? measure(document, kind: "document") : "none"
++        let recent = manager.fileExists(atPath: history.path) ? "present" : "absent"
++        let result = publication.withLock { $0 }
++        let installed = result.installed
++        let same = installed != nil && installed == result.staged && installed == result.descriptor
++        let savedNode = DownloadDestination.version(at: document).map { Node($0.identity) }
++        let cacheNode = folders?.first.flatMap { DownloadDestination.version(at: $0.appending(path: "media.m4a")) }.map { Node($0.identity) }
++        let distinct = installed != nil && installed == savedNode && cacheNode != nil && cacheNode != savedNode
++        let evidence = "published=\(installed != nil ? 1 : 0);same=\(same ? 1 : 0);distinct=\(distinct ? 1 : 0)"
++        return "\(evidence);entries=\(folders?.count ?? -1);cache=\(cached.isEmpty ? "none" : cached);local=\(saved?.count ?? -1);document=\(downloaded);history=\(recent);av=\(playing)"
++    }
++
++    @MainActor static func monitor(_ model: AppModel, _ playback: PlaybackController) async {
++        guard enabled else { return }
++        let mode = OfflineProof7324.online ? "online" : "offline"
++        let prefix = "proof7324;mode=\(mode);pid=\(ProcessInfo.processInfo.processIdentifier)"
++        var tick = 0
++        while !Task.isCancelled {
++            tick += 1
++            let player = playback.player
++            let url = (player.currentItem?.asset as? AVURLAsset)?.url
++            let clock = player.currentTime().seconds
++            let timing = "time=\(clock.isFinite ? Int(clock) : -1);playing=\(player.timeControlStatus == .playing ? 1 : 0)"
++            let storage = await disk(model.localRoot, asset: url)
++            let values = details.withLock { $0 }
++            let fields = values.keys.sorted().map { $0 + "=" + (values[$0] ?? "") }.joined(separator: ";")
++            let job = model.transfers.first(where: { $0.intent == .download })?.state ?? "none"
++            let status = "\(prefix);tick=\(tick);\(OfflineProof7324.counts);\(storage);\(timing);job=\(job);\(fields)"
++            // A window identifier is invisible and does not change any of the
++            // app's labels, controls, hit testing or accessibility ordering.
++            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
++                for window in scene.windows where window.windowLevel == .normal { window.accessibilityIdentifier = status }
++            }
++            do { try await Task.sleep(for: .milliseconds(850)) } catch { break }
++        }
++    }
++}
++#else
++#error("Disposable proof only: never compile this worktree for release or device.")
++#endif
+diff --git a/Wharf/TelegramCredentialProvider.swift b/Wharf/TelegramCredentialProvider.swift
+index 4439862..1d4535a 100644
+--- a/Wharf/TelegramCredentialProvider.swift
++++ b/Wharf/TelegramCredentialProvider.swift
+@@ -13,6 +13,13 @@ enum TelegramCredentialProvider {
+     private static let hashAccount = "telegram.application.hash"
+
+     static func credentials() throws -> TelegramAPICredentials {
++        #if DEBUG && targetEnvironment(simulator)
++        // Format-only sentinel for the in-memory TL client. No credential lookup.
++        guard OfflineProof7324.id != nil, let identity = validated(id: "1", hash: String(repeating: "0", count: 32)) else {
++            throw TelegramError.notConfigured
++        }
++        return identity
++        #else
+         #if DEBUG
+         if let provisioned = validated(id: KeychainStore.get(account: idAccount),
+                                        hash: KeychainStore.get(account: hashAccount)) {
+@@ -23,6 +30,7 @@ enum TelegramCredentialProvider {
+             throw TelegramError.notConfigured
+         }
+         return embedded
++        #endif
+     }
+
+     static func embeddedCredentials() -> TelegramAPICredentials? {
+diff --git a/Wharf/TelegramEngineAdapter.swift b/Wharf/TelegramEngineAdapter.swift
+index 51d3dc9..49160c1 100644
+--- a/Wharf/TelegramEngineAdapter.swift
++++ b/Wharf/TelegramEngineAdapter.swift
+@@ -627,7 +627,13 @@ actor TelegramEngineAdapter {
+             guard (attributes[.size] as? NSNumber)?.int64Value == size else { throw TelegramError.mediaUnavailable }
+             if let music = request.telegramMusicDownload {
+                 guard let recording, let sourceService else { throw notFound }
++                #if DEBUG && targetEnvironment(simulator)
++                Proof7324.stage(staged, key: "transferStage")
++                #endif
+                 let installed = try await music.publish(staged, version: recording, using: sourceService)
++                #if DEBUG && targetEnvironment(simulator)
++                Proof7324.published(installed, staged: recording.identity)
++                #endif
+                 jobs[id]?.data.telegramDownloadIdentity = installed
+                 jobs[id]?.data.destinationExists = true
+                 jobs[id]?.data.destinationBytes = size
+diff --git a/Wharf/WharfApp.swift b/Wharf/WharfApp.swift
+index 8983b20..c88d17d 100644
+--- a/Wharf/WharfApp.swift
++++ b/Wharf/WharfApp.swift
+@@ -9,6 +9,13 @@ struct WharfApp: App {
+
+     init() {
+         #if DEBUG && targetEnvironment(simulator)
++        if let model = Proof7324.model() {
++            let playback = PlaybackController(model: model)
++            _model = StateObject(wrappedValue: model)
++            _playback = StateObject(wrappedValue: playback)
++            _viewer = StateObject(wrappedValue: ViewerCenter(model: model, playback: playback))
++            return
++        }
+         if let sample = DebugPlaylistSample.launch {
+             let model = sample.model()
+             let playback = sample.playback(model: model)
+@@ -54,6 +61,9 @@ struct WharfApp: App {
+                 .environmentObject(playback)
+                 .environmentObject(viewer)
+                 #if DEBUG
++                #if targetEnvironment(simulator)
++                .task { await Proof7324.monitor(model, playback) }
++                #endif
+                 .modifier(SampleWidthModifier())
+                 .modifier(SampleShareHost())
+                 #endif

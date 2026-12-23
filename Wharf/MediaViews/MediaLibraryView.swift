@@ -56,7 +56,7 @@ struct MediaLibraryView: View {
         let sections = MediaLibrarySections(library: library, entries: model.mediaHistory.entries,
                                             query: query, playerActive: playerActive)
         let hasHistory = !sections.history.isEmpty
-        let cacheAvailable = library == .music && PlayedMusicPolicy.available
+        let cacheAvailable = library == .music && PlayedMusicPolicy.manualAvailable
         let hasCopies = cacheAvailable && !hasHistory && !model.cachedMusicEntries.isEmpty
         let hasPlayer = library == .music && playerActive
         let restoring = sections.isEmpty && model.mediaHistory.isRestoring
@@ -170,7 +170,8 @@ struct MediaLibraryView: View {
                 // The sheet presenter must outlive removal of the last copy,
                 // a history clear, and changes to the history search.
                 if cacheAvailable {
-                    CachedMusicSection()
+                    CachedMusicSection(focus: $focused, playerReturn: $playerReturn)
+                        .id(CachedMusicSection.anchor)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cacheRowHeight = $0 }
                 }
                 if !loading {
@@ -224,16 +225,22 @@ struct MediaLibraryView: View {
                 // On iPad the player can replace the entire detail column.
                 // Restore focus only after the correct row is back in the List.
                 guard viewer.surface == nil, !loading, let id = playerReturn else { return }
-                let visible = [sections.lastPlayed].compactMap { $0 } + sections.continuing + sections.recent
-                guard let target = visible.first(where: { $0.id == id }) ?? visible.first else {
-                    playerReturn = nil
-                    return
+                let target: UUID
+                if cacheAvailable && id == CachedMusicSection.anchor {
+                    target = id
+                } else {
+                    let visible = [sections.lastPlayed].compactMap { $0 } + sections.continuing + sections.recent
+                    guard let row = visible.first(where: { $0.id == id }) ?? visible.first else {
+                        playerReturn = nil
+                        return
+                    }
+                    target = row.id
                 }
                 await Task.yield()
-                guard !Task.isCancelled else { return }
-                proxy.scrollTo(target.id, anchor: .center)
+                guard !Task.isCancelled, playerReturn == id else { return }
+                proxy.scrollTo(target, anchor: .center)
                 await Task.yield()
-                if !Task.isCancelled { focused = target.id; playerReturn = nil }
+                if !Task.isCancelled, playerReturn == id { focused = target; playerReturn = nil }
             }
         }
     }
