@@ -99,9 +99,6 @@ final class LyricsCoordinator: ObservableObject {
         didSet { stateChanged?() }
     }
     var stateChanged: (() -> Void)?
-    #if DEBUG && targetEnvironment(simulator)
-    var beforeEmbeddedRead: (@Sendable () async throws -> Void)?
-    #endif
     private var task: Task<Void, Never>?
     private var generation = UUID()
     private var context: Context?
@@ -157,12 +154,6 @@ final class LyricsCoordinator: ObservableObject {
         state = .loading
         let online = preferences.lookUpOnline && !context.offline ? preferences.snapshot : nil
         task = Task { [weak self] in
-            #if DEBUG && targetEnvironment(simulator)
-            if let delay = self?.beforeEmbeddedRead {
-                do { try await delay() } catch { return }
-                guard !Task.isCancelled else { return }
-            }
-            #endif
             let embedded = await EmbeddedLyricsReader.read(from: context.asset)
             guard let self, !Task.isCancelled, generation == id else { return }
             if let embedded {

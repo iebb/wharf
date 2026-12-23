@@ -22,6 +22,15 @@ SUITES = {
 }
 
 
+MESSAGE = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['head_commit']['message']
+CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
+if CACHE:
+    SUITES[TOPIC] = {
+        'app': ('TelegramMusicCacheTests', 'TelegramMusicOwnerTests', 'TelegramMusicDownloadTests', 'CachedMusicReleaseUITests'),
+        'ui': ('OfflineMusicScreens',),
+    }
+
+
 def build(*args):
     # Only the build phase may feed the existing public compiler diagnostic filter.
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -145,6 +154,14 @@ def verify(result, suites, target):
     if TOPIC == 'Playlist':
         required = ({'PlayerSectionTests': 6} if target == 'WharfTests'
                     else {'LocalPlaylistScreens': 2})
+        if CACHE:
+            # Some Xcode versions group Swift Testing arguments under their method.
+            if target == 'WharfTests':
+                if (passed['TelegramMusicOwnerTests'], passed['TelegramMusicDownloadTests']) not in ((8, 7), (16, 16)):
+                    return False
+                required = {**passed, 'TelegramMusicCacheTests': 8, 'CachedMusicReleaseUITests': 3}
+            else:
+                required = {'OfflineMusicScreens': 1}
         if passed != required:
             return False
     return (all(passed.values()) and not any(other.values()) and summary['passedTests'] >= cases
@@ -171,6 +188,15 @@ def screens(result, suites):
         if suite not in suites:
             continue
         for item in test['attachments']:
+            if CACHE:
+                checkpoint = re.fullmatch(r'Proof7324-([A-Za-z]{2,24})(?:_\d+_[A-Fa-f0-9-]+)?(?:\.txt)?',
+                                          item.get('suggestedHumanReadableName') or '')
+                if checkpoint and checkpoint[1] in (
+                        'online offline idle connection chat menu preAction cache committed music cached play start seek '
+                        'advancing downloadTo destination preDownload publish installed verified back clear cleared empty '
+                        'local done noWindow timeout seedFailed sourceFailed external denied provider fileRPC '
+                        'publicationFailed unreadable unavailable notHittable').split():
+                    print('Offline checkpoint: ' + checkpoint[1])
             match = re.fullmatch(r'WharfExample-([A-Za-z0-9][A-Za-z0-9_-]{0,79}?)(?:_\d+_[A-Fa-f0-9-]+)?\.(png|jpe?g)',
                                  item.get('suggestedHumanReadableName') or '')
             filename = item.get('exportedFileName') or ''
@@ -180,6 +206,10 @@ def screens(result, suites):
             if image.is_symlink() or not image.is_file():
                 continue
             label, ext = match.groups()
+            if CACHE and label not in {'Offline-' + key for key in ('01-Telegram-actions', '03-Cached-Music',
+                        '04-Download-action', '05-Download-To', '08-Empty-cache', '09-On-My-iPhone',
+                        'cache-advancing', 'document-advancing')}:
+                continue
             signature = b'\x89PNG\r\n\x1a\n' if ext == 'png' else b'\xff\xd8\xff'
             with image.open('rb') as stream:
                 if not stream.read(8).startswith(signature):
@@ -191,7 +221,7 @@ def screens(result, suites):
     if count:
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             print('screens=true', file=outputs)
-    return export.returncode == 0 and seen == set(suites)
+    return export.returncode == 0 and seen == set(suites) and (not CACHE or count == 8)
 
 
 def simulator(lane):
@@ -219,7 +249,9 @@ def simulator(lane):
         cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
-        if lane == 'ui' and TOPIC == 'Playlist':
+        if CACHE and lane == 'ui':
+            selected = [f'-only-testing:{target}/OfflineMusicScreens/testColdCopies']
+        elif lane == 'ui' and TOPIC == 'Playlist':
             selected = [f'-only-testing:{target}/LocalPlaylistScreens/{method}' for method in (
                 'testOpeningPlayer', 'testOpeningPlayerXXXL')]
         tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
@@ -241,6 +273,24 @@ try:
     if sys.argv[1] == 'package':
         package()
     else:
+        if CACHE and sys.argv[1] == 'ui':
+            # No fixtures in the reviewed app tree. Instrument the disposable
+            # simulator checkout only. Never used for the app or upgrade job.
+            subprocess.run(['git', 'apply', '--index', '.github/scripts/cold-copies.patch'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         simulator(sys.argv[1])
+        if CACHE and sys.argv[1] == 'app' and '[upgrade]' in MESSAGE:
+            # Complete the recent public lineage from the literal public URL.
+            # No private repository, persisted token or untrusted revision input.
+            sha = os.environ['GITHUB_SHA']
+            if not re.fullmatch('[a-f0-9]{40}', sha):
+                raise SystemExit('Invalid public commit')
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=4',
+                            'https://github.com/iebb/wharf.git', sha], check=True,
+                           env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if subprocess.run([sys.executable, '-I', '-B', '.github/scripts/cache-upgrade.py'],
+                              stderr=subprocess.DEVNULL).returncode:
+                raise SystemExit('In-place cache upgrade incomplete')
 except Exception:
     raise SystemExit('Unable to verify focused checks')

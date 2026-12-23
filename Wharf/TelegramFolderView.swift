@@ -49,6 +49,7 @@ struct TelegramFolderView: View {
     @State private var selection: Set<String> = []
     @State private var transferPlan: TransferPlan?
     @State private var fileListing: (BrowseRoute, TelegramListingRequest)?
+    @State private var musicSave = TelegramCacheAction()
     @State private var downloadCheck: Task<Void, Never>?
     @State private var downloadProblem: DownloadProblem?
     @State private var downloadProtected: Set<String> = []
@@ -306,6 +307,9 @@ struct TelegramFolderView: View {
                         .disabled(!hasCurrentFileListing || selectable.isEmpty)
                     }
                 }
+                if tiledLayout, let file = musicSave.file {
+                    TelegramCacheStatus(action: musicSave, file: file, compact: true)
+                }
                 if downloadCheck != nil {
                     ProgressView("Checking Download…").font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -341,6 +345,9 @@ struct TelegramFolderView: View {
         .alert(downloadProblem?.title ?? "", isPresented: Binding(get: { downloadProblem != nil }, set: { if !$0 { downloadProblem = nil } })) {
             Button("OK", role: .cancel) { downloadProblem = nil }
         } message: { Text(downloadProblem?.message ?? "") }
+        .modifier(TelegramCachePresentation(action: musicSave))
+        .onChange(of: browseRoute) { _, _ in musicSave.reset() }
+        .onChange(of: listingRequest()) { _, _ in if musicSave.busy { musicSave.reset() } }
         .onDisappear { downloadCheck?.cancel(); tabLoad?.cancel() }
         .disabled(sending)
     }
@@ -643,17 +650,23 @@ struct TelegramFolderView: View {
     }
 
     private func mediaControl(_ row: TelegramRow, grid: Bool) -> some View {
-        Button {
-            if selecting { toggle(row) } else { viewer.open(row.item, location: location, directory: path, siblings: items) }
-        } label: {
-            TelegramMediaLabel(row: row, location: location, directory: path, grid: grid,
-                               selecting: selecting, selected: selection.contains(row.id))
-                .modifier(TiledLayoutListRow(active: !grid && tiledLayout, chevron: false))
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if selecting { toggle(row) } else { viewer.open(row.item, location: location, directory: path, siblings: items) }
+            } label: {
+                TelegramMediaLabel(row: row, location: location, directory: path, grid: grid,
+                                   selecting: selecting, selected: selection.contains(row.id))
+                    .modifier(TiledLayoutListRow(active: !grid && tiledLayout, chevron: false))
+            }
+            .buttonStyle(.plain)
+            // A tile lifts on a rounded platter, the shape of its highlight.
+            .modifier(TilePreviewShape(active: grid))
+            .contextMenu { rowActions(row) }
+            .accessibilityActions { if !selecting { saveActions(row) } }
+            if !tiledLayout {
+                TelegramCacheStatus(action: musicSave, file: FileRef(row.item, location: location, directory: path))
+            }
         }
-        .buttonStyle(.plain)
-        // A tile lifts on a rounded platter, the shape of its highlight.
-        .modifier(TilePreviewShape(active: grid))
-        .contextMenu { rowActions(row) }
         .tiledLayoutRowSeparator(!grid && tiledLayout, leading: mediaRowTextLeading)
         .id(row.id)
         .listRowBackground(highlightedName == row.item.name ? WharfColor.accent.opacity(0.09) : Color.clear)
@@ -728,6 +741,7 @@ struct TelegramFolderView: View {
             toggle: { item in if let row = byID[item.path] { toggle(row) } },
             open: { item, queue in viewer.open(item, location: location, directory: path, siblings: queue) },
             play: { viewer.playFolder($0, location: location, directory: path) },
+            musicSave: musicSave,
             actions: { item in if let row = byID[item.path] { rowActions(row) } },
             otherRow: { item in if let row = byID[item.path] { mediaControl(row, grid: false) } },
             options: { ViewOptionsMenu(state: media, items: items, fallback: layout, listSort: { sortPickers }, ownsSort: false) }
@@ -775,15 +789,62 @@ struct TelegramFolderView: View {
 
     @ViewBuilder
     private func rowActions(_ row: TelegramRow) -> some View {
+        let protected = row.protected || downloadProtected.contains(row.id) || row.item.audio?.allowsPlaylist == false
         Button("Open") { viewer.open(row.item, location: location, directory: path, siblings: items) }
-        if hasCurrentFileListing, rows.contains(row), downloadMedia(in: row) != nil {
-            Button("Download…", systemImage: "arrow.down.to.line") { beginDownload([row]) }
-                .disabled(downloadCheck != nil)
-        }
-        Button("Copy To…") { transferPlan = makePlan([row]) }.disabled(row.protected || downloadProtected.contains(row.id))
-        Button("Share") { viewer.share(FileRef(row.item, location: location, directory: path)) }.disabled(row.protected)
+        saveActions(row)
+        Button("Copy To…") { transferPlan = makePlan([row]) }.disabled(protected)
+        Button("Share") { viewer.share(FileRef(row.item, location: location, directory: path)) }.disabled(protected)
         Button("Get Info") { info = row }
-        if row.protected { Text("Telegram doesn't allow this file to be copied from this chat.") }
+        if protected {
+            Text("Telegram doesn’t allow this file to be copied from this chat.")
+        }
+    }
+
+    @ViewBuilder private func saveActions(_ row: TelegramRow) -> some View {
+        if hasCurrentFileListing, rows.contains(row), downloadMedia(in: row) != nil {
+            let file = FileRef(row.item, location: location, directory: path)
+            if !selecting, let song = TelegramMusicSave(file: file, in: model) {
+                Section {
+                    if musicSave.busy, musicSave.matches(file, in: model) {
+                        Button("Cancel Transfer", systemImage: "xmark.circle") { musicSave.cancel() }
+                            .accessibilityLabel("Cancel Transfer for \(MusicTitle.display(metadata: file.audio?.title, filename: file.name))")
+                    } else if song.isCached(in: model) {
+                        Button(action: {}) {
+                            Label("Ready to Play Offline", systemImage: "checkmark")
+                            Text("Music → Cached Music")
+                        }
+                        .disabled(true)
+                        .accessibilityLabel("Ready to Play Offline")
+                        .accessibilityValue("In Cached Music under Music.")
+                    } else {
+                        Button {
+                            guard !selecting, hasCurrentFileListing, rows.contains(row), downloadMedia(in: row) != nil,
+                                  browseRoute.session == song.session else { return }
+                            musicSave.start(song, in: model) { downloadProtected.insert(row.id) }
+                        } label: {
+                            Label("Cache for Offline Playback", systemImage: "headphones")
+                            Text("Temporary copy in Cached Music")
+                        }
+                        .accessibilityIdentifier("telegram-music-cache")
+                        .accessibilityLabel("Cache for Offline Playback")
+                        .accessibilityHint("Saves a temporary copy you can play offline from Music.")
+                        .disabled(musicSave.busy || model.offlinePlayback.hasAdmittedWriter)
+                    }
+                    Button { beginDownload([row]) } label: {
+                        Label("Download…", systemImage: "arrow.down.to.line")
+                        if UIDevice.current.userInterfaceIdiom == .pad { Text("Keep a file in On My iPad") }
+                        else { Text("Keep a file in On My iPhone") }
+                    }
+                    .accessibilityIdentifier("telegram-music-download")
+                    .accessibilityLabel("Download…")
+                    .accessibilityHint("Choose a folder for a file that stays when you clear the cache.")
+                    .disabled(downloadCheck != nil)
+                }
+            } else {
+                Button("Download…", systemImage: "arrow.down.to.line") { beginDownload([row]) }
+                    .disabled(downloadCheck != nil)
+            }
+        }
     }
 
     private func toggle(_ row: TelegramRow) {
@@ -799,6 +860,12 @@ struct TelegramFolderView: View {
               (row.item.path as NSString).deletingLastPathComponent == path,
               let route = try? TelegramRoute.decode(row.item.path), !route.topics,
               let message = route.media, message.folder == scope.folder else { return nil }
+        if let audio = row.item.audio {
+            guard let session = browseRoute.session, audio.allowsPlaylist,
+                  model.telegramCachedChat(location, path: path)?.isProtected == false,
+                  audio.matches(session: session, directory: path, handle: (row.item.path as NSString).lastPathComponent)
+            else { return nil }
+        }
         return message
     }
 
@@ -826,12 +893,31 @@ struct TelegramFolderView: View {
                 guard stillCurrent() else { return }
                 guard !chat.isProtected else { throw TelegramError.protectedContent }
                 let service = try await model.telegramService(session.connection)
+                guard let owner = session.ownerID else { throw TelegramError.notSignedIn }
                 var sourceFileNames: [String: String] = [:]
+                var music: [String: TelegramMusicDownload.Source] = [:]
                 for (row, message) in zip(targets, messages) {
-                    let item = try await service.item(message)
+                    guard stillCurrent() else { return }
+                    let item: TelegramMediaItem
+                    if row.item.audio != nil {
+                        let song = try TelegramMusicDownload.Source(row.item, session: session, directory: path, model: model)
+                        do { item = try await song.item(using: service) }
+                        catch TelegramError.protectedContent {
+                            if model.telegramBrowseSession(location) == session {
+                                model.revokeTelegramMessage(session.connection, media: message)
+                                if stillCurrent() { downloadProtected.insert(row.id) }
+                            }
+                            throw TelegramError.protectedContent
+                        }
+                        music[row.id] = song
+                    } else {
+                        item = try await service.item(message, expectedAccountID: owner)
+                        guard item.audio == nil else { throw TelegramError.mediaUnavailable }
+                    }
                     guard stillCurrent() else { return }
                     guard item.id == message else { throw TelegramError.mediaUnavailable }
                     if item.isProtected {
+                        model.revokeTelegramMessage(session.connection, media: message)
                         downloadProtected.insert(row.id)
                         throw TelegramError.protectedContent
                     }
@@ -845,7 +931,8 @@ struct TelegramFolderView: View {
                 let sourcePaths = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0.item.path) })
                 transferPlan = TransferPlan(action: "copy", name: first.id, source: location, sourceDirectory: path,
                                             additionalNames: targets.dropFirst().map(\.id), sourcePaths: sourcePaths,
-                                            sourceFileNames: sourceFileNames, intent: .download)
+                                            sourceFileNames: sourceFileNames, intent: .download, telegramDownloadSession: session,
+                                            telegramMusic: music)
             } catch {
                 guard stillCurrent() else { return }
                 let title = targets.count == 1
@@ -857,7 +944,7 @@ struct TelegramFolderView: View {
     }
 
     private func makePlan(_ targets: [TelegramRow]) -> TransferPlan? {
-        guard !targets.isEmpty, targets.allSatisfy({ !$0.protected && !downloadProtected.contains($0.id) }) else { return nil }
+        guard !targets.isEmpty, targets.allSatisfy({ !$0.protected && $0.item.audio?.allowsPlaylist != false && !downloadProtected.contains($0.id) }) else { return nil }
         var reserved: Set<String> = []
         var names: [String] = []
         var sourcePaths: [String: String] = [:]
@@ -946,6 +1033,7 @@ struct TelegramFolderView: View {
     }
 
     private func clear() {
+        musicSave.reset()
         downloadCheck?.cancel(); tabLoad?.cancel(); tabLoad = nil
         fileListing = nil; downloadProtected = []; downloadProblem = nil
         listedMusic = []

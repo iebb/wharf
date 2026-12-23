@@ -191,6 +191,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     let toggle: (EngineItem) -> Void
     let open: (EngineItem, [EngineItem]) -> Void
     let play: ([EngineItem]) -> Void
+    var musicSave: TelegramCacheAction? = nil
     @ViewBuilder let actions: (EngineItem) -> Actions
     @ViewBuilder let otherRow: (EngineItem) -> OtherRow
     @ViewBuilder let options: () -> Options
@@ -422,27 +423,33 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     private func trackRow(_ item: EngineItem, queue: [EngineItem], albumArtist: String?, grouped: Bool, columns: Bool) -> some View {
         let source = TrackRowSource(file: FileRef(item, location: location, directory: directory), telegram: keepsIncomingOrder)
         let selected = selecting && isSelected(item)
-        return Button {
-            if selecting { toggle(item) } else { open(item, queue) }
-        } label: {
-            PlaybackTrackRow(item: item, source: source, store: store,
-                             slot: keepsIncomingOrder ? nil : store.slot(for: item), grouped: grouped,
-                             columns: columns, albumArtist: albumArtist, hasLinkedLyrics: lyricsLinks.hasSidecar(for: item),
-                             selecting: selecting, selected: selected)
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            playlistActions(item, file: source.file)
-            actions(item)
-        }
-        .accessibilityActions { playlistActions(item, file: source.file) }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if !selecting {
-                Button("Play", systemImage: "play.fill") { open(item, queue) }
-                    .tint(WharfColor.primaryAction)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if selecting { toggle(item) } else { open(item, queue) }
+            } label: {
+                PlaybackTrackRow(item: item, source: source, store: store,
+                                 slot: keepsIncomingOrder ? nil : store.slot(for: item), grouped: grouped,
+                                 columns: columns, albumArtist: albumArtist, hasLinkedLyrics: lyricsLinks.hasSidecar(for: item),
+                                 selecting: selecting, selected: selected)
             }
+            .buttonStyle(.plain)
+            .contextMenu {
+                playlistActions(item, file: source.file)
+                actions(item)
+            }
+            .accessibilityActions {
+                playlistActions(item, file: source.file)
+                if keepsIncomingOrder && !selecting { actions(item) }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if !selecting {
+                    Button("Play", systemImage: "play.fill") { open(item, queue) }
+                        .tint(WharfColor.primaryAction)
+                }
+            }
+            .accessibilityAddTraits(selected ? [.isSelected] : [])
+            if let musicSave { TelegramCacheStatus(action: musicSave, file: source.file) }
         }
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
         .task(id: source.slotKey) {
             guard source.slotKey != nil, !Task.isCancelled else { return }

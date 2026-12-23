@@ -490,6 +490,11 @@ actor TelegramEngineAdapter {
         guard request.action == "copy", !(dst.kind == "telegram" && request.replace == true) else {
             throw EngineFailure(code: "unsupported", message: "Telegram supports copies only. Your original file will be retained.", data: nil)
         }
+        if let login = request.telegramBrowseSession {
+            guard login.ownerID != nil, src.kind == "telegram", src.user == login.connection.uuidString,
+                  dst.kind == "local", request.replace == false else { throw notFound }
+        }
+        guard request.telegramMusicDownload?.matches(request) != false else { throw notFound }
         let id = "telegram-transfer-" + UUID().uuidString
         let accounts = Set([src, dst].filter { $0.kind == "telegram" }.map(\.user))
         let data = EngineData(id: id, state: "waiting", bytes: 0, sourcePresent: true, resumes: false, backgroundCompletion: false)
@@ -523,8 +528,18 @@ actor TelegramEngineAdapter {
             let mimeType: String
             if src.kind == "telegram" {
                 guard let media = try await resolve(src, path: sourcePath)?.media else { throw notFound }
+                try await request.telegramMusicDownload?.source.check()
                 let service = try await telegramService(src)
-                let item = try await service.item(media)
+                let item: TelegramMediaItem
+                if let music = request.telegramMusicDownload {
+                    guard media == music.source.id else { throw notFound }
+                    item = try await music.source.item(using: service)
+                } else {
+                    item = try await service.item(media, expectedAccountID: request.telegramBrowseSession?.ownerID)
+                    // A Download without the listing's lease may never acquire
+                    // a song on retry or fall through to an unbound export.
+                    guard request.telegramBrowseSession == nil || item.audio == nil else { throw notFound }
+                }
                 guard !item.isProtected else { throw TelegramError.protectedContent }
                 guard item.size > 0 else {
                     throw EngineFailure(code: "unsupported", message: "Telegram didn't report this file's size.", data: nil)
@@ -571,11 +586,22 @@ actor TelegramEngineAdapter {
             var excluded = URLResourceValues(); excluded.isExcludedFromBackup = true
             var mutableDirectory = directory
             try mutableDirectory.setResourceValues(excluded)
-            // The local staging name never comes from a Telegram filename.
-            let staged = directory.appendingPathComponent("payload")
+            // Never use the Telegram filename as a staging path. A known
+            // audio suffix helps the local verifier recognize its container.
+            var staged = directory.appendingPathComponent("payload")
+            if request.telegramMusicDownload != nil {
+                let ext = (originalName as NSString).pathExtension.lowercased()
+                if ViewerRouter.audioExtensions.contains(ext) { staged.appendPathExtension(ext) }
+            }
             jobs[id]?.data.state = "copying"; jobs[id]?.data.total = size; jobs[id]?.data.hasTotal = true
             let local = EngineSpec(kind: "local", root: directory.path)
-            if let sourceItem, let sourceService {
+            var recording: LocalTransferVersion?
+            if let music = request.telegramMusicDownload {
+                guard let sourceItem, let sourceService else { throw notFound }
+                recording = try await music.stage(sourceItem, using: sourceService, at: staged) { offset in
+                    try await self.downloadProgress(offset, id: id)
+                }
+            } else if let sourceItem, let sourceService {
                 guard FileManager.default.createFile(atPath: staged.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
                 let handle = try FileHandle(forWritingTo: staged)
                 do {
@@ -583,7 +609,8 @@ actor TelegramEngineAdapter {
                     while offset < size {
                         try checkJob(id)
                         let length = Int(min(Int64(TelegramRangeServer.chunkSize), size - offset))
-                        let bytes = try await sourceService.read(sourceItem.id, offset: offset, length: length, purpose: .export)
+                        let bytes = try await sourceService.read(sourceItem.id, offset: offset, length: length, purpose: .export,
+                                                                expectedAccountID: request.telegramBrowseSession?.ownerID)
                         guard !bytes.isEmpty, bytes.count <= length else { throw TelegramError.mediaUnavailable }
                         try handle.write(contentsOf: bytes)
                         offset += Int64(bytes.count)
@@ -598,7 +625,13 @@ actor TelegramEngineAdapter {
             try checkJob(id)
             let attributes = try FileManager.default.attributesOfItem(atPath: staged.path)
             guard (attributes[.size] as? NSNumber)?.int64Value == size else { throw TelegramError.mediaUnavailable }
-            if let sendTarget {
+            if let music = request.telegramMusicDownload {
+                guard let recording, let sourceService else { throw notFound }
+                let installed = try await music.publish(staged, version: recording, using: sourceService)
+                jobs[id]?.data.telegramDownloadIdentity = installed
+                jobs[id]?.data.destinationExists = true
+                jobs[id]?.data.destinationBytes = size
+            } else if let sendTarget {
                 // Telegram sends new messages. Never emulate replacement or
                 // retry a send whose outcome is unknown.
                 let name = destinationPath.hasPrefix("tg1-") || destinationPath.contains("/tg1-") ? originalName : destinationPath
@@ -625,6 +658,9 @@ actor TelegramEngineAdapter {
             jobs[id]?.data.code = nil; jobs[id]?.data.error = nil
         } catch {
             let failure = Self.failure(error)
+            if failure.code == "protected", let music = request.telegramMusicDownload {
+                await music.source.retireProtected()
+            }
             let unknown = failure.code == "send-unconfirmed"
             jobs[id]?.data.state = failure.code == "canceled" && !unknown ? "canceled" : "failed"
             jobs[id]?.data.code = unknown ? "send-unconfirmed" : failure.code
@@ -643,6 +679,11 @@ actor TelegramEngineAdapter {
         }
         jobs[id]?.task = nil
         jobs[id]?.goID = nil
+    }
+
+    private func downloadProgress(_ offset: Int64, id: String) throws {
+        try checkJob(id)
+        jobs[id]?.data.bytes = offset
     }
 
     func uploadProgress(_ progress: TelegramUploadProgress, id: String) {

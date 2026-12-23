@@ -16,6 +16,9 @@ struct TransferPlan: Identifiable {
     var intent: TransferIntent? = nil
     var googleDrivePDF = false
     var retryJob: TransferJob?
+    var telegramDownloadSession: TelegramBrowseSession?
+    /// Key by the opaque source path, never the destination or display name.
+    var telegramMusic: [String: TelegramMusicDownload.Source] = [:]
     var names: [String] { [name] + additionalNames }
 
     struct File: Equatable {
@@ -96,6 +99,20 @@ enum TransferText {
     static func breadcrumb(label: String, directory: String, name: String? = nil, spoken: Bool = false) -> String {
         let folders = directory.split(separator: "/").map(String.init)
         return ([label] + folders + [name].compactMap { $0 }).joined(separator: spoken ? ", " : " › ")
+    }
+
+    /// No private route, cached title or saved account label before this
+    /// check. The visible row and its VoiceOver label share the same gate.
+    @MainActor static func telegramDownload(_ job: TransferJob, model: AppModel, spoken: Bool,
+                                            resolve: (LocationRef, String) -> String) -> String? {
+        guard model.isTelegramDownload(job) else { return nil }
+        let name: String
+        if model.matchesTelegramDownloadOwner(job) {
+            name = resolve(job.source, (job.sourcePath as NSString).deletingLastPathComponent)
+        } else {
+            name = String(localized: "Telegram")
+        }
+        return source(label: name, directory: "", chat: name, spoken: spoken)
     }
 
     static func source(label: String, directory: String, chat: String?, spoken: Bool = false) -> String {
@@ -269,7 +286,8 @@ struct DestinationPicker: View {
     }
     private var sampleSource: Bool { model.isSampleFixture(plan.source) }
     private var validSource: Bool {
-        (plan.retryJob.map { model.canRetry($0) } ?? true) && model.allowsFolderRoute(plan.source) && (!sampleSource || (downloading && plan.action == "copy"))
+        (plan.telegramDownloadSession.map { $0 == model.telegramBrowseSession(plan.source) } ?? true) &&
+            (plan.retryJob.map { model.canRetry($0) } ?? true) && model.allowsFolderRoute(plan.source) && (!sampleSource || (downloading && plan.action == "copy"))
     }
     private func accepts(_ target: LocationRef) -> Bool {
         (!downloading || target == .local) && model.isWritableDestination(target)
@@ -902,7 +920,9 @@ struct DestinationPicker: View {
                                               sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: targetDirectory,
                                               replace: choice.approval != nil, destinationName: choice.destinationName, sourcePath: choice.file.path,
                                               destinationChat: telegram ? destinationTitle : nil, intent: plan.intent, googleDrivePDF: plan.googleDrivePDF,
-                                              retrying: plan.retryJob, approval: choice.approval, expectedTelegramAccountID: sendOwner)
+                                              retrying: plan.retryJob, approval: choice.approval, expectedTelegramAccountID: sendOwner,
+                                              telegramDownloadSession: plan.telegramDownloadSession,
+                                              telegramMusic: choice.file.path.flatMap { plan.telegramMusic[$0] })
                 guard batchID == id else { return }
                 remainingFiles?.removeFirst()
             } catch is CancellationError {
@@ -1138,7 +1158,7 @@ struct TransfersView: View {
                     .accessibilityHint("Opens the destination picker.")
             } else if ["failed", "canceled"].contains(job.state), kind != .send, outcome == nil,
                       job.retryRestriction != .superseded, !model.isSampleHistory(job) {
-                if model.isTelegram(job.source) || job.id.hasPrefix("telegram-") {
+                if model.isTelegramDownload(job) || model.isTelegram(job.source) || job.id.hasPrefix("telegram-") {
                     Text("Choose the file again in the original chat.").font(.footnote)
                 } else {
                     Text("Choose the file again from its original location.").font(.footnote)
@@ -1213,6 +1233,9 @@ struct TransfersView: View {
     }
 
     private func sourceLine(_ job: TransferJob, spoken: Bool = false) -> String {
+        if let source = TransferText.telegramDownload(job, model: model, spoken: spoken, resolve: { location, path in
+            model.telegramDestinationSummary(location: location, path: path)
+        }) { return source }
         if EmailCopyAdapter.owns(job.id) || job.id.hasPrefix(OneDriveSample.downloadPrefix) || job.id.hasPrefix(GoogleDriveSample.downloadPrefix) {
             return String(localized: "From: \(job.sourceLabel)")
         }

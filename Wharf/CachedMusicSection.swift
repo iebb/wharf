@@ -16,6 +16,11 @@ struct CachedMusicRequest: Identifiable, Equatable {
 /// Insert directly in Music's List. Don't start the viewer until this sheet has
 /// actually dismissed: it owns a sheet on iPhone and replaces the stack on iPad.
 struct CachedMusicSection: View {
+    // The Music shortcut, not an account or a track. It survives replacement
+    // of the iPad detail column, even if the playing copy has been cleared.
+    static let anchor = UUID()
+    let focus: AccessibilityFocusState<UUID?>.Binding
+    @Binding var playerReturn: UUID?
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.scenePhase) private var scenePhase
@@ -24,7 +29,7 @@ struct CachedMusicSection: View {
     @State private var selection: CachedMusicRequest?
     @State private var opening: CachedMusicRequest?
     @State private var issue: Issue?
-    @AccessibilityFocusState(for: .voiceOver) private var focused: Bool
+    @State private var appeared = false
 
     private enum Issue {
         case missing, unavailable, failed
@@ -38,81 +43,82 @@ struct CachedMusicSection: View {
     }
 
     var body: some View {
-        if PlayedMusicPolicy.available {
-            Section {
-                Button { session = Session() } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "headphones").font(.title3).accessibilityHidden(true)
-                        Text("Cached Music").font(.body.weight(.medium))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        if opening != nil || selection != nil {
-                            ProgressView()
-                        } else {
-                            if !model.offlinePlayback.loadFailed && scenePhase == .active {
-                                Text(model.cachedMusicEntries.count, format: .number)
-                                    .font(.subheadline.monospacedDigit())
-                                    .foregroundStyle(WharfColor.mutedForeground).privacySensitive()
-                            }
-                            Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
-                                .foregroundStyle(.tertiary).accessibilityHidden(true)
+        let count = appeared && scenePhase == .active && !model.offlinePlayback.loadFailed
+            ? model.cachedMusicEntries.count : nil
+        Button { session = Session() } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "headphones").font(.title3).frame(width: 24).accessibilityHidden(true)
+                Text("Cached Music").font(.body.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if opening != nil || selection != nil {
+                    ProgressView()
+                } else {
+                    if let count {
+                        Text(count, format: .number)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(WharfColor.mutedForeground).privacySensitive()
+                    }
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary).accessibilityHidden(true)
+                }
+            }
+            .foregroundStyle(WharfColor.accent)
+            .padding(.vertical, 6)
+            .frame(minHeight: 55)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+        .listRowSeparator(.visible, edges: .all)
+        .disabled(opening != nil || selection != nil)
+        .accessibilityLabel("Cached Music")
+        .accessibilityValue(count.map { $0 == 1 ? Text("1 track") : Text("\($0) tracks") } ?? Text(""))
+        .accessibilityIdentifier("cached-music")
+        .accessibilityFocused(focus, equals: Self.anchor)
+        .onAppear { appeared = true }
+        .task(id: opening) { [opening] in
+            if let opening { await openSelection(opening) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { selection = nil; opening = nil }
+        }
+        .sheet(item: $session, onDismiss: {
+            guard session == nil, scenePhase == .active else { return }
+            if let selection {
+                opening = selection
+                self.selection = nil
+            } else {
+                focus.wrappedValue = Self.anchor
+            }
+        }) { presented in
+            NavigationStack {
+                CachedMusicList { id in
+                    guard session?.id == presented.id, selection == nil, scenePhase == .active else { return }
+                    selection = CachedMusicRequest(track: id)
+                    session = nil
+                }
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            if session?.id == presented.id { session = nil }
                         }
                     }
-                    .foregroundStyle(WharfColor.accent)
-                    .padding(.vertical, 6)
-                    .frame(minHeight: 55)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                .listRowSeparator(.visible, edges: .all)
-                .disabled(opening != nil || selection != nil)
-                .accessibilityIdentifier("cached-music")
-                .accessibilityFocused($focused)
-                .task(id: opening) { [opening] in
-                    if let opening { await openSelection(opening) }
-                }
-                .onChange(of: scenePhase) { _, phase in
-                    if phase != .active { selection = nil; opening = nil }
-                }
-                .sheet(item: $session, onDismiss: {
-                    guard session == nil, scenePhase == .active else { return }
-                    if let selection {
-                        opening = selection
-                        self.selection = nil
-                    } else {
-                        focused = true
-                    }
-                }) { presented in
-                    NavigationStack {
-                        CachedMusicList { id in
-                            guard session?.id == presented.id, selection == nil, scenePhase == .active else { return }
-                            selection = CachedMusicRequest(track: id)
-                            session = nil
-                        }
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") {
-                                    if session?.id == presented.id { session = nil }
-                                }
-                            }
-                        }
-                    }
-                    .tint(WharfColor.accent)
-                }
-                .alert(issue?.title ?? "", isPresented: presentsIssue, presenting: issue) { issue in
-                    if issue == .unavailable {
-                        Button("Try Again") { session = Session() }
-                    }
-                    Button("OK", role: .cancel) { focused = true }
-                } message: { issue in
-                    switch issue {
-                    case .missing: Text("Open the track in its original folder to play it again.")
-                    case .failed: Text("Check the original folder and try again.")
-                    case .unavailable: EmptyView()
-                    }
-                }
+            }
+            .tint(WharfColor.accent)
+        }
+        .alert(issue?.title ?? "", isPresented: presentsIssue, presenting: issue) { issue in
+            if issue == .unavailable {
+                Button("Try Again") { session = Session() }
+            }
+            Button("OK", role: .cancel) { focus.wrappedValue = Self.anchor }
+        } message: { issue in
+            switch issue {
+            case .missing: Text("To play this track offline, cache it again from its original location.")
+            case .failed: Text("Try again.")
+            case .unavailable: EmptyView()
             }
         }
     }
@@ -127,6 +133,7 @@ struct CachedMusicSection: View {
         guard !Task.isCancelled, scenePhase == .active, viewer.surface == nil else { return }
         do {
             try await viewer.openCachedMusic(request.track)
+            playerReturn = Self.anchor
         } catch {
             guard !Task.isCancelled, !(error is CancellationError),
                   (error as? OfflinePlaybackStoreError) != .cancelled,
@@ -216,6 +223,22 @@ struct CachedMusicTrack: Identifiable {
     }
 }
 
+/// Retain only the visible order's IDs across removal, never a title or artwork.
+/// Cancel returns to the target; otherwise prefer a following row, then a prior one.
+struct CachedMusicReturnAnchor {
+    private let candidates: [UUID]
+
+    init?(target: UUID, in order: [UUID]) {
+        guard let index = order.firstIndex(of: target) else { return nil }
+        candidates = Array(order[index...]) + Array(order[..<index].reversed())
+    }
+
+    func resolve(in current: [UUID]) -> UUID? {
+        let live = Set(current)
+        return candidates.first(where: live.contains) ?? current.first
+    }
+}
+
 /// Settings manages copies without starting playback under the Settings sheet.
 /// Only Music supplies a play action, scoped to one owner-approved snapshot ID.
 struct CachedMusicList: View {
@@ -225,17 +248,16 @@ struct CachedMusicList: View {
     @Environment(\.dismiss) private var dismiss
     @State private var removing: CachedMusicRequest?
     @State private var showingStorage = false
-    @State private var returnTo: (target: UUID, neighbor: UUID?)?
+    @State private var returnTo: CachedMusicReturnAnchor?
     @State private var controlsHeight: CGFloat = 88
-    @AccessibilityFocusState(for: .voiceOver) private var focused: UUID?
-    @AccessibilityFocusState(for: .voiceOver) private var emptyFocused: Bool
+    @AccessibilityFocusState private var focused: UUID?
+    @AccessibilityFocusState private var emptyFocused: Bool
 
-    var body: some View {
-        let failed = model.offlinePlayback.loadFailed
+    private func contents(failed: Bool) -> some View {
         GeometryReader { bounds in
             VStack(spacing: 0) {
                 if !failed {
-                    songList(CachedMusicTrack.rows(from: model.cachedMusicEntries))
+                    songList(CachedMusicTrack.rows(from: model.cachedMusicEntries), width: bounds.size.width)
                     Divider()
                 }
                 // This view reconciles on appearance. Keep it outside the lazy
@@ -249,6 +271,16 @@ struct CachedMusicList: View {
                 .frame(height: failed ? bounds.size.height : min(controlsHeight, bounds.size.height / 2))
             }
         }
+    }
+
+    var body: some View {
+        let failed = model.offlinePlayback.loadFailed
+        ScrollViewReader { proxy in
+            contents(failed: failed)
+                .sheet(item: $removing, onDismiss: { restoreFocus(using: proxy) }) { request in
+                    CachedMusicRemoval(request: request, selection: $removing)
+                }
+        }
         .background { MediaLibraryPrivacy(libraryVisible: true) }
         .privacySensitive()
         .opacity(scenePhase == .active ? 1 : 0)
@@ -256,7 +288,7 @@ struct CachedMusicList: View {
         .navigationTitle("Cached Music")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            if play != nil && model.offlinePlayback.limitBytes > 0 {
+            if play != nil && (failed || model.offlinePlayback.limitBytes > 0) {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showingStorage = true } label: {
                         Label("Storage", systemImage: "gearshape").frame(minWidth: 44, minHeight: 44)
@@ -274,20 +306,16 @@ struct CachedMusicList: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { removing = nil; returnTo = nil }
         }
-        .sheet(item: $removing, onDismiss: restoreFocus) { request in
-            CachedMusicRemoval(request: request, selection: $removing)
-        }
     }
 
-    private func songList(_ tracks: [CachedMusicTrack]) -> some View {
+    private func songList(_ tracks: [CachedMusicTrack], width: CGFloat) -> some View {
         List {
             if !tracks.isEmpty { summary(tracks.count) }
             ForEach(tracks) { track in
-                CachedMusicRow(track: track, play: play, focus: $focused) { [id = track.id] in
-                    guard scenePhase == .active, removing == nil,
-                          let index = tracks.firstIndex(where: { $0.id == id }) else { return }
-                    let neighbor = tracks.dropFirst(index + 1).first ?? tracks.prefix(index).last
-                    returnTo = (id, neighbor?.id)
+                CachedMusicRow(track: track, width: width, play: play, focus: $focused) { [id = track.id] in
+                    guard scenePhase == .active, removing == nil, !model.offlinePlayback.loadFailed,
+                          let anchor = CachedMusicReturnAnchor(target: id, in: model.cachedMusicEntries.map(\.id)) else { return }
+                    returnTo = anchor
                     removing = CachedMusicRequest(track: id)
                 }
             }
@@ -313,7 +341,7 @@ struct CachedMusicList: View {
     @ViewBuilder private var emptyState: some View {
         if model.offlinePlayback.limitBytes == 0 {
             WharfEmptyState("Music Cache Is Off", systemImage: "headphones",
-                            description: Text("Choose a limit in Storage to cache music as you play it.")) {
+                            description: Text("Choose a limit in Storage before you cache a track.")) {
                 Button("Open Storage") {
                     if play == nil { dismiss() } else { showingStorage = true }
                 }
@@ -321,17 +349,27 @@ struct CachedMusicList: View {
             }
         } else {
             WharfEmptyState("No Cached Music", systemImage: "headphones",
-                            description: Text("Wharf lists tracks here once it has a complete copy for offline playback."))
+                            description: Text("Open a Telegram chat in Wharf. In a track’s menu, choose Cache for Offline Playback."))
         }
     }
 
-    private func restoreFocus() {
+    private func restoreFocus(using proxy: ScrollViewProxy) {
         guard scenePhase == .active, removing == nil, let returnTo else { return }
         self.returnTo = nil
-        guard !model.offlinePlayback.loadFailed else { return }
-        let ids = model.cachedMusicEntries.map(\.id)
-        focused = [returnTo.target, returnTo.neighbor].compactMap { $0 }.first(where: ids.contains) ?? ids.first
-        emptyFocused = ids.isEmpty
+        guard !model.offlinePlayback.loadFailed,
+              UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning else { return }
+        guard let id = returnTo.resolve(in: model.cachedMusicEntries.map(\.id)) else {
+            emptyFocused = true
+            return
+        }
+        // The next row may not have been visible before the sheet was dismissed.
+        proxy.scrollTo(id)
+        Task { @MainActor in
+            await Task.yield()
+            guard scenePhase == .active, removing == nil, !model.offlinePlayback.loadFailed,
+                  model.cachedMusicEntries.contains(where: { $0.id == id }) else { return }
+            focused = id
+        }
     }
 }
 
@@ -340,17 +378,23 @@ struct CachedMusicList: View {
 private struct CachedMusicSleeve: View {
     let track: CachedMusicTrack
     var body: some View {
-        MusicSleeve(image: track.image, side: 52, radius: 9)
+        MusicSleeve(image: track.image, side: 52, radius: 9).accessibilityHidden(true)
     }
 }
 
 private struct CachedMusicRow: View {
     let track: CachedMusicTrack
+    let width: CGFloat
     let play: ((UUID) -> Void)?
     let focus: AccessibilityFocusState<UUID?>.Binding
     let remove: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    private var large: Bool { dynamicTypeSize.isAccessibilitySize }
+    @ScaledMetric(relativeTo: .body) private var titleWidth: CGFloat = 140
+
+    // Reserve 32 for insets, 48 for More and its gap, 64 for the cover and
+    // its gap. Move the time below the title before moving the art above it.
+    private var large: Bool { dynamicTypeSize.isAccessibilitySize || width < 144 + titleWidth }
+    private var stackedDuration: Bool { large || dynamicTypeSize >= .xxxLarge || width < 210 + titleWidth }
 
     var body: some View {
         HStack(alignment: large ? .top : .center, spacing: 4) {
@@ -359,7 +403,7 @@ private struct CachedMusicRow: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Play \(track.title)")
                     .accessibilityValue(Text(verbatim: track.spokenDetail))
-                    .accessibilityHint("Plays the cached copy without connecting to the server.")
+                    .accessibilityHint("Plays the cached copy offline.")
                     .accessibilityFocused(focus, equals: track.id)
                     .accessibilityAction(named: Text("Remove from Cache")) { remove() }
                 Menu {
@@ -381,6 +425,7 @@ private struct CachedMusicRow: View {
                     Image(systemName: "trash").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .tint(WharfColor.error)
                 .accessibilityLabel("Remove from Cache")
                 .accessibilityValue(Text(verbatim: track.spokenIdentity))
             }
@@ -403,7 +448,7 @@ private struct CachedMusicRow: View {
                 Text(verbatim: track.title).font(.body.weight(.semibold)).foregroundStyle(.primary)
                     .lineLimit(large ? nil : 2).truncationMode(.middle)
                 if let artist = track.artist { Text(verbatim: artist) }
-                if large { duration }
+                if stackedDuration { duration }
                 if let distinction = track.distinction { Text(verbatim: distinction) }
             }
             .font(.footnote)
@@ -411,7 +456,7 @@ private struct CachedMusicRow: View {
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if !large { duration }
+            if !stackedDuration { duration }
         }
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
@@ -432,6 +477,7 @@ private struct CachedMusicRemoval: View {
     let request: CachedMusicRequest
     @Binding var selection: CachedMusicRequest?
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -459,6 +505,12 @@ private struct CachedMusicRemoval: View {
                         .accessibilityAddTraits(.isHeader)
                         Text("This removes the temporary copy. The original and any downloaded copy stay where they are.")
                             .foregroundStyle(WharfColor.mutedForeground)
+                        if model.offlinePlayback.hasAdmittedWriter {
+                            Text("This also stops the current cache transfer.").foregroundStyle(WharfColor.mutedForeground)
+                        }
+                        if viewer.playback.offlineEntryID == track.id && viewer.playback.isPlaying {
+                            Text("The current track will keep playing.").foregroundStyle(WharfColor.mutedForeground)
+                        }
                         Button(role: .destructive) {
                             guard liveTrack != nil else { return }
                             selection = nil

@@ -298,8 +298,21 @@ final class TelegramCache {
     // permissions synchronously after the new cache values are visible.
     let permissionsChanged = PassthroughSubject<Void, Never>()
     /// Connections being signed out: no new operation may start.
-    var closing: Set<UUID> = [] { didSet { permissionsChanged.send() } }
-    var revoked: Set<UUID> = [] { didSet { permissionsChanged.send() } }
+    var closing: Set<UUID> = [] {
+        didSet {
+            for id in closing.subtracting(oldValue) { musicAuthorizationEnded?(id) }
+            permissionsChanged.send()
+        }
+    }
+    var revoked: Set<UUID> = [] {
+        didSet {
+            for id in revoked.subtracting(oldValue) where !closing.contains(id) { musicAuthorizationEnded?(id) }
+            permissionsChanged.send()
+        }
+    }
+    // Drop the persistent generation and active lease synchronously, even
+    // before the first suspension in sign-out or a same-account reconnect.
+    var musicAuthorizationEnded: ((UUID) -> Void)?
     var revocationObserver: AnyCancellable?
     var titles: [String: String] = [:]
     var chats: [String: TelegramChat] = [:] { didSet { permissionsChanged.send() } }
@@ -386,6 +399,7 @@ final class TelegramCache {
     func invalidateBrowseSession(_ id: UUID) {
         directories.removeValue(forKey: id)?.requests.invalidate()
         browseGenerations[id, default: 0] &+= 1
+        if !closing.contains(id) { musicAuthorizationEnded?(id) }
         NotificationCenter.default.post(name: .wharfTelegramSessionChanged, object: id)
     }
 
@@ -577,7 +591,11 @@ extension AppModel {
             let data = try await EngineClient.call(request).data
             try await checkTelegramFolderAccount(service, session: session)
             let rows = (data?.items ?? []).filter { !$0.isDir }.map {
-                TelegramRow(item: $0, kind: .file, readOnly: true, protected: chat.isProtected)
+                if $0.audio?.allowsPlaylist == false, let media = try? TelegramRoute.decode($0.path)?.media,
+                   media.folder == folder {
+                    revokeTelegramMessage(id, media: media)
+                }
+                return TelegramRow(item: $0, kind: .file, readOnly: true, protected: chat.isProtected)
             }
             return TelegramPageResult(rows: rows, next: data?.nextCursor.map(TelegramCursor.media))
         }
@@ -730,6 +748,15 @@ extension AppModel {
         publishSharedPlaces()
     }
 
+    /// Only a positive protection change revokes a peer's exported snapshots.
+    /// Offline, missing chat metadata and read-only posting rights do not.
+    func rememberTelegramChat(_ chat: TelegramChat, connection id: UUID) {
+        let key = TelegramCache.key(id, TelegramCache.peerKey(chat.peer))
+        let protected = telegramCache.chats[key]?.isProtected
+        telegramCache.chats[key] = chat
+        if chat.isProtected, protected != true { revokeTelegramMusic(id, peer: chat.peer) }
+    }
+
     private func chatRow(_ chat: TelegramChat, connection id: UUID) throws -> TelegramRow {
         let kind: TelegramRowKind = switch chat.kind {
         case .savedMessages: .saved
@@ -749,7 +776,7 @@ extension AppModel {
         telegramCache.titles[TelegramCache.key(id, path)] = title
         let key = TelegramCache.key(id, TelegramCache.peerKey(chat.peer))
         let previous = telegramCache.chats[key]
-        telegramCache.chats[key] = chat
+        rememberTelegramChat(chat, connection: id)
         if previous?.canSendMedia != chat.canSendMedia || previous?.isProtected != chat.isProtected {
             telegramCache.observations[key] = nil
         }
@@ -778,10 +805,11 @@ extension AppModel {
             if previous?.canSendMedia != chat.canSendMedia || previous?.isProtected != chat.isProtected || previous?.lastMessageDate != chat.lastMessageDate {
                 telegramCache.observations[key] = nil
             }
-            telegramCache.chats[key] = chat
+            rememberTelegramChat(chat, connection: id)
             return chat
         } catch {
             try checkTelegramBrowseSession(session)
+            retireTelegramDirectoryOnAuthFailure(error, session: session)
             objectWillChange.send()
             telegramCache.observations[key] = nil
             throw error
@@ -987,9 +1015,20 @@ extension AppModel {
 
     /// The signed-in account for settings, from the device session only.
     func telegramAccount(_ connection: Connection) async -> TelegramAccount? {
-        guard let service = try? await telegramService(connection.id),
-              case .signedIn(let account) = await service.authorizationState() else { return nil }
-        return account
+        let location = LocationRef.connection(connection.id)
+        let login = telegramBrowseSession(location)
+        guard let service = try? await telegramService(connection.id) else { return nil }
+        let state = await service.authorizationState()
+        let current = login != nil && login == telegramBrowseSession(location)
+        switch state {
+        case .notConfigured: return nil
+        case .signedOut:
+            if current, UIApplication.shared.isProtectedDataAvailable { try? invalidateCachedMusic(connection.id) }
+            return nil
+        case .signedIn(let account):
+            if current, account.userID != login?.ownerID { try? invalidateCachedMusic(connection.id) }
+            return account
+        }
     }
 
     /// Stops new work, closes the adapter's streams, transfers and name

@@ -24,13 +24,13 @@ struct SettingsView: View {
                     if twoColumns {
                         HStack(alignment: .top, spacing: 12) {
                             appearanceCard.frame(maxWidth: .infinity)
-                            if PlayedMusicPolicy.available {
+                            if PlayedMusicPolicy.manualAvailable {
                                 musicCard.frame(maxWidth: .infinity)
                             } else {
                                 storageCard(beside: false, footerInside: true).frame(maxWidth: .infinity)
                             }
                         }
-                        if PlayedMusicPolicy.available {
+                        if PlayedMusicPolicy.manualAvailable {
                             storageCard(beside: true, footerInside: false)
                         } else {
                             musicCard
@@ -150,8 +150,8 @@ struct SettingsView: View {
     private func storageCard(beside: Bool, footerInside: Bool) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                MediaStorageSection(sizeBeside: beside, footerInside: footerInside || OfflinePlaybackPilot.enabled || PlayedMusicPolicy.available)
-                if PlayedMusicPolicy.available {
+                MediaStorageSection(sizeBeside: beside, footerInside: footerInside || OfflinePlaybackPilot.enabled || PlayedMusicPolicy.manualAvailable)
+                if PlayedMusicPolicy.manualAvailable {
                     settingsSeparator()
                     CachedMusicStorage()
                 } else if OfflinePlaybackPilot.enabled {
@@ -171,7 +171,7 @@ struct SettingsView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 4)
                     .padding(.bottom, 2)
-            } else if !footerInside && !PlayedMusicPolicy.available {
+            } else if !footerInside && !PlayedMusicPolicy.manualAvailable {
                 Text("Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files.")
                     .font(.footnote)
                     .foregroundStyle(WharfColor.mutedForeground)

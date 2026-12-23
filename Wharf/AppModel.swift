@@ -88,6 +88,9 @@ struct TransferJob: Identifiable, Codable, Equatable {
     var retryRestriction: RetryRestriction? = nil
     /// Captured before the original engine start, never inferred on relaunch.
     var sourceVersion: LocalTransferVersion? = nil
+    /// Only non-music Telegram downloads can retry. Never infer their owner
+    /// from the connection currently occupying a historical UUID.
+    var telegramDownloadOwner: String? = nil
 
     func matchesRetrySource(_ current: LocalTransferVersion?) -> Bool {
         // Old and remote Moves cannot prove which file a retry would delete.
@@ -467,7 +470,12 @@ final class AppModel: ObservableObject {
         }
         didSet {
             for old in oldValue where old.service == .telegram {
-                guard !connections.contains(where: { $0.id == old.id && $0.service == .telegram && $0.user == old.user }) else { continue }
+                let replacements = connections.filter { $0.id == old.id }
+                if replacements.count == 1, let replacement = replacements.first,
+                   replacement.service == .telegram, replacement.user == old.user {
+                    if replacement.guest != old.guest { try? invalidateCachedMusic(old.id) }
+                    continue
+                }
                 localPlaylists.retireTelegram(old.id)
                 if !telegramCache.closing.contains(old.id) { telegramCache.invalidateBrowseSession(old.id) }
             }
@@ -572,8 +580,12 @@ final class AppModel: ObservableObject {
 
     // A new store has just reconciled on init.
     func refreshPlaybackStoreIfLoaded() { loadedPlaybackStore?.reconcile() }
-    lazy var musicOwners = MusicCacheOwners(parent: publishesSharedPlaces ? .cachesDirectory : support)
+    private(set) var musicOwnerRestoreDeferred = false
+    lazy var musicOwners = MusicCacheOwners(parent: publishesSharedPlaces ? .cachesDirectory : support, revocations: support)
     weak var musicCapture: PlayedMusicCapture?
+    // The single admitted manual writer can be fenced even when no version
+    // of this message has been published yet. Never persist the reservation.
+    var telegramMusicStage: (id: UUID, scope: String)?
     weak var musicViewer: ViewerCenter?
     lazy var localPlaylists = LocalPlaylistStore(model: self, support: support)
     private var loadedHistory: MediaHistoryStore?
@@ -608,7 +620,11 @@ final class AppModel: ObservableObject {
     /// only way Wharf knows a remote folder is unwritable before copying.
     @Published private(set) var refusedFolders: Set<String> = []
     /// Telegram titles, chats and thumbnails; dropped on sign-out.
-    let telegramCache = TelegramCache()
+    private(set) lazy var telegramCache: TelegramCache = {
+        let cache = TelegramCache()
+        cache.musicAuthorizationEnded = { [weak self] id in try? self?.invalidateCachedMusic(id) }
+        return cache
+    }()
     /// Connections whose automatic icon has been asked for this launch.
     var iconFetches: Set<UUID> = []
 
@@ -624,6 +640,10 @@ final class AppModel: ObservableObject {
             self.localRoot = isolatedRoot.appendingPathComponent("Files", isDirectory: true)
             self.shareInbox = isolatedRoot.appendingPathComponent("ShareInbox", isDirectory: true)
             self.support = isolatedRoot.appendingPathComponent("Support", isDirectory: true)
+            #if DEBUG || targetEnvironment(simulator)
+            // Synthetic installations must never consult a real device session.
+            musicOwners = MusicCacheOwners(parent: support, telegramOwner: { Int64($0.user) })
+            #endif
             publishesSharedPlaces = false
             try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -683,7 +703,10 @@ final class AppModel: ObservableObject {
     }
 
     func load() {
-        connections = read([Connection].self, name: "connections.json") ?? []
+        let savedConnections = read([Connection].self, name: "connections.json")
+        // A protected connections file is not evidence of account removal.
+        musicOwnerRestoreDeferred = publishesSharedPlaces && savedConnections == nil && !UIApplication.shared.isProtectedDataAvailable
+        connections = savedConnections ?? []
         for connection in connections where connection.service == .email { EmailEngine.register(connection) }
         pickedFolders = read([PickedFolder].self, name: "folders.json") ?? []
         let savedTransfers = read([TransferJob].self, name: "transfers.json")
@@ -807,7 +830,10 @@ final class AppModel: ObservableObject {
                 return true
             } catch { return false }
         }
-        if connections.contains(where: { $0.id == connection.id && $0.service == .webdav }) {
+        // signOutTelegram already withdrew access before its first await.
+        // Don't make a completed local logout depend on a second unlink.
+        if let saved = connections.first(where: { $0.id == connection.id }),
+           saved.service == .webdav || (saved.service == .telegram && !telegramCache.closing.contains(saved.id)) {
             do { try invalidateCachedMusic(connection.id) } catch { return false }
         }
         if connection.service == .email {
@@ -856,7 +882,9 @@ final class AppModel: ObservableObject {
         previous?.name = connection.name // Renaming the place doesn't change its root.
         let changingCredentials = accessKey != nil || password != nil || keyPEM != nil || passphrase != nil
         if previous != connection || changingCredentials {
-            if previous?.service == .webdav { try invalidateCachedMusic(connection.id) }
+            if previous?.service == .webdav || previous?.service == .telegram || connection.service == .telegram {
+                try invalidateCachedMusic(connection.id)
+            }
             try invalidateRetries(at: .connection(connection.id))
         }
         if let accessKey { try KeychainStore.set(accessKey, account: KeychainStore.accessKeyAccount(connection.id)) }
@@ -949,6 +977,7 @@ final class AppModel: ObservableObject {
             throw EngineFailure(code: "offline", message: "", data: nil)
         }
         let spec = try spec(for: location, directory: path)
+        let login = telegramBrowseSession(location)
         let scope = musicScope(for: location)
         do {
             let response = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: ""))
@@ -965,6 +994,7 @@ final class AppModel: ObservableObject {
             }
             return items
         } catch {
+            if let login { retireTelegramDirectoryOnAuthFailure(error, session: login) }
             if case .connection(let id) = location, let failure = error as? EngineFailure, failure.code != "fingerprint" && failure.code != "fingerprint-changed" {
                 failedConnections.insert(id)
             }
@@ -1161,7 +1191,8 @@ final class AppModel: ObservableObject {
                        destination: LocationRef, destinationDirectory: String, replace: Bool,
                        destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil,
                        intent: TransferIntent? = nil, googleDrivePDF: Bool = false, retrying prior: TransferJob? = nil,
-                       approval: TransferReplacement? = nil, expectedTelegramAccountID: Int64? = nil) async throws {
+                       approval: TransferReplacement? = nil, expectedTelegramAccountID: Int64? = nil,
+                       telegramDownloadSession: TelegramBrowseSession? = nil, telegramMusic: TelegramMusicDownload.Source? = nil) async throws {
         try Task.checkCancellation()
         if let prior {
             guard canRetry(prior), prior.source == source, prior.sourcePath == sourcePath, prior.name == name,
@@ -1196,6 +1227,17 @@ final class AppModel: ObservableObject {
             // listing happens to contain only one item with that name.
             guard let sourcePath, let route = try? TelegramRoute.decode(sourcePath), !route.topics, route.media != nil else {
                 throw EngineFailure(code: "notfound", message: String(localized: "Open this file from the Telegram listing again."), data: nil)
+            }
+        }
+        if (isTelegram(source) && intent == .download) || telegramDownloadSession != nil || telegramMusic != nil {
+            guard let login = telegramDownloadSession, login.ownerID != nil, login == telegramBrowseSession(source),
+                  intent == .download, !replace else { throw TelegramEngineAdapter.failure(TelegramError.notSignedIn) }
+            if let song = telegramMusic {
+                guard song.binding.session == login, sourceDirectory == song.binding.directory,
+                      sourcePath == joined(sourceDirectory, song.binding.handle) else {
+                    throw TelegramEngineAdapter.failure(TelegramError.mediaUnavailable)
+                }
+                do { try song.check() } catch { throw TelegramEngineAdapter.failure(error) }
             }
         }
         let actualName = destinationName ?? (googleDrivePDF ? GoogleDriveSample.pdfName(name) : name)
@@ -1268,6 +1310,9 @@ final class AppModel: ObservableObject {
                 throw EngineFailure(code: "notfound", message: String(localized: "Choose the file again from its original location."), data: nil)
             }
             try Task.checkCancellation()
+            let musicDownload = try telegramMusic.map {
+                try TelegramMusicDownload(source: $0, root: localRoot, path: destinationDirectory, name: actualName)
+            }
             let response = try await transferStart(EngineRequest(
                 op: "transferStart",
                 path: emailSource ? name : nil,
@@ -1277,7 +1322,9 @@ final class AppModel: ObservableObject {
                 srcPath: emailSource ? sourcePath : (sourcePath.map { ($0 as NSString).lastPathComponent } ?? name),
                 dstPath: actualName,
                 replace: replace,
-                expectedTelegramAccountID: expectedTelegramAccountID
+                expectedTelegramAccountID: expectedTelegramAccountID,
+                telegramBrowseSession: telegramDownloadSession,
+                telegramMusicDownload: musicDownload
             ))
             guard let startedID = response.data?.id else {
                 throw EngineFailure(code: "other", message: "", data: nil)
@@ -1291,8 +1338,10 @@ final class AppModel: ObservableObject {
             action: action,
             name: name,
             source: source,
-            sourcePath: originalPath,
-            sourceLabel: title(for: source),
+            // A music route contains a peer access hash. Its live lease and
+            // exact route die with the attempt; history only needs the target.
+            sourcePath: telegramMusic == nil ? originalPath : "",
+            sourceLabel: telegramMusic == nil ? title(for: source) : String(localized: "Telegram"),
             destination: destination,
             destinationDirectory: destinationDirectory,
             destinationName: actualName,
@@ -1328,7 +1377,12 @@ final class AppModel: ObservableObject {
             transfers = updated
             return
         }
-        if sending {
+        if let login = telegramDownloadSession, telegramMusic == nil {
+            job.telegramDownloadOwner = Self.downloadOwner(login)
+        }
+        if telegramMusic != nil {
+            job.retryRestriction = .staleLocation
+        } else if sending {
             sendSessions[id] = sendSession
             job.retryRestriction = .send
         } else if sourceRevision != placeRevisions[source] || destinationRevision != placeRevisions[destination] {
@@ -1369,7 +1423,8 @@ final class AppModel: ObservableObject {
                 sendSessions[id] = nil
             }
             if job.intent == .download, job.state == "completed" {
-                if let identity = DownloadDestination.confirmedFileIdentity(job, root: localRoot) {
+                if let identity = DownloadDestination.confirmedFileIdentity(job, root: localRoot),
+                   data.telegramDownloadIdentity.map({ $0 == identity }) ?? !job.sourcePath.isEmpty {
                     job.savedFileIdentity = identity
                 } else {
                     job.state = "failed"
@@ -1500,6 +1555,24 @@ final class AppModel: ObservableObject {
             || (job.id.hasPrefix("telegram-") && job.source == .local)
     }
 
+    private static func downloadOwner(_ session: TelegramBrowseSession) -> String {
+        PlayedMusicPolicy.fingerprint(["telegram-download", session.connection.uuidString, session.account])
+    }
+
+    /// A location UUID can be reused by a different provider or login. Check
+    /// history as well as the current connection before consulting any chat.
+    func isTelegramDownload(_ job: TransferJob) -> Bool {
+        guard job.intent == .download else { return false }
+        return job.telegramDownloadOwner != nil || job.id.hasPrefix("telegram-") || isTelegram(job.source)
+            || (try? TelegramRoute.decode(job.sourcePath))?.media != nil
+    }
+
+    func matchesTelegramDownloadOwner(_ job: TransferJob) -> Bool {
+        guard let owner = job.telegramDownloadOwner, !job.sourcePath.isEmpty,
+              let login = telegramBrowseSession(job.source), login.ownerID != nil else { return false }
+        return owner == Self.downloadOwner(login)
+    }
+
     func canRetry(_ job: TransferJob) -> Bool {
         guard job.retryRestriction == nil, ["failed", "canceled"].contains(job.state),
               !["source-delete", "source-changed", "destination-changed", "verification-failed", "send-unconfirmed", "unconfirmed"].contains(job.code), !isTelegramSend(job),
@@ -1509,6 +1582,7 @@ final class AppModel: ObservableObject {
         guard job.matchesRetrySource(localSourceVersion(job.source, path: job.sourcePath)) else { return false }
         // Legacy Files sends used .local + a basename even though the bytes
         // came from temporary staging. Never interpret that as the local root.
+        if isTelegramDownload(job), !matchesTelegramDownloadOwner(job) { return false }
         if isTelegram(job.source) {
             guard let route = try? TelegramRoute.decode(job.sourcePath) else { return false }
             return !route.topics && route.media != nil
@@ -1522,7 +1596,10 @@ final class AppModel: ObservableObject {
 
     /// Retry never dispatches a job directly or reuses an old Replace choice.
     func retry(_ job: TransferJob) -> TransferPlan? {
-        canRetry(job) ? .retrying(job) : nil
+        guard canRetry(job) else { return nil }
+        var plan = TransferPlan.retrying(job)
+        if job.intent == .download { plan.telegramDownloadSession = telegramBrowseSession(job.source) }
+        return plan
     }
 
     func saveTransfers() { write(transfers, name: "transfers.json") }
