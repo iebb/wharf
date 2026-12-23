@@ -16,7 +16,7 @@ SUITES = {
         'ui': ('TelegramDirectoryScreens', 'TelegramSongScreens'),
     },
     'Playlist': {
-        'app': ('LocalPlaylistTests',),
+        'app': ('PlayerSectionTests',),
         'ui': ('LocalPlaylistScreens',),
     },
 }
@@ -132,8 +132,8 @@ def verify(result, suites, target):
     for suite in suites:
         print(f'{suite}: {passed[suite]} passed, {other[suite]} not passed')
     if TOPIC == 'Playlist':
-        required = ({'LocalPlaylistTests': 12, 'TelegramMusicCoverTests': 2} if target == 'WharfTests'
-                    else {'LocalPlaylistScreens': 1})
+        required = ({'PlayerSectionTests': 6} if target == 'WharfTests'
+                    else {'LocalPlaylistScreens': 2})
         if passed != required:
             return False
     return (all(passed.values()) and not any(other.values()) and summary['passedTests'] >= cases
@@ -205,17 +205,12 @@ def simulator(lane):
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         result = TEMP / f'Focused-{lane}.xcresult'
-        cases = {'LocalPlaylistScreens': '/testPausedMenuAndColdReplay',
-                 'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
+        cases = {'LocalEmbeddedCoverTests': '/telegramPlaybackRecoversOnlyCompleteAlreadyReadPictures()',
                  'TelegramAdapterTests': '/listingAudioProjectionDoesNotRenameOrReaddressTheFile()'}
         selected = [f'-only-testing:{target}/{suite}' + cases.get(suite, '') for suite in suites]
-        if lane == 'app' and TOPIC == 'Playlist':
-            # Two changed player checks share this build. Do not replay the
-            # directory, old audio matrix or prior offline-transfer scenarios.
-            suites += ('TelegramMusicCoverTests',)
-            selected += [f'-only-testing:{target}/TelegramMusicCoverTests/{method}()' for method in (
-                'embeddedLiveTitleCanMatchTheStemWithoutBecomingAnArtist',
-                'musicRowQueueAndColdOpenUseOnlyTheirOwnCurrentCover')]
+        if lane == 'ui' and TOPIC == 'Playlist':
+            selected = [f'-only-testing:{target}/LocalPlaylistScreens/{method}' for method in (
+                'testOpeningPlayer', 'testOpeningPlayerXXXL')]
         tests = subprocess.run(['xcodebuild', 'test-without-building', *options, '-disableAutomaticPackageResolution',
                                 '-skipPackageUpdates', '-parallel-testing-enabled', 'NO', '-collect-test-diagnostics',
                                 'never', '-resultBundlePath', result, *selected],

@@ -372,6 +372,36 @@ private struct PlaybackPositionSlider: UIViewRepresentable {
     }
 }
 
+private struct PlaybackTimeRow: View {
+    let elapsed: Double
+    let total: Double
+    let wait: String?
+
+    var body: some View {
+        let start = Text(PlaybackText.time(elapsed)).monospacedDigit().fixedSize()
+        let remaining = total > 0 && total.isFinite ? Text("−\(PlaybackText.time(total - elapsed))") : Text(verbatim: "")
+        let end = remaining.monospacedDigit().fixedSize()
+        ViewThatFits(in: .horizontal) {
+            if let wait {
+                let spinner = ProgressView().controlSize(.mini).frame(width: 18, height: 18)
+                // Mirror the wider clock to center the label even before we know the duration.
+                HStack(spacing: 8) {
+                    ZStack(alignment: .leading) { start; end.hidden() }
+                    HStack(spacing: 6) { spinner; Text(wait) }
+                        .fixedSize().frame(maxWidth: .infinity)
+                    ZStack(alignment: .trailing) { start.hidden(); end }
+                }
+                HStack(spacing: 8) { start; spinner.frame(maxWidth: .infinity); end }
+            }
+            HStack(spacing: 0) { start; Spacer(minLength: 4); end }
+        }
+        .font(.footnote)
+        .frame(minHeight: 18)
+        // The scrubber speaks position; the track summary speaks the complete wait.
+        .accessibilityHidden(true)
+    }
+}
+
 /// Keep the same live actions as the phone menu, including their labels,
 /// hints, roles and authorization checks. The popover closes before the
 /// chosen action can ask the viewer to present another sheet.
@@ -430,10 +460,9 @@ struct NowPlayingView: View {
     @State private var reading = LyricReadingPosition()
 
     private var sections: [PlayerSection] {
-        let lyrics = !playback.hasVideo && !playback.isPlayingEmail &&
-            (playback.isOfflinePlayback ? playback.offlineLyrics != nil :
-                (playback.phase == .ready || (playback.phase == .loading && viewer.playerSection == .lyrics)))
-        return PlayerSection.available(lyrics: lyrics, queue: !playback.isOfflinePlayback && !playback.isPlayingEmail)
+        playback.nowPlayingStatus.sections(video: playback.hasVideo, email: playback.isPlayingEmail,
+                                           offline: playback.isOfflinePlayback,
+                                           hasOfflineLyrics: playback.offlineLyrics != nil)
     }
 
     private var section: PlayerSection {
@@ -610,7 +639,7 @@ struct NowPlayingView: View {
         VStack(spacing: 16) {
             largeCover.frame(minHeight: minimum, idealHeight: minimum, maxHeight: .infinity)
             playerControls
-            if excerpt { CoverExcerpt(lyrics: playback.lyrics) }
+            if excerpt && sections.contains(.lyrics) { CoverExcerpt(lyrics: playback.lyrics) }
         }
         .padding(.vertical, 14)
     }
@@ -635,7 +664,9 @@ struct NowPlayingView: View {
                 .padding(.vertical, 12)
             }
             .onAppear {
-                guard !voiceOver else { return }
+                guard !voiceOver,
+                      playback.isOfflinePlayback || playback.nowPlayingStatus.visibleLyrics(playback.lyrics.state) != .idle
+                else { return }
                 if let anchor = reading.anchor(for: playback.itemID) {
                     proxy.scrollTo(anchor, anchor: .top)
                 } else {
@@ -673,7 +704,8 @@ struct NowPlayingView: View {
                     LoadedLyricsPanel(value: lyrics, sharesPlayerScroll: sharesPlayerScroll)
                 }
             } else {
-                LyricsPanel(lyrics: playback.lyrics, sharesPlayerScroll: sharesPlayerScroll)
+                LyricsPanel(lyrics: playback.lyrics, playbackStatus: playback.nowPlayingStatus,
+                            sharesPlayerScroll: sharesPlayerScroll)
             }
         }
         .id(playback.itemID)
@@ -684,11 +716,6 @@ struct NowPlayingView: View {
     private var playerControls: some View {
         VStack(spacing: 8) {
             identity
-            switch playback.phase {
-            case .loading: ProgressView("Loading…")
-            case .ready where playback.isBuffering: ProgressView("Buffering…")
-            default: EmptyView()
-            }
             scrubber
             transport
             PlayerSectionPicker(sections: sections)
@@ -713,6 +740,9 @@ struct NowPlayingView: View {
             Text(verbatim: playback.title).font(.title2.bold()).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
             if let artist = playback.artist, !artist.isEmpty {
                 Text(verbatim: artist).font(.subheadline).foregroundStyle(NowPlayingPalette.detail(colorScheme))
+            } else if playback.current?.telegramSource != nil {
+                // Embedded tags can arrive after the listing and even after playback starts.
+                Text(verbatim: " ").font(.subheadline).hidden()
             }
         }
         .multilineTextAlignment(.leading)
@@ -720,7 +750,7 @@ struct NowPlayingView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: spoken))
-        .accessibilityValue(Text(verbatim: playback.playerStateLabel ?? ""))
+        .accessibilityValue(Text(verbatim: playback.nowPlayingStatus.wait ?? playback.playerStateLabel ?? ""))
     }
 
     @ViewBuilder private var compactSleeve: some View {
@@ -798,14 +828,8 @@ struct NowPlayingView: View {
                     .accessibilityLabel("Playback Position")
                     .accessibilityValue(Text(verbatim: PlaybackText.time(value)))
             }
-            HStack {
-                Text(PlaybackText.time(value))
-                Spacer()
-                if total > 0 { Text("−\(PlaybackText.time(total - value))") }
-            }
-            .font(.footnote.monospacedDigit())
-            .foregroundStyle(NowPlayingPalette.detail(colorScheme))
-            .accessibilityHidden(true)
+            PlaybackTimeRow(elapsed: value, total: total, wait: playback.nowPlayingStatus.wait)
+                .foregroundStyle(NowPlayingPalette.detail(colorScheme))
             if playback.phase == .ready && !playback.seekable {
                 Text("Seeking isn't available for this file.").font(.footnote)
                     .foregroundStyle(NowPlayingPalette.detail(colorScheme))

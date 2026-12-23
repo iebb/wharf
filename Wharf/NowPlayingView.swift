@@ -13,6 +13,7 @@ private enum LyricsInk {
 /// Embedded in Wharf's existing Now Playing, preserving its transport.
 struct LyricsPanel: View {
     @ObservedObject var lyrics: LyricsCoordinator
+    let playbackStatus: NowPlayingStatus
     /// At tight sizes the player scrolls as one document, without an inner viewport.
     var sharesPlayerScroll = false
     @ObservedObject private var preferences = LyricsPreferences.shared
@@ -24,15 +25,18 @@ struct LyricsPanel: View {
     }
 
     var body: some View {
+        let state = playbackStatus.visibleLyrics(lyrics.state)
         Group {
-            switch lyrics.state {
+            switch state {
+            case .idle:
+                EmptyView()
             case .loaded(let value):
                 LoadedLyricsPanel(value: value, sharesPlayerScroll: sharesPlayerScroll)
             default:
                 if sharesPlayerScroll {
-                    statusContent
+                    statusContent(state)
                 } else {
-                    ScrollView { statusContent }
+                    ScrollView { statusContent(state) }
                         .frame(maxHeight: .infinity)
                 }
             }
@@ -40,11 +44,14 @@ struct LyricsPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var statusContent: some View {
+    private func statusContent(_ state: LyricsLoadState) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            switch lyrics.state {
-            case .idle, .loading:
-                findingLyrics
+            switch state {
+            case .loading:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text("Finding lyrics…").font(.subheadline).foregroundStyle(detailInk)
+                }
             case .instrumental:
                 status("Instrumental", symbol: "music.note", detail: "This recording has no lyrics.")
             case .unavailable:
@@ -58,19 +65,13 @@ struct LyricsPanel: View {
                 }
                 .tint(MediaColor.accent(colorScheme))
                 .accessibilityHint("Tries to load the lyrics again.")
-            case .loaded:
+            case .idle, .loaded:
                 EmptyView()
             }
         }
         .multilineTextAlignment(.leading)
         .padding(.vertical, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var findingLyrics: some View {
-        ProgressView {
-            Text("Finding lyrics…").foregroundStyle(detailInk)
-        }
     }
 
     private func status(_ title: LocalizedStringKey, symbol: String, detail: LocalizedStringKey?) -> some View {

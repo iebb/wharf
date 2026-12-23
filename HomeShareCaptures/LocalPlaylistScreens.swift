@@ -1,4 +1,5 @@
 #if DEBUG && targetEnvironment(simulator)
+import Darwin
 import UIKit
 import XCTest
 
@@ -11,6 +12,14 @@ final class LocalPlaylistScreens: XCTestCase {
     private let remote = "Telegram"
 
     override func setUp() { continueAfterFailure = false }
+
+    @MainActor func testOpeningPlayer() throws {
+        try openingPlayer(size: .large, prefix: "Player")
+    }
+
+    @MainActor func testOpeningPlayerXXXL() throws {
+        try openingPlayer(size: .extraExtraExtraLarge, prefix: "Player-XXXL")
+    }
 
     @MainActor func testPausedMenuAndColdReplay() throws {
         try launch(playing: true, paused: true)
@@ -247,15 +256,198 @@ final class LocalPlaylistScreens: XCTestCase {
 }
 
 @MainActor private extension LocalPlaylistScreens {
-    func launch(playing: Bool, paused: Bool = false) throws {
+    func launch(playing: Bool, paused: Bool = false, delayedAt size: UIContentSizeCategory? = nil) throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone only")
         XCUIDevice.shared.orientation = .portrait
         app.launchEnvironment["WHARF_SAMPLE_PLAYLIST_ROOT"] = UUID().uuidString
         app.launchEnvironment["WHARF_SAMPLE_PLAYLIST"] = playing ? (paused ? "paused" : "playing") : "music"
+        app.launchEnvironment["WHARF_SAMPLE_PLAYLIST_DELAYS"] = size == nil ? nil : "1"
+        let category = size ?? (playing ? .large : .extraExtraExtraLarge)
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-lyrics.onlineConsent.v1", "disabled",
-                               "-appearance", playing ? "light" : "dark", "-UIPreferredContentSizeCategoryName",
-                               playing ? "UICTContentSizeCategoryL" : "UICTContentSizeCategoryXXXL"]
+                               "-appearance", playing && size == nil ? "light" : "dark",
+                               "-UIPreferredContentSizeCategoryName", category.rawValue]
         app.launch()
+    }
+
+    func openingPlayer(size: UIContentSizeCategory, prefix: String) throws {
+        try launch(playing: true, delayedAt: size)
+        defer { app.terminate() }
+        let id = try XCTUnwrap(app.launchEnvironment["WHARF_SAMPLE_PLAYLIST_ROOT"])
+        func releaseRead(_ phase: String) { _ = notify_post("wharf.sample.\(id).\(phase)") }
+
+        // Look at all three sections before letting the first asset open.
+        current(remote, state: "Loading track…", timeout: 75)
+        try playerFrame("\(prefix)-01-Opening-Lyrics", .first, "Lyrics", .opening)
+        tap("Up Next")
+        try playerFrame("\(prefix)-02-Opening-Queue", .first, "Up Next", .opening)
+        tap("Cover")
+        let cover = try playerFrame("\(prefix)-03-Opening-Cover", .first, "Cover", .opening)
+        releaseRead("open")
+        try playerFrame("\(prefix)-04-Playing-Cover", .first, "Cover", .listening, alignedWith: cover)
+        releaseRead("lyrics")
+        if size == .extraExtraExtraLarge {
+            // A compact Cover omits the excerpt. Observe real words in the
+            // reader first, then compare Cover after their arrival.
+            tap("Lyrics")
+            try playerFrame("\(prefix)-05-Words-Lyrics", .first, "Lyrics", .words)
+            tap("Cover")
+            try playerFrame("\(prefix)-06-Words-Cover", .first, "Cover", .words, alignedWith: cover, requireExcerpt: false)
+            tap("Lyrics")
+            XCTAssertTrue(app.buttons["Lyrics"].firstMatch.isSelected)
+        } else {
+            try playerFrame("\(prefix)-05-Words-Cover", .first, "Cover", .words, alignedWith: cover)
+            tap("Lyrics")
+            try playerFrame("\(prefix)-06-Words-Lyrics", .first, "Lyrics", .words)
+        }
+        tap("Next")
+        // No tab reselection or seek. Check the new recording while the
+        // provider is still blocked, then while only the tag read is blocked.
+        let lyrics = try playerFrame("\(prefix)-07-Next-Opening", .second, "Lyrics", .opening)
+        releaseRead("open")
+        try playerFrame("\(prefix)-08-Next-Playing", .second, "Lyrics", .listening, alignedWith: lyrics)
+        releaseRead("lyrics")
+        try playerFrame("\(prefix)-09-Next-Words", .second, "Lyrics", .words, alignedWith: lyrics)
+        tap("Pause Crosswind")
+        current(remote, title: "Crosswind", state: "Paused")
+        tap("Play Crosswind")
+        current(remote, title: "Crosswind")
+    }
+
+    enum Recording: String {
+        case first = "Lantern Row", second = "Crosswind"
+        var lines: [String] {
+            switch self {
+            case .first: ["Lights along the water", "The last ferry home", "Quiet on the river", "Morning at the quay"]
+            case .second: ["Wind across the bay", "Silver in the sails", "Turn into the breeze", "Follow the tide"]
+            }
+        }
+    }
+
+    enum Stage { case opening, listening, words }
+
+    // Match everything in one AX tree: a later query may refer to another
+    // second, lyric or item. Don't attach a browser, alert or unknown song.
+    @discardableResult
+    func playerFrame(_ name: String, _ song: Recording, _ pane: String, _ stage: Stage,
+                     alignedWith baseline: [CGRect]? = nil, requireExcerpt: Bool = true) throws -> [CGRect] {
+        let opening = stage == .opening
+        let identity = "\(song.rawValue), Quay Lines"
+        let state = opening ? "Loading track…" : "Playing"
+        let finding = stage == .listening && pane == "Lyrics"
+        let deadline = Date().addingTimeInterval(70)
+        var matched: (CGRect, [any XCUIElementSnapshot])?
+        repeat {
+            let root = try app.snapshot()
+            var nodes: [any XCUIElementSnapshot] = []
+            @MainActor func visit(_ node: any XCUIElementSnapshot) {
+                if !node.frame.isEmpty, root.frame.intersects(node.frame) { nodes.append(node) }
+                for child in node.children { visit(child) }
+            }
+            visit(root)
+            if nodes.contains(where: { $0.label == identity && $0.value as? String == state }),
+               nodes.contains(where: { $0.elementType == .button && $0.label == pane && $0.isSelected }),
+               let time = nodes.first(where: { $0.label == "Playback Position" })?.value as? String {
+                let words = nodes.contains { node in
+                    if pane == "Cover", node.identifier == "nowPlaying.lyrics.excerpt", let value = node.value as? String {
+                        return song.lines.contains { value.contains($0) }
+                    }
+                    return pane == "Lyrics" && node.elementType == .button && node.isSelected && song.lines.contains(node.label)
+                }
+                var elapsed: Double = 0
+                if time.contains(" of ") { elapsed = try clock(from: time).position }
+                if (opening || elapsed >= 2), stage != .words || words || (pane == "Cover" && !requireExcerpt),
+                   !finding || nodes.contains(where: { $0.label == "Finding lyrics…" }) {
+                    matched = (root.frame, nodes)
+                    break
+                }
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        } while Date() < deadline
+
+        let (bounds, nodes) = try XCTUnwrap(matched, "Expected the player at \(name)")
+        XCTAssertFalse(nodes.contains { $0.elementType == .alert || $0.elementType == .keyboard })
+        let speech = nodes.flatMap { [$0.label, $0.value as? String ?? ""] }
+        let waits = speech.filter { text in
+            ["Loading track…", "Loading…", "Finding lyrics…", "Buffering…"].contains { text.contains($0) }
+        }
+        XCTAssertTrue(waits == (opening ? [state] : finding ? ["Finding lyrics…"] : []), "Unexpected or duplicate wait at \(name)")
+        XCTAssertFalse(nodes.contains { $0.elementType == .activityIndicator || $0.elementType == .progressIndicator })
+        for recording in [Recording.first, .second] where recording != song || stage != .words {
+            XCTAssertFalse(speech.contains { text in recording.lines.contains { text.contains($0) } }, "Stale or early words at \(name)")
+        }
+
+        let summary = try XCTUnwrap(nodes.first { $0.label == identity && $0.value as? String == state })
+        let position = try XCTUnwrap(nodes.first { $0.label == "Playback Position" })
+        if opening {
+            XCTAssertEqual(position.value as? String, "0:00")
+        } else {
+            let time = try clock(from: position.value as? String)
+            XCTAssertEqual(time.length, song == .first ? 150 : 135)
+            XCTAssertGreaterThan(time.position, 0)
+        }
+        let buttons = nodes.filter { $0.elementType == .button }
+        @MainActor func button(_ label: String, enabled: Bool = true) throws -> CGRect {
+            let item = try XCTUnwrap(buttons.first { $0.label == label }, "Missing \(label) at \(name)")
+            XCTAssertEqual(item.isEnabled, enabled, label)
+            return item.frame
+        }
+        let action = try button((opening ? "Play " : "Pause ") + song.rawValue, enabled: !opening)
+        let back = try button("Back 15 Seconds", enabled: !opening)
+        let forward = try button("Forward 15 Seconds", enabled: !opening)
+        let next = try button("Next")
+        let tabs = try ["Cover", "Lyrics", "Up Next"].map { try button($0) }
+        let controls = [summary.frame, position.frame, action, next, back, forward] + tabs
+        XCTAssertTrue(controls.allSatisfy { bounds.contains($0) }, "Clipped controls at \(name)")
+        XCTAssertLessThan(summary.frame.maxY, position.frame.midY)
+        XCTAssertLessThan(position.frame.midY, action.minY)
+        XCTAssertLessThan(action.maxY, tabs[0].minY)
+        for target in [action, next] {
+            XCTAssertGreaterThanOrEqual(target.width, 44)
+            XCTAssertGreaterThanOrEqual(target.height, 44)
+        }
+        if let baseline {
+            for (before, after) in zip(baseline, controls) {
+                XCTAssertEqual(before.midX, after.midX, accuracy: 2, name)
+                XCTAssertEqual(before.midY, after.midY, accuracy: 2, name)
+            }
+        }
+        if pane == "Up Next" {
+            _ = try button("Edit Up Next")
+            XCTAssertTrue(buttons.contains { $0.isEnabled && $0.label.hasPrefix("Crosswind") && $0.value as? String == "1 of 2" })
+        }
+        if finding {
+            let wait = try XCTUnwrap(nodes.first { $0.label == "Finding lyrics…" })
+            XCTAssertTrue(bounds.contains(wait.frame) && wait.frame.minY > tabs[1].maxY)
+        }
+        let shot = app.screenshot()
+        capture(name, shot: shot)
+        try checkTimeRow(shot, bounds: bounds, slider: position.frame, action: action, opening: opening)
+        return controls
+    }
+
+    // The clock endpoints and spinner are intentionally hidden from VoiceOver.
+    // Check the actual dark time strip between the 44-point slider and transport,
+    // not a duplicate text node. The middle may be only an indicator at XXXL.
+    func checkTimeRow(_ shot: XCUIScreenshot, bounds: CGRect, slider: CGRect, action: CGRect, opening: Bool) throws {
+        let image = try XCTUnwrap(shot.image.cgImage)
+        let scale = CGFloat(image.height) / bounds.height
+        let top = slider.midY + 22
+        let strip = CGRect(x: 0, y: (top - bounds.minY) * scale, width: CGFloat(image.width), height: (action.minY - top - 4) * scale)
+        let row = try XCTUnwrap(image.cropping(to: strip))
+        let width = row.width, height = row.height
+        var gray = [UInt8](repeating: 0, count: width * height)
+        try gray.withUnsafeMutableBytes { bytes in
+            let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                                  bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            context.draw(row, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        func hasInk(_ columns: Range<Int>) -> Bool {
+            gray.indices.contains { columns.contains($0 % width) && gray[$0] > 100 }
+        }
+        XCTAssertGreaterThan(gray.filter { $0 < 80 }.count, gray.count / 2, "Expected dark appearance")
+        XCTAssertTrue(hasInk(0..<(width / 4)), "Elapsed time missing")
+        XCTAssertEqual(hasInk((width / 3)..<(width * 2 / 3)), opening, "Unexpected playback wait placement")
+        XCTAssertEqual(hasInk((width * 3 / 4)..<width), !opening, "Remaining time requires a known duration")
     }
 
     func current(_ source: String, title: String = "Lantern Row", state: String = "Playing", timeout: TimeInterval = 15) {
@@ -354,9 +546,9 @@ final class LocalPlaylistScreens: XCTestCase {
         button.tap()
     }
 
-    func capture(_ state: String) {
+    func capture(_ state: String, shot: XCUIScreenshot? = nil) {
         guard app.state == .runningForeground, !app.alerts.firstMatch.exists else { return }
-        let attachment = XCTAttachment(screenshot: app.screenshot())
+        let attachment = XCTAttachment(screenshot: shot ?? app.screenshot())
         attachment.name = "WharfExample-\(state)"
         attachment.lifetime = .keepAlways
         add(attachment)
