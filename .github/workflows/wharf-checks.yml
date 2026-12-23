@@ -49,7 +49,11 @@ jobs:
        (startsWith(github.event.head_commit.message, 'Directory checks:') && !contains(github.event.head_commit.message, '[no-package]')))
     runs-on: >-
       ${{ startsWith(github.event.head_commit.message, 'Playlist checks: [combined] [ios26]') && 'macos-26' || 'xcode-27' }}
-    timeout-minutes: ${{ matrix.lane == 'package' && 15 || 65 }}
+    # Only this serial iPhone proof shares one Mac across Play, the upgrade
+    # and the screen captures. All other limits and the first-attempt guard stay intact.
+    timeout-minutes: >-
+      ${{ matrix.lane == 'package' && 15 ||
+          (matrix.lane == 'ui' && startsWith(github.event.head_commit.message, 'Playlist checks: [combined] [music] [play] [upgrade]')) && 90 || 65 }}
     strategy:
       fail-fast: false
       matrix:

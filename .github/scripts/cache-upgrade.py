@@ -348,6 +348,7 @@ def main():
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     head = check_source()
+    print('Upgrade checkpoint: pinned original and linear public history verified before builds', flush=True)
     store = SimpleNamespace(**runpy.run_path(HELPER))
     temp = store.directory(Path(os.environ['RUNNER_TEMP']))
     PHASE = 'prerequisites'
