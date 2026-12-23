@@ -201,6 +201,17 @@ public final class TelegramAudioRendition: Sendable, Hashable {
     public static func == (lhs: TelegramAudioRendition, rhs: TelegramAudioRendition) -> Bool { lhs === rhs }
     public func hash(into hasher: inout Hasher) { hasher.combine(id) }
     public var isCurrent: Bool { valid.withLock { $0 } }
+
+    /// Serialize the final exclusive filesystem operation with revocation.
+    /// Do not perform reads, suspend, or re-enter this lease from `commit`.
+    public func commitExportIfCurrent(_ commit: () throws -> Void) throws {
+        try valid.withLock { current in
+            guard current else { throw CancellationError() }
+            try Task.checkCancellation()
+            try commit()
+        }
+    }
+
     func invalidate(notify: Bool = true) {
         valid.withLock { $0 = false }
         if notify { NotificationCenter.default.post(name: Self.invalidated, object: nil) }
