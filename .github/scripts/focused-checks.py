@@ -429,6 +429,14 @@ def overlay(name, reverse=False):
 
 try:
     lane = sys.argv[1]
+    if COMBINED and PLAY:
+        # One hosted Mac, one real player test, a separate upgrade installation,
+        # then the isolated UI checks. Never substitute the broader save suite.
+        if lane not in ('app', 'ui') or '[upgrade]' not in MESSAGE or any(
+                flag in MESSAGE for flag in ('[saves]', '[allowed]', '[compare]', '[cancel]', '[cold]', '[retained]')):
+            raise SystemExit('Unexpected test selection')
+        subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True)
+        print('Independent simulator: ' + ('Play then upgrade' if lane == 'app' else 'player and deletion'), flush=True)
     if CONTROL:
         overlay('previous-reader')
         try:
@@ -503,7 +511,7 @@ try:
             sha = os.environ['GITHUB_SHA']
             if not re.fullmatch('[a-f0-9]{40}', sha):
                 raise SystemExit('Invalid public commit')
-            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=13',
+            subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=14',
                             'https://github.com/iebb/wharf.git', sha], check=True,
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
