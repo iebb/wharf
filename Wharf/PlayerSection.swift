@@ -30,6 +30,40 @@ enum PlayerSection: String, Hashable, CaseIterable {
     }
 }
 
+/// Full-player presentation only. A paused song can still be looking for lyrics.
+enum NowPlayingStatus {
+    case inactive, opening, buffering, ready
+
+    init(phase: PlaybackController.Phase, buffering: Bool) {
+        switch phase {
+        case .idle, .failed: self = .inactive
+        case .loading: self = .opening
+        case .ready: self = buffering ? .buffering : .ready
+        }
+    }
+
+    var wait: String? {
+        switch self {
+        case .opening: String(localized: "Loading track…")
+        case .buffering: String(localized: "Buffering…")
+        case .inactive, .ready: nil
+        }
+    }
+
+    func sections(video: Bool, email: Bool, offline: Bool, hasOfflineLyrics: Bool) -> [PlayerSection] {
+        let lyrics = !video && !email && (offline ? hasOfflineLyrics : self != .inactive)
+        return PlayerSection.available(lyrics: lyrics, queue: !offline && !email)
+    }
+
+    func visibleLyrics(_ state: LyricsLoadState) -> LyricsLoadState {
+        switch self {
+        case .ready: state
+        case .buffering where state != .loading: state
+        default: .idle
+        }
+    }
+}
+
 struct PlayerSectionPicker: View {
     let sections: [PlayerSection]
     @EnvironmentObject private var viewer: ViewerCenter
@@ -142,6 +176,10 @@ enum PreviousTrackAction: Equatable {
 }
 
 extension PlaybackController {
+    var nowPlayingStatus: NowPlayingStatus {
+        NowPlayingStatus(phase: phase, buffering: isBuffering)
+    }
+
     var playerStateLabel: String? {
         switch phase {
         case .loading: String(localized: "Loading…")

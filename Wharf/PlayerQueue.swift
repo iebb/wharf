@@ -17,7 +17,7 @@ struct PlayerQueue<Header: View>: View {
             VStack(spacing: 12) {
                 header
                 HStack(spacing: 12) {
-                    if let state = playback.playerStateLabel {
+                    if playback.nowPlayingStatus == .ready, let state = playback.playerStateLabel {
                         Label(state, systemImage: playback.isPlaying ? "waveform" : "speaker.wave.2.fill")
                             .font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
                             .fixedSize(horizontal: false, vertical: true)

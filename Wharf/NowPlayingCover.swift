@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// The cover keeps the same two-line slot during intros, silent gaps and
-/// changes of cue. Only the active words are a button.
+/// In the tall layout, keep the same slot from opening through the last cue.
+/// Only the active words are a button.
 struct CoverExcerpt: View {
     @ObservedObject var lyrics: LyricsCoordinator
     @EnvironmentObject private var playback: PlaybackController
@@ -11,8 +11,8 @@ struct CoverExcerpt: View {
     @ScaledMetric(relativeTo: .title2) private var currentLine: CGFloat = 27
     @ScaledMetric(relativeTo: .body) private var nextLine: CGFloat = 22
 
-    private var excerpt: (current: String?, next: String?)? {
-        guard playback.phase == .ready, !playback.hasVideo else { return nil }
+    private var excerpt: LyricExcerpt? {
+        guard playback.phase == .ready, !playback.hasVideo, !playback.lyricsAtEnd else { return nil }
         let track: TrackLyrics
         if playback.isOfflinePlayback {
             // A cached item can only use words already read from its own asset.
@@ -22,28 +22,25 @@ struct CoverExcerpt: View {
             guard case .loaded(let loaded) = lyrics.state else { return nil }
             track = loaded
         }
-        guard let cues = LyricExcerpt(lyrics: track, elapsed: playback.lyricPosition) else { return nil }
-        guard !playback.lyricsAtEnd, let current = cues.current else { return (nil, nil) }
-        return (current, cues.next)
+        return LyricExcerpt(lyrics: track, elapsed: playback.lyricPosition)
     }
 
     var body: some View {
-        if let excerpt {
-            Color.clear
-                .frame(maxWidth: 520)
-                .frame(height: ceil(currentLine * 2) + 6 + ceil(nextLine) + 10)
-                .overlay {
-                    if let current = excerpt.current {
-                        ViewThatFits(in: .vertical) {
-                            if let next = excerpt.next {
-                                excerptButton(current: current, next: next)
-                            }
-                            excerptButton(current: current, next: nil)
-                        }
+        Group {
+            if let excerpt, let current = excerpt.current {
+                ViewThatFits(in: .vertical) {
+                    if let next = excerpt.next {
+                        excerptButton(current: current, next: next)
                     }
+                    excerptButton(current: current, next: nil)
                 }
                 .transition(reduceMotion ? .identity : .opacity)
+            } else {
+                Color.clear.allowsHitTesting(false).accessibilityHidden(true)
+            }
         }
+        .frame(maxWidth: 520)
+        .frame(height: ceil(currentLine * 2) + 6 + ceil(nextLine) + 10)
     }
 
     private func excerptButton(current: String, next: String?) -> some View {
