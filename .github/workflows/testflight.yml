@@ -1,0 +1,39 @@
+name: Wharf TestFlight
+run-name: ${{ inputs.upload && 'Upload Wharf to TestFlight' || 'Validate Wharf for TestFlight' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload the verified build to App Store Connect for internal testing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wharf-testflight
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    if: github.repository == 'iebb/wharf' && github.ref == 'refs/heads/master'
+    environment: testflight
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Test archive verification
+        run: python3 -IB -m unittest discover -s ci_scripts/tests
+      - name: Build in Xcode Cloud and verify the signed export
+        env:
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          ARCHIVE_WORKFLOW_ID: ${{ vars.WHARF_ARCHIVE_WORKFLOW_ID }}
+          MASTER_REF_ID: ${{ vars.WHARF_MASTER_REF_ID }}
+          UPLOAD: ${{ inputs.upload }}
+        run: python3 -IBu .github/scripts/testflight.py
