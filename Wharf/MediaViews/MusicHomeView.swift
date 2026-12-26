@@ -254,8 +254,9 @@ struct MusicHomeView: View {
 private extension MusicHomeView {
     @ToolbarContentBuilder func options(_ content: MusicHomeContent, width: CGFloat) -> some ToolbarContent {
         let count = model.activeTransferCount
+        // Only promote jobs this sheet actually displays. A playlist writer
+        // reports its own progress alongside the song instead.
         let transfers = count > 0 || model.offlineCacheJob?.state == .failed ||
-            (PlayedMusicPolicy.manualAvailable && model.offlinePlayback.hasAdmittedWriter) ||
             model.visibleTransfers.contains { $0.state == "failed" && $0.retryRestriction != .superseded }
         let compact = type.isAccessibilitySize || width < (transfers ? 395 : 345)
         ToolbarItemGroup(placement: .topBarTrailing) {

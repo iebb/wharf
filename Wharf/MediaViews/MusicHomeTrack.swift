@@ -32,7 +32,7 @@ struct MusicHomeTrack: View {
                 playButton {
                     VStack(spacing: 9) {
                         sleeve(side: width, radius: single ? 16 : 12)
-                        labels
+                        labels(inlineDuration: song.history == nil)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .padding(.trailing, 44)
                     }
@@ -81,13 +81,17 @@ struct MusicHomeTrack: View {
             .accessibilityHidden(true)
     }
 
-    private var labels: some View {
+    private func labels(inlineDuration: Bool) -> some View {
         VStack(alignment: .leading, spacing: shelf ? 1 : 2) {
             Text(verbatim: song.title)
                 .font(shelf && single ? .system(size: singleTitle, weight: .semibold) : .callout.weight(.semibold))
                 .foregroundStyle(MusicHomeColor.text)
             if let artist = song.artist {
                 Text(verbatim: artist).font(shelf && single ? .callout : .subheadline)
+            }
+            // Cached copies with identical metadata can differ only in length.
+            if inlineDuration, let time = MediaText.duration(song.seconds) {
+                Text(verbatim: time).font(.footnote.monospacedDigit())
             }
             if let distinction = song.distinction {
                 Text(verbatim: distinction).font(.footnote)
@@ -102,14 +106,13 @@ struct MusicHomeTrack: View {
         ViewThatFits(in: .horizontal) {
             if !stacked, let time = MediaText.duration(song.seconds) {
                 HStack(spacing: 6) {
-                    labels.fixedSize()
+                    labels(inlineDuration: false).fixedSize()
                     Spacer(minLength: 0)
                     Text(verbatim: time).font(.footnote.monospacedDigit())
                         .foregroundStyle(MusicHomeColor.detail).fixedSize()
                 }
             }
-            // Duration is still part of the spoken value when space is tight.
-            labels
+            labels(inlineDuration: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
