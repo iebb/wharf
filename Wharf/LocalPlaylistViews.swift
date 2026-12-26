@@ -12,19 +12,41 @@ struct PlaylistTrackRequest: Identifiable, Sendable {
 }
 
 struct PlaylistTrackActions: View {
-    @EnvironmentObject private var model: AppModel
     let title: String
     let choose: (PlaylistTrackRequest.Destination) -> Void
 
     var body: some View {
-        let store = model.localPlaylists
-        if !store.isRestoring && !store.playlists.isEmpty {
-            Button("Add to Playlist", systemImage: "text.badge.plus") { choose(.choose) }
-                .accessibilityIdentifier("playlist-add")
+        Button("Add to Local Playlist", systemImage: "text.badge.plus") { choose(.choose) }
+            .accessibilityHint("Choose or create a playlist without copying the file.")
+            .accessibilityIdentifier("playlist-add")
+    }
+}
+
+struct PlaylistReceipt: Identifiable {
+    let id = UUID()
+    let track: LocalPlaylistTrack
+    let playlistID: UUID
+}
+
+/// A successful nested save ends Copy. Deliver the receipt on the original
+/// surface only after both sheets are gone; Cancel leaves the folder intact.
+private struct PlaylistCopySheet: ViewModifier {
+    @Binding var plan: TransferPlan?
+    @Binding var receipt: PlaylistReceipt?
+    @State private var pending: PlaylistReceipt?
+    @Environment(\.scenePhase) private var phase
+
+    func body(content: Content) -> some View {
+        content.sheet(item: $plan, onDismiss: {
+            if phase == .active, let pending { receipt = pending }
+            pending = nil
+        }) { selected in
+            DestinationPicker(plan: selected, playlistSaved: { track, id in
+                guard selected.id == plan?.id else { return }
+                pending = PlaylistReceipt(track: track, playlistID: id)
+            })
         }
-        Button("Create a Local Playlist", systemImage: "plus") { choose(.create) }
-            .accessibilityHint("Starts a playlist with \(title).")
-            .accessibilityIdentifier("playlist-create")
+        .onChange(of: phase) { _, phase in if phase != .active { pending = nil } }
     }
 }
 
@@ -33,9 +55,16 @@ extension EnvironmentValues {
 }
 
 extension View {
+    func copyDestinationSheet(_ plan: Binding<TransferPlan?>, receipt: Binding<PlaylistReceipt?>) -> some View {
+        modifier(PlaylistCopySheet(plan: plan, receipt: receipt))
+    }
+
     func playlistTrackSheet(_ request: Binding<PlaylistTrackRequest?>, inPlayer: Bool = false,
+                            receipt: Binding<PlaylistReceipt?> = .constant(nil),
+                            onSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil,
                             onDismiss: @escaping () -> Void = {}) -> some View {
-        modifier(PlaylistTrackSheet(request: request, inPlayer: inPlayer, onDismiss: onDismiss))
+        modifier(PlaylistTrackSheet(request: request, inPlayer: inPlayer, receipt: receipt,
+                                    onSaved: onSaved, onDismiss: onDismiss))
     }
 }
 
@@ -73,19 +102,15 @@ struct PlaylistConfirmation: View {
 private struct PlaylistTrackSheet: ViewModifier {
     @Binding var request: PlaylistTrackRequest?
     let inPlayer: Bool
+    @Binding var receipt: PlaylistReceipt?
+    let onSaved: ((LocalPlaylistTrack, UUID) -> Void)?
     let onDismiss: () -> Void
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var phase
-    @State private var saved: Receipt?
-    @State private var notice: Receipt?
+    @State private var saved: PlaylistReceipt?
+    @State private var notice: PlaylistReceipt?
     @State private var expired = false
     @State private var failed = false
-
-    private struct Receipt: Identifiable {
-        let id = UUID()
-        let track: LocalPlaylistTrack
-        let playlistID: UUID
-    }
 
     private var message: String? {
         guard let notice, phase == .active, notice.track.isCurrent(in: model),
@@ -102,7 +127,11 @@ private struct PlaylistTrackSheet: ViewModifier {
                 guard request == nil else { return }
                 onDismiss()
                 if phase == .active {
-                    notice = saved
+                    if let saved, let onSaved {
+                        onSaved(saved.track, saved.playlistID)
+                    } else {
+                        notice = saved
+                    }
                     failed = expired
                 }
                 saved = nil
@@ -113,7 +142,7 @@ private struct PlaylistTrackSheet: ViewModifier {
                         PlaylistLoadGate {
                             PlaylistTrackForm(track: track, destination: choice.destination) { id in
                                 guard request?.id == choice.id else { return }
-                                saved = Receipt(track: track, playlistID: id)
+                                saved = PlaylistReceipt(track: track, playlistID: id)
                                 request = nil
                             }
                         }
@@ -127,6 +156,11 @@ private struct PlaylistTrackSheet: ViewModifier {
                 Button("OK", role: .cancel) { }
             } message: {
                 Text("Wharf can’t verify the original track. Choose another track.")
+            }
+            .onChange(of: receipt?.id) { _, _ in
+                guard let receipt else { return }
+                self.receipt = nil
+                if phase == .active, request == nil { notice = receipt }
             }
             .task(id: notice?.id) {
                 guard !Task.isCancelled, let message else { return }
@@ -236,10 +270,14 @@ private struct PlaylistTrackForm: View {
     @State private var issue: PlaylistIssue?
 
     var body: some View {
-        if creating || destination == .create {
+        if creating || destination == .create || model.localPlaylists.playlists.isEmpty {
             PlaylistNameEditor(track: track, saved: saved)
         } else {
             List {
+                Text("Add to Local Playlist")
+                    .font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                    .listRowSeparator(.hidden)
                 PlaylistSong(track: track)
                     .listRowSeparator(.hidden)
                 Button("Create a Local Playlist", systemImage: "plus") { creating = true }
@@ -252,7 +290,6 @@ private struct PlaylistTrackForm: View {
             }
             .listStyle(.plain)
             .disabled(adding != nil)
-            .navigationTitle("Add to Playlist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -361,7 +398,7 @@ private struct PlaylistNameEditor: View {
                         Text(verbatim: validation).font(.footnote).foregroundStyle(WharfColor.error)
                     }
                     if renaming == nil {
-                        Text("The playlist stays on this device. Adding tracks doesn’t download them.")
+                        Text("The playlist stays on this device. Adding tracks doesn’t copy or download them.")
                             .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                     }
                 }
@@ -655,7 +692,7 @@ private struct PlaylistIndex: View {
         .listStyle(.plain)
         .wharfEmptyState(when: lists.isEmpty, listIsEmpty: true) {
             WharfEmptyState("No Playlists", systemImage: "music.note.list",
-                            description: Text("Create a playlist here or start one with a track in Now Playing.")) {
+                            description: Text("Create a playlist here or start one from a track’s menu.")) {
                 Button("Create a Local Playlist") { creating = true }
                     .buttonStyle(.wharfPrimaryInline)
                     .accessibilityHint("Creates an empty playlist on this device.")
@@ -686,7 +723,7 @@ private struct PlaylistDetail: View {
     @AccessibilityFocusState(for: .voiceOver) private var goFocused: Bool
 
     private var playlist: LocalPlaylist? { model.localPlaylists.playlists.first { $0.id == id } }
-    private var guidance: Text { Text("In Music or Now Playing, open the track’s menu and choose Add to Playlist.") }
+    private var guidance: Text { Text("Open a track’s menu and choose Add to Local Playlist.") }
 
     private struct Check: Equatable {
         let playlist: LocalPlaylist
