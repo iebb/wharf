@@ -135,8 +135,9 @@ struct LyricRubyText: UIViewRepresentable {
         var line: LyricWordText?
         var style: Style?
 
-        // Draw below the actual ink, not at the Latin underline position.
-        // This decoration never enters TextKit's metrics or the ruby bitmap.
+        // Reserve the same space before and after a cue. TextKit needs room
+        // between wrapped fragments as well as below the final baseline.
+        static let ruleSpace: CGFloat = 5
         private let underline = CAShapeLayer()
         var highlight: NSRange? { didSet { setNeedsLayout() } }
 
@@ -146,12 +147,23 @@ struct LyricRubyText: UIViewRepresentable {
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
             underline.path = nil
-            guard let highlight, NSMaxRange(highlight) <= textStorage.length,
+            guard !bounds.isEmpty, let highlight, NSMaxRange(highlight) <= textStorage.length,
                   let line, let style, let range = style.range else { return }
             let layout = layoutManager
-            layout.ensureLayout(for: textContainer)
+            let container = textContainer
+            layout.ensureLayout(for: container)
             let glyphs = layout.glyphRange(forCharacterRange: highlight, actualCharacterRange: nil)
             guard glyphs.length > 0 else { return }
+
+            // The path uses text-view coordinates, not a zero-sized layer.
+            // Keep it above UITextView's internal content even after relayout.
+            if underline.superlayer !== layer { layer.addSublayer(underline) }
+            underline.frame = bounds
+            underline.zPosition = 1
+            let scale = max(1, style.scale)
+            underline.contentsScale = scale
+            underline.fillColor = style.accent.cgColor
+
             // Measure only the base, never the pronunciation above it. Offsets
             // in the marked substring vary when a preceding group collapses.
             var ink = (line.source as NSString).substring(with: range)
@@ -163,23 +175,50 @@ struct LyricRubyText: UIViewRepresentable {
             let run = CTLineCreateWithAttributedString(NSAttributedString(string: ink, attributes: [
                 .font: style.font, NSAttributedString.Key(kCTLanguageAttributeName as String): "ja"
             ]) as CFAttributedString)
-            let bounds = CTLineGetBoundsWithOptions(run, .useGlyphPathBounds)
-            guard !bounds.isNull, !bounds.isInfinite, !bounds.isEmpty else { return }
-            let scale = max(1, style.scale), path = CGMutablePath()
-            let inset = textContainerInset
-            let container = textContainer
+            let pixels = CTLineGetBoundsWithOptions(run, .useGlyphPathBounds)
+            let descent = pixels.isEmpty || !pixels.minY.isFinite ? -style.font.descender : max(0, -pixels.minY)
+            let path = CGMutablePath()
+            let offsetX = textContainerInset.left - bounds.minX
+            let offsetY = textContainerInset.top - bounds.minY
+            let height = underline.bounds.height
+            let storage = textStorage
             layout.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, fragment, _ in
                 let segment = NSIntersectionRange(fragment, glyphs)
                 guard segment.length > 0 else { return }
-                let baseline = rect.minY + layout.location(forGlyphAt: segment.location).y + inset.top
-                let top = ((baseline - bounds.minY + 2.5) * scale).rounded() / scale
+                // TextKit places a ruby attachment at the bottom of its image,
+                // not the baseline of its base. Prefer an ordinary glyph on
+                // this same row; a ruby-only row uses the image's own offset.
+                var anchor = fragment.location
+                var shift: CGFloat = 0
+                while anchor < NSMaxRange(fragment) {
+                    let index = layout.characterIndexForGlyph(at: anchor)
+                    guard index < storage.length,
+                          let attachment = storage.attribute(.attachment, at: index, effectiveRange: nil) as? NSTextAttachment
+                    else { break }
+                    if anchor + 1 == NSMaxRange(fragment) {
+                        shift = attachment.bounds.minY
+                        break
+                    }
+                    anchor += 1
+                }
+                let baseline = rect.minY + layout.location(forGlyphAt: anchor).y + shift + offsetY
+                let top = min(ceil((baseline + descent + 2) * scale) / scale, height - 3)
+                guard top >= 0 else { return }
+                func draw(_ box: CGRect) {
+                    guard box.width > 0, box.width.isFinite else { return }
+                    path.addRect(CGRect(x: box.minX + offsetX, y: top, width: box.width, height: 2))
+                }
+                // A bidi run can have multiple visual intervals. Some TextKit
+                // attachment runs have glyph bounds but no selection rectangles.
+                var found = false
                 layout.enumerateEnclosingRects(forGlyphRange: segment,
                     withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: container) { box, _ in
-                    path.addRect(CGRect(x: box.minX + inset.left, y: top, width: box.width, height: 1.0))
+                    guard box.width > 0 else { return }
+                    found = true
+                    draw(box)
                 }
+                if !found { draw(layout.boundingRect(forGlyphRange: segment, in: container)) }
             }
-            if underline.superlayer == nil { layer.addSublayer(underline) }
-            underline.fillColor = style.accent.cgColor
             underline.path = path
         }
 
@@ -194,7 +233,8 @@ struct LyricRubyText: UIViewRepresentable {
         view.clipsToBounds = false
         view.isEditable = false
         view.isScrollEnabled = false
-        view.textContainerInset = .zero
+        let padding: CGFloat = plain ? 0 : Reader.ruleSpace
+        view.textContainerInset = UIEdgeInsets(top: padding, left: 0, bottom: padding, right: 0)
         view.textContainer.lineFragmentPadding = 0
         view.backgroundColor = .clear
         view.accessibilityLanguage = "ja-JP"
@@ -223,6 +263,8 @@ struct LyricRubyText: UIViewRepresentable {
         view.isAccessibilityElement = selectable
         view.line = line
 
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = plain ? 0 : Reader.ruleSpace
         let text = NSMutableAttributedString(string: line.source, attributes: [.font: font, .foregroundColor: color])
         if let range {
             text.addAttribute(.foregroundColor, value: accent, range: range)
@@ -242,6 +284,7 @@ struct LyricRubyText: UIViewRepresentable {
             }
             text.replaceCharacters(in: span.source, with: NSAttributedString(attachment: attachment))
         }
+        text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
         view.attributedText = text
         view.highlight = range.flatMap { line.displayRange($0) }
         view.accessibilityLabel = line.spoken
