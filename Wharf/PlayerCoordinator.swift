@@ -2,7 +2,6 @@ import AVFoundation
 import Combine
 import Foundation
 import Synchronization
-import UIKit
 
 @MainActor
 final class LyricsPreferences: ObservableObject {
@@ -103,196 +102,6 @@ final class LyricsCoordinator: ObservableObject {
     private var task: Task<Void, Never>?
     private var generation = UUID()
     private var context: Context?
-    enum SyncPhase: Equatable {
-        case idle, preparing, aligning, saving, saved(partial: Bool), changing
-    }
-    enum SyncIssue: Equatable {
-        case model(LyricModelController.Failure), noMatch, analysis, save, remove, change
-    }
-    @Published private(set) var canSync = false
-    @Published private(set) var syncPhase: SyncPhase = .idle
-    @Published var syncIssue: SyncIssue?
-    private var syncTask: Task<Void, Never>?
-    private var operation = UUID()
-    private var pressure: AnyCancellable?
-    private var pendingSave: SyncedLyricsStore.Alignment?
-    private static let shelf: SyncedLyricsStore = {
-        #if DEBUG && targetEnvironment(simulator)
-        if let raw = ProcessInfo.processInfo.environment["WHARF_SAMPLE_SYNC_ROOT"],
-           let id = UUID(uuidString: raw), raw == id.uuidString {
-            return SyncedLyricsStore(applicationSupport: URL.applicationSupportDirectory
-                .appending(path:"WharfSyncQA/\(id.uuidString)",directoryHint:.isDirectory))
-        }
-        #endif
-        return SyncedLyricsStore()
-    }()
-
-    private func invalidateSync() {
-        operation = UUID()
-        syncTask?.cancel()
-        syncTask = nil
-        syncIssue = nil
-        syncPhase = .idle
-        pendingSave = nil
-    }
-
-    func cancelSync() {
-        guard syncPhase == .preparing || syncPhase == .aligning else { return }
-        if syncPhase == .preparing { LyricModelController.shared.cancel() }
-        invalidateSync()
-    }
-
-    private func display(_ value: TrackLyrics, for id: UUID) async {
-        guard generation == id, !Task.isCancelled else { return }
-        state = .loaded(value)
-        guard value.savedSync == nil, let source = context?.sync, source.canAnalyze,
-              LyricModelPin.current != nil, (1...262_144).contains(value.original.text.utf8.count) else { return }
-        let eligible = await Self.preflight(source, value.original)
-        guard generation == id, !Task.isCancelled, case .loaded(let current) = state, current == value else { return }
-        canSync = eligible
-    }
-
-    // No model, download or analysis to compute eligibility. Check the decoded file
-    // length as well as AVPlayer's container duration, which may be rounded.
-    @concurrent private static func preflight(_ source: LyricSyncSource, _ original: SyncedLyricsStore.Original) async -> Bool {
-        guard !Task.isCancelled, source.canAnalyze, source.recording.version == (try? source.recording.currentVersion()),
-              let file = try? AVAudioFile(forReading:source.audio), (1...32).contains(file.processingFormat.channelCount),
-              let rate = Int(exactly:file.processingFormat.sampleRate), (8_000...384_000).contains(rate),
-              HyperSyncAudio.accepts(duration:Double(file.length) / Double(rate)),
-              HyperSyncTokens.accepts(lines:original.lines.map(\.text)), !Task.isCancelled else { return false }
-        return true
-    }
-
-    // Recheck local words, never call a server to refresh an opted-in lookup.
-    // In-file words are already bound to the fully rechecked audio revision.
-    private func currentOriginal(_ expected: SyncedLyricsStore.Original, ticket: UUID) async -> SyncedLyricsStore.Original? {
-        guard operation == ticket, !Task.isCancelled, let context, context.sync != nil,
-              case .loaded(let loaded) = state, loaded.original == expected else { return nil }
-        if expected.source != .embedded {
-            let text = await Self.sidecar(spec: context.spec, name: context.name, offline: true)
-            guard operation == ticket, !Task.isCancelled else { return nil }
-            if expected.source == .sidecar {
-                guard let text, text.utf8.elementsEqual(expected.text.utf8) else { return nil }
-            } else if text != nil { return nil }
-        }
-        return expected
-    }
-
-    func syncLyrics(allowDownload: Bool) {
-        guard canSync, syncPhase == .idle, let source = context?.sync, source.canAnalyze,
-              let pin = LyricModelPin.current, case .loaded(let value) = state, value.savedSync == nil else { return }
-        invalidateSync()
-        let ticket = operation, original = value.original
-        syncPhase = .preparing
-        syncTask = Task { [weak self] in
-            guard let self else { return }
-            let controller = LyricModelController.shared
-            do {
-                guard await Self.preflight(source, original),
-                      await currentOriginal(original, ticket:ticket) != nil else { throw SyncedLyricsStore.Failure.stale }
-                let url = try await controller.requireModel(allowDownload:allowDownload)
-                try Task.checkCancellation()
-                guard operation == ticket, await currentOriginal(original,ticket:ticket) != nil,
-                      controller.beginUse() else { throw SyncedLyricsStore.Failure.stale }
-                let result: SyncedLyricsStore.Alignment
-                do {
-                    defer { controller.endUse() }
-                    syncPhase = .aligning
-                    let task = Task.detached(priority:.utility) {
-                        guard try source.recording.currentVersion() == source.recording.version else { throw SyncedLyricsStore.Failure.stale }
-                        return try HyperSyncAlignment.align(audio:source.audio, model:url, original:original)
-                    }
-                    result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-                }
-                try Task.checkCancellation()
-                guard operation == ticket else {return}
-                await save(result, for:source, original:original, version:pin.version, ticket:ticket)
-            } catch {
-                guard ticket == operation else { return }
-                syncPhase = .idle
-                if error is CancellationError || Task.isCancelled { return }
-                if let failure = error as? LyricModelController.Failure { syncIssue = .model(failure) }
-                else if error is HyperSyncDecoder.Failure || error is HyperSyncAudio.Failure { syncIssue = .noMatch }
-                else if case HyperSyncRuntime.Failure.noReliableMatch = error { syncIssue = .noMatch }
-                else { syncIssue = .analysis }
-            }
-        }
-    }
-
-    private func save(_ result: SyncedLyricsStore.Alignment, for source: LyricSyncSource,
-                      original: SyncedLyricsStore.Original, version:String, ticket:UUID) async {
-        guard operation == ticket, !Task.isCancelled else { return }
-        syncPhase = .saving
-        do {
-            let saved = try await Self.shelf.synchronize(source.recording,original:original,
-                producer:.init(modelVersion:version,algorithmVersion:1),currentOriginal:{ [weak self] in
-                    await self?.currentOriginal(original,ticket:ticket)
-                }) { result }
-            guard operation == ticket else { return }
-            pendingSave = nil
-            canSync = false
-            let partial = zip(original.lines,saved.alignment.lines).contains { line,timing in
-                timing == nil && line.text.contains { $0.isLetter || $0.isNumber }
-            }
-            state = .loaded(TrackLyrics(saved:saved))
-            syncPhase = .saved(partial:partial)
-            try? await Task.sleep(for: .seconds(2))
-            if operation == ticket { syncPhase = .idle }
-        } catch {
-            guard operation == ticket, !Task.isCancelled else { return }
-            syncPhase = .idle
-            if let problem = error as? SyncedLyricsStore.Failure, problem != .capacity {
-                pendingSave = nil
-                syncIssue = problem == .invalidAlignment ? .noMatch : .analysis
-            } else {
-                pendingSave = result
-                syncIssue = .save
-            }
-        }
-    }
-
-    func retrySave() {
-        guard let result = pendingSave, syncPhase == .idle, let source = context?.sync, let pin = LyricModelPin.current,
-              case .loaded(let value) = state, value.savedSync == nil else { return }
-        invalidateSync()
-        let ticket = operation
-        syncPhase = .saving
-        syncTask = Task { [weak self] in
-            await self?.save(result, for:source, original:value.original, version:pin.version, ticket:ticket)
-        }
-    }
-
-    func setSynced(_ enabled: Bool) { changeSaved(enabled) }
-    func removeSavedLyrics() { changeSaved(nil) }
-
-    private func changeSaved(_ selected: Bool?) {
-        guard case .loaded(let value) = state, let saved = value.savedSync, let source = context?.sync,
-              syncPhase != .changing, selected != saved.useSyncedTiming else { return }
-        invalidateSync()
-        let ticket = operation
-        syncPhase = .changing
-        syncTask = Task { [weak self] in
-            guard let self, self.operation == ticket, !Task.isCancelled else { return }
-            do {
-                if let selected {
-                    let next = try await Self.shelf.setUseSyncedTiming(selected, for:source.recording, matching:saved.original)
-                    guard ticket == operation else { return }
-                    state = .loaded(TrackLyrics(saved:next))
-                    syncPhase = .idle
-                } else {
-                    try await Self.shelf.remove(source.recording)
-                    guard ticket == operation else { return }
-                    // Don't start a lookup just because the user removed a save.
-                    reload(allowOnline:false)
-                }
-            } catch {
-                guard ticket == operation else { return }
-                syncPhase = .idle
-                syncIssue = selected == nil ? .remove : .change
-            }
-        }
-    }
-
     private var preferencesSubscription: AnyCancellable?
     private let preferences: LyricsPreferences
     private let provider: LRCLIBProvider
@@ -303,34 +112,22 @@ final class LyricsCoordinator: ObservableObject {
         let name: String
         let metadata: LyricsMetadata
         let offline: Bool
-        let sync: LyricSyncSource?
     }
 
     init(preferences: LyricsPreferences = .shared, provider: LRCLIBProvider = LRCLIBProvider()) {
         self.preferences = preferences
         self.provider = provider
-        pressure = NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.syncPhase == .aligning || self.syncPhase == .preparing else { return }
-                    self.invalidateSync()
-                    self.syncIssue = .analysis
-                }
-            }
         preferencesSubscription = preferences.changes.sink { [weak self] in
             MainActor.assumeIsolated { self?.reload() }
         }
     }
 
     deinit {
-        syncTask?.cancel()
         task?.cancel()
     }
 
     /// Call immediately on a track switch, close or playback failure.
     func cancel() {
-        invalidateSync()
-        canSync = false
         generation = UUID()
         task?.cancel()
         task = nil
@@ -341,40 +138,34 @@ final class LyricsCoordinator: ObservableObject {
     /// `spec` is rooted at the audio file's containing directory, exactly like
     /// StreamSession.open; `name` is the listed file name and is used only to
     /// read the same-folder sidecar through the engine, never sent online.
-    func start(asset: AVURLAsset, spec: EngineSpec, name: String, metadata: LyricsMetadata, offline: Bool = false, sync: LyricSyncSource? = nil) {
+    func start(asset: AVURLAsset, spec: EngineSpec, name: String, metadata: LyricsMetadata, offline: Bool = false) {
         cancel()
-        context = Context(asset: asset, spec: spec, name: name, metadata: metadata, offline: offline, sync: sync)
+        context = Context(asset: asset, spec: spec, name: name, metadata: metadata, offline: offline)
         reload()
     }
 
     func retry() { reload() }
 
-    private func reload(allowOnline: Bool = true) {
-        invalidateSync()
-        canSync = false
+    private func reload() {
         generation = UUID()
         let id = generation
         task?.cancel()
         guard let context else { state = .idle; return }
         state = .loading
-        let online = allowOnline && preferences.lookUpOnline && !context.offline ? preferences.snapshot : nil
+        let online = preferences.lookUpOnline && !context.offline ? preferences.snapshot : nil
         task = Task { [weak self] in
             let embedded = await EmbeddedLyricsReader.read(from: context.asset)
             guard let self, !Task.isCancelled, generation == id else { return }
-            let local: TrackLyrics?
             if let embedded {
-                local = TrackLyrics(contents: embedded, source: "Song file")
-            } else {
-                let text = await Self.sidecar(spec:context.spec, name:context.name, offline:context.offline)
-                guard !Task.isCancelled, generation == id else {return}
-                local = text.map { TrackLyrics(contents:$0, source:"Lyrics file") }
+                state = .loaded(TrackLyrics(contents: embedded, source: "Song file"))
+                return
             }
-            if let source = context.sync {
-                let saved = try? await Self.shelf.load(source.recording, matching:local?.original)
-                guard !Task.isCancelled, generation == id else {return}
-                if let saved { state = .loaded(TrackLyrics(saved:saved)); return }
+            let sidecar = await Self.sidecar(spec: context.spec, name: context.name, offline: context.offline)
+            guard !Task.isCancelled, generation == id else { return }
+            if let sidecar {
+                state = .loaded(TrackLyrics(contents: sidecar, source: "Lyrics file"))
+                return
             }
-            if let local { await display(local,for:id); return }
             guard let online, preferences.allowsLookup(online) else { state = .unavailable; return }
             let metadata = context.metadata
             // Do not infer missing metadata from filenames or location labels.
@@ -383,7 +174,7 @@ final class LyricsCoordinator: ObservableObject {
                 let result = try await provider.lyrics(for: metadata, preferences: preferences, snapshot: online)
                 guard !Task.isCancelled, generation == id, preferences.allowsLookup(online) else { return }
                 switch result {
-                case .lyrics(let lyrics): await display(lyrics,for:id)
+                case .lyrics(let lyrics): state = .loaded(lyrics)
                 case .instrumental: state = .instrumental
                 case .unavailable: state = .unavailable
                 }

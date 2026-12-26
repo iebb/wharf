@@ -15,6 +15,7 @@ final class FilePlaylistScreens: XCTestCase {
 
     @MainActor func testFileMenuFirstPlaylistAndDuplicate() throws {
         playlistName = "Night Ferry Across the Harbour and Back to the Old Lighthouse"
+        app.launchEnvironment["WHARF_SAMPLE_RECEIPT"] = "capture"
         try FileSample.launch(app, root: root)
         defer { app.terminate() }
 
@@ -24,7 +25,7 @@ final class FilePlaylistScreens: XCTestCase {
         nameFirstPlaylist(track: flacTitle, details: device)
         capture("FirstTrack")
         tap("playlist-save")
-        ready(FileSample.row(FileSample.flac, in: app))
+        ready(FileSample.row("Archive", in: app))
         capture("Saved") // Long confirmation above the first folder, before it fades.
         backInFiles(FileSample.flac)
 
@@ -94,7 +95,9 @@ final class FilePlaylistScreens: XCTestCase {
     }
 
     @MainActor func testCopyPlaylistSave() throws {
-        try FileSample.launch(app, root: root)
+        playlistName = "Night Ferry Across the Harbour and Back to the Old Lighthouse"
+        app.launchEnvironment["WHARF_SAMPLE_RECEIPT"] = "capture"
+        try FileSample.launch(app, root: root, size: .extraExtraExtraLarge)
         defer { app.terminate() }
 
         openCopyInPlaylistFolder()
@@ -102,9 +105,9 @@ final class FilePlaylistScreens: XCTestCase {
         nameFirstPlaylist(track: flacTitle, details: device)
         tap("playlist-save")
         // No Cancel or Copy Here tap: success itself must dismiss both sheets.
-        ready(FileSample.row(FileSample.flac, in: app))
+        ready(FileSample.row("Archive", in: app))
         capture("CopySaved")
-        backInFiles(FileSample.flac)
+        backInFiles("Archive")
         ready(FileSample.row("Playlist", in: app)).tap()
         present(app.navigationBars["Playlist"].firstMatch)
         text("This Folder Is Empty")
