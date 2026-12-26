@@ -202,20 +202,45 @@ extension MVPrint {
         // where the next one begins. Both pages count up from the baseline.
         let start = bookTile?.leading == true ? artBounds.maxX - CGFloat(nx) * unit : origin
         let ny = Int(ceil(h * (wide ? 1 : 0.44) / unit))
+        // The left page prints the extra columns in either orientation.
+        // Count only whole cells inside the fold, never either page's own art.
+        let taper = bookTile?.leading == true && bookTile?.facingWide != wide
+        let added = taper ? min(3, Int((artBounds.maxX - w) / unit), nx) : 0
+        let firstExtra = nx - added
+        let tallRows = added > 0 ? Int(ceil(h / unit)) : ny
+        let shoulder: Int = {
+            guard added > 0 else { return 0 }
+            // The short page already scatters its first few rows. Meet the
+            // first actual edge tile, not the top of its empty grid.
+            let shortRows = Int(ceil(h * 0.44 / unit))
+            let facingColumn = wide ? 0 : max(0, firstExtra - 1)
+            let first = (0..<shortRows).first { row in
+                seed(facingColumn * 31 + row * 17 + 5) <= CGFloat(row) / CGFloat(shortRows) * 2.6 - 0.25
+            } ?? shortRows
+            return ny - shortRows + first
+        }()
         let focus = plate?.focus ?? CGPoint(x: 0.47, y: 0.41)
         let ox = max(0, min(32 - nx, Int((focus.x * 32 - CGFloat(nx) * 0.55).rounded())))
         let oy = max(0, min(32 - ny, Int((focus.y * 32 - CGFloat(ny) * 0.5).rounded())))
         let clear = frames.map { $0.insetBy(dx: -unit / 2, dy: -unit / 2) }
         scoped {
             cg.setShouldAntialias(false)
-            for j in 0..<ny {
-                for k in 0..<nx {
-                    let far = wide ? CGFloat(k) / CGFloat(nx) : CGFloat(j) / CGFloat(ny)
-                    guard seed(k * 31 + j * 17 + 5) <= far * 2.6 - 0.25 else { continue }
+            for j in (ny - tallRows)..<ny {
+                // When the tall field is on the right, extend just the fold
+                // above the short field. Both sides keep their original grid.
+                for k in (j < 0 ? firstExtra : 0)..<nx {
+                    let chance = seed(k * 31 + j * 17 + 5)
+                    if k >= firstExtra && j < shoulder {
+                        let distance = wide ? nx - 1 - k : k - firstExtra
+                        guard chance < CGFloat(distance) / 3 else { continue }
+                    } else {
+                        let far = wide ? CGFloat(k) / CGFloat(nx) : CGFloat(j) / CGFloat(ny)
+                        guard chance <= far * 2.6 - 0.25 else { continue }
+                    }
                     let tile = CGRect(x: start + CGFloat(k) * unit, y: h - CGFloat(ny - j) * unit,
                                       width: unit, height: unit)
                     if clear.contains(where: { $0.intersects(tile) }) { continue }
-                    let x = min(31, ox + k), y = min(31, oy + j)
+                    let x = min(31, ox + k), y = max(0, min(31, oy + j))
                     let disc = (x - 15) * (x - 15) + (y - 13) * (y - 13) < 60
                     let index = plate?.tiles[y * 32 + x] ?? (disc ? 3 : (y > 20 ? 1 : 0))
                     fill(tile, inks[index])

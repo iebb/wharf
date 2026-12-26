@@ -244,28 +244,43 @@ extension MVPrint {
 
     // MARK: 18 – Road
 
+    // Keep the vanishing point on the text, even with one-sided bleed.
+    struct Road {
+        let page: CGRect
+        var tilt: CGFloat { CGFloat.pi * (page.height > page.width ? 27 : 40) / 180 }
+
+        private func stripe(_ left: CGFloat, _ right: CGFloat) -> [CGPoint] {
+            let scale = 1 - tan(tilt) / 1.5
+            let x = page.midX
+            return [CGPoint(x: x + left, y: page.maxY), CGPoint(x: x + right, y: page.maxY),
+                    CGPoint(x: x + right * scale, y: page.minY), CGPoint(x: x + left * scale, y: page.minY)]
+        }
+
+        private func offset(_ edge: CGFloat) -> CGFloat { (edge - page.midX) * 1.032 }
+
+        func surface(_ art: CGRect) -> [CGPoint] {
+            stripe(offset(art.minX), offset(art.maxX))
+        }
+
+        func rail(at edge: CGFloat, artWidth: CGFloat) -> [CGPoint] {
+            let center = offset(edge) * 0.955
+            let half = min(9, artWidth * 0.02)
+            return stripe(center - half, center + half)
+        }
+    }
+
     func road() {
-        let tilt = CGFloat.pi * (h > w ? 27 : 40) / 180
+        let road = Road(page: bounds)
+        let tilt = road.tilt
         let distance = h * 1.5
         let sine = sin(tilt), cosine = cos(tilt)
         // Invert the perspective projection at the far edge of the type.
         let depth = h * 0.94 / (cosine - 0.94 * sine / 1.5)
-        let vanishingScale = 1 - tan(tilt) / 1.5
-        // The vanishing point stays with the text, even on a page with
-        // bleed only on its outside edge.
-        let left = (artBounds.minX - w / 2) * 1.032
-        let right = (artBounds.maxX - w / 2) * 1.032
-        func stripe(_ left: CGFloat, _ right: CGFloat, _ paint: UIColor) {
-            polygon([CGPoint(x: w / 2 + left, y: h), CGPoint(x: w / 2 + right, y: h),
-                     CGPoint(x: w / 2 + right * vanishingScale, y: 0),
-                     CGPoint(x: w / 2 + left * vanishingScale, y: 0)], paint)
-        }
         fill(artBounds, t2)
-        stripe(left, right, dark)
-        let rail = min(9, artBounds.width * 0.02)
+        polygon(road.surface(artBounds), dark)
         let stripeInk = groundRole == .hot ? paper : hot
-        for offset in [left * 0.955, right * 0.955] {
-            stripe(offset - rail, offset + rail, stripeInk)
+        for edge in [artBounds.minX, artBounds.maxX] {
+            polygon(road.rail(at: edge, artWidth: artBounds.width), stripeInk)
         }
 
         let frames = streetRoadLayout(depth: depth, tilt: tilt, distance: distance)

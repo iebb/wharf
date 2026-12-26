@@ -151,7 +151,19 @@ struct MVPrintTests {
                 // Road has a flat shoulder, Pixel can have a single swatch.
                 // Both, unlike discrete panels, must actually paint the fold.
                 #expect(seam != Data(count: seam.count), "Unpainted fold: \(detail)")
-                if theme == 18 { #expect(seam.dropFirst(step) == seam.dropLast(step)) }
+                if theme == 18 {
+                    // Only the lower outside tips can carry rail ink. Check the
+                    // full width above them and the center down to the last row.
+                    let start = rows.upperBound - rows.count / 10
+                    var shoulder = band(left..<right, rows: 1..<start)
+                    shoulder.append(band((left + 9)..<(right - 9), rows: start..<rows.upperBound))
+                    #expect(shoulder.dropFirst(step) == shoulder.dropLast(step), "Mark on shoulder: \(detail)")
+                    for x in [left, right] {
+                        let tip = band((x - 1)..<(x + 1), rows: (height - 2)..<(height - 1))
+                        #expect(tip.prefix(step) == tip.suffix(step) && tip.prefix(step) != shoulder.prefix(step),
+                                "Cut rail: \(detail)")
+                    }
+                }
                 #expect(panels.allSatisfy { $0.dropFirst(step) != $0.dropLast(step) })
                 return panels + [seam]
             } else if theme == 17 || theme == 19 {
@@ -184,6 +196,34 @@ struct MVPrintTests {
         }
     }
 
+    @Test func pixelSoftensOnlyTheUpperFoldBesideTheShortPage() async throws {
+        let input = try await aligned()
+        let frame = input.frame(at: 1, theme: 12)
+        let line = try prepare(frame)
+        let size = CGSize(width: 816, height: 316)
+        let division = CGRect(x: 436, y: 0, width: 40, height: size.height)
+        for mirrored in [false, true] {
+            let fold = try #require(LyricMVPanes(width: size.width, division: division, mirrored: mirrored))
+            let pixels = try render(line, frame: frame, size: size, panes: fold)[2]
+            let attack = try render(line, frame: input.frame(at: 3.25, theme: 12), size: size, panes: fold)[2]
+            #expect(pixels == attack)
+            let width = Int(fold.gutter), height = Int(size.height)
+            let unit = Int(MVPrint.tilePitch(width: fold.left, height: size.height))
+            let stride = pixels.count / (width * height)
+            func cell(_ i: Int, _ y: Int) -> Data {
+                let offset = (i * unit + unit / 2)
+                let x = mirrored ? width - 3 * unit + offset : width - 1 - offset
+                let index = (width * y + x) * stride
+                return pixels[index..<(index + stride)]
+            }
+            let ground = cell(0, 0)
+            let above = 0..<(height / 2)
+            #expect(above.allSatisfy { cell(0, $0) == ground })
+            #expect(above.contains { cell(1, $0) != ground || cell(2, $0) != ground })
+            #expect((0..<3).allSatisfy { cell($0, height - unit / 2) != ground })
+        }
+    }
+
     @Test func fractionalPosterJoinsHaveNoPartiallyCoveredPixels() async throws {
         let input = try await aligned()
         let division = CGRect(x: 200.5, y: 0, width: 16, height: spread.height)
@@ -204,6 +244,18 @@ struct MVPrintTests {
             // At a half-pixel edge, each boundary column must belong to one
             // side, not show a third shade from two overlapping soft clips.
             for x in [left, right] {
+                if theme == 18 {
+                    // The diagonal crosses each boundary column once. At this
+                    // scale it takes at most five rows of antialiasing to do so.
+                    let shoulder = pixel((left + right) / 2, 0)
+                    let rail = pixel(x == left ? x - 1 : x + 1, bitmap.height - 1)
+                    let column = (0..<bitmap.height).map { pixel(x, $0) }
+                    let top = column.prefix { $0 == shoulder }.count
+                    let bottom = column.reversed().prefix { $0 == rail }.count
+                    #expect(rail != shoulder && top >= bitmap.height * 9 / 10 && bottom > 0 &&
+                            top + bottom >= bitmap.height - 5, "Road hairline, column \(x)")
+                    continue
+                }
                 let clean = (0..<bitmap.height).allSatisfy { y in
                     let ink = pixel(x, y)
                     return ink == pixel(x - 1, y) || ink == pixel(x + 1, y)

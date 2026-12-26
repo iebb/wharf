@@ -91,7 +91,7 @@ import UIKit
             }
             if theme == 12, let panes {
                 let pitch = MVPrint.tilePitch(width: panes.left, height: size.height)
-                page.bookTile = (pitch, rect.minX == 0)
+                page.bookTile = (pitch, rect.minX == 0, panes.right > 1.2 * size.height)
             }
             page.render()
             cg.restoreGState()
@@ -116,6 +116,21 @@ import UIKit
             cg.saveGState()
             cg.setFillColor(frame.inks.t2.uiColor.cgColor)
             cg.fill(join)
+            // Continue only the facing rails across the same pixel-aligned cuts.
+            // Each tip reaches less than its 9 pt half-width into the shoulder.
+            cg.clip(to: join)
+            let ink = frame.inks.groundRole == .hot ? frame.inks.paper : frame.inks.hot
+            cg.setFillColor(ink.uiColor.cgColor)
+            func tip(_ page: CGRect, edge: CGFloat, width: CGFloat) {
+                cg.beginPath()
+                cg.addLines(between: MVPrint.Road(page: page).rail(at: edge, artWidth: width + bleed))
+                cg.closePath()
+                cg.fillPath()
+            }
+            tip(left, edge: join.minX, width: join.minX)
+            if words.breakEdges.count > 2 {
+                tip(right, edge: join.maxX, width: size.width - join.maxX)
+            }
             cg.restoreGState()
         }
         func length(_ i: Int) -> CGFloat {
