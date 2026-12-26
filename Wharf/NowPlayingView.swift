@@ -758,7 +758,7 @@ struct LoadedLyricsPanel: View {
                     LyricRubyText(line: lyric, range: range, ink: ink, weight: role.active ? .bold : neighbor,
                                   selectable: selectable, scaledFontSize: size, karaoke: karaoke)
                         .allowsHitTesting(selectable)
-                        .accessibilityHidden(!selectable)
+                        .accessibilityHidden(true)
                 }
                 // Center the base, not the combined ruby rectangle. Reserve the
                 // same headroom for bare lines and keep the first-line marker still.

@@ -584,6 +584,7 @@ struct NowPlayingView: View {
         }
         // Keep the presentation outside both the adaptive layout and the per-item
         // reader identity. A rotation or queue advance only replaces the lyrics.
+        .accessibilityHidden(showingKaraoke)
         .fullScreenCover(isPresented: $showingKaraoke, onDismiss: { reading.returnFromKaraoke() }) {
             KaraokeView(lyrics: playback.lyrics, poster: $posterKaraoke)
         }

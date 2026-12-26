@@ -323,7 +323,10 @@ struct LyricRubyText: UIViewRepresentable {
         view.style = style
         view.isSelectable = selectable
         view.isUserInteractionEnabled = selectable
-        view.isAccessibilityElement = selectable
+        // A single parent announces the entire phrase, including ruby,
+        // and supplies Copy. TextKit remains selectable by touch.
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
         view.line = line
 
         let paragraph = NSMutableParagraphStyle()
