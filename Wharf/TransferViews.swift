@@ -277,7 +277,6 @@ struct DestinationPicker: View {
     @State private var visible = VisibleChats()
     @State private var viewportHeight: CGFloat = 0
     @State private var copyHeaderHeight: CGFloat = 0
-    @State private var copyViewportHeight: CGFloat = 0
 
     init(plan: TransferPlan, playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil) {
         self.plan = plan
@@ -598,20 +597,21 @@ struct DestinationPicker: View {
     @ViewBuilder
     private var copyContents: some View {
         if let location {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    copyHeader(location)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { copyHeaderHeight = $0 }
-                    copyFolderRows
+            // The outer proposal already excludes the toolbar and the footer.
+            // Scroll content insets can include both again on a sheet.
+            GeometryReader { viewport in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        copyHeader(location)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { copyHeaderHeight = $0 }
+                        copyFolderRows(availableHeight: viewport.size.height - copyHeaderHeight)
+                    }
+                    .padding(.horizontal, 20)
                 }
-                .padding(.horizontal, 20)
+                .background(Color(.systemBackground))
+                // Enter each folder at its heading, even from a long, scrolled list.
+                .id(FolderRoute(location: location, path: directory))
             }
-            .background(Color(.systemBackground))
-            .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
-            } action: { _, height in copyViewportHeight = height }
-            // Enter each folder at its heading, even from a long, scrolled list.
-            .id(FolderRoute(location: location, path: directory))
         } else {
             List {
                 copySource
@@ -669,7 +669,7 @@ struct DestinationPicker: View {
     }
 
     @ViewBuilder
-    private var copyFolderRows: some View {
+    private func copyFolderRows(availableHeight: CGFloat) -> some View {
         if loading {
             ProgressView("Loading Files…").frame(maxWidth: .infinity).padding(.vertical)
         } else if let message {
@@ -681,7 +681,7 @@ struct DestinationPicker: View {
             let folders = destinationFolders
             if folders.isEmpty {
                 if !primary.showsReadOnlyLine {
-                    CopyEmptyFolder(availableHeight: copyViewportHeight - copyHeaderHeight)
+                    CopyEmptyFolder(availableHeight: availableHeight)
                 }
             } else {
                 LazyVStack(spacing: 0) {
