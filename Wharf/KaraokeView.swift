@@ -18,6 +18,9 @@ struct KaraokeView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ScaledMetric(relativeTo: .subheadline) private var artistSize: CGFloat = 14
 
+    @Binding var poster: Bool
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
     private var content: KaraokeContent {
         guard !playback.hasVideo, !playback.isPlayingEmail else { return .unavailable }
         return KaraokeContent(status: playback.nowPlayingStatus, offline: playback.isOfflinePlayback,
@@ -36,8 +39,7 @@ struct KaraokeView: View {
                 Group {
                     switch state {
                     case .ready(let value):
-                        let cue = KaraokeCue(value, at: playback.lyricPosition, ended: playback.lyricsAtEnd)
-                        LoadedLyricsPanel(value: value, sharesPlayerScroll: false, topInset: 0, karaoke: cue)
+                        KaraokeWords(track: value, poster: poster)
                             .id(playback.itemID)
                     case .waiting:
                         if playback.nowPlayingStatus.wait == nil {
@@ -64,6 +66,9 @@ struct KaraokeView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background { backdrop.ignoresSafeArea() }
+        .onChange(of: state, initial: true) { _, newState in
+            if case .ready(let track) = newState, !track.isSynced { poster = false }
+        }
         .preferredColorScheme(.dark)
         .foregroundStyle(.white)
         .tint(.white)
@@ -135,6 +140,7 @@ struct KaraokeView: View {
     private func options(for value: TrackLyrics) -> some View {
         let item = playback.itemID
         return Menu {
+            stylePicker(for: value, item: item)
             if let saved = value.savedSync, !playback.isOfflinePlayback {
                 LyricTimingChoice(saved: saved) { enabled in
                     guard playback.itemID == item, lyrics.state == .loaded(value) else { return }
@@ -152,6 +158,36 @@ struct KaraokeView: View {
         }
         .menuIndicator(.hidden)
         .accessibilityLabel("Lyrics Options")
+        .accessibilityIdentifier("nowPlaying.karaoke.options")
+    }
+
+    private func posterHint(_ value: TrackLyrics) -> Text {
+        if !value.isSynced { return Text("Poster Pop needs timed lyrics.") }
+        if reducedMotion { return Text("Highlights words or lines in bold without motion.") }
+        if let sync = value.savedSync, sync.useSyncedTiming,
+           sync.alignment.lines.contains(where: { $0?.words.isEmpty == false }) {
+            return Text("Words pop into focus as they’re sung.")
+        }
+        return Text("Each line pops into focus as it starts.")
+    }
+
+    private func stylePicker(for value: TrackLyrics, item: UUID) -> some View {
+        let choice = Binding<Bool>(get: { value.isSynced && poster }, set: { show in
+            guard item == playback.itemID, content == .ready(value) else { return }
+            poster = show && value.isSynced
+        })
+        return Section("Style") {
+            Picker("Karaoke Style", selection: choice) {
+                Text("Classic").tag(false)
+                    .accessibilityHint("Shows the lyrics without the poster effect.")
+                Text("Poster Pop").tag(true)
+                    .accessibilityHint(posterHint(value)).disabled(!value.isSynced)
+            }
+            .pickerStyle(.inline)
+            .accessibilityLabel("Karaoke Style")
+            .accessibilityValue(choice.wrappedValue ? Text("Poster Pop") : Text("Classic"))
+            if !value.isSynced { Text("Poster Pop needs timed lyrics.") }
+        }
     }
 }
 

@@ -173,6 +173,7 @@ struct LoadedLyricsPanel: View {
     let sharesPlayerScroll: Bool
     var topInset: CGFloat = 20
     var karaoke: KaraokeCue?
+    var poster: PosterFrame?
     @EnvironmentObject private var playback: PlaybackController
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -183,6 +184,7 @@ struct LoadedLyricsPanel: View {
     @State private var following = true
     @State private var userScrolling = false
     @State private var viewportSize = CGSize.zero
+    @ScaledMetric(relativeTo: .title2) private var upcomingSize: CGFloat = 23
     @State private var backHeight: CGFloat = 0
     @State private var measuredCue: CueSize?
     @State private var lastFollowTarget: FollowTarget?
@@ -263,11 +265,83 @@ struct LoadedLyricsPanel: View {
         let active = karaoke?.anchor ?? Self.viewportLine(in: value, at: playback.lyricPosition)
         if sharesPlayerScroll {
             lyricRows(active: active)
+        } else if let poster, let karaoke, following, !manualReveal,
+                  !userScrolling, !playback.lyricsAtEnd, !dynamicTypeSize.isAccessibilitySize,
+                  (poster.cue.current?.spoken.count ?? 0) <= 72, (poster.cue.next?.spoken.count ?? 0) <= 48 {
+            GeometryReader { bounds in
+                if bounds.size.height >= 302 && bounds.size.width >= 248 {
+                    ViewThatFits(in: .vertical) {
+                        posterStage(poster, cue: karaoke, size: bounds.size)
+                        lyricsViewport(active: active)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    lyricsViewport(active: active)
+                }
+            }
         } else if value.isSynced {
             lyricsViewport(active: active)
         } else {
             ScrollView { lyricRows(active: nil) }
         }
+    }
+
+    // Only a fitted composition sits above the steady upcoming line. Text
+    // that needs more space stays readable in the original scrolling reader.
+    private func posterStage(_ frame: PosterFrame, cue: KaraokeCue, size: CGSize) -> some View {
+        let item = playback.itemID
+        let bounds = CGSize(width: size.width, height: max(1, size.height - 133))
+        return VStack(spacing: 0) {
+            Spacer(minLength: 16)
+            if let line = cue.current, let lyric = frame.cue.current {
+                lyricAction(line, item: item, lyric: lyric, label: Text("Now: \(lyric.accessibilityLabel)")) {
+                    LyricPosterLine(lyric: lyric, frame: frame, stage: bounds)
+                }
+                .accessibilityAddTraits(.isSelected)
+            }
+            Spacer(minLength: 16)
+            Group {
+                if let line = cue.next, let lyric = frame.cue.next {
+                    lyricAction(line, item: item, lyric: lyric, label: Text("Next line: \(lyric.accessibilityLabel)")) {
+                        LyricRubyText(line: lyric, range: nil, ink: Color(WharfColor.hex(0xF0F2FF)),
+                                      weight: .semibold, selectable: false, scaledFontSize: upcomingSize,
+                                      karaoke: true, centered: true)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                } else {
+                    Color.clear.frame(height: 1).accessibilityHidden(true)
+                }
+            }
+            .frame(minHeight: 82)
+            .padding(.bottom, 9)
+        }
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            if contrast != .increased {
+                GeometryReader { proxy in
+                    Image("Screenprint").resizable().scaledToFit()
+                        .frame(width: proxy.size.width + 48)
+                        .position(x: proxy.size.width / 2, y: (proxy.size.height - 43) / 2)
+                }
+                .padding(.horizontal, -24)
+                .clipped()
+                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.11),
+                                            .init(color: .black, location: 0.82), .init(color: .clear, location: 1)],
+                                     startPoint: .top, endPoint: .bottom))
+                .opacity(reduceMotion ? 0.52 : 0.86)
+                .accessibilityHidden(true).allowsHitTesting(false)
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { event in
+            guard abs(event.translation.height) > abs(event.translation.width) else { return }
+            lastFollowTarget = nil
+            following = false
+        })
+        .transaction { $0.animation = nil }
     }
 
     private func lyricsViewport(active: LyricLine?) -> some View {
@@ -294,6 +368,10 @@ struct LoadedLyricsPanel: View {
             VStack(spacing: 0) {
                 ScrollView { lyricRows(active: active, eager: eager) }
                     .onAppear {
+                        if poster != nil, !following, !manualReveal {
+                            Self.scroll(proxy, to: target.id, anchor: target.anchor, animated: false)
+                            return
+                        }
                         guard let anchor = reading?.anchor(for: playback.itemID), !manualReveal else { return }
                         following = false
                         proxy.scrollTo(anchor, anchor: .top)
@@ -550,8 +628,9 @@ struct LoadedLyricsPanel: View {
               saved.original.lines[index].text.utf8.elementsEqual(line.text.utf8),
               saved.alignment.lines.indices.contains(index),
               let timing = saved.alignment.lines[index] else { return .current }
-        if playback.lyricPosition < timing.start { return .future }
-        if playback.lyricPosition >= timing.end { return .past }
+        let position = poster?.time ?? playback.lyricPosition
+        if position < timing.start { return .future }
+        if position >= timing.end { return .past }
         return .synced
     }
 
@@ -576,8 +655,6 @@ struct LoadedLyricsPanel: View {
         let lyric = LyricWordText(line.text, showsReadings: true)
         let range = lyric.validatedRange(word.map { NSRange(location: $0.location, length: $0.length) })
         let time = seekTime(line)
-        let text = LineText(lyric: lyric, range: range, role: role, timed: value.isSynced,
-                            karaoke: karaoke != nil, selectable: time == nil)
         let label = if karaoke != nil && role.active {
             Text("Now: \(lyric.accessibilityLabel)")
         } else if next {
@@ -585,6 +662,17 @@ struct LoadedLyricsPanel: View {
         } else {
             lyric.accessibilityLabel
         }
+        lyricAction(line, item: item, lyric: lyric, label: label) {
+            LineText(lyric: lyric, range: range, role: role, timed: value.isSynced,
+                     karaoke: karaoke != nil, selectable: time == nil)
+        }
+    }
+
+    @ViewBuilder private func lyricAction<Content: View>(_ line: LyricLine, item: UUID,
+                                                         lyric: LyricWordText, label: Text,
+                                                         @ViewBuilder ink: () -> Content) -> some View {
+        let text = ink()
+        let time = seekTime(line)
         if let time {
             Button {
                 if playback.itemID == item { seek(to: time) }

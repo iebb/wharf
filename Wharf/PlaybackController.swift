@@ -222,6 +222,7 @@ final class PlaybackController: ObservableObject {
     private var telegramPermissions: AnyCancellable?
     @Published private var mayDisplayOutside = false
     var lyricPosition: Double { lyricSeek?.previous ?? elapsed }
+    var posterCanSample: Bool { lyricSeek == nil }
     private let model: AppModel
     private var capture: PlayedMusicCapture?
     private(set) var session: StreamSession?
