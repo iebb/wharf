@@ -184,6 +184,7 @@ struct LyricMVText: View {
             guard let u = c.unicodeScalars.first else { return false }
             return u.properties.isIdeographic || (0x3000...0x30FF).contains(u.value) || (0xFF01...0xFF9F).contains(u.value)
         }
+        func isKanji(_ c: Character) -> Bool { c.unicodeScalars.first?.properties.isIdeographic == true }
         func isLetter(_ c: Character) -> Bool {
             !isJapanese(c) && (c.isLetter || c.isNumber || c == "'" || c == "’")
         }
@@ -217,7 +218,8 @@ struct LyricMVText: View {
                     repeat {
                         offset += text[index].utf16.count
                         text.formIndex(after: &index)
-                    } while isLetter(c) && index < text.endIndex && !boundaries.contains(offset) && isLetter(text[index])
+                    } while index < text.endIndex && !boundaries.contains(offset) &&
+                        ((isLetter(c) && isLetter(text[index])) || (isKanji(c) && isKanji(text[index])))
                 }
                 let ja = isJapanese(c) || text[start..<index].contains(where: isJapanese)
                 let ink = Ink(String(text[start..<index]), font: ja ? japanese : latin,

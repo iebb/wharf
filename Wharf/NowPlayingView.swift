@@ -338,7 +338,7 @@ struct LoadedLyricsPanel: View {
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            if contrast != .increased {
+            if contrast != .increased, (frame.cue.current?.spoken.count ?? 0) <= 26 {
                 GeometryReader { proxy in
                     Image("Screenprint").resizable().scaledToFit()
                         .frame(width: proxy.size.width + 48)
