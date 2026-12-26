@@ -53,6 +53,14 @@ import UIKit
         let selected = frame.cue.pop?.range.flatMap { range in tokens.firstIndex { NSIntersectionRange(range, $0.span).length > 0 } }
         let words = tokens.map { $0.word.withPast(!frame.cue.isQuiet && ($0.end.map { frame.time >= $0 } ?? false)) }
         let theme = frame.direction.theme
+        // Share one pair of exact display-pixel boundaries. Two adjacent
+        // antialiased clips otherwise leave part of the ground showing.
+        let join: CGRect? = {
+            guard let panes, theme == 12 || theme == 18 else { return nil }
+            let fold = CGRect(x: panes.left, y: 0, width: panes.gutter, height: size.height)
+            let pixels = fold.applying(cg.ctm).integral.applying(cg.ctm.inverted())
+            return CGRect(x: pixels.minX, y: 0, width: pixels.width, height: size.height)
+        }()
         @discardableResult
         func panel(_ rect: CGRect, _ indices: Range<Int>) -> MVPrint.FoldEdge? {
             guard !indices.isEmpty else { return nil }
@@ -65,11 +73,25 @@ import UIKit
             // A lone Tide phrase has no facing contour. Let its own wave run on.
             let solo = panes != nil && theme == 14 && indices == words.indices
             let right = solo || rect.maxX >= size.width - 0.01 ? bleed : 0
-            let art = CGRect(x: -left, y: 0, width: (solo ? size.width : rect.width) + left + right, height: rect.height)
+            var art = CGRect(x: -left, y: 0, width: (solo ? size.width : rect.width) + left + right, height: rect.height)
+            // Pixel adds columns up to the facing page. Road leaves the
+            // shoulder in between. Never move or resize a lyric to do this.
+            if let join {
+                if rect.minX == 0 {
+                    art.size.width = left + (theme == 12 ? join.maxX : join.minX)
+                } else {
+                    art.origin.x = join.maxX - rect.minX
+                    art.size.width -= art.origin.x
+                }
+            }
             var page = MVPrint(cg: cg, size: rect.size, words: Array(words[indices]), japanese: japanese, frame: frame,
                                active: active, at: time, still: still, art: art)
             if panes != nil, [4, 7, 14, 20, 23].contains(theme) {
                 page.edge = MVPrint.FoldEdge(x: rect.minX == 0 ? rect.width : 0, transform: cg.ctm)
+            }
+            if theme == 12, let panes {
+                let pitch = MVPrint.tilePitch(width: panes.left, height: size.height)
+                page.bookTile = (pitch, rect.minX == 0)
             }
             page.render()
             cg.restoreGState()
@@ -90,6 +112,12 @@ import UIKit
         let rtl = japanese && [5, 11, 13].contains(theme)
         let left = CGRect(x: 0, y: 0, width: panes.left, height: size.height)
         let right = CGRect(x: panes.left + panes.gutter, y: 0, width: panes.right, height: size.height)
+        if theme == 18, let join {
+            cg.saveGState()
+            cg.setFillColor(frame.inks.t2.uiColor.cgColor)
+            cg.fill(join)
+            cg.restoreGState()
+        }
         func length(_ i: Int) -> CGFloat {
             theme == 11 ? CGFloat(words[i].glyphs) + 0.4 : words[i].width
         }

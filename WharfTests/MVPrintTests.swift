@@ -147,6 +147,13 @@ struct MVPrintTests {
                     }
                     #expect(continuous, "Cut wave: \(detail)")
                 }
+            } else if theme == 12 || theme == 18 {
+                // Road has a flat shoulder, Pixel can have a single swatch.
+                // Both, unlike discrete panels, must actually paint the fold.
+                #expect(seam != Data(count: seam.count), "Unpainted fold: \(detail)")
+                if theme == 18 { #expect(seam.dropFirst(step) == seam.dropLast(step)) }
+                #expect(panels.allSatisfy { $0.dropFirst(step) != $0.dropLast(step) })
+                return panels + [seam]
             } else if theme == 17 || theme == 19 {
                 let flat = seam.dropFirst(step) == seam.dropLast(step)
                 #expect(flat, "Marks in gutter: \(detail)")
@@ -161,6 +168,49 @@ struct MVPrintTests {
             #expect(!uniform, "Blank panel: \(detail)")
         }
         return panels
+    }
+
+    @Test func posterTilesAndRoadShoulderCarryOnlyArtworkThroughTheFold() async throws {
+        let input = try await aligned()
+        let fold = try panes()
+        for theme in [12, 18] {
+            let line = try prepare(input.frame(at: 1, theme: theme))
+            let rest = try render(line, frame: input.frame(at: 1, theme: theme), size: spread, panes: fold)
+            for time in [1.45, 2.5, 3.25, 4.45] {
+                let attack = try render(line, frame: input.frame(at: time, theme: theme), size: spread, panes: fold)
+                #expect(attack[2] == rest[2], "A highlight crossed the fold on \(theme)")
+                #expect(attack[0] != rest[0] || attack[1] != rest[1])
+            }
+        }
+    }
+
+    @Test func fractionalPosterJoinsHaveNoPartiallyCoveredPixels() async throws {
+        let input = try await aligned()
+        let division = CGRect(x: 200.5, y: 0, width: 16, height: spread.height)
+        let fold = try #require(LyricMVPanes(width: spread.width, division: division))
+        for theme in [12, 18] {
+            let frame = input.frame(at: 1, theme: theme)
+            let line = try prepare(frame)
+            let bitmap = try #require(renderer(spread).image { context in
+                line.draw(in: context.cgContext, size: spread, frame: frame, at: 1, still: false, panes: fold)
+            }.cgImage)
+            let data = try #require(bitmap.dataProvider?.data) as Data
+            let step = bitmap.bitsPerPixel / 8
+            func pixel(_ x: Int, _ y: Int) -> Data {
+                let i = y * bitmap.bytesPerRow + x * step
+                return data[i..<(i + step)]
+            }
+            let left = Int(floor(fold.left)), right = Int(floor(fold.left + fold.gutter))
+            // At a half-pixel edge, each boundary column must belong to one
+            // side, not show a third shade from two overlapping soft clips.
+            for x in [left, right] {
+                let clean = (0..<bitmap.height).allSatisfy { y in
+                    let ink = pixel(x, y)
+                    return ink == pixel(x - 1, y) || ink == pixel(x + 1, y)
+                }
+                #expect(clean, "Hairline on theme \(theme), column \(x)")
+            }
+        }
     }
 
     @Test func fractionalFoldsLeaveNoVerticalHairlines() throws {

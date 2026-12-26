@@ -177,6 +177,11 @@ extension MVPrint {
         }
     }
 
+    static func tilePitch(width: CGFloat, height: CGFloat) -> CGFloat {
+        let rows: CGFloat = width > 1.2 * height ? 17 : 15
+        return max(1, (min(width, height) / rows).rounded(), max(width, height) / 64)
+    }
+
     func pixel() {
         let wide = w > 1.2 * h
         let box = CGRect(x: 0, y: wide ? h * 0.02 : 0, width: wide ? w * 0.74 : w,
@@ -190,9 +195,12 @@ extension MVPrint {
         let inks = [dark, jacketMix(dark, paper, 0.14), jacketMix(dark, paper, 0.32),
                     sig.isEqual(dark) ? onSig : sig, paper]
         let plate = jacketPlate(inks, mosaic: true)
-        let unit = max(1, (short / (wide ? 17 : 15)).rounded(), max(w, h) / 64)
-        let start = wide ? floor(w * 0.5 / unit) * unit : artBounds.minX
-        let nx = Int(ceil((artBounds.maxX - start) / unit))
+        let unit = bookTile?.pitch ?? Self.tilePitch(width: w, height: h)
+        let origin = wide ? floor(w * 0.5 / unit) * unit : artBounds.minX
+        let nx = Int(ceil((artBounds.maxX - origin) / unit))
+        // Count back from the facing page's origin, so a full square ends
+        // where the next one begins. Both pages count up from the baseline.
+        let start = bookTile?.leading == true ? artBounds.maxX - CGFloat(nx) * unit : origin
         let ny = Int(ceil(h * (wide ? 1 : 0.44) / unit))
         let focus = plate?.focus ?? CGPoint(x: 0.47, y: 0.41)
         let ox = max(0, min(32 - nx, Int((focus.x * 32 - CGFloat(nx) * 0.55).rounded())))
@@ -214,7 +222,10 @@ extension MVPrint {
                 }
             }
         }
-        for i in words.indices { jacketHighlight(i, in: frames[i]) }
+        scoped {
+            if bookTile?.leading == true { cg.clip(to: bounds) }
+            for i in words.indices { jacketHighlight(i, in: frames[i]) }
+        }
     }
 
     // Upright runs, right to left. Balance by printed graphemes, not token

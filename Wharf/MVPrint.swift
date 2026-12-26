@@ -7,6 +7,9 @@ import UIKit
     let bounds: CGRect
     let artBounds: CGRect
     var edge: FoldEdge?
+    // A continuous mosaic needs one pitch even when the two page widths
+    // select different arrangements of lettering.
+    var bookTile: (pitch: CGFloat, leading: Bool)?
     let deep, mid, hot: UIColor
     let groundRole: MVColors.Ground
     let lineIndex: Int

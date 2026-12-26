@@ -372,7 +372,7 @@ struct LoadedLyricsPanel: View {
             if let line = stage.band, let lyric = nextText {
                 let label = cue.next?.id == line.id ? Text("Next line: \(lyric.accessibilityLabel)") : lyric.accessibilityLabel
                 lyricAction(line, item: item, lyric: lyric, label: label) {
-                    LyricRubyText(line: lyric, range: nil, ink: panes == nil ? frame.band.ink.color : frame.band.muted.color,
+                    LyricRubyText(line: lyric, range: nil, ink: frame.band.ink.color,
                                   weight: .semibold, selectable: false, scaledFontSize: nextSize,
                                   karaoke: true, centered: false, posterPreview: true)
                         .fixedSize(horizontal: false, vertical: true)
