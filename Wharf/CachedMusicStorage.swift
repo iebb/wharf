@@ -127,7 +127,10 @@ struct CachedMusicStorage: View {
                 footnote("Wharf or your device may remove cached tracks to free up space. To keep a file, choose Download… in the original track’s menu.")
             }
         }
-        .onAppear { model.reconcileCachedMusic() }
+        .onAppear {
+            // CachedMusicList owns the refresh while its footer is conditional.
+            if placement != .list { model.reconcileCachedMusic() }
+        }
         .alert(confirmation?.title ?? Text(""), isPresented: isConfirming, presenting: confirmation) { request in
             Button(request.action, role: .destructive) { apply(request) }
             Button("Cancel", role: .cancel) { }

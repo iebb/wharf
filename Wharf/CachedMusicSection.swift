@@ -169,6 +169,7 @@ struct CachedMusicTrack: Identifiable {
         self.artist = name?.isEmpty == false ? name : nil
         seconds = duration.flatMap { $0.isFinite && $0.rounded() > 0 && $0 < Double(Int64.max) ? $0.rounded() : nil }
         self.thumbnail = thumbnail
+        tags = Tags(title: Self.fold(self.title), artist: self.artist.map(Self.fold), seconds: seconds)
     }
 
     @MainActor var image: UIImage? { thumbnail.flatMap { UIImage(data: $0) } }
@@ -184,10 +185,23 @@ struct CachedMusicTrack: Identifiable {
         let seconds: Double?
     }
 
-    private var tags: Tags {
-        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
-        return Tags(title: title.folding(options: options, locale: .current),
-                    artist: artist?.folding(options: options, locale: .current), seconds: seconds)
+    private let tags: Tags
+
+    private static func fold(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+
+    /// Reuse the displayed, already folded tags used to distinguish copies.
+    /// Preserve source order, labels and IDs; never search paths or filenames
+    /// unless the filename itself supplied the displayed fallback title.
+    static func matching(_ query: String, in tracks: [Self]) -> [Self] {
+        let terms = fold(query).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty else { return tracks }
+        return tracks.filter { track in
+            terms.allSatisfy { word in
+                track.tags.title.contains(word) || track.tags.artist?.contains(word) == true
+            }
+        }
     }
 
     /// Use the displayed precision, not raw fractional durations. For copies
@@ -245,84 +259,198 @@ struct CachedMusicList: View {
     var play: ((UUID) -> Void)? = nil
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dismiss) private var dismiss
-    @State private var removing: CachedMusicRequest?
     @State private var showingStorage = false
+
+    var body: some View {
+        let failed = model.offlinePlayback.loadFailed
+        let snapshot = model.cachedMusicSnapshot
+        // Resolve permissions and distinguish copies above the view that owns
+        // the query. Keystrokes neither refresh the store nor read owner files.
+        CachedMusicContents(tracks: failed ? [] : CachedMusicTrack.rows(from: snapshot.entries),
+                            failed: failed, play: play, showingStorage: $showingStorage)
+            .id(snapshot.owners)
+            // The footer leaves the hierarchy during search. Reconcile on
+            // entering the list, not on every return from a filtered result.
+            .onAppear { model.reconcileCachedMusic() }
+            .background { MediaLibraryPrivacy(libraryVisible: true) }
+            .privacySensitive()
+            .opacity(scenePhase == .active ? 1 : 0)
+            .accessibilityHidden(scenePhase != .active)
+            .navigationTitle("Cached Music")
+            .toolbar {
+                if play != nil && (failed || model.offlinePlayback.limitBytes > 0) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { showingStorage = true } label: {
+                            Label("Storage", systemImage: "gearshape").frame(minWidth: 44, minHeight: 44)
+                        }
+                    }
+                }
+            }
+            .navigationDestination(isPresented: $showingStorage) {
+                ScrollView {
+                    CachedMusicStorage(placement: .shortcut).wharfCard().padding(20)
+                }
+                .background(WharfColor.page)
+                .navigationTitle("Storage")
+            }
+    }
+}
+
+private struct CachedMusicContents: View {
+    let tracks: [CachedMusicTrack]
+    let failed: Bool
+    let play: ((UUID) -> Void)?
+    @Binding var showingStorage: Bool
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var query = ""
+    @FocusState private var editing: Bool
+    @State private var removing: CachedMusicRequest?
     @State private var returnTo: CachedMusicReturnAnchor?
     @State private var controlsHeight: CGFloat = 88
     @AccessibilityFocusState private var focused: UUID?
     @AccessibilityFocusState private var emptyFocused: Bool
 
-    private func contents(failed: Bool) -> some View {
+    private var canSearch: Bool { play != nil && !tracks.isEmpty && !failed }
+    private var searching: Bool { canSearch && (editing || query.contains { !$0.isWhitespace }) }
+
+    private func contents(_ matches: [CachedMusicTrack]) -> some View {
         GeometryReader { bounds in
             VStack(spacing: 0) {
                 if !failed {
-                    songList(CachedMusicTrack.rows(from: model.cachedMusicEntries), width: bounds.size.width)
-                    Divider()
+                    if canSearch { searchField }
+                    songList(matches, width: bounds.size.width)
+                    if !searching { Divider() }
                 }
-                // This view reconciles on appearance. Keep it outside the lazy
-                // rows so scrolling never triggers another storage scan.
-                ScrollView {
-                    CachedMusicStorage(placement: .list)
-                        .padding(.horizontal, 4)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsHeight = $0 }
+                if !searching {
+                    ScrollView {
+                        CachedMusicStorage(placement: .list)
+                            .padding(.horizontal, 4)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                if height > 0 { controlsHeight = height }
+                            }
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: failed ? bounds.size.height : min(controlsHeight, bounds.size.height / 2))
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: failed ? bounds.size.height : min(controlsHeight, bounds.size.height / 2))
             }
         }
     }
 
     var body: some View {
-        let failed = model.offlinePlayback.loadFailed
+        let matches = CachedMusicTrack.matching(query, in: tracks)
         ScrollViewReader { proxy in
-            contents(failed: failed)
+            contents(matches)
+                .onChange(of: query) { _, _ in
+                    if !searching { proxy.scrollTo("cached-music-summary", anchor: .top) }
+                    else if let first = matches.first { proxy.scrollTo(first.id, anchor: .top) }
+                }
                 .sheet(item: $removing, onDismiss: { restoreFocus(using: proxy) }) { request in
                     CachedMusicRemoval(request: request, selection: $removing)
                 }
         }
-        .background { MediaLibraryPrivacy(libraryVisible: true) }
-        .privacySensitive()
-        .opacity(scenePhase == .active ? 1 : 0)
-        .accessibilityHidden(scenePhase != .active)
-        .navigationTitle("Cached Music")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            if play != nil && (failed || model.offlinePlayback.limitBytes > 0) {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showingStorage = true } label: {
-                        Label("Storage", systemImage: "gearshape").frame(minWidth: 44, minHeight: 44)
-                    }
-                }
-            }
-        }
-        .navigationDestination(isPresented: $showingStorage) {
-            ScrollView {
-                CachedMusicStorage(placement: .shortcut).wharfCard().padding(20)
-            }
-            .background(WharfColor.page)
-            .navigationTitle("Storage")
+        .navigationBarTitleDisplayMode(searching ? .inline : .large)
+        .onChange(of: canSearch) { _, enabled in
+            if !enabled { editing = false; query = "" }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { removing = nil; returnTo = nil }
+            if phase != .active { editing = false; removing = nil; returnTo = nil }
         }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(WharfColor.mutedForeground).accessibilityHidden(true)
+                TextField("Search by title or artist", text: $query,
+                          prompt: Text("Search by title or artist").foregroundColor(WharfColor.mutedForeground))
+                    .font(.body)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($editing)
+                    .onSubmit { editing = false }
+                    .accessibilityLabel("Search by title or artist")
+                    .accessibilityIdentifier("cached-music-search")
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, query.isEmpty ? 12 : 0)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .onTapGesture { editing = true }
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Label("Clear Search", systemImage: "xmark.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .font(.system(size: 18))
+                        .foregroundStyle(WharfColor.mutedForeground)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear Search")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityIdentifier("cached-music-search-clear")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .background(Color(reduceTransparency ? UIColor.secondarySystemBackground : UIColor.secondarySystemFill),
+                    in: Capsule())
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
     }
 
     private func songList(_ tracks: [CachedMusicTrack], width: CGFloat) -> some View {
         List {
-            if !tracks.isEmpty { summary(tracks.count) }
+            if !tracks.isEmpty && !searching { summary(tracks.count).id("cached-music-summary") }
             ForEach(tracks) { track in
                 CachedMusicRow(track: track, width: width, play: play, focus: $focused) { [id = track.id] in
                     guard scenePhase == .active, removing == nil, !model.offlinePlayback.loadFailed,
-                          let anchor = CachedMusicReturnAnchor(target: id, in: model.cachedMusicEntries.map(\.id)) else { return }
+                          model.cachedMusicEntries.contains(where: { $0.id == id }),
+                          let anchor = CachedMusicReturnAnchor(target: id, in: tracks.map(\.id)) else { return }
+                    editing = false
                     returnTo = anchor
                     removing = CachedMusicRequest(track: id)
                 }
             }
         }
         .listStyle(.plain)
+        .scrollDismissesKeyboard(.immediately)
         .wharfEmptyState(when: tracks.isEmpty, listIsEmpty: true) {
-            emptyState.accessibilityFocused($emptyFocused)
+            if canSearch {
+                noResults
+            } else {
+                emptyState.accessibilityFocused($emptyFocused)
+            }
+        }
+    }
+
+    private var clearSearch: some View {
+        Button("Clear Search") { editing = false; query = "" }
+            .buttonStyle(.wharfPrimaryInline)
+            .accessibilityIdentifier("cached-music-reset")
+    }
+
+    private var noResults: some View {
+        GeometryReader { space in
+            if space.size.height < 200 {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        Text("No Results").font(.headline).accessibilityAddTraits(.isHeader)
+                            .accessibilityFocused($emptyFocused)
+                        clearSearch
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, minHeight: space.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                WharfEmptyState("No Results", systemImage: "magnifyingglass") { clearSearch }
+                    .frame(width: space.size.width, height: space.size.height)
+                    .accessibilityFocused($emptyFocused)
+            }
         }
     }
 
@@ -353,12 +481,16 @@ struct CachedMusicList: View {
         }
     }
 
+    private var liveMatches: [UUID] {
+        CachedMusicTrack.matching(query, in: CachedMusicTrack.rows(from: model.cachedMusicEntries)).map(\.id)
+    }
+
     private func restoreFocus(using proxy: ScrollViewProxy) {
         guard scenePhase == .active, removing == nil, let returnTo else { return }
         self.returnTo = nil
         guard !model.offlinePlayback.loadFailed,
               UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning else { return }
-        guard let id = returnTo.resolve(in: model.cachedMusicEntries.map(\.id)) else {
+        guard let id = returnTo.resolve(in: liveMatches) else {
             emptyFocused = true
             return
         }
@@ -367,7 +499,7 @@ struct CachedMusicList: View {
         Task { @MainActor in
             await Task.yield()
             guard scenePhase == .active, removing == nil, !model.offlinePlayback.loadFailed,
-                  model.cachedMusicEntries.contains(where: { $0.id == id }) else { return }
+                  liveMatches.contains(id) else { return }
             focused = id
         }
     }
