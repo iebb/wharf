@@ -110,17 +110,20 @@ struct LyricRubyText: UIViewRepresentable {
     let weight: UIFont.Weight
     let selectable: Bool
     let plain: Bool
+    private let scaledFontSize: CGFloat?
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 22
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 17
     @Environment(\.displayScale) private var scale
 
-    init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool, plain: Bool = false) {
+    init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool,
+         plain: Bool = false, scaledFontSize: CGFloat? = nil) {
         self.line = line
         self.range = range
         self.ink = ink
         self.weight = weight
         self.selectable = selectable
         self.plain = plain
+        self.scaledFontSize = scaledFontSize
     }
 
     struct Style: Equatable {
@@ -252,7 +255,7 @@ struct LyricRubyText: UIViewRepresentable {
             return UIColor(red: CGFloat(color.red), green: CGFloat(color.green),
                            blue: CGFloat(color.blue), alpha: CGFloat(color.opacity))
         }
-        let font = UIFont.systemFont(ofSize: plain ? bodySize : titleSize, weight: weight)
+        let font = UIFont.systemFont(ofSize: scaledFontSize ?? (plain ? bodySize : titleSize), weight: weight)
         let color = resolved(ink)
         let accent = resolved(WharfColor.accent)
         let style = Style(font: font, ink: color, accent: accent, range: range, selectable: selectable, scale: scale)

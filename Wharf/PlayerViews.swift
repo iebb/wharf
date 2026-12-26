@@ -498,7 +498,7 @@ struct NowPlayingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     var inColumn = false
-    @State private var scrubbing: Double?
+    @State private var showingKaraoke = false
     @State private var lyricActivityConsent: UUID?
     @State private var playlistRequest: PlaylistTrackRequest?
     @State private var pendingPlaylist: PlaylistTrackRequest?
@@ -576,6 +576,11 @@ struct NowPlayingView: View {
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { paneSize = $0 }
                 .modifier(LyricActivityPresentation(liveLyrics: playback.liveLyrics, consent: $lyricActivityConsent))
                 .background { NowPlayingPalette.surface(colorScheme).ignoresSafeArea() }
+        }
+        // Keep the presentation outside both the adaptive layout and the per-item
+        // reader identity. A rotation or queue advance only replaces the lyrics.
+        .fullScreenCover(isPresented: $showingKaraoke, onDismiss: { reading.returnFromKaraoke() }) {
+            KaraokeView(lyrics: playback.lyrics)
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -765,11 +770,12 @@ struct NowPlayingView: View {
             if playback.isOfflinePlayback {
                 if let lyrics = playback.offlineLyrics {
                     // The cached route uses only words already embedded in the leased asset.
-                    LoadedLyricsPanel(value: lyrics, sharesPlayerScroll: sharesPlayerScroll)
+                    LyricsReader(value: lyrics, sharesPlayerScroll: sharesPlayerScroll,
+                                 showingKaraoke: $showingKaraoke)
                 }
             } else {
                 LyricsPanel(lyrics: playback.lyrics, playbackStatus: playback.nowPlayingStatus,
-                            sharesPlayerScroll: sharesPlayerScroll)
+                            sharesPlayerScroll: sharesPlayerScroll, showingKaraoke: $showingKaraoke)
             }
         }
         .id(playback.itemID)
@@ -780,8 +786,8 @@ struct NowPlayingView: View {
     private var playerControls: some View {
         VStack(spacing: 8) {
             identity
-            scrubber
-            transport
+            PlaybackScrubber()
+            PlaybackTransport()
             PlayerSectionPicker(sections: sections)
                 .id(PlayerScrollAnchor.reader)
         }
@@ -853,15 +859,23 @@ struct NowPlayingView: View {
 
     private var auxiliaryControls: some View {
         HStack(spacing: 4) {
-            speedControl
+            PlaybackSpeedControl()
             if playback.multipleRoutes {
                 RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay")
             }
         }
         .fixedSize()
     }
+}
 
-    private var scrubber: some View {
+/// The native scrubber is shared by Now Playing and its full-screen lyric reader.
+/// Preview is local to each surface; only touch-up changes the player position.
+struct PlaybackScrubber: View {
+    @EnvironmentObject private var playback: PlaybackController
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var scrubbing: Double?
+
+    var body: some View {
         let total = playback.duration ?? 0
         let id = playback.itemID
         let value = max(0, min(scrubbing ?? playback.elapsed, total > 0 ? total : .greatestFiniteMagnitude))
@@ -900,9 +914,17 @@ struct NowPlayingView: View {
             }
         }
     }
+}
 
-    @ViewBuilder private var transport: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+struct PlaybackTransport: View {
+    @EnvironmentObject private var playback: PlaybackController
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    var tracksOnly = false
+
+    var body: some View {
+        if tracksOnly {
+            HStack(spacing: 24) { previousControl; playControl; nextControl }
+        } else if dynamicTypeSize.isAccessibilitySize {
             twoRowTransport
         } else {
             ViewThatFits(in: .horizontal) {
@@ -923,7 +945,7 @@ struct NowPlayingView: View {
             HStack(spacing: 18) { previousControl; playControl; nextControl }
             HStack(spacing: 18) {
                 backControl
-                if dynamicTypeSize.isAccessibilitySize { speedControl }
+                if dynamicTypeSize.isAccessibilitySize { PlaybackSpeedControl() }
                 forwardControl
             }
         }
@@ -938,7 +960,8 @@ struct NowPlayingView: View {
     }
 
     private var playControl: some View {
-        control(playback.isPlaying ? "pause.circle.fill" : "play.circle.fill", label: playback.playActionLabel, size: 64) {
+        let label = tracksOnly ? (playback.isPlaying ? Text("Pause") : Text("Play")) : playback.playActionLabel
+        return control(playback.isPlaying ? "pause.circle.fill" : "play.circle.fill", label: label, size: 64) {
             playback.togglePlayPause()
         }
         .disabled(playback.phase != .ready)
@@ -970,8 +993,12 @@ struct NowPlayingView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
+}
 
-    private var speedControl: some View {
+private struct PlaybackSpeedControl: View {
+    @EnvironmentObject private var playback: PlaybackController
+
+    var body: some View {
         Menu {
             Picker("Playback Speed", selection: Binding(get: { playback.rate }, set: { playback.setRate($0) })) {
                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { speed in

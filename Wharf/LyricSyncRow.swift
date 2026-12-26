@@ -36,7 +36,6 @@ struct LyricSyncRow: View {
                 .tint(WharfColor.accent)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            Divider()
         }
         .fixedSize(horizontal: false, vertical: true)
         .task(id: needsModel) {
