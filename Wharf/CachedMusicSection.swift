@@ -13,12 +13,13 @@ struct CachedMusicRequest: Identifiable, Equatable {
     }
 }
 
-/// Insert directly in Music's List. Don't start the viewer until this sheet has
+/// Keep the shortcut in Music’s non-lazy header. Don’t start the viewer until this sheet has
 /// actually dismissed: it owns a sheet on iPhone and replaces the stack on iPad.
 struct CachedMusicSection: View {
     // The Music shortcut, not an account or a track. It survives replacement
     // of the iPad detail column, even if the playing copy has been cleared.
     static let anchor = UUID()
+    let style: MusicHomeShortcut.Style
     let focus: AccessibilityFocusState<UUID?>.Binding
     @Binding var playerReturn: UUID?
     @EnvironmentObject private var model: AppModel
@@ -27,9 +28,9 @@ struct CachedMusicSection: View {
     private struct Session: Identifiable { let id = UUID() }
     @State private var session: Session?
     @State private var selection: CachedMusicRequest?
-    @State private var opening: CachedMusicRequest?
+    @Binding var opening: CachedMusicRequest?
+    @State private var openedFromSheet = false
     @State private var issue: Issue?
-    @State private var appeared = false
 
     private enum Issue {
         case missing, unavailable, failed
@@ -43,50 +44,25 @@ struct CachedMusicSection: View {
     }
 
     var body: some View {
-        let count = appeared && scenePhase == .active && !model.offlinePlayback.loadFailed
-            ? model.cachedMusicEntries.count : nil
         Button { session = Session() } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "headphones").font(.title3).frame(width: 24).accessibilityHidden(true)
-                Text("Cached Music").font(.body.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                if opening != nil || selection != nil {
-                    ProgressView()
-                } else {
-                    if let count {
-                        Text(count, format: .number)
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(WharfColor.mutedForeground).privacySensitive()
-                    }
-                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
-                        .foregroundStyle(.tertiary).accessibilityHidden(true)
-                }
-            }
-            .foregroundStyle(WharfColor.accent)
-            .padding(.vertical, 6)
-            .frame(minHeight: 55)
-            .contentShape(Rectangle())
+            MusicHomeShortcut(title: "Cached Music", icon: "headphones", style: style,
+                              busy: opening != nil || selection != nil)
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-        .listRowSeparator(.visible, edges: .all)
         .disabled(opening != nil || selection != nil)
         .accessibilityLabel("Cached Music")
-        .accessibilityValue(count.map { $0 == 1 ? Text("1 track") : Text("\($0) tracks") } ?? Text(""))
         .accessibilityIdentifier("cached-music")
         .accessibilityFocused(focus, equals: Self.anchor)
-        .onAppear { appeared = true }
         .task(id: opening) { [opening] in
             if let opening { await openSelection(opening) }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { selection = nil; opening = nil }
+            if phase != .active { selection = nil; opening = nil; openedFromSheet = false }
         }
         .sheet(item: $session, onDismiss: {
             guard session == nil, scenePhase == .active else { return }
             if let selection {
+                openedFromSheet = true
                 opening = selection
                 self.selection = nil
             } else {
@@ -129,11 +105,11 @@ struct CachedMusicSection: View {
 
     private func openSelection(_ request: CachedMusicRequest) async {
         guard opening == request else { return }
-        defer { if opening == request { opening = nil } }
+        defer { if opening == request { opening = nil; openedFromSheet = false } }
         guard !Task.isCancelled, scenePhase == .active, viewer.surface == nil else { return }
         do {
             try await viewer.openCachedMusic(request.track)
-            playerReturn = Self.anchor
+            playerReturn = openedFromSheet ? Self.anchor : request.track
         } catch {
             guard !Task.isCancelled, !(error is CancellationError),
                   (error as? OfflinePlaybackStoreError) != .cancelled,
@@ -605,7 +581,7 @@ private struct CachedMusicRow: View {
 
 /// Re-resolve the requested ID inside the sheet, not from the presenting
 /// row's closure. Revocation, purge, Clear and Off also retire this content.
-private struct CachedMusicRemoval: View {
+struct CachedMusicRemoval: View {
     let request: CachedMusicRequest
     @Binding var selection: CachedMusicRequest?
     @EnvironmentObject private var model: AppModel
