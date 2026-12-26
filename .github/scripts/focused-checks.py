@@ -29,9 +29,13 @@ PLAYER_METHODS = {'testOpeningPlayer': 'L', 'testOpeningPlayerXXXL': 'XXXL'}
 SEARCH_PREFIX = 'Playlist checks: [cached-search]'
 CACHED_SEARCH = TOPIC == 'Playlist' and MESSAGE.startswith(SEARCH_PREFIX)
 SEARCH_METHODS = {
-    'testSearch100': {f'CachedSearch-100-{stage}' for stage in (
-        '01-entry', '02-artist', '03-title', '04-empty', '05-cleared', '06-confirm', '07-removed', '08-playing')},
+    'testSearch100': {f'CachedSearch-100-{stage}' for stage in ('01-entry', '03-title', '04-empty', '05-cleared')},
     'testSearch135': {'CachedSearch-135-01-entry', 'CachedSearch-135-03-title', 'CachedSearch-135-04-empty'},
+    'testClear100': {'CachedSearch-100-02-artist'},
+    'testClear135': {'CachedSearch-135-02-artist'},
+    'testRemove100': {'CachedSearch-100-06-confirm', 'CachedSearch-100-07-removed'},
+    'testRemove135': {'CachedSearch-135-05-submitted', 'CachedSearch-135-07-last'},
+    'testPlayback100': {'CachedSearch-100-08-playing'},
 }
 CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
 COMBINED = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [combined] [music]')
@@ -224,6 +228,10 @@ def verify(result, suites, target):
                 expanded.add(label)
         # Count parameterized runs once, at the leaves.
         outcome = (node.get('result') or '').lower()
+        if CACHED_SEARCH and suite == 'CachedMusicSearchScreens' and not children:
+            method, = names
+            if method in SEARCH_METHODS:
+                print('Search control: ' + method + (': passed' if outcome == 'passed' else ': failed or missing'))
         if outcome == 'passed':
             if not children:
                 passed[suite] += 1
@@ -399,7 +407,7 @@ def screens(result, suites):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             print('screens=true', file=outputs)
     if CACHED_SEARCH and labels != set.union(*SEARCH_METHODS.values()):
-        print('Expected all 11 distinct cached search screens from their designated tests')
+        print(f'Expected all {len(set.union(*SEARCH_METHODS.values()))} distinct cached search screens from their designated tests')
         return False
     if PLAYER_ONLY and (not valid_frames or count != 22 or labels != player_frames('L') | player_frames('XXXL')):
         return False
