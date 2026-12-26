@@ -61,7 +61,7 @@ extension View {
 
     func playlistTrackSheet(_ request: Binding<PlaylistTrackRequest?>, inPlayer: Bool = false,
                             receipt: Binding<PlaylistReceipt?> = .constant(nil),
-                            onSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil,
+                            onSaved: ((PlaylistReceipt?) -> Void)? = nil,
                             onDismiss: @escaping () -> Void = {}) -> some View {
         modifier(PlaylistTrackSheet(request: request, inPlayer: inPlayer, receipt: receipt,
                                     onSaved: onSaved, onDismiss: onDismiss))
@@ -82,17 +82,19 @@ private struct PlaylistPrivacy: ViewModifier {
 }
 
 struct PlaylistConfirmation: View {
+    var aboveList = false
     @Environment(\.playlistConfirmation) private var message
     @Environment(\.accessibilityReduceTransparency) private var opaque
 
     var body: some View {
         if let message {
             Text(verbatim: message).font(.subheadline.weight(.medium))
-                .multilineTextAlignment(.center).lineLimit(3)
+                .multilineTextAlignment(.center).lineLimit(aboveList ? nil : 3)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(opaque ? AnyShapeStyle(Color(.secondarySystemBackground)) : AnyShapeStyle(.regularMaterial),
                             in: RoundedRectangle(cornerRadius: 16))
-                .padding(.horizontal, 12).padding(.vertical, 4)
+                .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, aboveList ? 14 : 4)
                 .privacySensitive().allowsHitTesting(false).accessibilityHidden(true)
                 .background { MediaLibraryPrivacy(libraryVisible: true) }
         }
@@ -103,10 +105,13 @@ private struct PlaylistTrackSheet: ViewModifier {
     @Binding var request: PlaylistTrackRequest?
     let inPlayer: Bool
     @Binding var receipt: PlaylistReceipt?
-    let onSaved: ((LocalPlaylistTrack, UUID) -> Void)?
+    let onSaved: ((PlaylistReceipt?) -> Void)?
     let onDismiss: () -> Void
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var phase
+    // Completion must survive a scene transition during dismissal. The
+    // identifying receipt, unlike this flag, is cleared on loss of focus.
+    @State private var committed = false
     @State private var saved: PlaylistReceipt?
     @State private var notice: PlaylistReceipt?
     @State private var expired = false
@@ -121,19 +126,24 @@ private struct PlaylistTrackSheet: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .overlay(alignment: .top) { if !inPlayer { PlaylistConfirmation() } }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !inPlayer, message != nil {
+                    PlaylistConfirmation(aboveList: true)
+                        .frame(maxWidth: .infinity)
+                        .background(.background)
+                }
+            }
             .environment(\.playlistConfirmation, message)
             .sheet(item: $request, onDismiss: {
                 guard request == nil else { return }
                 onDismiss()
-                if phase == .active {
-                    if let saved, let onSaved {
-                        onSaved(saved.track, saved.playlistID)
-                    } else {
-                        notice = saved
-                    }
+                if committed, let onSaved {
+                    onSaved(phase == .active ? saved : nil)
+                } else if phase == .active {
+                    notice = saved
                     failed = expired
                 }
+                committed = false
                 saved = nil
                 expired = false
             }) { choice in
@@ -142,7 +152,8 @@ private struct PlaylistTrackSheet: ViewModifier {
                         PlaylistLoadGate {
                             PlaylistTrackForm(track: track, destination: choice.destination) { id in
                                 guard request?.id == choice.id else { return }
-                                saved = PlaylistReceipt(track: track, playlistID: id)
+                                committed = true
+                                if phase == .active { saved = PlaylistReceipt(track: track, playlistID: id) }
                                 request = nil
                             }
                         }

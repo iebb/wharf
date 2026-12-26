@@ -84,8 +84,23 @@ enum TelegramSamples {
         File(name: "Pier Morning.jpg", messageID: 901, minutesAgo: 10, data: photo(sky: (0.80, 0.88, 0.92), sea: (0.30, 0.55, 0.60), sun: (1.00, 1.00, 0.85))),
     ]
 
+    #if targetEnvironment(simulator)
+    /// Only the isolated playlist root installs rows bound to its browse session.
+    @MainActor static var songChat: (folder: TelegramFolder, rows: [TelegramRow])?
+    #endif
+
     /// The sample chat's files as listing rows, filtered like an in-chat search.
+    #if targetEnvironment(simulator)
+    @MainActor
+    #endif
     static func mediaRows(in folder: TelegramFolder, query: String, now: Date = Date()) throws -> [TelegramRow]? {
+        #if targetEnvironment(simulator)
+        if mode == "songs" {
+            guard let songChat, songChat.folder == folder else { return nil }
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            return songChat.rows.filter { trimmed.isEmpty || $0.item.name.localizedCaseInsensitiveContains(trimmed) }
+        }
+        #endif
         guard mode == "media", folder.peer == mediaChat.peer, folder.topicID == nil else { return nil }
         let chatPath = try TelegramRoute.folder(folder).appending(to: "")
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)

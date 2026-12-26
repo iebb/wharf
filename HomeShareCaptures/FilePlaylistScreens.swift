@@ -7,13 +7,14 @@ import XCTest
 final class FilePlaylistScreens: XCTestCase {
     @MainActor private lazy var app = XCUIApplication()
     private let root = UUID()
-    private let playlistName = "Night Ferry"
+    private var playlistName = "Night Ferry"
     private let addTitle = "Add to Local Playlist"
     private let device = "On My iPhone"
 
     override func setUp() { continueAfterFailure = false }
 
     @MainActor func testFileMenuFirstPlaylistAndDuplicate() throws {
+        playlistName = "Night Ferry Across the Harbour and Back to the Old Lighthouse"
         try FileSample.launch(app, root: root)
         defer { app.terminate() }
 
@@ -23,8 +24,9 @@ final class FilePlaylistScreens: XCTestCase {
         nameFirstPlaylist(track: flacTitle, details: device)
         capture("FirstTrack")
         tap("playlist-save")
+        ready(FileSample.row(FileSample.flac, in: app))
+        capture("Saved") // Long confirmation above the first folder, before it fades.
         backInFiles(FileSample.flac)
-        capture("Saved")
 
         songMenu(FileSample.flac).tap()
         checkAlreadyAdded()
@@ -100,8 +102,9 @@ final class FilePlaylistScreens: XCTestCase {
         nameFirstPlaylist(track: flacTitle, details: device)
         tap("playlist-save")
         // No Cancel or Copy Here tap: success itself must dismiss both sheets.
-        backInFiles(FileSample.flac)
+        ready(FileSample.row(FileSample.flac, in: app))
         capture("CopySaved")
+        backInFiles(FileSample.flac)
         ready(FileSample.row("Playlist", in: app)).tap()
         present(app.navigationBars["Playlist"].firstMatch)
         text("This Folder Is Empty")

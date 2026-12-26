@@ -54,6 +54,9 @@ final class CopyDestinationTests: XCTestCase {
         XCTAssertNil(copy.copyPlaylistTrack(in: model, sending: true))
         let other = TransferPlan(action: "copy", name: file.name, source: .local, sourceDirectory: "Other", playlistTrack: track)
         XCTAssertNil(other.copyPlaylistTrack(in: model, sending: false))
+        var redirected = copy
+        redirected.sourcePaths[file.name] = "Other/\(file.name)"
+        XCTAssertNil(redirected.copyPlaylistTrack(in: model, sending: false))
         let document = TransferPlan(action: "copy", name: "Notes.pdf", source: .local, sourceDirectory: "", playlistTrack: track)
         XCTAssertNil(document.copyPlaylistTrack(in: model, sending: false))
         var batch = copy

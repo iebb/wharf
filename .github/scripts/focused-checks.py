@@ -49,6 +49,10 @@ COPY_METHODS = {
         'testReadOnly100': {'Copy-100-07-read-only'},
         'testDocument100': {'Copy-100-08-document'},
     },
+    'TelegramSongMenuScreens': {
+        'testUnplayedTelegramSongMenu': {'Playlist-TelegramChatMenu', 'Playlist-TelegramChatDraft',
+                                         'Playlist-TelegramChatProtected'},
+    },
     'FilePlaylistScreens': {
         'testFileMenuFirstPlaylistAndDuplicate': {'Playlist-FileMenu', 'Playlist-FirstTrack', 'Playlist-Saved',
                                                   'Playlist-AlreadyAdded'},

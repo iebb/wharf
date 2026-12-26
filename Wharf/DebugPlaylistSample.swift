@@ -7,9 +7,11 @@ import WharfTelegram
 /// One isolated installation per UI test. A second launch uses the same files
 /// and owner, but no listing, queue, player or in-memory rendition survives.
 struct DebugPlaylistSample: Sendable {
-    private enum Mode: String, Sendable { case playing, paused, music, cached, files }
+    private enum Mode: String, Sendable { case playing, paused, music, cached, files, chat }
 
     fileprivate var browsingFiles: Bool { mode == .files }
+    fileprivate var browsingChat: Bool { mode == .chat }
+    private var connectionID: UUID { browsingChat ? TelegramSamples.connectionID : id }
 
     static let launch: Self? = {
         let environment = ProcessInfo.processInfo.environment
@@ -43,7 +45,7 @@ struct DebugPlaylistSample: Sendable {
             // Reproduce a write refusal already observed during this session.
             model.noteWrite(.local, path: "Reference", refused: true)
         } else {
-            model.connections = [Connection(id: id, name: "Telegram", service: .telegram, address: "", port: nil, user: "42",
+            model.connections = [Connection(id: connectionID, name: "Telegram", service: .telegram, address: "", port: nil, user: "42",
                                             share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
         }
         if let defaults = UserDefaults(suiteName: "PlaylistSamples.\(id.uuidString)") {
@@ -126,9 +128,10 @@ struct DebugPlaylistSample: Sendable {
     }
 
     @MainActor func playback(model: AppModel) -> PlaybackController {
-        let session = model.telegramBrowseSession(.connection(id))
+        let session = model.telegramBrowseSession(.connection(connectionID))
         return PlaybackController(model: model, telegramNetwork: .metered, telegramCoverFetch: { _, _, _, _, _ in nil },
-                                  telegramOpen: { [root] spec, handle, login, expected in
+                                  telegramOpen: { [root, browsingChat] spec, handle, login, expected in
+            precondition(!browsingChat, "A chat playlist draft must never request an audio stream.")
             guard spec.kind == "telegram", login == session, spec.user == login.connection.uuidString,
                   let messageID = try TelegramRoute.decode(handle)?.media?.messageID,
                   let message = [Self.first, Self.next].first(where: { $0.id == messageID }) else { throw CancellationError() }
@@ -140,14 +143,42 @@ struct DebugPlaylistSample: Sendable {
         })
     }
 
+    private func generateSongs() async throws {
+        try await Self.tone(Self.first, at: root.appending(path: Self.first.name), frequency: 330)
+        try await Self.tone(Self.next, at: root.appending(path: Self.next.name), frequency: 392)
+    }
+
+    /// Publish both rows before the browser makes its first listing request.
+    /// The fixed sample connection routes to the offline page, not a service.
+    @MainActor fileprivate func prepareChat(in model: AppModel) async throws -> FolderRoute {
+        guard browsingChat, TelegramSamples.mode == "songs", TelegramSamples.isSample(connectionID) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        try await generateSongs()
+        try Task.checkCancellation()
+        let location = LocationRef.connection(connectionID)
+        guard let session = model.telegramBrowseSession(location), session.ownerID == 42 else { throw CocoaError(.fileReadUnknown) }
+        let path = try TelegramRoute.folder(Self.folder).component()
+        let chat = TelegramChat(peer: Self.folder.peer, kind: .group, title: "Harbour Songs", isArchived: false,
+                                isForum: false, isProtected: false, canSendMedia: true)
+        model.rememberTelegramChat(chat, connection: connectionID)
+        let rows = try [Self.first, Self.next].map { message in
+            var item = try message.item(in: root, session: session)
+            item.modTime = Date(timeIntervalSinceNow: -Double(message.id) * 60).ISO8601Format()
+            return TelegramRow(item: item, kind: .file, readOnly: true, protected: !message.allowed)
+        }
+        TelegramSamples.songChat = (Self.folder, rows)
+        model.startTransferPolling()
+        return FolderRoute(location: location, path: path)
+    }
+
     @MainActor func open(viewer: ViewerCenter) async throws {
         if browsingFiles { return viewer.model.startTransferPolling() }
         if mode == .cached { return try await seedCache(in: viewer.model) }
-        guard mode != .music else { return }
+        guard mode != .music, !browsingChat else { return }
         let location = LocationRef.connection(id)
         let local = viewer.model.localRoot.appending(path: Self.first.name)
-        try await Self.tone(Self.first, at: root.appending(path: Self.first.name), frequency: 330)
-        try await Self.tone(Self.next, at: root.appending(path: Self.next.name), frequency: 392)
+        try await generateSongs()
         // Same name, title and artist, but audibly and measurably different.
         try await Self.tone(Self.first, at: local, frequency: 440, seconds: 112)
         try Task.checkCancellation()
@@ -207,13 +238,14 @@ struct DebugPlaylistSample: Sendable {
     }
 }
 
-/// Host Files or the Music library and player without Home, Share Inbox processing
-/// or a connection browser. The sample never authors history or playlists.
+/// Host Files, a sample chat, or Music without Home or Share Inbox processing.
+/// The sample never authors history or playlists.
 struct DebugPlaylistRoot: View {
     let sample: DebugPlaylistSample
     @EnvironmentObject private var viewer: ViewerCenter
     @AppStorage("appearance") private var appearance = "light"
     @State private var path: [FolderRoute] = []
+    @State private var chat: FolderRoute?
     @State private var playerReturn: UUID?
     @State private var query = ""
     @State private var started = false
@@ -223,6 +255,9 @@ struct DebugPlaylistRoot: View {
             Group {
                 if sample.browsingFiles {
                     FolderView(location: .local, path: "")
+                } else if sample.browsingChat {
+                    if let chat { TelegramFolderView(location: chat.location, path: chat.path) }
+                    else { ProgressView() }
                 } else {
                     MediaLibraryView(library: .music, playerReturn: $playerReturn, query: $query) { route in
                         if route.location == .local { path.append(route) }
@@ -237,11 +272,17 @@ struct DebugPlaylistRoot: View {
         .tint(WharfColor.accent)
         .preferredColorScheme(appearance == "dark" ? .dark : .light)
         .viewerRoot()
-        .background { MediaLibraryPrivacy(libraryVisible: !sample.browsingFiles) }
+        .background { MediaLibraryPrivacy(libraryVisible: !sample.browsingFiles && !sample.browsingChat) }
         .task {
             guard !started else { return }
             started = true
-            try? await sample.open(viewer: viewer)
+            if sample.browsingChat {
+                do { chat = try await sample.prepareChat(in: viewer.model) }
+                catch is CancellationError { return }
+                catch { preconditionFailure("Could not prepare the isolated Telegram chat.") }
+            } else {
+                try? await sample.open(viewer: viewer)
+            }
         }
     }
 }
