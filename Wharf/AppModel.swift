@@ -1008,8 +1008,16 @@ final class AppModel: ObservableObject {
         let spec = try spec(for: location, directory: directory == "." ? "" : directory)
         let name = (path as NSString).lastPathComponent
         let folder = directory == "." ? "" : directory
+        // Only a successful mutation of this exact app-owned track can affect
+        // its saved lyrics. Keep remote, linked and folder operations separate.
+        var lyricChange: SyncedLyricsStore.LocalChange?
+        if location == .local, !isDir, op == "delete" || (op == "rename" && newPath != nil) {
+            lyricChange = LyricSyncSource.prepareChange(location: location, path: path, root: localRoot, spec: spec,
+                renamedTo: op == "rename" ? newPath : nil, in: LyricsCoordinator.shelf)
+        }
         do {
             _ = try await EngineClient.call(EngineRequest(op: op, spec: spec, path: name, newPath: newPath, isDir: isDir))
+            if let lyricChange { await LyricsCoordinator.shelf.finishLocalChange(lyricChange) }
             noteWrite(location, path: folder, refused: false)
             if location == .local, op == "delete" || op == "rename" { refreshMediaHistoryIfLoaded() }
         } catch {

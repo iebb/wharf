@@ -176,15 +176,6 @@ private struct PlaylistTrackSheet: ViewModifier {
             .task(id: notice?.id) {
                 guard !Task.isCancelled, let message else { return }
                 AccessibilityNotification.Announcement(message).post()
-                #if DEBUG && targetEnvironment(simulator)
-                // Only hold a real, already-present receipt in this disposable Files fixture.
-                // XCUI queries on a loaded runner can outlast the normal presentation.
-                let env = ProcessInfo.processInfo.environment
-                if env["WHARF_SAMPLE_PLAYLIST"] == "files", env["WHARF_SAMPLE_RECEIPT"] == "capture",
-                   let root = env["WHARF_SAMPLE_PLAYLIST_ROOT"], UUID(uuidString: root) != nil {
-                    try? await Task.sleep(for: .seconds(60))
-                }
-                #endif
                 try? await Task.sleep(for: .seconds(3))
                 if !Task.isCancelled { notice = nil }
             }

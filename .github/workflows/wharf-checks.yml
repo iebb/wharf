@@ -2,7 +2,9 @@ name: Wharf checks
 # Name narrow follow-ups explicitly. A successful controls run is not a
 # full-suite result and cannot clear an interrupted offline-playback check.
 run-name: >-
-  ${{ startsWith(github.event.head_commit.message, 'Directory checks:') && 'Directory checks (selected fixtures)' ||
+  ${{ github.event.head_commit.message == 'Playlist checks: [lyrics-download]' && 'Confirmed model download and saved lyrics on iPhone' ||
+      startsWith(github.event.head_commit.message, 'Playlist checks: [lyrics-offline]') && 'Saved lyrics: offline iPhone fixture (no model)' ||
+      startsWith(github.event.head_commit.message, 'Directory checks:') && 'Directory checks (selected fixtures)' ||
       startsWith(github.event.head_commit.message, 'Playlist checks:') && 'Playlist checks (selected fixtures)' ||
       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi saving') && 'Wi-Fi saving: guards, isolated transfer, matched M4A playback and offline replay' ||
       startsWith(github.event.head_commit.message, 'Player checks: Wi-Fi tagged [storage-ax5]') && 'Tagged song and separate maximum-text Storage (iPhone)' ||
@@ -38,11 +40,108 @@ env:
         startsWith(github.event.head_commit.message, 'Player checks: queue only') }}
 
 jobs:
+  lyrics-download:
+    name: Confirmed public model download, sync and offline playback (iPhone)
+    if: >-
+      github.event_name == 'push' && github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      github.ref == 'refs/heads/ci/wharf-public-6463' && github.run_attempt == '1' &&
+      github.event.head_commit.message == 'Playlist checks: [lyrics-download]'
+    runs-on: xcode-27
+    timeout-minutes: 65
+    env:
+      GOTOOLCHAIN: local
+      TOPIC: LyricsDownload
+    steps:
+      # Expressions compare case-insensitively. Check the whole string before checkout.
+      - name: Require the exact initial download opt-in
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os
+          with open(os.environ['GITHUB_EVENT_PATH']) as event:
+              message = json.load(event)['head_commit']['message']
+          if message != 'Playlist checks: [lyrics-download]':
+              raise SystemExit('Expected the literal download selection')
+          PY
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build only the prerequisite library for Simulator
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          bash Engine/build-library.sh >/dev/null 2>&1 || { echo 'Prerequisite build failed'; exit 1; }
+      # No upload step, screen export, speech cache, model prefetch or credentials.
+      - name: Exercise the real model lifecycle using temporary local speech
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          exec python3 -I -B .github/scripts/focused-checks.py ui
+
+  lyrics-offline:
+    name: Saved lyric timing (synthetic iPhone playback, no model)
+    if: >-
+      github.repository == 'iebb/wharf' && github.event.repository.private == false &&
+      github.ref == 'refs/heads/ci/wharf-public-6463' && github.run_attempt == '1' &&
+      startsWith(github.event.head_commit.message, 'Playlist checks: [lyrics-offline]')
+    runs-on: xcode-27
+    timeout-minutes: 65
+    env:
+      GOTOOLCHAIN: local
+      TOPIC: Lyrics
+    steps:
+      - name: Require only the literal opt-in before checkout
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os
+          with open(os.environ['GITHUB_EVENT_PATH']) as event:
+              message = json.load(event)['head_commit']['message']
+          if message != 'Playlist checks: [lyrics-offline]':
+              raise SystemExit('Expected the exact offline lyrics selection')
+          PY
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build only the prerequisite library for Simulator
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          bash Engine/build-library.sh >/dev/null 2>&1 || { echo 'Prerequisite build failed'; exit 1; }
+      - name: Check local playback and saved timing on one iPhone
+        id: checks
+        shell: bash
+        run: |
+          umask 077
+          ulimit -c 0
+          exec python3 -I -B .github/scripts/focused-checks.py ui
+      - name: Keep only the complete validated synthetic PNG set
+        if: success() && steps.checks.outputs.screens == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wharf-lyrics-offline-examples
+          path: ${{ runner.temp }}/WharfExamples/WharfExample-??-Lyrics-*.png
+          if-no-files-found: error
+          retention-days: 2
+
   # A repair push can combine [no-package], [no-app] and [no-ui] in the head message.
   focused:
     name: Focused ${{ matrix.lane }} checks
     if: >-
       github.repository == 'iebb/wharf' && github.event.repository.private == false && github.run_attempt == '1' &&
+      !startsWith(github.event.head_commit.message, 'Playlist checks: [lyrics-download]') &&
+      !startsWith(github.event.head_commit.message, 'Playlist checks: [lyrics-offline]') &&
       (startsWith(github.event.head_commit.message, 'Directory checks:') ||
        startsWith(github.event.head_commit.message, 'Playlist checks:')) &&
       (!contains(github.event.head_commit.message, '[no-app]') || !contains(github.event.head_commit.message, '[no-ui]') ||
