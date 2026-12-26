@@ -2,7 +2,7 @@ import Foundation
 
 /// Enable only after the separate, data-only release has been verified.
 nonisolated enum JapaneseReaderPin {
-    static let current: LyricModelStore.Manifest? = nil
+    static let current: LyricModelStore.Manifest? = candidate
     static let candidate = LyricModelStore.Manifest(
         version: "ja-reader-unidic-1",
         url: URL(string: "https://github.com/iebb/wharf-models/releases/download/ja-reader-unidic-1/JapaneseReadings-UniDic-1.wharfmodel")!,
