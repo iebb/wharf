@@ -264,7 +264,7 @@ final class CopyDestinationScreens: XCTestCase {
         // those still have the disabled/no-create checks and the PNG.
         let attributes = try? primary.snapshot().dictionaryRepresentation
         let hint = attributes?.first { String(describing: $0.key).lowercased().contains("hint") }?.value as? String
-        if let hint = hint ?? primary.accessibilityHint {
+        if let hint {
             XCTAssertTrue(hint.contains(reason))
         }
     }

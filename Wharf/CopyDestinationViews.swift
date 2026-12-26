@@ -11,7 +11,7 @@ extension TransferPlan {
         guard usesCopyDestination(sending: sending), additionalNames.isEmpty,
               retryJob == nil, retryDirectory == nil, retryName == nil,
               let track = playlistTrack, track.canStartPlaylistDraft(in: model),
-              let file = track.resolve(in: model)?.file, file.location == source,
+              let file = track.draftFile(in: model), file.location == source,
               file.directory.utf8.elementsEqual(sourceDirectory.utf8), file.name.utf8.elementsEqual(name.utf8) else { return nil }
         if track.isTelegram {
             guard let path = sourcePaths[name], path == file.telegramSource else { return nil }
@@ -104,17 +104,19 @@ struct CopyDestinationBreadcrumbs: View {
 
 struct CopyDivider: View {
     @Environment(\.displayScale) private var scale
+    private static let rule = WharfColor.dynamic(light: 0xD9D9DF, dark: 0x434347)
 
     var body: some View {
-        Rectangle().fill(WharfColor.dynamic(light: 0xD9D9DF, dark: 0x434347))
+        Rectangle().fill(Self.rule)
             .frame(height: 1 / scale).allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
 struct CopySourceSummary: View {
     let files: [TransferPlan.File]
-    let addToPlaylist: (() -> Void)?
+    let offersPlaylist: Bool
     let showingPlaylist: Bool
+    let addToPlaylist: @MainActor () -> Void
     @Environment(\.dynamicTypeSize) private var textSize
     @AccessibilityFocusState private var playlistFocused: Bool
 
@@ -154,9 +156,10 @@ struct CopySourceSummary: View {
                     Text("Save as “\(file.suggestedName)”.")
                         .font(.subheadline).foregroundStyle(WharfColor.mutedForeground).padding(.top, 4)
                 }
-                if let addToPlaylist {
-                    Button("Add to Local Playlist", systemImage: "text.badge.plus", action: addToPlaylist)
+                if offersPlaylist {
+                    Button("Add to Local Playlist", systemImage: "text.badge.plus") { addToPlaylist() }
                         .labelStyle(PlaylistLabel()).buttonStyle(.wharfRowAction)
+                        .accessibilityLabel("Add to Local Playlist")
                         .accessibilityHint("Choose or create a playlist without copying the file.")
                         .accessibilityIdentifier("copy-playlist-add")
                         .accessibilityFocused($playlistFocused)
@@ -165,7 +168,7 @@ struct CopySourceSummary: View {
                         }
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: addToPlaylist == nil ? 48 : nil, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: offersPlaylist ? nil : 48, alignment: .leading)
             .multilineTextAlignment(.leading).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .contain)

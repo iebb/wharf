@@ -9,16 +9,31 @@ extension LocalPlaylistTrack {
 }
 
 @MainActor enum FilePlaylistSource {
+    struct Selection {
+        private let file: FileRef
+        private let version: LocalTransferVersion
+
+        @MainActor init?(_ file: FileRef, in model: AppModel) {
+            guard file.audio == nil, file.musicScope == nil, HistoryFile.kind(file) == .music,
+                  let version = HistoryFile.version(file, root: model.localRoot),
+                  model.localPlaylists.canAdd(file, version: version) else { return nil }
+            self.file = file
+            self.version = version
+        }
+
+        @MainActor func verify(in model: AppModel) async -> LocalPlaylistTrack? {
+            guard !Task.isCancelled, HistoryFile.version(file, root: model.localRoot) == version else { return nil }
+            let url = model.localRoot.appendingPathComponent(file.path)
+            guard let seconds = await LocalAudioProbe.durationIfPlayable(at: url), !Task.isCancelled else { return nil }
+            // The store checks the complete stat identity after the await,
+            // and once more before persisting. A filename is never a recording ID.
+            return model.localPlaylists.track(for: file, version: version, duration: seconds)
+        }
+    }
+
     static func verified(_ file: FileRef, in model: AppModel) async -> LocalPlaylistTrack? {
-        guard !Task.isCancelled, file.audio == nil, file.musicScope == nil,
-              HistoryFile.kind(file) == .music,
-              let version = HistoryFile.version(file, root: model.localRoot),
-              model.localPlaylists.canAdd(file, version: version) else { return nil }
-        let url = model.localRoot.appendingPathComponent(file.path)
-        guard let seconds = await LocalAudioProbe.durationIfPlayable(at: url), !Task.isCancelled else { return nil }
-        // The store checks the complete stat identity again after the await,
-        // and once more before persisting. A filename is never a recording ID.
-        return model.localPlaylists.track(for: file, version: version, duration: seconds)
+        guard !Task.isCancelled else { return nil }
+        return await Selection(file, in: model)?.verify(in: model)
     }
 }
 

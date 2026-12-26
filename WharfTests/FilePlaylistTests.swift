@@ -111,6 +111,9 @@ struct FilePlaylistTests {
         let file = try tone("Signal.wav", frequency: 220, in: model)
         let draft = try #require(await FilePlaylistSource.verified(file, in: model))
         try #require(draft.canStartPlaylistDraft(in: model))
+        let pending = try #require(FilePlaylistSource.Selection(file, in: model))
+        let verified = await pending.verify(in: model)
+        #expect(verified?.hasSameSource(as: draft) == true)
         let replacement = try tone("Other.wav", frequency: 440, in: model)
         let url = model.localRoot.appending(path: file.path)
         let stamp = try #require(file.modTime)
@@ -121,6 +124,7 @@ struct FilePlaylistTests {
         try #require(relisted.matchesMusicItem(file)) // Even the listing timestamp is unchanged.
         #expect(draft.localIssue(root: model.localRoot) == .changed)
         #expect(!draft.canStartPlaylistDraft(in: model))
+        #expect(await pending.verify(in: model) == nil)
         await #expect(throws: LocalPlaylistError.unavailable) { try await store.create(name: "New", adding: draft) }
         await #expect(throws: LocalPlaylistError.unavailable) { try await store.add(draft, to: id) }
         #expect(store.playlists.map(\.id) == [id] && store.playlists.first?.tracks.isEmpty == true)

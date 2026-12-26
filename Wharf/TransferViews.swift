@@ -21,6 +21,7 @@ struct TransferPlan: Identifiable {
     var telegramMusic: [String: TelegramMusicDownload.Source] = [:]
     /// Ephemeral selection proof from the file browser. Never part of a transfer or retry.
     var playlistTrack: LocalPlaylistTrack? = nil
+    var pendingPlaylistSource: FilePlaylistSource.Selection? = nil
     var names: [String] { [name] + additionalNames }
 
     struct File: Equatable {
@@ -237,6 +238,7 @@ struct DestinationPicker: View {
     let plan: TransferPlan
     var playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil
     @State private var playlistRequest: PlaylistTrackRequest?
+    @State private var verifiedSelection: LocalPlaylistTrack?
     @State private var location: LocationRef?
     @State private var directory: String
     @AccessibilityFocusState private var destinationFocused: Bool
@@ -329,7 +331,9 @@ struct DestinationPicker: View {
     }
     private var primary: DestinationPrimaryState {
         // Send Here only inside a chat or topic.
-        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting && terminalDownloadIssue == nil && terminalPDFProblem == nil && conflict == nil && playlistRequest == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting
+            && terminalDownloadIssue == nil && terminalPDFProblem == nil && conflict == nil && playlistRequest == nil
+            && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
         return .resolve(valid: valid, writability: writability)
     }
     private var sendTitle: String {
@@ -399,8 +403,14 @@ struct DestinationPicker: View {
     var body: some View {
         if validSource && targetIsCurrent {
             activePicker
-                .playlistTrackSheet($playlistRequest, onSaved: { track, id in
-                    playlistSaved?(track, id)
+                .task(id: plan.id) {
+                    verifiedSelection = nil
+                    if let source = plan.pendingPlaylistSource {
+                        verifiedSelection = await source.verify(in: model)
+                    }
+                }
+                .playlistTrackSheet($playlistRequest, onSaved: { receipt in
+                    if let receipt { playlistSaved?(receipt.track, receipt.playlistID) }
                     dismiss()
                 })
                 .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSessionChanged)) { note in
@@ -543,9 +553,8 @@ struct DestinationPicker: View {
         .frame(maxWidth: .infinity).background(.bar)
     }
 
-    /// Both representations share the loaded destinations and pending files.
-    /// Grid is an unboxed ScrollView on the system background; List keeps the
-    /// picker's own style. Each has its own reader for the anchor.
+    /// Copy uses a folder browser. The Telegram directory keeps its existing
+    /// list/grid and scroll anchor; the other transfer types retain their list.
     private var pickerContents: some View {
         ZStack {
             if copyDestination {
@@ -616,20 +625,20 @@ struct DestinationPicker: View {
     }
 
     private var copySource: some View {
-        VStack(spacing: 0) {
-            CopySourceSummary(files: pendingFiles, addToPlaylist: playlistShortcut == nil ? nil : choosePlaylist,
-                              showingPlaylist: playlistRequest != nil)
-                .padding(.vertical, 14)
-            CopyDivider()
-        }
+        let summary = CopySourceSummary(files: pendingFiles, offersPlaylist: playlistShortcut != nil,
+                                        showingPlaylist: playlistRequest != nil) { choosePlaylist() }
+        return summary.padding(.vertical, 14).overlay(alignment: .bottom) { CopyDivider() }
     }
 
     private var playlistShortcut: LocalPlaylistTrack? {
         guard remainingFiles == nil, !sampleSource, !emailSource else { return nil }
-        return plan.copyPlaylistTrack(in: model, sending: telegram)
+        var selected = plan
+        if selected.playlistTrack == nil { selected.playlistTrack = verifiedSelection }
+        return selected.copyPlaylistTrack(in: model, sending: telegram)
     }
 
     private func choosePlaylist() {
+        // Revalidate the original selection at the tap, not just when the row appeared.
         guard !starting, !loading, conflict == nil, playlistRequest == nil, validSource, targetIsCurrent,
               let track = playlistShortcut else { return }
         playlistRequest = PlaylistTrackRequest(destination: .choose, track: track)
@@ -752,8 +761,7 @@ struct DestinationPicker: View {
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                 }
                 if loaded && folders.isEmpty {
-                    if downloading { Text("No Folders").foregroundStyle(WharfColor.mutedForeground) }
-                    else { Text("No Folders").foregroundStyle(WharfColor.mutedForeground) }
+                    Text("No Folders").foregroundStyle(WharfColor.mutedForeground)
                 }
             }
             if sameParent && !downloading {

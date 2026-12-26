@@ -577,12 +577,16 @@ struct FolderView: View {
                 Button("Copy To…") {
                     var plan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path)
                     if canAct, !selecting, location == .local, items.contains(item) {
+                        let file = FileRef(item, location: location, directory: path)
                         if musicRow, let details = media.store.slot(for: item).details {
-                            let file = FileRef(item, location: location, directory: path)
                             plan.playlistTrack = model.localPlaylists.track(for: file, version: details.playlistVersion,
                                 title: details.title, artist: details.artist, duration: details.duration)
-                        } else if let draft, draft.canStartPlaylistDraft(in: model) {
-                            plan.playlistTrack = draft
+                        } else if let draft {
+                            if draft.canStartPlaylistDraft(in: model) { plan.playlistTrack = draft }
+                        } else {
+                            // Copy may be tapped while this row is still loading.
+                            // Pin the selected file now, never a later replacement.
+                            plan.pendingPlaylistSource = FilePlaylistSource.Selection(file, in: model)
                         }
                     }
                     transferPlan = plan
