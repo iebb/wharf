@@ -277,6 +277,31 @@ struct LyricMVText: View {
         return chosen
     }
 
+    /// A short connecting particle is not a headline. Move only the break,
+    /// never the occurrence, so each timed tile keeps its own rule and pulse.
+    /// Leave already composed phrases intact (e.g. が渡る) and do not shrink
+    /// the type to force a join when the preceding row has no room.
+    private func keepingParticles(_ parts: [Range<Int>], width: CGFloat) -> [Range<Int>] {
+        var rows: [Range<Int>] = []
+        for part in parts {
+            let word = words[part.lowerBound]
+            if part.count == 1, let previous = rows.last,
+               word.tiles.count == 1, let tile = word.tiles.first?.ink, tile.ruby == nil,
+               tile.japanese, tile.source.length == 1, word.space <= 9,
+               words[previous.upperBound - 1].tiles.last?.ink.japanese == true,
+               let range = Range(tile.source, in: lyric.source),
+               let particle = lyric.source[range].first, "とをはがにのへでやもか".contains(particle) {
+                let joined = previous.lowerBound..<part.upperBound
+                if (advance(joined) * Self.peak + 19) * floorSize / 100 + 4 <= width {
+                    rows[rows.count - 1] = joined
+                    continue
+                }
+            }
+            rows.append(part)
+        }
+        return rows
+    }
+
     private struct Placed {
         let tile: Tile
         let x: CGFloat
@@ -334,7 +359,8 @@ struct LyricMVText: View {
     }
 
     private func posterRows(width: CGFloat, wholeLine: Bool, height: CGFloat) -> [Row]? {
-        guard let parts = composition(width: width) else { return nil }
+        guard let initial = composition(width: width) else { return nil }
+        let parts = keepingParticles(initial, width: width)
         let n = parts.count
         let fonts: [CGFloat] = n == 1 ? [99] : n == 2 ? [60, 99] : [60, 99, 64]
         let targets: [CGFloat] = n == 1 ? [300] : n == 2 ? [274, 300] : [274, 300, 281]
