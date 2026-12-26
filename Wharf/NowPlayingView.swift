@@ -31,7 +31,16 @@ struct LyricsPanel: View {
             case .idle:
                 EmptyView()
             case .loaded(let value):
-                LoadedLyricsPanel(value: value, sharesPlayerScroll: sharesPlayerScroll)
+                let showsTiming = value.savedSync != nil || (lyrics.canSync && LyricModelController.shared.isAvailable)
+                VStack(alignment: .leading, spacing: 0) {
+                    if showsTiming {
+                        LyricSyncRow(lyrics: lyrics, value: value)
+                    }
+                    // Only the remaining space is a viewport. In compact layouts
+                    // both siblings are part of the existing player document.
+                    LoadedLyricsPanel(value: value, sharesPlayerScroll: sharesPlayerScroll,
+                                      topInset: showsTiming ? 8 : 20)
+                }
             default:
                 if sharesPlayerScroll {
                     statusContent(state)
@@ -115,6 +124,7 @@ struct LyricsPanel: View {
 struct LoadedLyricsPanel: View {
     let value: TrackLyrics
     let sharesPlayerScroll: Bool
+    var topInset: CGFloat = 20
     @EnvironmentObject private var playback: PlaybackController
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -174,12 +184,15 @@ struct LoadedLyricsPanel: View {
 
     enum Anchor: Hashable { case start, line(Int) }
     private enum Emphasis {
-        case past, current, future
+        case past, current, synced, future
+
+        var active: Bool { self == .current || self == .synced }
 
         var ink: Color {
             switch self {
             case .past: LyricsInk.past
             case .current: WharfColor.accent
+            case .synced: .primary
             case .future: LyricsInk.future
             }
         }
@@ -187,7 +200,15 @@ struct LoadedLyricsPanel: View {
         var weight: Font.Weight {
             switch self {
             case .past: .regular
-            case .current: .bold
+            case .current, .synced: .bold
+            case .future: .medium
+            }
+        }
+
+        var rubyWeight: UIFont.Weight {
+            switch self {
+            case .past: .regular
+            case .current, .synced: .bold
             case .future: .medium
             }
         }
@@ -200,8 +221,22 @@ struct LoadedLyricsPanel: View {
         static let textInset = inset + width + gutter
     }
 
+    /// A half-open aligned cue can end without an LRC gap marker. Keep its
+    /// scroll anchor through the rest, including on seek or reopen. Emphasis
+    /// below still checks the interval end, so this row is past, not selected.
+    private static func viewportLine(in value: TrackLyrics, at position: Double) -> LyricLine? {
+        let current = value.activeLine(at: position)
+        guard current == nil, position.isFinite, let saved = value.savedSync, saved.useSyncedTiming else {
+            return current
+        }
+        for index in saved.alignment.lines.indices.reversed() {
+            if let timing = saved.alignment.lines[index], timing.end <= position { return value.lines[index] }
+        }
+        return nil // Intro, not a rest between cues.
+    }
+
     var body: some View {
-        let active = value.activeLine(at: playback.lyricPosition)
+        let active = Self.viewportLine(in: value, at: playback.lyricPosition)
         if sharesPlayerScroll {
             lyricRows(active: active)
         } else if value.isSynced {
@@ -289,7 +324,7 @@ struct LoadedLyricsPanel: View {
 
         var body: some View {
             if value.isSynced {
-                let active = value.activeLine(at: playback.lyricPosition)
+                let active = LoadedLyricsPanel.viewportLine(in: value, at: playback.lyricPosition)
                 let viewport = CGSize(width: backSize.width, height: max(0, paneHeight - backSize.height))
                 let height = measuredCue?.id == active?.id ? measuredCue?.height : nil
                 let top = height.map { $0 > viewport.height } ?? true
@@ -310,7 +345,8 @@ struct LoadedLyricsPanel: View {
                     // The document is lazy: the active row can be far offscreen.
                     // Measure just that row at the same width, outside the layout.
                     if let active, !active.text.isEmpty {
-                        LoadedLyricsPanel.timedText(active.text, emphasis: .current)
+                        let line = LyricWordText(active.text, showsReadings: value.savedSync != nil)
+                        LoadedLyricsPanel.timedText(line, emphasis: .current)
                             .frame(maxWidth: 520)
                             .fixedSize(horizontal: false, vertical: true)
                             .hidden().accessibilityHidden(true)
@@ -356,11 +392,10 @@ struct LoadedLyricsPanel: View {
     }
 
     private func lyricRows(active: LyricLine?, eager: Bool = false) -> some View {
-        // The first 20 pt and the attribution are part of the scroll range.
         // Anchor an intro just above the words, *after* the centering space.
-        let edgeSpace = value.isSynced ? max(20, (viewportSize.height - 44) / 2) : 20
+        let edgeSpace = value.isSynced ? max(topInset, (viewportSize.height - 44) / 2) : topInset
         return VStack(spacing: 0) {
-            Color.clear.frame(height: 20).id(Anchor.start).accessibilityHidden(true)
+            Color.clear.frame(height: topInset).id(Anchor.start).accessibilityHidden(true)
             Group {
                 if eager {
                     // Use actual wrapped heights rather than offscreen estimates
@@ -393,14 +428,18 @@ struct LoadedLyricsPanel: View {
         }
         // Even a one-line song can start at the top before its first cue.
         .frame(minHeight: viewportSize.height, alignment: .top)
-        .padding(.top, edgeSpace - 20)
+        .padding(.top, edgeSpace - topInset)
     }
 
     @ViewBuilder
     private func lyricContent(active: LyricLine?) -> some View {
+        // The playback clock chooses the word. The scroll target stays a line,
+        // even when the current line contains a rest between verified words.
+        let highlight = value.savedSync?.highlight(at: playback.lyricPosition)
         ForEach(value.lines) { line in
             let role = emphasis(for: line, active: active)
-            lyricLine(line, emphasis: role)
+            let word = role == .synced && highlight?.sequence == line.id ? highlight?.word : nil
+            lyricLine(line, emphasis: role, word: word)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background {
                     if !sharesPlayerScroll && active?.id == line.id {
@@ -413,7 +452,7 @@ struct LoadedLyricsPanel: View {
                 } action: { atTop in
                     if atTop, userScrolling, !following { reading?.remember(line.id, for: playback.itemID) }
                 }
-                .accessibilityAddTraits(role == .current ? [.isSelected] : [])
+                .accessibilityAddTraits(role.active ? [.isSelected] : [])
                 .id(Anchor.line(line.id))
         }
     }
@@ -428,18 +467,38 @@ struct LoadedLyricsPanel: View {
         guard value.isSynced else { return .future }
         if playback.lyricsAtEnd { return .past }
         guard let active else { return .future }
-        if line.id == active.id && !line.text.isEmpty { return .current }
-        return line.id < active.id ? .past : .future
+        guard line.id == active.id, !line.text.isEmpty else {
+            return line.id < active.id ? .past : .future
+        }
+        guard let saved = value.savedSync, saved.useSyncedTiming else { return .current }
+        guard line.time != nil else { return .future }
+        guard let index = saved.original.lines.firstIndex(where: { $0.sequence == line.id }),
+              saved.original.lines[index].text.utf8.elementsEqual(line.text.utf8),
+              saved.alignment.lines.indices.contains(index),
+              let timing = saved.alignment.lines[index] else { return .current }
+        if playback.lyricPosition < timing.start { return .future }
+        if playback.lyricPosition >= timing.end { return .past }
+        return .synced
     }
 
-    @ViewBuilder private func lyricLine(_ line: LyricLine, emphasis: Emphasis) -> some View {
+    @ViewBuilder private func lyricLine(_ line: LyricLine, emphasis: Emphasis, word: SyncedLyricsStore.Word?) -> some View {
+        let lyric = LyricWordText(line.text, showsReadings: value.savedSync != nil)
+        let range = lyric.validatedRange(word.map { NSRange(location: $0.location, length: $0.length) })
         if line.text.isEmpty {
             Color.clear.frame(height: 12).accessibilityHidden(true)
-        } else if !value.isSynced {
-            Text(verbatim: line.text).font(.body).textSelection(.enabled)
+        } else if !value.isSynced || (value.savedSync != nil && line.time == nil) {
+            Group {
+                if lyric.ruby.isEmpty {
+                    Text(verbatim: line.text).font(.body).textSelection(.enabled)
+                } else {
+                    LyricRubyText(line: lyric, range: nil, ink: .primary, weight: .regular, selectable: true, plain: true)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.leading, value.isSynced ? FocusMarker.textInset : 0)
         } else if let time = line.time, playback.seekable, playback.phase == .ready,
                   time >= 0, time < Double(Int64.max), time <= (playback.duration ?? time) {
-            Button {
+            let seek = Button {
                 if !sharesPlayerScroll {
                     lastFollowTarget = nil
                     userScrolling = false
@@ -447,38 +506,62 @@ struct LoadedLyricsPanel: View {
                 }
                 playback.seek(to: time, exact: true)
             } label: {
-                Self.timedText(line.text, emphasis: emphasis).contentShape(Rectangle())
+                Self.timedText(lyric, emphasis: emphasis, range: range).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: line.text))
+            .accessibilityLabel(lyric.accessibilityLabel)
             .accessibilityHint("Seeks to \(PlaybackSpeech.duration(time)).")
+            if lyric.ruby.isEmpty {
+                seek
+            } else {
+                seek.contextMenu {
+                    Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = line.text }
+                }
+            }
         } else {
-            Self.timedText(line.text, emphasis: emphasis).textSelection(.enabled)
+            Self.timedText(lyric, emphasis: emphasis, range: range, selectable: true).textSelection(.enabled)
         }
     }
 
-    private static func timedText(_ line: String, emphasis: Emphasis) -> some View {
-        let text = Text(verbatim: line)
-        // Use the smaller neighbour face only when even the bold line fits
-        // unwrapped. A wrapping group keeps the title2 measure at every cue.
-        return ViewThatFits(in: .horizontal) {
-            lineBox(text, emphasis: emphasis, wraps: false)
-            lineBox(text, emphasis: emphasis, wraps: true)
+    private static func timedText(_ line: LyricWordText, emphasis: Emphasis, range: NSRange? = nil,
+                                  selectable: Bool = false) -> some View {
+        Group {
+            if line.ruby.isEmpty {
+                let text = line.text(highlighting: range)
+                // Use the smaller neighbour face only when even the bold line fits
+                // unwrapped. A wrapping group keeps the title2 measure at every cue.
+                ViewThatFits(in: .horizontal) {
+                    lineBox(text, emphasis: emphasis, wraps: false)
+                    lineBox(text, emphasis: emphasis, wraps: true)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: FocusMarker.gutter) {
+                    marker(emphasis)
+                    LyricRubyText(line: line, range: range, ink: emphasis.ink, weight: emphasis.rubyWeight,
+                                  selectable: selectable)
+                        .allowsHitTesting(selectable)
+                        .accessibilityHidden(!selectable)
+                }
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.leading, FocusMarker.inset)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: line.ruby.isEmpty ? 44 : 62, alignment: .leading)
         .foregroundStyle(emphasis.ink)
     }
 
+    private static func marker(_ emphasis: Emphasis) -> some View {
+        Capsule()
+            .fill(emphasis.active ? WharfColor.accent : Color.clear)
+            .frame(width: FocusMarker.width, height: 20)
+            .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
+            .accessibilityHidden(true)
+    }
+
     private static func lineBox(_ text: Text, emphasis: Emphasis, wraps: Bool) -> some View {
-        let face: Font = wraps || emphasis == .current ? .title2 : .title3
+        let face: Font = wraps || emphasis.active ? .title2 : .title3
         return HStack(alignment: .firstTextBaseline, spacing: FocusMarker.gutter) {
-            Capsule()
-                .fill(emphasis == .current ? emphasis.ink : Color.clear)
-                .frame(width: FocusMarker.width, height: 20)
-                .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
-                .accessibilityHidden(true)
+            marker(emphasis)
             ZStack(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) {
                 text.font(.title2.bold()).hidden().accessibilityHidden(true)
                 text.font(face.weight(emphasis.weight))

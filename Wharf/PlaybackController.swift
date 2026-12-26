@@ -196,6 +196,7 @@ final class PlaybackController: ObservableObject {
     /// Lyrics for the current audio track; cancelled whenever the track changes.
     let lyrics = LyricsCoordinator()
     let liveLyrics = LyricActivity()
+    private var originalLyrics: TrackLyrics?
     private var cueBoundary: (time: Double, token: Any)?
     private var filteredCue: (boundary: Double?, words: LyricActivityFrame.Words)?
     private var lyricSeek: (id: UUID, previous: Double)?
@@ -1114,6 +1115,15 @@ final class PlaybackController: ObservableObject {
                 }
                 // Audio only and from the open asset, never from a listed file.
                 if !hasVideo && email == nil {
+                    // Inspect only a verified local song, after starting playback.
+                    // Playback-only playlist entries cannot grant a new path read.
+                    var sync: LyricSyncSource?
+                    if let localVersion, let assetDuration, unprotected, visual?.isEmpty == true, !isRoutedVideo,
+                       session == nil, telegramLogin == nil, fileForActions?.id == file.id {
+                        sync = await LyricSyncSource.local(file, root: model.localRoot, spec: spec, version: localVersion,
+                                                           asset: asset, duration: assetDuration)
+                        guard !Task.isCancelled, id == itemID, phase == .ready, player.currentItem === item else { return }
+                    }
                     // The pinned message does not grant permission to look up
                     // another document based on a song name.
                     var offline = replay != nil || playlist != nil || model.offline
@@ -1121,7 +1131,7 @@ final class PlaybackController: ObservableObject {
                     if spec.kind == "telegram", url.isFileURL { offline = true }
                     #endif
                     lyrics.start(asset: asset, spec: spec, name: file.name,
-                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: offline)
+                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: offline, sync: sync)
                 }
             } catch {
                 guard id == itemID, !Task.isCancelled else { return }
@@ -1513,11 +1523,11 @@ final class PlaybackController: ObservableObject {
 // MARK: - The same media clock for the artwork, reader and optional activity
 
 extension PlaybackController {
-    private var timedLyrics: TrackLyrics? {
+    /// Cover and Live Lyrics use original cues, never the reader's generated timings.
+    var timedLyrics: TrackLyrics? {
         guard phase == .ready, !hasVideo, !isRoutedVideo, !isPlayingEmail else { return nil }
-        if isOfflinePlayback { return offlineLyrics?.isSynced == true ? offlineLyrics : nil }
-        guard case .loaded(let track) = lyrics.state, track.isSynced else { return nil }
-        return track
+        let track = isOfflinePlayback ? offlineLyrics : originalLyrics
+        return track?.isSynced == true ? track : nil
     }
 
     // DRM clearance is necessary but not sufficient. Only streamOpen can
@@ -1567,6 +1577,9 @@ extension PlaybackController {
 
     private func lyricsChanged() {
         resetCueObservation()
+        // Rebuild the original cue index once, not at every clock sample.
+        if case .loaded(let value) = lyrics.state { originalLyrics = value.asOriginal }
+        else { originalLyrics = nil }
         guard let track = timedLyrics, LyricExcerpt(lyrics: track, elapsed: lyricPosition) != nil,
               let asset = player.currentItem?.asset else {
             switch lyrics.state {
