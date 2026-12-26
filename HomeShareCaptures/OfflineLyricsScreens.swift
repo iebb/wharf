@@ -54,6 +54,17 @@ final class OfflineLyricsScreens: XCTestCase {
         try launch(.seed)
         checkReader("Synced Timing")
         seek(marked, to: 8)
+        try launch(.reclaim)
+        let reclaim = app.buttons.matching(identifier: "lyric-model-reclaim").firstMatch
+        let action = app.buttons.matching(identifier: "lyric-model-action")
+        ready(action.matching(NSPredicate(format: "label == 'Download Again'")).firstMatch)
+        XCTAssertEqual(ready(reclaim).label, "Remove Model")
+        reclaim.tap()
+        XCTAssertTrue(label("Remove HyperSync?").waitForExistence(timeout: 10))
+        let removal = app.buttons.matching(NSPredicate(format: "label == 'Remove Model' AND identifier != 'lyric-model-reclaim'"))
+        ready(removal.firstMatch).tap()
+        ready(action.matching(NSPredicate(format: "label == 'Download Model'")).firstMatch)
+        XCTAssertFalse(reclaim.exists)
         try launch(.replace)
         XCTAssertTrue(label("No lyrics found").waitForExistence(timeout: 20))
         XCTAssertFalse(timing.exists)
@@ -63,7 +74,7 @@ final class OfflineLyricsScreens: XCTestCase {
 }
 
 @MainActor private extension OfflineLyricsScreens {
-    enum Phase: String { case seed, reopen, replace }
+    enum Phase: String { case seed, reopen, replace, reclaim }
     enum Frame: String {
         case first = "01-First", second = "02-Second", original = "03-Original"
         case literal = "04-Literal", reopened = "05-Reopened", replacement = "06-Replacement"
@@ -89,6 +100,7 @@ final class OfflineLyricsScreens: XCTestCase {
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-lyrics.onlineConsent.v1", "disabled",
                                "-appearance", "light", "-UIPreferredContentSizeCategoryName", UIContentSizeCategory.large.rawValue]
         app.launch()
+        if phase == .reclaim { return }
         // Require the correct *playing* recording, then a real clock change.
         // Pause for deterministic comparisons; never inject a clock into Wharf.
         let playing = elements.matching(NSPredicate(format: "label == 'Harbor, From On My iPhone' AND value == 'Playing'"))

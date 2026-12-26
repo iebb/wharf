@@ -40,6 +40,11 @@ final class LyricModelController: ObservableObject {
         guard let root = DebugDownloadLyricsSample.launch?.root else { preconditionFailure("Missing isolated model root") }
         return LyricModelStore(applicationSupport: root)
     }()
+    #elseif DEBUG && targetEnvironment(simulator)
+    private let store: LyricModelStore = {
+        if let root = DebugOfflineLyricsSample.launch?.root { return LyricModelStore(applicationSupport: root) }
+        return LyricModelStore()
+    }()
     #else
     private let store = LyricModelStore()
     #endif

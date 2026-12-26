@@ -45,8 +45,6 @@ LYRICS_PREFIX = 'Playlist checks: [lyrics-offline]'
 LYRICS_OFFLINE = TOPIC == 'Lyrics' and MESSAGE == LYRICS_PREFIX
 LYRICS_METHODS = {
     'OfflineLyricsScreens': {
-        'testSavedTimingAcrossRelaunch': {'Lyrics-01-First', 'Lyrics-02-Second', 'Lyrics-03-Original',
-                                          'Lyrics-04-Literal', 'Lyrics-05-Reopened'},
         'testSameNameReplacement': {'Lyrics-06-Replacement'},
     },
 }

@@ -557,6 +557,9 @@ final class AppModel: ObservableObject {
     var sendSessions: [String: TelegramBrowseSession] = [:]
     private var startingRetries: Set<String> = []
     private var startingTargets: Set<TransferTarget> = []
+    // A receipt pins three descriptors. Never persist it or infer one from history.
+    private var lyricReplacements: [String: (started: Date, target: TransferTarget, action: String,
+                                             change: SyncedLyricsStore.LocalChange)] = [:]
     var transferStart: @MainActor (EngineRequest) async throws -> EngineResponse = { try await EngineClient.call($0) }
     /// One job's status from the engine. Tests replace it.
     var transferStatus: @MainActor (String) async -> EngineData? = { id in
@@ -711,6 +714,7 @@ final class AppModel: ObservableObject {
         pickedFolders = read([PickedFolder].self, name: "folders.json") ?? []
         let savedTransfers = read([TransferJob].self, name: "transfers.json")
         self.savedTransfers = savedTransfers
+        lyricReplacements.removeAll()
         transfers = savedTransfers ?? []
         for i in transfers.indices where ["waiting", "copying", "moving"].contains(transfers[i].state) {
             transfers[i].state = "failed"
@@ -1276,6 +1280,7 @@ final class AppModel: ObservableObject {
         let installedSample: DownloadFileIdentity?
         let originalPath = sourcePath ?? joined(sourceDirectory, name)
         var sourceVersion: LocalTransferVersion?
+        var lyricChange: SyncedLyricsStore.LocalChange?
         if sampleSource, let downloadDestination {
             // No suspension from final validation through local commit and
             // history publication. Removal cannot interleave or resurrect a job.
@@ -1321,7 +1326,7 @@ final class AppModel: ObservableObject {
             let musicDownload = try telegramMusic.map {
                 try TelegramMusicDownload(source: $0, root: localRoot, path: destinationDirectory, name: actualName)
             }
-            let response = try await transferStart(EngineRequest(
+            let request = EngineRequest(
                 op: "transferStart",
                 path: emailSource ? name : nil,
                 action: action,
@@ -1333,7 +1338,14 @@ final class AppModel: ObservableObject {
                 expectedTelegramAccountID: expectedTelegramAccountID,
                 telegramBrowseSession: telegramDownloadSession,
                 telegramMusicDownload: musicDownload
-            ))
+            )
+            // Count even starts suspended without an engine ID against the cap.
+            if replace, destination == .local, let approval, lyricReplacements.count + startingTargets.count <= 8 {
+                lyricChange = LyricSyncSource.prepareReplacement(request, target: target, approval: approval,
+                                                                 root: localRoot, in: LyricsCoordinator.shelf)
+            }
+            let response = try await transferStart(request)
+            if !response.ok || response.code?.isEmpty == false || response.error?.isEmpty == false { lyricChange = nil }
             guard let startedID = response.data?.id else {
                 throw EngineFailure(code: "other", message: "", data: nil)
             }
@@ -1401,18 +1413,33 @@ final class AppModel: ObservableObject {
         if let prior, let index = transfers.firstIndex(where: { $0.id == prior.id }) {
             transfers[index].retryRestriction = .superseded
         }
+        if let lyricChange, !Task.isCancelled, job.retryRestriction == nil, !id.isEmpty,
+           !isSampleHistory(job), !transfers.contains(where: { $0.id == id }) {
+            lyricReplacements[id] = (job.started, target, action, lyricChange)
+        }
         transfers.insert(job, at: 0)
         write(transfers, name: "transfers.json")
     }
 
     func refreshTransfers() async {
+        // A removed row or a stuck engine must not keep a file pinned indefinitely.
+        if !lyricReplacements.isEmpty {
+            let cutoff = Date().addingTimeInterval(-15 * 60)
+            lyricReplacements = lyricReplacements.filter { id, receipt in
+                receipt.started > cutoff && transfers.contains { $0.id == id && $0.started == receipt.started && $0.retryRestriction == nil }
+            }
+        }
+        var completedReplacements: [(job: TransferJob, size: Int64)] = []
         for id in transfers.map(\.id) {
             guard let beforeIndex = transfers.firstIndex(where: { $0.id == id }),
                   !isSampleHistory(transfers[beforeIndex]) else { continue }
             let state = transfers[beforeIndex].state
             guard state == "waiting" || state == "copying" || state == "moving" else { continue }
             guard let data = await transferStatus(id),
-                let index = transfers.firstIndex(where: { $0.id == id }) else { continue }
+                let index = transfers.firstIndex(where: { $0.id == id }) else {
+                lyricReplacements[id] = nil
+                continue
+            }
             // Another poll (notably Cancel's) may have already settled the job.
             guard transfers[index].state == state else { continue }
             // Build the updated job, then publish it once (not field by field).
@@ -1471,11 +1498,35 @@ final class AppModel: ObservableObject {
                 job.sampleDate = now
             }
             if job != before { transfers[index] = job }
+            if let receipt = lyricReplacements[id] {
+                guard !Task.isCancelled, data.id == id, job.started == receipt.started,
+                      job.replace, job.destination == .local, job.action == receipt.action, job.retryRestriction == nil,
+                      job.destinationDirectory.utf8.elementsEqual(receipt.target.directory.utf8),
+                      job.destinationName.utf8.elementsEqual(receipt.target.name.utf8),
+                      job.code.isEmpty, job.message.isEmpty else {
+                    lyricReplacements[id] = nil
+                    continue
+                }
+                if ["waiting", "copying", "moving"].contains(data.state ?? "") { continue }
+                guard job.state == "completed", job.destinationExists == true, !job.newNames.contains(job.destinationName),
+                      let size = data.destinationBytes, size >= 0, data.hasTotal != true || job.total == size else {
+                    lyricReplacements[id] = nil
+                    continue
+                }
+                completedReplacements.append((job, size))
+            }
         }
         // Written as before, but only when the history differs from the file:
         // every state change (and progress) is saved, so load() still finds
         // any job that was running when Wharf closed.
         if transfersNeedSaving { write(transfers, name: "transfers.json") }
+        // Publish and persist the whole poll before suspending for shelf I/O.
+        for (job, size) in completedReplacements {
+            guard let receipt = lyricReplacements[job.id], receipt.started == job.started else { continue }
+            defer { lyricReplacements[job.id] = nil }
+            guard transfers.contains(job) else { continue }
+            await LyricsCoordinator.shelf.finishLocalChange(receipt.change, replacementSize: size)
+        }
     }
 
     /// The history differs from transfers.json beyond the speed sample.
@@ -1502,6 +1553,7 @@ final class AppModel: ObservableObject {
     }
 
     func stopTransferPolling() {
+        lyricReplacements.removeAll()
         transferPollingEnabled = false
         transferPoll?.cancel()
         transferPoll = nil
@@ -1536,6 +1588,7 @@ final class AppModel: ObservableObject {
 
     func cancel(_ job: TransferJob) async {
         guard !isSampleHistory(job), transfers.contains(where: { $0.id == job.id && ["waiting", "copying"].contains($0.state) }) else { return }
+        lyricReplacements[job.id] = nil
         _ = try? await EngineClient.call(EngineRequest(op: "transferCancel", id: job.id))
         await refreshTransfers()
     }

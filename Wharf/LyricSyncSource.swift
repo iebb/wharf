@@ -18,10 +18,40 @@ nonisolated struct LyricSyncSource: Sendable {
               DownloadDestination.isRelativePath(path) else { return nil }
         let file = FileRef(location: location, directory: (path as NSString).deletingLastPathComponent,
                            name: (path as NSString).lastPathComponent, size: nil)
-        guard file.path.utf8.elementsEqual(path.utf8), HistoryFile.kind(file) == .music,
+        // A saved track may have an intermediate name with no audio extension.
+        guard file.path.utf8.elementsEqual(path.utf8),
               spec.root.utf8.elementsEqual(root.appending(path: path, directoryHint: .notDirectory)
                 .deletingLastPathComponent().path.utf8) else { return nil }
         return store.prepareLocalChange(root: root, path: path, renamedTo: renamedTo)
+    }
+
+    /// Check the request actually dispatched, not just the conflict sheet. Swift
+    /// String equality alone would allow canonically equivalent spellings.
+    static func prepareReplacement(_ request: EngineRequest, target: TransferTarget, approval: TransferReplacement,
+                                   root: URL, in store: SyncedLyricsStore) -> SyncedLyricsStore.LocalChange? {
+        guard target.location == .local, approval.target.location == .local,
+              approval.target.directory.utf8.elementsEqual(target.directory.utf8),
+              approval.target.name.utf8.elementsEqual(target.name.utf8),
+              request.op == "transferStart", request.replace == true, request.action == "copy" || request.action == "move",
+              let spec = request.dst, let name = request.dstPath, name.utf8.elementsEqual(target.name.utf8),
+              DownloadDestination.isComponent(name) else { return nil }
+        let path = target.directory.isEmpty ? name : target.directory + "/" + name
+        // Download resolves Apple's container prefix; never resolve a link in the library.
+        var base = root
+        if root.isFileURL, root.host?.isEmpty != false, spec.root.hasPrefix("/private/"),
+           root.path.hasPrefix("/var/") || root.path.hasPrefix("/tmp/") {
+            base = URL(fileURLWithPath: "/private" + root.path, isDirectory: true)
+        }
+        guard let change = prepareChange(location: target.location, path: path, root: base, spec: spec, in: store),
+              change.version == stamp(approval.localFile) else { return nil }
+        return change
+    }
+
+    private static func stamp(_ version: LocalTransferVersion) -> SyncedLyricsStore.Version {
+        let identity = version.identity
+        return .local(device: identity.device, inode: identity.inode, size: version.size,
+                      changedSeconds: identity.changedSeconds, changedNanoseconds: identity.changedNanoseconds,
+                      modifiedSeconds: version.modifiedSeconds, modifiedNanoseconds: version.modifiedNanoseconds)
     }
 
     /// Only the already-open, unprotected player asset can supply the audio URL.
@@ -38,12 +68,7 @@ nonisolated struct LyricSyncSource: Sendable {
               !Task.isCancelled, (try? await asset.loadTracks(withMediaType: .video).isEmpty) == true,
               (try? await asset.loadTracks(withMediaType: .audio).isEmpty) == false, !Task.isCancelled else { return nil }
 
-        let identity = version.identity
-        let stamp = SyncedLyricsStore.Version.local(
-            device: identity.device, inode: identity.inode, size: version.size,
-            changedSeconds: identity.changedSeconds, changedNanoseconds: identity.changedNanoseconds,
-            modifiedSeconds: version.modifiedSeconds, modifiedNanoseconds: version.modifiedNanoseconds
-        )
+        let stamp = Self.stamp(version)
         // Rewalk every component without following links, both after the asset
         // probes and on each store operation. Never adopt a replacement's version.
         let currentVersion: @Sendable () -> SyncedLyricsStore.Version? = {
