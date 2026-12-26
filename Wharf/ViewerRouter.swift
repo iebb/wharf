@@ -216,6 +216,7 @@ final class ViewerCenter: ObservableObject {
     @Published var fetching: FetchState?
     @Published var problem: ViewerProblem?
     @Published var copyPlan: TransferPlan?
+    @Published var playerPlaylistReceipt: PlaylistReceipt?
     @Published var shareFile: ShareFile?
     @Published var infoFile: FileRef?
     @Published var fetchError: String?
@@ -791,6 +792,12 @@ final class ViewerCenter: ObservableObject {
             guard let path = file.telegramSource else { return nil }
             plan.sourcePaths[file.name] = path
         }
+        // Only an exact, verified action from this playback occurrence can
+        // accompany the file into Copy. A subsequent skip cannot retarget it.
+        if let playing = playback.fileForActions, playing.id == file.id, playing.matchesMusicItem(file),
+           let draft = playback.playlistTrack, draft.canStartPlaylistDraft(in: model) {
+            plan.playlistTrack = draft
+        }
         return plan
     }
 
@@ -1035,7 +1042,7 @@ private struct ViewerActionsModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .sheet(item: binding(\.copyPlan)) { plan in DestinationPicker(plan: plan) }
+            .copyDestinationSheet(binding(\.copyPlan), receipt: $viewer.playerPlaylistReceipt)
             .sheet(item: binding(\.shareFile)) { file in
                 ActivityView(items: [file.url], emailPreview: file.emailPreview).ignoresSafeArea()
             }

@@ -174,6 +174,45 @@
     "Add Your First Connection" : {
       "comment" : "Home empty Connections title."
     },
+    "Add to Local Playlist" : {
+      "comment" : "The single-song action in a file menu, the player, and the Copy sheet. Also the playlist chooser title."
+    },
+    "Choose or create a playlist without copying the file." : {
+      "comment" : "Accessibility hint for the Add to Local Playlist action."
+    },
+    "Copy To" : {
+      "comment" : "Title of the sheet for choosing a copy destination, with the file name displayed separately."
+    },
+    "Copy Here" : {
+      "comment" : "Confirm a file copy to the folder being browsed."
+    },
+    "Back to %@" : {
+      "comment" : "Accessibility label of a link to a parent folder in Copy To. %@ is the parent name."
+    },
+    "Destination folder, %@" : {
+      "comment" : "Heading read aloud for the selected copy destination. %@ is a folder name."
+    },
+    "No subfolders here." : {
+      "comment" : "In Copy To, the destination may already contain files but has no folders inside it."
+    },
+    "Create a Local Playlist" : {
+      "comment" : "Action or title for naming a playlist that stays on this device."
+    },
+    "The playlist stays on this device. Adding tracks doesn’t copy or download them." : {
+      "comment" : "Explains what a local playlist stores in the creation form."
+    },
+    "Already Added" : {
+      "comment" : "This exact recording is already in this playlist. The row cannot be selected again."
+    },
+    "Added “%@” to “%@”." : {
+      "comment" : "Brief success announcement after saving a song. First argument: song title. Second: playlist name."
+    },
+    "Create a playlist here or start one from a track’s menu." : {
+      "comment" : "Guidance in the empty Playlists list."
+    },
+    "Open a track’s menu and choose Add to Local Playlist." : {
+      "comment" : "Guidance in an empty playlist. Match the Add to Local Playlist action title."
+    },
     "Add to Queue" : {
       "comment" : "File context action: appends the media file to the player queue."
     },

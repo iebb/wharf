@@ -27,7 +27,7 @@ final class LocalPlaylistScreens: XCTestCase {
         capture("01-Paused-Telegram")
         tap("player-options")
         capture("01b-Paused-Menu")
-        tapMenu("Create a Local Playlist", id: "playlist-create")
+        tapMenu("Add to Local Playlist", id: "playlist-add")
         let field = visible(app.textFields["playlist-name"].firstMatch)
         let summary = app.descendants(matching: .any)["playlist-first-track"].firstMatch
         XCTAssertTrue(summary.waitForExistence(timeout: 5) && summary.label.contains("Lantern Row"))
@@ -48,7 +48,7 @@ final class LocalPlaylistScreens: XCTestCase {
         tap("Lyrics")
         tap("player-options")
         capture("03a-Local-Menu")
-        tapMenu("Add to Playlist", id: "playlist-add")
+        tapMenu("Add to Local Playlist", id: "playlist-add")
         let destination = visible(buttons("playlist-add-destination-").firstMatch)
         XCTAssertEqual(destination.label, playlistName)
         XCTAssertEqual(destination.value as? String, "1 track")
@@ -62,7 +62,7 @@ final class LocalPlaylistScreens: XCTestCase {
         // added in Now Playing. The Telegram namesake must not collide.
         visible(buttons("history-music-options-").firstMatch).tap()
         capture("03c-Music-Menu")
-        tapMenu("Add to Playlist", id: "playlist-add")
+        tapMenu("Add to Local Playlist", id: "playlist-add")
         let already = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier BEGINSWITH 'playlist-already-added-'")
         ).firstMatch
@@ -143,7 +143,7 @@ final class LocalPlaylistScreens: XCTestCase {
         defer { app.terminate() }
         current(remote, state: "Paused", timeout: 75)
         tap("player-options")
-        tapMenu("Create a Local Playlist", id: "playlist-create")
+        tapMenu("Add to Local Playlist", id: "playlist-add")
         let field = visible(app.textFields["playlist-name"].firstMatch)
         field.tap()
         field.typeText(playlistName)
@@ -158,7 +158,7 @@ final class LocalPlaylistScreens: XCTestCase {
         tap("Pause Lantern Row")
         current(local, state: "Paused")
         tap("player-options")
-        tapMenu("Add to Playlist", id: "playlist-add")
+        tapMenu("Add to Local Playlist", id: "playlist-add")
         let row = visible(buttons("playlist-add-destination-").firstMatch)
         XCTAssertEqual(row.label, playlistName)
         XCTAssertEqual(row.value as? String, "1 track")
@@ -256,7 +256,7 @@ final class LocalPlaylistScreens: XCTestCase {
         let bounds = player.frame
         app.coordinate(withNormalizedOffset: CGVector(dx: (option.frame.midX - bounds.minX) / bounds.width,
                                                        dy: (option.frame.midY - bounds.minY) / bounds.height)).tap()
-        tapMenu("Create a Local Playlist", id: "playlist-create")
+        tapMenu("Add to Local Playlist", id: "playlist-add")
         let field = visible(app.textFields["playlist-name"].firstMatch)
         let opened = Date()
         field.tap()
@@ -282,7 +282,7 @@ final class LocalPlaylistScreens: XCTestCase {
         tap("player-options")
         visible(menuItem("Get Info"))
         XCTAssertFalse(menuItem("Create a Local Playlist", id: "playlist-create").exists)
-        XCTAssertFalse(menuItem("Add to Playlist", id: "playlist-add").exists)
+        XCTAssertFalse(menuItem("Add to Local Playlist", id: "playlist-add").exists)
         // This protected recording has timed text. Check only the visible
         // menu here; session transitions are exercised in the player tests.
         XCTAssertFalse(menuItem("Show Lyrics Outside Wharf").exists)

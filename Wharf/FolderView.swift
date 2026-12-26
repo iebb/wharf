@@ -62,6 +62,8 @@ struct FolderView: View {
     @State private var infoItem: EngineItem?
     @State private var importing = false
     @State private var transferPlan: TransferPlan?
+    @State private var playlistRequest: PlaylistTrackRequest?
+    @State private var playlistReceipt: PlaylistReceipt?
     @State private var showTransfers = false
     @State private var renameItem: EngineItem?
     @State private var deleting: Deletion?
@@ -344,6 +346,7 @@ struct FolderView: View {
         .onChange(of: source) { _, _ in
             selecting = false; selection = FolderSelection(); deleting = nil
             renameItem = nil; transferPlan = nil
+            playlistRequest = nil; playlistReceipt = nil
         }
         .onChange(of: selecting) { _, selecting in if selecting { highlightCleared = true } }
         .onChange(of: query) { _, _ in highlightCleared = true }
@@ -382,7 +385,8 @@ struct FolderView: View {
             if googleDriveSample { GoogleDriveSamplePreview(location: location, directory: path, item: item) }
             else { SampleFilePreview(location: location, item: item) }
         }
-        .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
+        .copyDestinationSheet($transferPlan, receipt: $playlistReceipt)
+        .playlistTrackSheet($playlistRequest, receipt: $playlistReceipt)
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
         .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { old, new in
@@ -509,14 +513,27 @@ struct FolderView: View {
             isSelected: { selection.contains($0) }, toggle: toggle,
             open: { item, queue in viewer.open(item, location: location, directory: path, siblings: queue) },
             play: { viewer.playFolder($0, location: location, directory: path) },
-            actions: { itemActions($0) },
+            // Music rows already own the visible playlist command. Reuse
+            // their verified metadata for Copy, not another local probe.
+            actions: { itemActions($0, musicRow: kind == .music) },
             otherRow: { itemControl($0, grid: false).id($0.name) },
             options: { ViewOptionsMenu(state: media, items: items, fallback: model.layout) { listSortPickers } }
         )
     }
 
     @ViewBuilder
-    private func itemActions(_ item: EngineItem) -> some View {
+    private func playlistAction(_ draft: LocalPlaylistTrack?) -> some View {
+        if let draft, canAct, !selecting {
+            PlaylistTrackActions(title: draft.title) { destination in
+                guard canAct, !selecting else { return }
+                playlistRequest = PlaylistTrackRequest(destination: destination,
+                    track: draft.canStartPlaylistDraft(in: model) ? draft : nil)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func itemActions(_ item: EngineItem, draft: LocalPlaylistTrack? = nil, musicRow: Bool = false) -> some View {
         if sample {
             if !item.isDir, failure == nil {
                 if canPreviewSample(item) { Button("Open") { open(item) }.disabled(loading) }
@@ -540,6 +557,7 @@ struct FolderView: View {
         } else {
             if !item.isDir {
                 Button("Open") { open(item) }
+                playlistAction(draft)
                 if EditorRoute.file(for: item, location: location, directory: path) != nil { Button("Edit") { open(item) } }
                 PlaybackQueueActions(playback: viewer.playback, file: FileRef(item, location: location, directory: path), name: item.name)
                 if offersDownload && failure == nil {
@@ -556,7 +574,23 @@ struct FolderView: View {
                     }
                     .disabled(loading)
                 }
-                Button("Copy To…") { transferPlan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path) }
+                Button("Copy To…") {
+                    var plan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path)
+                    if canAct, !selecting, location == .local, items.contains(item) {
+                        let file = FileRef(item, location: location, directory: path)
+                        if musicRow, let details = media.store.slot(for: item).details {
+                            plan.playlistTrack = model.localPlaylists.track(for: file, version: details.playlistVersion,
+                                title: details.title, artist: details.artist, duration: details.duration)
+                        } else if let draft {
+                            if draft.canStartPlaylistDraft(in: model) { plan.playlistTrack = draft }
+                        } else {
+                            // Copy may be tapped while this row is still loading.
+                            // Pin the selected file now, never a later replacement.
+                            plan.pendingPlaylistSource = FilePlaylistSource.Selection(file, in: model)
+                        }
+                    }
+                    transferPlan = plan
+                }
                 Button("Move To…") { transferPlan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path) }
                 if local, let url = try? localDirectory().appendingPathComponent(item.name) { ShareLink(item: url) }
             }
@@ -609,7 +643,12 @@ struct FolderView: View {
                 let openButton = Button { open(item) } label: { controlLabel(item, grid: grid) }
                     .buttonStyle(.plain)
                     .modifier(TilePreviewShape(active: grid))
-                    .contextMenu { itemActions(item) }
+                    .modifier(FilePlaylistMenu(file: FileRef(item, location: location, directory: path),
+                                               listing: reloadID) { draft in
+                        itemActions(item, draft: draft)
+                    } actions: { draft in
+                        playlistAction(draft)
+                    })
                 if revealDownloadedFile, !grid, item.name == highlightedName {
                     openButton
                         .accessibilityFocused($downloadedFileFocused)
