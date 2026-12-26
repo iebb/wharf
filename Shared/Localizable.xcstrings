@@ -177,7 +177,7 @@
     "Add to Local Playlist" : {
       "comment" : "The single-song action in a file menu, the player, and the Copy sheet. Also the playlist chooser title."
     },
-    "Choose or create a playlist without copying the file." : {
+    "Choose or create a playlist for this track." : {
       "comment" : "Accessibility hint for the Add to Local Playlist action."
     },
     "Copy To" : {
@@ -198,7 +198,7 @@
     "Create a Local Playlist" : {
       "comment" : "Action or title for naming a playlist that stays on this device."
     },
-    "The playlist stays on this device. Adding tracks doesn’t copy or download them." : {
+    "The playlist stays on this device." : {
       "comment" : "Explains what a local playlist stores in the creation form."
     },
     "Already Added" : {

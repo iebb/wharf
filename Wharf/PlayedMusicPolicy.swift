@@ -266,6 +266,7 @@ extension AppModel {
     }
 
     private func revokeTelegramMusic(_ id: UUID, matching prefix: String) {
+        localPlaylists.musicCache.revoke(id, matching: prefix)
         if let stage = telegramMusicStage, stage.scope.hasPrefix(prefix) {
             offlinePlayback.cancel(stage.id)
         }
@@ -277,6 +278,7 @@ extension AppModel {
     func invalidateCachedMusic(_ id: UUID) throws {
         // The connection may already have changed or be masked. Revoke by
         // ID, then prune unowned scopes rather than resolving the new login.
+        localPlaylists.musicCache.revoke(id)
         if musicCapture?.connection == id { musicCapture?.stop() }
         musicViewer?.revokeMusicOwner(id)
         let hadToken = musicOwners.generation(id, refresh: true) != nil

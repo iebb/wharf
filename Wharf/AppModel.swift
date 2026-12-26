@@ -618,6 +618,9 @@ final class AppModel: ObservableObject {
     #if DEBUG
     // Only sandboxed libraries may inject a synthetic, offline session.
     var isolatedPlaylistOwner: ((Connection) -> Int64?)?
+    func setIsolatedOffline(_ value: Bool) {
+        if !publishesSharedPlaces { offline = value }
+    }
     #endif
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "ad.neko.wharf.network")

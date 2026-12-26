@@ -31,6 +31,25 @@ struct TelegramMusicSave {
     private let placeRevision: UUID?
     private let generation: UUID
 
+    /// Only a pending, explicitly requested transfer may retain what is on screen.
+    /// Never copied into playlist rows, retry handles, or history.
+    private struct Presentation {
+        let original: SyncedLyricsStore.Original?
+        let cover: UIImage?
+        let epoch: UUID
+    }
+    private var presentation: Presentation?
+
+    mutating func capturePresentation(in model: AppModel) {
+        guard generation == model.offlinePlayback.captureGeneration, isCurrent(in: model),
+              model.offlinePlayback.limitBytes > 0, !model.offline else { return }
+        let original = model.musicMetadataPlayer?.originalForCache(file)
+        presentation = Presentation(original: original.flatMap { $0.text.utf8.count <= 256 * 1024 ? $0 : nil },
+                                    cover: availableCover(in: model), epoch: model.telegramCache.musicImageGeneration)
+    }
+
+    mutating func clearPresentation() { presentation = nil }
+
     init?(file: FileRef, in model: AppModel) {
         let suffix = (file.name as NSString).pathExtension.lowercased()
         guard PlayedMusicPolicy.manualAvailable, ["mp3", "m4a", "flac"].contains(suffix),
@@ -147,6 +166,8 @@ struct TelegramMusicSave {
         let stem = (file.name as NSString).deletingPathExtension
         let name = stem.hasSuffix(" - \(media.messageID)") ? "Audio.\(suffix)" : file.name
         guard store.captureGeneration == generation else { throw OfflinePlaybackStoreError.cancelled }
+        var selection = self
+        if selection.presentation == nil { selection.capturePresentation(in: model) }
         let ticket = try store.begin(name: name, mediaKind: .audio, scope: scope,
                                      revision: PlayedMusicPolicy.fingerprint([scope]), expectedBytes: size,
                                      diskHeadroom: PlayedMusicPolicy.headroom, stageExtension: suffix)
@@ -189,13 +210,16 @@ struct TelegramMusicSave {
         let observed = SongMetadata(title: file.audio?.title ?? item.originalName.map { MusicTitle.display(metadata: nil, filename: $0) },
                                     artist: file.audio?.artist)
         guard let version = DownloadDestination.version(at: ticket.file), version.size == size,
-              let info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed), info.duration != nil else {
+              var info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed), info.duration != nil else {
             try check()
             throw OfflinePlaybackStoreError.invalidPayload
         }
+        // Bind the verified export to the exact rendition in older playlists,
+        // without storing the message route, original revision or login token.
+        info.sourceVersion = PlaylistMusicCache.sourceVersion(scope: scope, media: media, revision: binding.revision)
         try check()
-        let fallback = availableCover(in: model)
         let artworkEpoch = model.telegramCache.musicImageGeneration
+        let fallback = availableCover(in: model) ?? (selection.presentation?.epoch == artworkEpoch ? selection.presentation?.cover : nil)
         let prepared = await CachedMusicArtwork.prepare(file: ticket.file, fallback: fallback, info: info)
         try check()
         try await Self.validate(ticket.file, duration: item.duration)
@@ -212,7 +236,7 @@ struct TelegramMusicSave {
         try check()
         // Keep the final synchronous publication serialized with revocation.
         // check() reads the same lease, so it must stay outside this closure.
-        let original = model.musicMetadataPlayer?.originalForCache(file)
+        let original = model.musicMetadataPlayer?.originalForCache(file) ?? selection.presentation?.original
         let keepCover = fallback == nil || artworkEpoch == model.telegramCache.musicImageGeneration
         let companion = CachedMusicCompanion(cover: keepCover ? prepared.cover : nil,
                                              lyrics: original?.text, source: original?.source)
