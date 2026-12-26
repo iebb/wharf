@@ -9,6 +9,14 @@ struct WharfApp: App {
 
     init() {
         #if DEBUG && targetEnvironment(simulator)
+        if let sample = DebugDownloadLyricsSample.launch {
+            let model = AppModel(isolatedRoot: sample.root)
+            let playback = PlaybackController(model: model)
+            _model = StateObject(wrappedValue: model)
+            _playback = StateObject(wrappedValue: playback)
+            _viewer = StateObject(wrappedValue: ViewerCenter(model: model, playback: playback))
+            return
+        }
         if let sample = DebugOfflineLyricsSample.launch {
             let model = AppModel(isolatedRoot: sample.root)
             let playback = PlaybackController(model: model)
@@ -44,7 +52,9 @@ struct WharfApp: App {
 
     @ViewBuilder private var root: some View {
         #if DEBUG && targetEnvironment(simulator)
-        if let sample = DebugOfflineLyricsSample.launch {
+        if let sample = DebugDownloadLyricsSample.launch {
+            DebugDownloadLyricsRoot(sample: sample)
+        } else if let sample = DebugOfflineLyricsSample.launch {
             DebugOfflineLyricsRoot(sample: sample)
         } else if let sample = DebugPlaylistSample.launch {
             DebugPlaylistRoot(sample: sample)

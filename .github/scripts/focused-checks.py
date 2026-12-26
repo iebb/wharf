@@ -38,6 +38,9 @@ SEARCH_METHODS = {
     'testRemove135': {'CachedSearch-135-05-submitted', 'CachedSearch-135-07-last'},
     'testPlayback100': {'CachedSearch-100-08-playing'},
 }
+DOWNLOAD_PREFIX = 'Playlist checks: [lyrics-download]'
+LYRICS_DOWNLOAD = TOPIC == 'LyricsDownload' and MESSAGE == DOWNLOAD_PREFIX
+DOWNLOAD_METHODS = {'DownloadLyricsChecks': {'testCancelRetrySyncRemoveAndReopen': set()}}
 LYRICS_PREFIX = 'Playlist checks: [lyrics-offline]'
 LYRICS_OFFLINE = TOPIC == 'Lyrics' and MESSAGE == LYRICS_PREFIX
 LYRICS_METHODS = {
@@ -101,8 +104,11 @@ SAVE_METHODS = {
 COLD = CACHE or (MUSIC and sys.argv[1:] == ['cold'])
 # The same per-suite allowlist drives UI selection and attachment validation.
 FRAME_METHODS = {}
-STRICT_SELECTION = COPY_PLAYLIST or LYRICS_OFFLINE
-if LYRICS_OFFLINE:
+STRICT_SELECTION = COPY_PLAYLIST or LYRICS_OFFLINE or LYRICS_DOWNLOAD
+if LYRICS_DOWNLOAD:
+    FRAME_METHODS = DOWNLOAD_METHODS
+    SUITES[TOPIC] = {'app': (), 'ui': tuple(FRAME_METHODS)}
+elif LYRICS_OFFLINE:
     FRAME_METHODS = LYRICS_METHODS
     SUITES[TOPIC] = {'app': (), 'ui': tuple(FRAME_METHODS)}
 elif COPY_PLAYLIST:
@@ -548,6 +554,12 @@ def simulator(lane):
     ios26 = TOPIC == 'Playlist' and os.getenv('DEVELOPER_DIR') == '/Applications/Xcode_26.6.app/Contents/Developer'
     name, runtime = ('iPhone 17 Pro', '26-5') if ios26 else ('iPhone 18 Pro', '27-2')
     model = next(item['identifier'] for item in types if item['name'] == name)
+    if LYRICS_DOWNLOAD:
+        if (lane, name, runtime) != ('ui', 'iPhone 18 Pro', '27-2'):
+            raise SystemExit('Expected one dedicated iPhone')
+        early_cancel = []
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda *_: early_cancel.append(True))
     device = subprocess.check_output(['xcrun', 'simctl', 'create', 'WharfExamples', model,
                                       f'com.apple.CoreSimulator.SimRuntime.iOS-{runtime}'],
                                      text=True, stderr=subprocess.DEVNULL).strip()
@@ -555,12 +567,16 @@ def simulator(lane):
         options = ['-project', 'Wharf.xcodeproj', '-scheme', scheme, '-jobs', '3',
                    '-destination', f'platform=iOS Simulator,id={device}', '-derivedDataPath', TEMP / 'WharfDD',
                    '-onlyUsePackageVersionsFromResolvedFile']
-        if LYRICS_OFFLINE:
+        if LYRICS_OFFLINE or LYRICS_DOWNLOAD:
             def interrupted(*_):
-                raise SystemExit('Offline lyrics check interrupted')
+                raise SystemExit('Lyrics check interrupted')
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, interrupted)
             options.extend(['-configuration', 'Debug'])
+            if LYRICS_DOWNLOAD:
+                if early_cancel:
+                    interrupted()
+                options.append('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG WHARF_LYRICS_DOWNLOAD_QA')
         build('xcodebuild', 'build-for-testing', '-quiet', *options)
         if lane == 'ui':
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
@@ -605,7 +621,7 @@ def simulator(lane):
                 print('Previous reader reproduced both final read errors')
                 return
         # Export first, even after a failed test or if the result tree cannot be verified.
-        complete = lane != 'ui' or screens(result, suites)
+        complete = lane != 'ui' or LYRICS_DOWNLOAD or screens(result, suites)
         if tests.returncode:
             failure_locations(tests.stdout, {suite + '.swift' for suite in suites})
         if not verify(result, suites, target) or tests.returncode or not complete:
@@ -613,7 +629,7 @@ def simulator(lane):
         if PLAY and lane == 'app':
             print('Ordinary play passed: original item advancing, two playlist entries, no cache transfer', flush=True)
     finally:
-        if LYRICS_OFFLINE:
+        if LYRICS_OFFLINE or LYRICS_DOWNLOAD:
             # Keep both cleanup attempts even on build/test failure or cancellation.
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)
@@ -643,7 +659,21 @@ try:
             raise SystemExit('Unexpected test selection')
         subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True)
         print('Independent simulator: ' + ('Play then upgrade' if lane == 'app' else 'player and deletion'), flush=True)
-    if TOPIC == 'Lyrics' or MESSAGE.lower().startswith(LYRICS_PREFIX.lower()):
+    if TOPIC == 'LyricsDownload' or MESSAGE.lower().startswith(DOWNLOAD_PREFIX.lower()):
+        if (not LYRICS_DOWNLOAD or sys.argv[1:] != ['ui'] or os.getenv('GITHUB_EVENT_NAME') != 'push'
+                or os.getenv('GITHUB_REPOSITORY') != 'iebb/wharf' or os.getenv('GITHUB_RUN_ATTEMPT') != '1'
+                or os.getenv('GITHUB_REF') != 'refs/heads/ci/wharf-public-6463'
+                or json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['repository']['private'] is not False):
+            raise SystemExit('Expected only the initial download iPhone check')
+        import runpy
+        from tempfile import TemporaryDirectory
+        speech = runpy.run_path('.github/scripts/lyrics-speech.py')['speech']
+        # Also discard the built app, test log and result bundle privately.
+        with TemporaryDirectory(dir=TEMP) as private:
+            TEMP = Path(private)
+            with speech(TEMP):
+                simulator('ui')
+    elif TOPIC == 'Lyrics' or MESSAGE.lower().startswith(LYRICS_PREFIX.lower()):
         if (not LYRICS_OFFLINE or sys.argv[1:] != ['ui'] or os.getenv('GITHUB_EVENT_NAME') != 'push'
                 or os.getenv('GITHUB_REPOSITORY') != 'iebb/wharf' or os.getenv('GITHUB_RUN_ATTEMPT') != '1'
                 or os.getenv('GITHUB_REF') != 'refs/heads/ci/wharf-public-6463'

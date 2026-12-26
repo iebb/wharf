@@ -34,7 +34,15 @@ final class LyricModelController: ObservableObject {
         var errorDescription: String? { message }
     }
 
+    #if DEBUG && targetEnvironment(simulator) && WHARF_LYRICS_DOWNLOAD_QA
+    // The disposable run must never move or remove data outside this UUID.
+    private let store: LyricModelStore = {
+        guard let root = DebugDownloadLyricsSample.launch?.root else { preconditionFailure("Missing isolated model root") }
+        return LyricModelStore(applicationSupport: root)
+    }()
+    #else
     private let store = LyricModelStore()
+    #endif
     private var inspection: Task<URL?, Error>?
     @Published private var transfer: Task<URL, Error>?
     private var transferID = UUID()

@@ -481,6 +481,7 @@ private final class LyricsURLSessionTransport: NSObject, URLSessionDataDelegate,
     static func start(_ request: URLRequest, completion: @escaping @Sendable (Result<LyricsHTTPResponse, any Error>) -> Void) -> @MainActor () -> Void {
         #if DEBUG && targetEnvironment(simulator)
         if DebugOfflineLyricsSample.launch != nil { preconditionFailure("Unexpected offline lyric lookup") }
+        if DebugDownloadLyricsSample.launch != nil { preconditionFailure("Unexpected lyric lookup") }
         #endif
         // No app cookies, stored credentials or shared cache accompany a lookup.
         let configuration = URLSessionConfiguration.ephemeral
