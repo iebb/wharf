@@ -187,13 +187,21 @@ struct KaraokeView: View {
             Picker("Karaoke Style", selection: choice) {
                 Text("Classic").tag(false)
                     .accessibilityHint("Shows the lyrics without the poster effect.")
-                Text("Poster Pop").tag(true)
-                    .accessibilityHint(posterHint(value)).disabled(!value.isSynced)
+                if value.isSynced {
+                    Text("Poster Pop").tag(true)
+                        .accessibilityHint(posterHint(value))
+                }
             }
             .pickerStyle(.inline)
             .accessibilityLabel("Karaoke Style")
             .accessibilityValue(choice.wrappedValue ? Text("Poster Pop") : Text("Classic"))
-            if !value.isSynced { Text("Poster Pop needs timed lyrics.") }
+            if !value.isSynced {
+                // Inline menu pickers can ignore disabled on individual tags.
+                // Keep Classic checked, and expose no alternate selection.
+                Button("Poster Pop") {}.disabled(true)
+                    .accessibilityHint(posterHint(value))
+                Text("Poster Pop needs timed lyrics.")
+            }
         }
     }
 }

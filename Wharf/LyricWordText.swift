@@ -287,10 +287,26 @@ struct LyricRubyText: UIViewRepresentable {
         }
     }
 
-    func makeUIView(context: Context) -> Reader {
+    // UITextView can expose its own text container even when the view is
+    // not an accessibility element. Hide the subtree on its parent instead.
+    // The SwiftUI row owns the spoken reading and Copy, once per occurrence.
+    final class Ink: UIView {
+        let reader = Reader(frame: .zero, textContainer: nil)
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            reader.frame = bounds
+        }
+    }
+
+    func makeUIView(context: Context) -> Ink {
         // The UITextView factory can bypass the Swift subclass's stored
         // property initializers. Use the designated initializer instead.
-        let view = Reader(frame: .zero, textContainer: nil)
+        let ink = Ink(frame: .zero)
+        ink.isAccessibilityElement = false
+        ink.accessibilityElementsHidden = true
+        let view = ink.reader
+        ink.addSubview(view)
         _ = view.layoutManager // Establish TextKit 1 before setting any text.
         view.clipsToBounds = false
         view.isEditable = false
@@ -299,13 +315,11 @@ struct LyricRubyText: UIViewRepresentable {
         view.textContainerInset = UIEdgeInsets(top: padding, left: 0, bottom: padding, right: 0)
         view.textContainer.lineFragmentPadding = 0
         view.backgroundColor = .clear
-        view.accessibilityLanguage = "ja-JP"
-        view.accessibilityTraits = .staticText
-        view.accessibilityValue = ""
-        return view
+        return ink
     }
 
-    func updateUIView(_ view: Reader, context: Context) {
+    func updateUIView(_ inkView: Ink, context: Context) {
+        let view = inkView.reader
         func resolved(_ ink: Color) -> UIColor {
             let color = ink.resolve(in: context.environment)
             return UIColor(red: CGFloat(color.red), green: CGFloat(color.green),
@@ -346,7 +360,6 @@ struct LyricRubyText: UIViewRepresentable {
                 view.highlight = nil
                 view.line = LyricWordText(line.source, showsReadings: false)
                 view.attributedText = NSAttributedString(string: line.source, attributes: [.font: font, .foregroundColor: color])
-                view.accessibilityLabel = line.spoken
                 return
             }
             text.replaceCharacters(in: span.source, with: NSAttributedString(attachment: attachment))
@@ -354,13 +367,12 @@ struct LyricRubyText: UIViewRepresentable {
         text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
         view.attributedText = text
         view.highlight = range.flatMap { line.displayRange($0) }
-        view.accessibilityLabel = line.spoken
         if let selection, NSMaxRange(selection) <= text.length { view.selectedRange = selection }
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Reader, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Ink, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
-        let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let size = uiView.reader.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         return CGSize(width: width, height: ceil(size.height))
     }
 

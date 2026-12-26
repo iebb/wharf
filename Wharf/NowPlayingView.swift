@@ -154,7 +154,9 @@ struct LyricsReader: View {
             }
             // Only the remaining space is a viewport. In compact layouts both
             // the row and the lyrics belong to the existing player document.
-            LoadedLyricsPanel(value: value, sharesPlayerScroll: sharesPlayerScroll, topInset: 8)
+            LoadedLyricsPanel(value: value, sharesPlayerScroll: sharesPlayerScroll, topInset: 8,
+                              covered: showingKaraoke)
+                .accessibilityHidden(showingKaraoke)
         }
     }
 }
@@ -184,6 +186,7 @@ struct LoadedLyricsPanel: View {
     let value: TrackLyrics
     let sharesPlayerScroll: Bool
     var topInset: CGFloat = 20
+    var covered = false
     var karaoke: KaraokeCue?
     var poster: PosterFrame?
     @EnvironmentObject private var playback: PlaybackController
@@ -706,6 +709,7 @@ struct LoadedLyricsPanel: View {
             .buttonStyle(.plain)
             .accessibilityLabel(label)
             .accessibilityHint("Seeks to \(PlaybackSpeech.duration(time)).")
+            .accessibilityHidden(covered)
             .contextMenu {
                 Button("Copy", systemImage: "doc.on.doc") {
                     if playback.itemID == item { UIPasteboard.general.string = lyric.source }
@@ -714,6 +718,7 @@ struct LoadedLyricsPanel: View {
         } else {
             text.accessibilityElement(children: .ignore)
                 .accessibilityLabel(label)
+                .accessibilityHidden(covered)
                 .accessibilityAction(named: Text("Copy")) {
                     if playback.itemID == item { UIPasteboard.general.string = lyric.source }
                 }
