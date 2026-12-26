@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from urllib.parse import unquote
@@ -36,6 +37,15 @@ SEARCH_METHODS = {
     'testRemove100': {'CachedSearch-100-06-confirm', 'CachedSearch-100-07-removed'},
     'testRemove135': {'CachedSearch-135-05-submitted', 'CachedSearch-135-07-last'},
     'testPlayback100': {'CachedSearch-100-08-playing'},
+}
+LYRICS_PREFIX = 'Playlist checks: [lyrics-offline]'
+LYRICS_OFFLINE = TOPIC == 'Lyrics' and MESSAGE == LYRICS_PREFIX
+LYRICS_METHODS = {
+    'OfflineLyricsScreens': {
+        'testSavedTimingAcrossRelaunch': {'Lyrics-01-First', 'Lyrics-02-Second', 'Lyrics-03-Original',
+                                          'Lyrics-04-Literal', 'Lyrics-05-Reopened'},
+        'testSameNameReplacement': {'Lyrics-06-Replacement'},
+    },
 }
 COPY_PREFIX = 'Playlist checks: [copy-playlist]'
 COPY_PLAYLIST = TOPIC == 'Playlist' and MESSAGE.startswith(COPY_PREFIX)
@@ -91,7 +101,11 @@ SAVE_METHODS = {
 COLD = CACHE or (MUSIC and sys.argv[1:] == ['cold'])
 # The same per-suite allowlist drives UI selection and attachment validation.
 FRAME_METHODS = {}
-if COPY_PLAYLIST:
+STRICT_SELECTION = COPY_PLAYLIST or LYRICS_OFFLINE
+if LYRICS_OFFLINE:
+    FRAME_METHODS = LYRICS_METHODS
+    SUITES[TOPIC] = {'app': (), 'ui': tuple(FRAME_METHODS)}
+elif COPY_PLAYLIST:
     # The workflow runs app and UI independently. A repair push can narrow
     # both lanes to one feature and use the existing lane exclusions.
     scopes = {'[copy-only]': 'CopyDestination', '[playlist-only]': 'FilePlaylist'}
@@ -248,13 +262,13 @@ def verify(result, suites, target):
         case = kind in ('test case', 'test case run')
         if case or kind == 'test suite':
             for key in ('nodeIdentifier', 'nodeIdentifierURL', 'name'):
-                if COPY_PLAYLIST and key == 'name':
+                if STRICT_SELECTION and key == 'name':
                     continue  # Display titles are not identifiers.
                 parts = (node.get(key) or '').split('/')
                 if case:
                     parts = parts[:-1]
-                    if COPY_PLAYLIST and parts and parts[-1].removeprefix(target + '.') not in suites:
-                        raise SystemExit('Unexpected copy or playlist suite')
+                    if STRICT_SELECTION and parts and parts[-1].removeprefix(target + '.') not in suites:
+                        raise SystemExit('Unexpected focused suite')
                 parents |= set(suites).intersection(part.removeprefix(target + '.') for part in parts)
         children = sum(visit(child, parents) for child in node.get('children') or [])
         if not case:
@@ -269,14 +283,14 @@ def verify(result, suites, target):
                 raise SystemExit('Unexpected player test or repetition')
             if CACHED_SEARCH and (children or len(names) != 1 or not all(n.startswith('test') for n in names)):
                 raise SystemExit('Unexpected cached search test or repetition')
-            if COPY_PLAYLIST:
+            if STRICT_SELECTION:
                 if children or len(names) != 1 or methods[suite] & names:
-                    raise SystemExit('Unexpected copy or playlist test repetition or identifier')
+                    raise SystemExit('Unexpected focused test repetition or identifier')
                 method, = names
                 if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', method):
                     raise SystemExit('Expected a named, non-parameterized test')
-                if target == 'HomeShareCaptures' and method not in COPY_METHODS[suite]:
-                    raise SystemExit('Unexpected copy or playlist UI test')
+                if target == 'HomeShareCaptures' and method not in FRAME_METHODS[suite]:
+                    raise SystemExit('Unexpected focused UI test')
             methods[suite].update(names)
         if suite in SAVE_METHODS:
             label = ' '.join(node.get(key) or '' for key in ('name', 'nodeIdentifier', 'nodeIdentifierURL'))
@@ -307,8 +321,8 @@ def verify(result, suites, target):
     if PLAYER_ONLY and (methods != {'LocalPlaylistScreens': set(PLAYER_METHODS)} or cases != 2
                         or summary['passedTests'] != 2 or summary['totalTestCount'] != 2):
         return False
-    if COPY_PLAYLIST:
-        required = {suite: COPY_COUNTS[suite] if target == 'WharfTests' else len(COPY_METHODS[suite])
+    if STRICT_SELECTION:
+        required = {suite: COPY_COUNTS[suite] if target == 'WharfTests' else len(FRAME_METHODS[suite])
                     for suite in suites}
         if passed != required or not (cases == summary['passedTests'] == summary['totalTestCount']
                                       == sum(required.values())):
@@ -444,7 +458,7 @@ def screens(result, suites):
                     valid_frames = False
                 continue
             label, ext = match.groups()
-            if COPY_PLAYLIST and (ext != 'png' or image.stat().st_nlink != 1):
+            if STRICT_SELECTION and (ext != 'png' or image.stat().st_nlink != 1):
                 valid_frames = False
                 continue
             if strict_frames:
@@ -464,7 +478,7 @@ def screens(result, suites):
                         valid_frames = False
                     continue
                 # A partial walkthrough is useful, but not a truncated PNG.
-                if COPY_PLAYLIST and (stream.read(8) != b'\0\0\0\rIHDR' or stream.seek(-12, os.SEEK_END) < 33
+                if STRICT_SELECTION and (stream.read(8) != b'\0\0\0\rIHDR' or stream.seek(-12, os.SEEK_END) < 33
                                       or stream.read() != b'\0\0\0\0IEND\xae\x42\x60\x82'):
                     valid_frames = False
                     continue
@@ -481,10 +495,10 @@ def screens(result, suites):
     if count:
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             print('screens=true', file=outputs)
-    if COPY_PLAYLIST:
-        required = [frames for suite in suites for frames in COPY_METHODS[suite].values()]
+    if STRICT_SELECTION:
+        required = [frames for suite in suites for frames in FRAME_METHODS[suite].values()]
         if labels != set().union(*required) or len(labels) != sum(map(len, required)):
-            print(f'Expected {sum(map(len, required))} distinct copy and playlist screens from their designated tests')
+            print(f'Expected {sum(map(len, required))} distinct fixture screens from their designated tests')
             return False
     if CACHED_SEARCH and labels != set.union(*SEARCH_METHODS.values()):
         print(f'Expected all {len(set.union(*SEARCH_METHODS.values()))} distinct cached search screens from their designated tests')
@@ -541,6 +555,12 @@ def simulator(lane):
         options = ['-project', 'Wharf.xcodeproj', '-scheme', scheme, '-jobs', '3',
                    '-destination', f'platform=iOS Simulator,id={device}', '-derivedDataPath', TEMP / 'WharfDD',
                    '-onlyUsePackageVersionsFromResolvedFile']
+        if LYRICS_OFFLINE:
+            def interrupted(*_):
+                raise SystemExit('Offline lyrics check interrupted')
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, interrupted)
+            options.extend(['-configuration', 'Debug'])
         build('xcodebuild', 'build-for-testing', '-quiet', *options)
         if lane == 'ui':
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True,
@@ -593,8 +613,19 @@ def simulator(lane):
         if PLAY and lane == 'app':
             print('Ordinary play passed: original item advancing, two playlist entries, no cache transfer', flush=True)
     finally:
-        for action in ('shutdown', 'delete'):
-            subprocess.run(['xcrun', 'simctl', action, device], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if LYRICS_OFFLINE:
+            # Keep both cleanup attempts even on build/test failure or cancellation.
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_IGN)
+            try:
+                subprocess.run(['xcrun', 'simctl', 'shutdown', device], timeout=10,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            finally:
+                subprocess.run(['xcrun', 'simctl', 'delete', device], timeout=15, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            for action in ('shutdown', 'delete'):
+                subprocess.run(['xcrun', 'simctl', action, device], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def overlay(name, reverse=False):
@@ -612,7 +643,14 @@ try:
             raise SystemExit('Unexpected test selection')
         subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True)
         print('Independent simulator: ' + ('Play then upgrade' if lane == 'app' else 'player and deletion'), flush=True)
-    if TOPIC == 'Playlist' and MESSAGE.lower().startswith(COPY_PREFIX.lower()):
+    if TOPIC == 'Lyrics' or MESSAGE.lower().startswith(LYRICS_PREFIX.lower()):
+        if (not LYRICS_OFFLINE or sys.argv[1:] != ['ui'] or os.getenv('GITHUB_EVENT_NAME') != 'push'
+                or os.getenv('GITHUB_REPOSITORY') != 'iebb/wharf' or os.getenv('GITHUB_RUN_ATTEMPT') != '1'
+                or os.getenv('GITHUB_REF') != 'refs/heads/ci/wharf-public-6463'
+                or json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['repository']['private'] is not False):
+            raise SystemExit('Expected only the initial offline lyrics iPhone check')
+        simulator('ui')
+    elif TOPIC == 'Playlist' and MESSAGE.lower().startswith(COPY_PREFIX.lower()):
         if (not COPY_PLAYLIST or sys.argv[1:] not in (['app'], ['ui']) or f'[no-{lane}]' in flags
                 or os.getenv('GITHUB_RUN_ATTEMPT') != '1' or os.getenv('GITHUB_REF') != 'refs/heads/ci/wharf-public-6463'):
             raise SystemExit('Expected the initial copy and playlist app or UI selection on the test branch')

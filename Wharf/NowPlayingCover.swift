@@ -13,15 +13,9 @@ struct CoverExcerpt: View {
 
     private var excerpt: LyricExcerpt? {
         guard playback.phase == .ready, !playback.hasVideo, !playback.lyricsAtEnd else { return nil }
-        let track: TrackLyrics
-        if playback.isOfflinePlayback {
-            // A cached item can only use words already read from its own asset.
-            guard let local = playback.offlineLyrics else { return nil }
-            track = local
-        } else {
-            guard case .loaded(let loaded) = lyrics.state else { return nil }
-            track = loaded
-        }
+        // Observe the coordinator as before, but do not publish generated timing
+        // outside the reader. Use the cached, original consent-gated document.
+        guard let track = playback.timedLyrics else { return nil }
         return LyricExcerpt(lyrics: track, elapsed: playback.lyricPosition)
     }
 
