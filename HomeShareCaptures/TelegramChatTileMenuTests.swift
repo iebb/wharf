@@ -112,8 +112,9 @@ final class TelegramChatTileMenuTests: XCTestCase {
 
         // Copy To… copies the pressed tile.
         openMenu(tile, choose: "Copy To…")
-        let copy = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Copy “\(name)” To")).firstMatch
+        let copy = app.descendants(matching: .any)["copy-source"].firstMatch
         XCTAssertTrue(copy.waitForExistence(timeout: 5), "Copy sheet names \(name)")
+        XCTAssertEqual(copy.label, name)
         app.buttons["Cancel"].firstMatch.tap()
         XCTAssertTrue(copy.waitForNonExistence(timeout: 5))
 

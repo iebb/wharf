@@ -108,10 +108,10 @@ struct MediaLibraryView: View {
         .onChange(of: playlistRequest?.id) { _, id in
             if id != nil { playlistReturn = playlistRequest?.track?.id }
         }
-        .playlistTrackSheet($playlistRequest) {
+        .playlistTrackSheet($playlistRequest, onDismiss: {
             focusedOptions = playlistReturn
             playlistReturn = nil
-        }
+        })
         .alert(library == .music ? Text("Clear Music History?") : Text("Clear Video History?"), isPresented: $clearing) {
             Button(library.clearTitle, role: .destructive) {
                 model.mediaHistory.clear(library.kind)

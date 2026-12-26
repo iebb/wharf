@@ -48,6 +48,8 @@ struct TelegramFolderView: View {
     @State private var selecting = false
     @State private var selection: Set<String> = []
     @State private var transferPlan: TransferPlan?
+    @State private var playlistRequest: PlaylistTrackRequest?
+    @State private var playlistReceipt: PlaylistReceipt?
     @State private var fileListing: (BrowseRoute, TelegramListingRequest)?
     @State private var musicSave = TelegramCacheAction()
     @State private var deferredSendRefresh: UUID?
@@ -320,7 +322,8 @@ struct TelegramFolderView: View {
                 }
             }
         }
-        .sheet(item: $transferPlan) { plan in DestinationPicker(plan: plan) }
+        .copyDestinationSheet($transferPlan, receipt: $playlistReceipt)
+        .playlistTrackSheet($playlistRequest, receipt: $playlistReceipt)
         .onChange(of: transferPlan?.id) { _, id in if id != nil { downloadCheck?.cancel() } }
         .sheet(item: $info) { row in TelegramInfoView(row: row, chat: title, connectionName: model.title(for: location)) }
         .sheet(isPresented: $showTransfers) { TransfersView() }
@@ -666,7 +669,12 @@ struct TelegramFolderView: View {
             // A tile lifts on a rounded platter, the shape of its highlight.
             .modifier(TilePreviewShape(active: grid))
             .contextMenu { rowActions(row) }
-            .accessibilityActions { if !selecting { saveActions(row) } }
+            .accessibilityActions {
+                if !selecting {
+                    saveActions(row)
+                    playlistActions(row)
+                }
+            }
             if !tiledLayout {
                 TelegramCacheStatus(action: musicSave, file: FileRef(row.item, location: location, directory: path))
             }
@@ -746,7 +754,9 @@ struct TelegramFolderView: View {
             open: { item, queue in viewer.open(item, location: location, directory: path, siblings: queue) },
             play: { viewer.playFolder($0, location: location, directory: path) },
             musicSave: musicSave,
-            actions: { item in if let row = byID[item.path] { rowActions(row) } },
+            actions: { item in
+                if let row = byID[item.path] { rowActions(row, includePlaylist: kind != .music) }
+            },
             otherRow: { item in if let row = byID[item.path] { mediaControl(row, grid: false) } },
             options: { ViewOptionsMenu(state: media, items: items, fallback: layout, listSort: { sortPickers }, ownsSort: false) }
         )
@@ -792,16 +802,37 @@ struct TelegramFolderView: View {
     }
 
     @ViewBuilder
-    private func rowActions(_ row: TelegramRow) -> some View {
+    private func rowActions(_ row: TelegramRow, includePlaylist: Bool = true) -> some View {
         let protected = row.protected || downloadProtected.contains(row.id) || row.item.audio?.allowsPlaylist == false
         Button("Open") { viewer.open(row.item, location: location, directory: path, siblings: items) }
+        if includePlaylist { playlistActions(row) }
         saveActions(row)
-        Button("Copy To…") { transferPlan = makePlan([row]) }.disabled(protected)
+        Button("Copy To…") { transferPlan = makePlan([row], fromRow: true) }.disabled(protected)
         Button("Share") { viewer.share(FileRef(row.item, location: location, directory: path)) }.disabled(protected)
         Button("Get Info") { info = row }
         if protected {
             Text("Telegram doesn’t allow this file to be copied from this chat.")
         }
+    }
+
+    @ViewBuilder private func playlistActions(_ row: TelegramRow) -> some View {
+        if let track = playlistTrack(for: row) {
+            PlaylistTrackActions(title: track.title) { destination in
+                // The listing or login may have changed while the menu was open.
+                playlistRequest = PlaylistTrackRequest(destination: destination, track: playlistTrack(for: row))
+            }
+        }
+    }
+
+    private func playlistTrack(for row: TelegramRow) -> LocalPlaylistTrack? {
+        // Music search can also surface accepted, still-current rows from the
+        // unfiltered listing. Validate the whole row, not just its message ID.
+        guard !selecting, row.item.audio?.allowsPlaylist == true, hasCurrentFileListing,
+              rows.contains(row) || (media.mediaKind == .music && displayed.contains(row)),
+              downloadMedia(in: row) != nil else { return nil }
+        let file = FileRef(row.item, location: location, directory: path)
+        guard let track = model.localPlaylists.track(for: file), track.isCurrent(in: model) else { return nil }
+        return track
     }
 
     @ViewBuilder private func saveActions(_ row: TelegramRow) -> some View {
@@ -947,7 +978,7 @@ struct TelegramFolderView: View {
         }
     }
 
-    private func makePlan(_ targets: [TelegramRow]) -> TransferPlan? {
+    private func makePlan(_ targets: [TelegramRow], fromRow: Bool = false) -> TransferPlan? {
         guard !targets.isEmpty, targets.allSatisfy({ !$0.protected && $0.item.audio?.allowsPlaylist != false && !downloadProtected.contains($0.id) }) else { return nil }
         var reserved: Set<String> = []
         var names: [String] = []
@@ -956,8 +987,10 @@ struct TelegramFolderView: View {
             let name = reserved.contains(row.item.name) ? NameRules.keepBothName(original: row.item.name, existing: reserved) : row.item.name
             reserved.insert(name); names.append(name); sourcePaths[name] = row.item.path
         }
-        return TransferPlan(action: "copy", name: names[0], source: location, sourceDirectory: path,
-                            additionalNames: Array(names.dropFirst()), sourcePaths: sourcePaths)
+        var plan = TransferPlan(action: "copy", name: names[0], source: location, sourceDirectory: path,
+                                additionalNames: Array(names.dropFirst()), sourcePaths: sourcePaths)
+        if fromRow, targets.count == 1 { plan.playlistTrack = playlistTrack(for: targets[0]) }
+        return plan
     }
 
     private func openSignIn() {

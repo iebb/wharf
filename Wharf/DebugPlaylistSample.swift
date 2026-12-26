@@ -7,7 +7,9 @@ import WharfTelegram
 /// One isolated installation per UI test. A second launch uses the same files
 /// and owner, but no listing, queue, player or in-memory rendition survives.
 struct DebugPlaylistSample: Sendable {
-    private enum Mode: String, Sendable { case playing, paused, music, cached }
+    private enum Mode: String, Sendable { case playing, paused, music, cached, files }
+
+    fileprivate var browsingFiles: Bool { mode == .files }
 
     static let launch: Self? = {
         let environment = ProcessInfo.processInfo.environment
@@ -33,13 +35,67 @@ struct DebugPlaylistSample: Sendable {
 
     @MainActor func model() -> AppModel {
         let model = AppModel(isolatedRoot: root)
-        model.connections = [Connection(id: id, name: "Telegram", service: .telegram, address: "", port: nil, user: "42",
-                                        share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
+        if browsingFiles {
+            // Seed synchronously: the first ordinary FolderView listing must
+            // reflect real files, without an automatic reload or a media visit.
+            do { try seedFiles(in: model.localRoot) }
+            catch { preconditionFailure("Could not prepare the isolated Files sample.") }
+            // Reproduce a write refusal already observed during this session.
+            model.noteWrite(.local, path: "Reference", refused: true)
+        } else {
+            model.connections = [Connection(id: id, name: "Telegram", service: .telegram, address: "", port: nil, user: "42",
+                                            share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
+        }
         if let defaults = UserDefaults(suiteName: "PlaylistSamples.\(id.uuidString)") {
             model.offlinePlayback = OfflinePlaybackStore(root: root.appending(path: "Cache"), defaults: defaults)
             model.offlinePlayback.setLimit(mode == .cached ? OfflinePlaybackStore.defaultLimit : 0)
         }
         return model
+    }
+
+    private func seedFiles(in directory: URL) throws {
+        // Relaunch must neither rewrite file versions nor undo user actions.
+        let seeded = root.appending(path: "files-seeded")
+        let manager = FileManager.default
+        guard !manager.fileExists(atPath: seeded.path) else { return }
+        let archive = directory.appending(path: "Archive", directoryHint: .isDirectory)
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        try manager.createDirectory(at: directory.appending(path: "Playlist"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: directory.appending(path: "Reference"), withIntermediateDirectories: true,
+                                    attributes: [.posixPermissions: 0o555])
+        try Data("Meet at the pier.\n".utf8).write(to: directory.appending(path: "Notes.txt"))
+        let longName = "Paper Lanterns - A Long Walk Across the Harbour at Midnight.flac"
+        try Self.writeTone(to: directory.appending(path: longName), seconds: 30, frequency: 330)
+        try Self.writeTone(to: directory.appending(path: "Harbor.wav"), seconds: 45, frequency: 392)
+        try Self.writeTone(to: archive.appending(path: "Harbor.wav"), seconds: 15, frequency: 494)
+        try Data().write(to: seeded)
+    }
+
+    /// A second of untagged PCM repeats seamlessly at whole-Hz frequencies.
+    /// Let the system encode actual FLAC and WAV, not renamed AAC fixtures.
+    static func writeTone(to url: URL, seconds: Int, frequency: Double) throws {
+        let rate = 44_100.0
+        var settings: [String: Any] = [AVSampleRateKey: rate, AVNumberOfChannelsKey: 1]
+        switch url.pathExtension {
+        case "flac":
+            settings[AVFormatIDKey] = kAudioFormatFLAC
+            settings[AVEncoderBitDepthHintKey] = 16
+        case "wav":
+            settings[AVFormatIDKey] = kAudioFormatLinearPCM
+            settings[AVLinearPCMBitDepthKey] = 16
+            settings[AVLinearPCMIsFloatKey] = false
+            settings[AVLinearPCMIsBigEndianKey] = false
+        default: throw CocoaError(.fileWriteUnsupportedScheme)
+        }
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        defer { file.close() }
+        let frames = AVAudioFrameCount(rate)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames),
+              let samples = buffer.floatChannelData?[0] else { throw CocoaError(.fileWriteUnknown) }
+        buffer.frameLength = frames
+        let phaseStep = 2 * Double.pi * frequency / rate
+        for i in 0..<Int(frames) { samples[i] = Float(0.08 * sin(phaseStep * Double(i))) }
+        for _ in 0..<seconds { try file.write(from: buffer) }
     }
 
     /// Emit the same identity for a listing and an independent open. Even on
@@ -85,6 +141,7 @@ struct DebugPlaylistSample: Sendable {
     }
 
     @MainActor func open(viewer: ViewerCenter) async throws {
+        if browsingFiles { return viewer.model.startTransferPolling() }
         if mode == .cached { return try await seedCache(in: viewer.model) }
         guard mode != .music else { return }
         let location = LocationRef.connection(id)
@@ -150,7 +207,7 @@ struct DebugPlaylistSample: Sendable {
     }
 }
 
-/// Host the real Music library and player without Home, Share Inbox processing
+/// Host Files or the Music library and player without Home, Share Inbox processing
 /// or a connection browser. The sample never authors history or playlists.
 struct DebugPlaylistRoot: View {
     let sample: DebugPlaylistSample
@@ -163,17 +220,24 @@ struct DebugPlaylistRoot: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            MediaLibraryView(library: .music, playerReturn: $playerReturn, query: $query) { route in
-                if route.location == .local { path.append(route) }
+            Group {
+                if sample.browsingFiles {
+                    FolderView(location: .local, path: "")
+                } else {
+                    MediaLibraryView(library: .music, playerReturn: $playerReturn, query: $query) { route in
+                        if route.location == .local { path.append(route) }
+                    }
+                }
             }
             .navigationDestination(for: FolderRoute.self) { route in
-                FolderView(location: route.location, path: route.path, libraryKind: .music)
+                FolderView(location: route.location, path: route.path, libraryKind: sample.browsingFiles ? nil : .music)
             }
         }
+        .environment(\.pushFolder, sample.browsingFiles ? PushFolderAction(stack: "sample") { path.append($0) } : nil)
         .tint(WharfColor.accent)
         .preferredColorScheme(appearance == "dark" ? .dark : .light)
         .viewerRoot()
-        .background { MediaLibraryPrivacy(libraryVisible: true) }
+        .background { MediaLibraryPrivacy(libraryVisible: !sample.browsingFiles) }
         .task {
             guard !started else { return }
             started = true

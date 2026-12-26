@@ -144,7 +144,9 @@ final class SelectionSafetyTests: XCTestCase {
         checkCount(1)
         XCTAssertTrue(button("Select All").exists)
         tap(button("Copy To…"))
-        XCTAssertTrue(app.navigationBars["Copy “Blue Dinghy.jpg” To"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Copy To"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.descendants(matching: .any)["copy-source"].firstMatch.label, "Blue Dinghy.jpg")
+        XCTAssertFalse(app.buttons["copy-playlist-add"].firstMatch.exists)
         tap(button("Cancel"))
     }
 
