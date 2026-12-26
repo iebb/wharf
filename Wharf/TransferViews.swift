@@ -19,6 +19,9 @@ struct TransferPlan: Identifiable {
     var telegramDownloadSession: TelegramBrowseSession?
     /// Key by the opaque source path, never the destination or display name.
     var telegramMusic: [String: TelegramMusicDownload.Source] = [:]
+    /// Ephemeral selection proof from the file browser. Never part of a transfer or retry.
+    var playlistTrack: LocalPlaylistTrack? = nil
+    var pendingPlaylistSource: FilePlaylistSource.Selection? = nil
     var names: [String] { [name] + additionalNames }
 
     struct File: Equatable {
@@ -233,6 +236,9 @@ struct DestinationPicker: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let plan: TransferPlan
+    var playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil
+    @State private var playlistRequest: PlaylistTrackRequest?
+    @State private var verifiedSelection: LocalPlaylistTrack?
     @State private var location: LocationRef?
     @State private var directory: String
     @AccessibilityFocusState private var destinationFocused: Bool
@@ -270,8 +276,11 @@ struct DestinationPicker: View {
     @State private var directoryView = FolderMediaState()
     @State private var visible = VisibleChats()
     @State private var viewportHeight: CGFloat = 0
-    init(plan: TransferPlan) {
+    @State private var copyHeaderHeight: CGFloat = 0
+
+    init(plan: TransferPlan, playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil) {
         self.plan = plan
+        self.playlistSaved = playlistSaved
         _location = State(initialValue: plan.intent == .download ? .local : nil)
         _directory = State(initialValue: plan.intent == .download ? plan.retryDirectory ?? "" : "")
     }
@@ -294,6 +303,7 @@ struct DestinationPicker: View {
             && (!(emailSource || plan.action == "move") || !model.isTelegram(target))
     }
     private var telegram: Bool { location.map(model.isTelegram) ?? false }
+    private var copyDestination: Bool { plan.usesCopyDestination(sending: telegram) }
     private var targetIsCurrent: Bool {
         guard let location else { return true }
         if let targetSession { return targetSession == model.telegramBrowseSession(location) }
@@ -320,7 +330,9 @@ struct DestinationPicker: View {
     }
     private var primary: DestinationPrimaryState {
         // Send Here only inside a chat or topic.
-        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting && terminalDownloadIssue == nil && terminalPDFProblem == nil && conflict == nil && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
+        let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting
+            && terminalDownloadIssue == nil && terminalPDFProblem == nil && conflict == nil && playlistRequest == nil
+            && !(sameParent && plan.action == "move") && (!telegram || telegramScope.isChat)
         return .resolve(valid: valid, writability: writability)
     }
     private var sendTitle: String {
@@ -342,6 +354,7 @@ struct DestinationPicker: View {
     }
     private var pendingFiles: [TransferPlan.File] { remainingFiles ?? plan.files }
     private var pickerTitle: String {
+        if copyDestination { return String(localized: "Copy To") }
         if plan.googleDrivePDF { return String(localized: "Export PDF To") }
         if downloading { return String(localized: "Download To") }
         let verb = plan.action == "move" ? "Move" : "Copy"
@@ -365,6 +378,11 @@ struct DestinationPicker: View {
         return Text(verbatim: "")
     }
 
+    private var copyDestinationValue: String {
+        guard copyDestination, let location else { return "" }
+        return TransferText.breadcrumb(label: model.title(for: location), directory: directory, spoken: true)
+    }
+
     private var primaryButton: some View {
         Button {
             if telegram { confirmSend = true } else { prepareDecisions() }
@@ -374,6 +392,8 @@ struct DestinationPicker: View {
         .buttonStyle(.wharfPrimary)
         .disabled(!primary.enabled)
         .accessibilityHint(primaryHint)
+        .accessibilityValue(Text(verbatim: copyDestinationValue), isEnabled: copyDestination && location != nil)
+        .accessibilityIdentifier("copy-here", isEnabled: copyDestination)
         .accessibilityIdentifier("google-drive-sample-export-here", isEnabled: plan.googleDrivePDF)
     }
 
@@ -382,6 +402,16 @@ struct DestinationPicker: View {
     var body: some View {
         if validSource && targetIsCurrent {
             activePicker
+                .task(id: plan.id) {
+                    verifiedSelection = nil
+                    if let source = plan.pendingPlaylistSource {
+                        verifiedSelection = await source.verify(in: model)
+                    }
+                }
+                .playlistTrackSheet($playlistRequest, onSaved: { receipt in
+                    if let receipt { playlistSaved?(receipt.track, receipt.playlistID) }
+                    dismiss()
+                })
                 .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSessionChanged)) { note in
                     guard let session = targetSession, note.object as? UUID == session.connection else { return }
                     loadID = UUID(); telegramRows = []; items = []; telegramNext = nil
@@ -400,7 +430,7 @@ struct DestinationPicker: View {
     private var activePicker: some View {
         NavigationStack {
             pickerContents
-            .safeAreaInset(edge: .top) {
+            .safeAreaInset(edge: .top, spacing: copyDestination ? 0 : nil) {
                 if !validEmailPlan {
                     Text("This attachment can't be copied. Open it again and check that its name is valid.")
                         .font(.footnote).foregroundStyle(WharfColor.mutedForeground).padding()
@@ -411,7 +441,16 @@ struct DestinationPicker: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(starting) }
-                if !downloading && pendingFiles.count == 1 {
+                if copyDestination, let location, accepts(location), !sampleSource, !primary.showsReadOnlyLine {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("New Folder", systemImage: "folder.badge.plus", action: promptForFolder)
+                            .labelStyle(.iconOnly).font(.system(size: 21, weight: .medium))
+                            .accessibilityLabel("New Folder")
+                            .disabled(starting || loading || !loaded)
+                            .accessibilityIdentifier("copy-new-folder")
+                    }
+                }
+                if !copyDestination && !downloading && pendingFiles.count == 1 {
                     // Keep the version and extension in view for long, similar names.
                     ToolbarItem(placement: .principal) {
                         Text(verbatim: pickerTitle).font(.headline)
@@ -427,24 +466,8 @@ struct DestinationPicker: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 8) {
-                    if primary.showsReadOnlyLine {
-                        HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Image(systemName: "lock.fill").font(.system(size: 12))
-                            Text(readOnlyLine).fixedSize(horizontal: false, vertical: true)
-                        }
-                        .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                        // Read once, as the primary's hint.
-                        .accessibilityHidden(true)
-                    }
-                    if telegram, case .topics = telegramScope {
-                        Text("Choose a topic to send files.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
-                    } else if !telegramDirectory { primaryButton }
-                }
-                .padding().frame(maxWidth: .infinity).background(.bar)
+            .safeAreaInset(edge: .bottom, spacing: copyDestination ? 0 : nil) {
+                if !copyDestination || location != nil { pickerFooter }
             }
             .confirmationDialog(sendTitle, isPresented: $confirmSend, titleVisibility: .visible) {
                 Button(pendingFiles.count == 1 ? "Send File" : "Send \(pendingFiles.count) Files") {
@@ -507,12 +530,35 @@ struct DestinationPicker: View {
         }
     }
 
-    /// Both representations share the loaded destinations and pending files.
-    /// Grid is an unboxed ScrollView on the system background; List keeps the
-    /// picker's own style. Each has its own reader for the anchor.
+    private var pickerFooter: some View {
+        VStack(spacing: 8) {
+            if primary.showsReadOnlyLine {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Image(systemName: "lock.fill").font(.system(size: 12))
+                    Text(readOnlyLine).fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                // Read once, as the primary's hint.
+                .accessibilityHidden(true)
+            }
+            if telegram, case .topics = telegramScope {
+                Text("Choose a topic to send files.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+            } else if !telegramDirectory { primaryButton }
+        }
+        .padding(.horizontal, copyDestination ? 20 : nil)
+        .padding(.vertical, copyDestination ? 12 : nil)
+        .frame(maxWidth: .infinity).background(.bar)
+    }
+
+    /// Copy uses a folder browser. The Telegram directory keeps its existing
+    /// list/grid and scroll anchor; the other transfer types retain their list.
     private var pickerContents: some View {
         ZStack {
-            if telegramGrid {
+            if copyDestination {
+                copyContents
+            } else if telegramGrid {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) { pickerRows }
@@ -544,6 +590,118 @@ struct DestinationPicker: View {
         }
     }
 
+    private var destinationFolders: [EngineItem] {
+        items.filter { $0.isDir && (!emailSource || EmailCopyAdapter.isSafeLeaf($0.name)) }
+    }
+
+    @ViewBuilder
+    private var copyContents: some View {
+        if let location {
+            // The outer proposal already excludes the toolbar and the footer.
+            // Scroll content insets can include both again on a sheet.
+            GeometryReader { viewport in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        copyHeader(location)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { copyHeaderHeight = $0 }
+                        copyFolderRows(availableHeight: viewport.size.height - copyHeaderHeight)
+                    }
+                    .padding(.horizontal, 20)
+                }
+                .background(Color(.systemBackground))
+                // Enter each folder at its heading, even from a long, scrolled list.
+                .id(FolderRoute(location: location, path: directory))
+            }
+        } else {
+            List {
+                copySource
+                    .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+                    .listRowSeparator(.hidden)
+                locationRows
+            }
+            .listStyle(.plain)
+            .contentMargins(.top, 0, for: .scrollContent)
+        }
+    }
+
+    private var copySource: some View {
+        let summary = CopySourceSummary(files: pendingFiles, offersPlaylist: playlistShortcut != nil,
+                                        showingPlaylist: playlistRequest != nil) { choosePlaylist() }
+        return summary.padding(.vertical, 14).overlay(alignment: .bottom) { CopyDivider() }
+    }
+
+    private var playlistShortcut: LocalPlaylistTrack? {
+        guard remainingFiles == nil, !sampleSource, !emailSource else { return nil }
+        var selected = plan
+        if selected.playlistTrack == nil { selected.playlistTrack = verifiedSelection }
+        return selected.copyPlaylistTrack(in: model, sending: telegram)
+    }
+
+    private func choosePlaylist() {
+        // Revalidate the original selection at the tap, not just when the row appeared.
+        guard !starting, !loading, conflict == nil, playlistRequest == nil, validSource, targetIsCurrent,
+              let track = playlistShortcut else { return }
+        playlistRequest = PlaylistTrackRequest(destination: .choose, track: track)
+    }
+
+    private func copyHeader(_ location: LocationRef) -> some View {
+        let path = CopyDestinationPath(location: model.title(for: location), directory: directory)
+        return VStack(alignment: .leading, spacing: 0) {
+            copySource
+            CopyDestinationBreadcrumbs(path: path, chooseLocation: {
+                self.location = nil
+                loaded = false
+                message = nil
+            }, openFolder: openFolder)
+            .padding(.top, 10)
+            Text(verbatim: path.current.name)
+                .font(.title.bold()).fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Destination folder, \(path.current.name)")
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("copy-destination")
+                .accessibilityFocused($destinationFocused)
+            if sameParent {
+                Text("Keep Both creates a second copy here. Replacing the source file with itself isn't available.")
+                    .font(.footnote).foregroundStyle(WharfColor.mutedForeground).padding(.top, 8)
+            }
+        }
+        .privacySensitive()
+    }
+
+    @ViewBuilder
+    private func copyFolderRows(availableHeight: CGFloat) -> some View {
+        if loading {
+            ProgressView("Loading Files…").frame(maxWidth: .infinity).padding(.vertical)
+        } else if let message {
+            WharfInlineErrorRow(title: Text(verbatim: message), message: nil) {
+                Button("Reload Folder") { Task { await load() } }.buttonStyle(.wharfRowAction)
+            }
+            .padding(.top, 10)
+        } else if loaded {
+            let folders = destinationFolders
+            if folders.isEmpty {
+                if !primary.showsReadOnlyLine {
+                    CopyEmptyFolder(availableHeight: availableHeight)
+                }
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(folders) { item in
+                        Button { openFolder(joined(directory, item.name)) } label: {
+                            WharfDestinationRow(title: item.name) { WharfFolderGlyph().frame(minWidth: 30) }
+                                .destinationRowLabel().frame(minHeight: 54).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(verbatim: item.name))
+                        .overlay(alignment: .bottom) {
+                            if item.id != folders.last?.id { CopyDivider().padding(.leading, dynamicTypeSize.isAccessibilitySize ? 0 : 44) }
+                        }
+                    }
+                }
+                .padding(.top, 10)
+            }
+        }
+    }
+
     @ViewBuilder
     private var pickerRows: some View {
         if let location {
@@ -552,7 +710,7 @@ struct DestinationPicker: View {
                     downloadSummary
                     if !sampleSource && !primary.showsReadOnlyLine { newFolderButton }
                     if !directory.isEmpty {
-                        Button("Go Up", systemImage: "chevron.up") { openLocalFolder(parent(directory)) }.buttonStyle(.wharfRowAction)
+                        Button("Go Up", systemImage: "chevron.up") { openFolder(parent(directory)) }.buttonStyle(.wharfRowAction)
                     }
                 } else {
                     Button("Choose Another Location") { self.location = nil; loaded = false; message = nil }.buttonStyle(.wharfRowAction)
@@ -592,39 +750,46 @@ struct DestinationPicker: View {
                 }
                 telegramDestinations
             } else {
-                let folders = items.filter { $0.isDir && (!emailSource || EmailCopyAdapter.isSafeLeaf($0.name)) }
+                let folders = destinationFolders
                 ForEach(folders) { item in
                     Button {
                         let path = joined(directory, item.name)
-                        if downloading { openLocalFolder(path) } else { directory = path; Task { await load() } }
+                        if downloading { openFolder(path) } else { directory = path; Task { await load() } }
                     } label: {
                         WharfDestinationRow(title: item.name) { WharfFolderGlyph() }.destinationRowLabel()
                     }
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                 }
                 if loaded && folders.isEmpty {
-                    if downloading { Text("No Folders").foregroundStyle(WharfColor.mutedForeground) }
-                    else { Text("No Folders").foregroundStyle(WharfColor.mutedForeground) }
+                    Text("No Folders").foregroundStyle(WharfColor.mutedForeground)
                 }
             }
             if sameParent && !downloading {
                 Text(plan.action == "move" ? "Choose a different folder. Moving files to their current folder makes no change." : "Keep Both creates a second copy here. Replacing the source file with itself isn't available.").font(.footnote)
             }
         } else if !downloading {
-            Section {
-                Button { choose(.local) } label: {
-                    WharfDestinationRow(title: model.deviceName) { PlaceIconView(icon: model.deviceIcon(), kind: .device) }.destinationRowLabel()
+            locationRows
+        }
+    }
+
+    @ViewBuilder
+    private var locationRows: some View {
+        Section {
+            Button { choose(.local) } label: {
+                WharfDestinationRow(title: model.deviceName) { PlaceIconView(icon: model.deviceIcon(), kind: .device) }.destinationRowLabel()
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+            ForEach(model.pickedFolders) { folder in
+                Button { choose(.folder(folder.id)) } label: {
+                    WharfDestinationRow(title: folder.name) { PlaceIconView(icon: model.placeIcon(folder: folder.id), kind: .files) }.destinationRowLabel()
                 }
                 .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-                ForEach(model.pickedFolders) { folder in
-                    Button { choose(.folder(folder.id)) } label: {
-                        WharfDestinationRow(title: folder.name) { PlaceIconView(icon: model.placeIcon(folder: folder.id), kind: .files) }.destinationRowLabel()
-                    }
-                    .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-                }
-            } header: { WharfSectionHeader("Locations") }
+            }
+        } header: { WharfSectionHeader("Locations") }
+        let connections = model.visibleConnections.filter { accepts(.connection($0.id)) }
+        if !copyDestination || !connections.isEmpty {
             Section {
-                ForEach(model.visibleConnections.filter { accepts(.connection($0.id)) }) { connection in
+                ForEach(connections) { connection in
                     Button { choose(.connection(connection.id)) } label: {
                         WharfDestinationRow(title: connection.name) {
                             PlaceIconView(icon: model.placeIcon(connection: connection), kind: PlaceKind(connection.service))
@@ -637,8 +802,13 @@ struct DestinationPicker: View {
         }
     }
 
+    private func promptForFolder() {
+        newFolderName = ""
+        showNewFolder = true
+    }
+
     private var newFolderButton: some View {
-        Button("New Folder", systemImage: "folder.badge.plus") { newFolderName = ""; showNewFolder = true }
+        Button("New Folder", systemImage: "folder.badge.plus", action: promptForFolder)
             .buttonStyle(.wharfRowAction)
     }
 
@@ -668,7 +838,7 @@ struct DestinationPicker: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func openLocalFolder(_ path: String) {
+    private func openFolder(_ path: String) {
         directory = path
         items = []; loaded = false; loading = true; message = nil
         Task {
@@ -683,7 +853,7 @@ struct DestinationPicker: View {
         location = target; directory = ""; telegramStack = []
         // Do not list messages in any chat until the person selects it.
         telegramRows = []; telegramNext = nil; items = []
-        Task { await load() }
+        if copyDestination { openFolder("") } else { Task { await load() } }
     }
 
     @ViewBuilder
@@ -998,7 +1168,7 @@ struct DestinationPicker: View {
             try await model.mutate(op: "mkdir", location: location, path: joined(destinationDirectory, name), isDir: true)
             directory = joined(destinationDirectory, name)
             await load()
-            if downloading { destinationFocused = true }
+            if downloading || copyDestination { destinationFocused = true }
         } catch {
             loading = false
             creationError = FileText.change(error, fallback: "The folder couldn't be created. Check the name and your access to this location.")

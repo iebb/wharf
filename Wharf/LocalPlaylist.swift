@@ -221,6 +221,14 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
         return saved
     }
 
+    /// Compare an in-memory selection with its Copy source. A playlist
+    /// reference does not need to be playable online at the time it is saved.
+    @MainActor func draftFile(in model: AppModel) -> FileRef? {
+        if let localFile { return localFile }
+        guard case .telegram(let message) = source, draftBinding != nil, isCurrent(in: model) else { return nil }
+        return message.file(named: name, in: model)
+    }
+
     @MainActor func resolve(in model: AppModel) -> PlaylistQueueEntry? {
         if let localFile { return PlaylistQueueEntry(track: self, file: localFile, login: nil) }
         guard case .telegram(let message) = source, isCurrent(in: model), !model.offline,

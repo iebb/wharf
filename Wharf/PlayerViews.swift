@@ -581,7 +581,8 @@ struct NowPlayingView: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(NowPlayingPalette.surface(colorScheme))
         .onAppear { _ = model.localPlaylists }
-        .playlistTrackSheet($playlistRequest, inPlayer: true) { optionsFocused = true }
+        .playlistTrackSheet($playlistRequest, inPlayer: true, receipt: $viewer.playerPlaylistReceipt,
+                            onDismiss: { optionsFocused = true })
         .viewerActions(.nowPlaying)
     }
 
