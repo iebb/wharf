@@ -992,6 +992,11 @@ extension AppModel {
         await gate.release()
         guard !Task.isCancelled, telegramBrowseSession(location) == session, telegramCache.musicImageGeneration == epoch,
               binding.isCurrent(), let cached = telegramCache.musicCovers[key], cached.binding == binding else { return nil }
+        if item.hasSize, !offlinePlayback.entries.isEmpty {
+            let file = FileRef(location: location, directory: directory, name: item.name, size: item.size,
+                               handle: key.handle, modTime: item.modTime, audio: audio)
+            TelegramMusicSave(file: file, in: self)?.rememberCover(cached.image, in: self)
+        }
         return cached.image
     }
 

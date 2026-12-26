@@ -20,6 +20,8 @@ struct OfflinePlaybackEntry: Codable, Identifiable, Equatable, Sendable {
     // still be present after a crash, even with identical digests and dates.
     fileprivate(set) var supersededIDs: [UUID]?
     fileprivate(set) var musicInfo: CachedMusicInfo?
+
+    fileprivate var isCachedMusic: Bool { mediaKind == .audio && scope.hasPrefix(PlayedMusicPolicy.scopePrefix) }
 }
 
 /// One-shot start permit shared by the store and the serial fixture bridge.
@@ -102,16 +104,18 @@ enum OfflinePlaybackStoreError: Error, Equatable {
 final class OfflinePlaybackLease {
     let url: URL
     let entry: OfflinePlaybackEntry
+    fileprivate let token: UUID
     var id: UUID { entry.id }
 
     // Immutable and Sendable so deinit can enqueue release from any executor.
     private nonisolated let releasePin: @MainActor @Sendable () -> Void
     private let validate: @MainActor () throws -> Void
 
-    fileprivate init(url: URL, entry: OfflinePlaybackEntry, validate: @escaping @MainActor () throws -> Void,
+    fileprivate init(url: URL, entry: OfflinePlaybackEntry, token: UUID, validate: @escaping @MainActor () throws -> Void,
                      releasePin: @escaping @MainActor @Sendable () -> Void) {
         self.url = url
         self.entry = entry
+        self.token = token
         self.validate = validate
         self.releasePin = releasePin
     }
@@ -160,6 +164,7 @@ final class OfflinePlaybackStore {
         let scope: String
         let revision: String
         let expectedBytes: Int64?
+        let diskHeadroom: Int64
         let isCapture: Bool
         let onUnclaimedFence: ((UUID) -> Void)?
         var admitted = true
@@ -187,6 +192,14 @@ final class OfflinePlaybackStore {
     private var deleting: Set<UUID> = []
     private var clearRequested = false
     @ObservationIgnored private var pins: [UUID: Set<UUID>] = [:]
+    // Measured separately: a purge or merge must never change the identity
+    // of a playback row or the verified byte count of its audio.
+    @ObservationIgnored private var companionSizes: [UUID: Int64] = [:]
+
+    func retainedSize(of entry: OfflinePlaybackEntry) -> Int64 {
+        let (size, overflow) = entry.byteCount.addingReportingOverflow(companionSizes[entry.id] ?? 0)
+        return overflow ? .max : size
+    }
 
     /// An injected root must be a dedicated cache directory under a trusted, existing parent.
     init(root: URL? = nil, defaults: UserDefaults = .standard,
@@ -216,13 +229,14 @@ final class OfflinePlaybackStore {
 
     func setLimit(_ bytes: Int64) {
         let newLimit = Self.clampedLimit(bytes)
-        if newLimit < limitBytes || newLimit == 0 {
+        let shrinking = newLimit < limitBytes
+        if shrinking || newLimit == 0 {
             captureGeneration = UUID()
             fenceWriter()
         }
         limitBytes = newLimit
         defaults.set(newLimit, forKey: Self.limitKey)
-        reconcile()
+        refresh(trim: true, shrinking: shrinking)
     }
 
     func clear() {
@@ -344,7 +358,7 @@ final class OfflinePlaybackStore {
         }
         active = Writer(reservation: reservation, stageIdentity: stageIdentity, name: name, mediaKind: mediaKind,
                         scope: scope, revision: revision, expectedBytes: expectedBytes,
-                        isCapture: stageExtension != nil, onUnclaimedFence: onUnclaimedFence)
+                        diskHeadroom: diskHeadroom, isCapture: stageExtension != nil, onUnclaimedFence: onUnclaimedFence)
         return reservation
     }
 
@@ -368,7 +382,7 @@ final class OfflinePlaybackStore {
     /// A terminal callback. The transport verifies the digest and closes the file first;
     /// the store separately checks the exact length and file type before atomic publication.
     func finish(_ id: UUID, verifiedBytes: Int64, contentDigest: String? = nil,
-                musicInfo: CachedMusicInfo? = nil) throws -> OfflinePlaybackEntry {
+                musicInfo: CachedMusicInfo? = nil, companion: CachedMusicCompanion? = nil) throws -> OfflinePlaybackEntry {
         guard let writer = active, writer.reservation.id == id else { throw OfflinePlaybackStoreError.cancelled }
         defer { abort(id) } // No-op once the reservation has been consumed by publication.
         guard writer.admitted else { throw OfflinePlaybackStoreError.cancelled }
@@ -384,9 +398,8 @@ final class OfflinePlaybackStore {
         var entry = OfflinePlaybackEntry(id: id, name: writer.name, mediaKind: writer.mediaKind,
                                          byteCount: verifiedBytes, scope: writer.scope, revision: revision,
                                          insertedAt: clock(), lastPlayedAt: nil)
-        if writer.isCapture, writer.mediaKind == .audio, contentDigest != nil, writer.scope.hasPrefix(PlayedMusicPolicy.scopePrefix) {
-            entry.musicInfo = musicInfo
-        }
+        let music = writer.isCapture && contentDigest != nil && entry.isCachedMusic
+        if music { entry.musicInfo = musicInfo }
         let source = writer.reservation.directory
         let destination = entryDirectory(id)
         let victims: [OfflinePlaybackEntry]
@@ -411,7 +424,7 @@ final class OfflinePlaybackStore {
             victims = try evictionPlan(used: used, incoming: verifiedBytes,
                                        allowEviction: writer.expectedBytes != nil, replacing: prior)
             if !prior.isEmpty { entry.supersededIDs = prior.map(\.id) }
-            retainedBytes = victims.reduce(used) { $0 - $1.byteCount } + verifiedBytes
+            retainedBytes = victims.reduce(used) { $0 - retainedSize(of: $1) } + verifiedBytes
             try moveExclusively(writer.reservation.file, to: payload(in: source, name: writer.name))
             try writeIndex(entry, in: source)
             // Same volume, no clobber and no copy fallback. This rename is the commit point:
@@ -438,6 +451,13 @@ final class OfflinePlaybackStore {
         for victim in victims {
             do { try add(discard(victim.id), to: &retainedBytes) }
             catch { cleanupFailed = true }
+        }
+        // Only after committing audio and accounting for pinned victims. An
+        // optional write cannot fail the fill or select another LRU victim.
+        if music, !cleanupFailed, let data = companion?.encoded(for: entry),
+           let file = CachedMusicCompanionFile(in: destination),
+           let updated = install(data, for: id, in: file, replacing: nil, used: retainedBytes, headroom: writer.diskHeadroom) {
+            retainedBytes = updated
         }
         // Unreclaimed bytes cannot fund another stage. Reconcile retries pending deletions;
         // after a process crash it trims the on-disk set back to the retained cap on load.
@@ -466,7 +486,7 @@ final class OfflinePlaybackStore {
         }
         let token = UUID()
         pins[id, default: []].insert(token)
-        return OfflinePlaybackLease(url: url, entry: entry, validate: { [self] in
+        return OfflinePlaybackLease(url: url, entry: entry, token: token, validate: { [self] in
             try requireLayout()
             guard pins[id]?.contains(token) == true,
                   let currentParent = try node(at: directory), currentParent.isPrivateDirectory,
@@ -478,6 +498,86 @@ final class OfflinePlaybackStore {
         }, releasePin: { [self] in
             releasePin(for: id, token: token)
         })
+    }
+
+    /// A retired pin may still play, but a released, foreign or changed
+    /// lease cannot read a companion, including after the I/O suspension.
+    func companion(for lease: OfflinePlaybackLease) async -> CachedMusicCompanion? {
+        let directory = entryDirectory(lease.id)
+        let url = directory.appendingPathComponent(CachedMusicCompanionFile.name)
+        @MainActor func live() -> Bool {
+            !Task.isCancelled && pins[lease.id]?.contains(lease.token) == true && (try? lease.validatedURL()) == lease.url
+        }
+        while lease.entry.isCachedMusic, live(), let item = try? node(at: url), item.isCompanion,
+              let file = CachedMusicCompanionFile(in: directory) {
+            let result = try? await file.load(item.version, for: lease.entry)
+            guard live(), let current = try? node(at: url), current.isCompanion else { return nil }
+            if current.version == item.version { return result }
+            // A partial merge committed while reading. Reopen the new record.
+        }
+        return nil
+    }
+
+    private struct MusicSnapshot {
+        let parent: DirectoryIdentity
+        let audio: LocalTransferVersion
+        let index: LocalTransferVersion
+        let companion: LocalTransferVersion?
+    }
+
+    private func snapshot(of entry: OfflinePlaybackEntry) throws -> MusicSnapshot? {
+        try requireLayout()
+        let directory = entryDirectory(entry.id)
+        guard let parent = try node(at: directory), parent.isPrivateDirectory,
+              let audio = try node(at: payload(in: directory, name: entry.name)),
+              audio.isRegular, audio.singleLink, audio.size == entry.byteCount,
+              let record = try node(at: index(in: directory)), record.isRegular, record.singleLink else { return nil }
+        let extra = try node(at: directory.appendingPathComponent(CachedMusicCompanionFile.name))
+        guard extra?.isCompanion != false, extra?.size == companionSizes[entry.id] else { return nil }
+        return MusicSnapshot(parent: parent.identity, audio: audio.version, index: record.version, companion: extra?.version)
+    }
+
+    /// The caller authorizes the exact recording. Compare-and-retry if a
+    /// concurrent partial merge or LRU update changed the observed files.
+    /// No suspension between the final checks, rename and accounting update.
+    @discardableResult
+    func mergeCompanion(_ companion: CachedMusicCompanion, into entry: OfflinePlaybackEntry) async -> Bool {
+        guard !companion.isEmpty, entry.isCachedMusic else { return false }
+        let generation = captureGeneration
+        @MainActor func visible() -> OfflinePlaybackEntry? {
+            guard !Task.isCancelled, !loadFailed, limitBytes > 0, !clearRequested,
+                  generation == captureGeneration, !deleting.contains(entry.id) else { return nil }
+            return entries.first {
+                $0.id == entry.id && $0.scope == entry.scope && $0.revision == entry.revision && $0.isCachedMusic
+            }
+        }
+        while let current = visible(), let before = try? snapshot(of: current),
+              let file = CachedMusicCompanionFile(in: entryDirectory(current.id)) {
+            let data = try? await file.merging(companion, for: current, index: before.index, previous: before.companion)
+            guard let live = visible(), let now = try? snapshot(of: live),
+                  before.parent == now.parent, before.audio == now.audio else { return false }
+            if now.index != before.index || now.companion != before.companion { continue }
+            guard let data, let used = completedBytes,
+                  let updated = install(data, for: live.id, in: file, replacing: now.companion,
+                                        used: used, headroom: active?.diskHeadroom ?? 0) else { return false }
+            completedBytes = updated
+            return true
+        }
+        return false
+    }
+
+    private func install(_ bytes: Data, for id: UUID, in file: CachedMusicCompanionFile,
+                         replacing previous: LocalTransferVersion?, used: Int64, headroom: Int64) -> Int64? {
+        let size = Int64(bytes.count)
+        let retained = used - (previous?.size ?? 0)
+        // Never spend the allowance or free space promised to an active audio writer.
+        let reserved = active?.reservation.allowance ?? 0
+        let unwritten = reserved - (active?.written ?? 0)
+        guard retained >= 0, retained <= limitBytes - reserved - size,
+              let free = capacity(file.directory), free >= size + unwritten, free - size - unwritten >= headroom,
+              (try? file.install(bytes, replacing: previous)) != nil else { return nil }
+        companionSizes[id] = size
+        return retained + size
     }
 
     func markPlayed(_ id: UUID) {
@@ -567,19 +667,20 @@ final class OfflinePlaybackStore {
         let availableForOld = limitBytes - incoming
         var remaining = used
         var victims = prior
-        for entry in prior where !isPinned(entry.id) { remaining -= entry.byteCount }
+        for entry in prior where !isPinned(entry.id) { remaining -= retainedSize(of: entry) }
         if allowEviction {
             let replaced = Set(prior.map(\.id))
             for entry in entries.reversed() where remaining > availableForOld && !replaced.contains(entry.id) && !isPinned(entry.id) {
                 victims.append(entry)
-                remaining -= entry.byteCount
+                remaining -= retainedSize(of: entry)
             }
         }
         guard remaining <= availableForOld else { throw OfflinePlaybackStoreError.insufficientRoom }
         return victims
     }
 
-    private func refresh(trim: Bool) {
+    private func refresh(trim: Bool, shrinking: Bool = false) {
+        companionSizes.removeAll(keepingCapacity: true)
         var visible: [OfflinePlaybackEntry] = []
         var evicted: Set<UUID> = []
         var retiredBytes: Int64 = 0
@@ -639,17 +740,32 @@ final class OfflinePlaybackStore {
 
             visible.sort(by: Self.moreRecent)
             total = retiredBytes
-            for entry in visible { try add(entry.byteCount, to: &total) }
+            for entry in visible { try add(retainedSize(of: entry), to: &total) }
             if trim && !failed {
                 // Pending bytes still count for admission and display, but will be reclaimed
                 // without evicting additional files. Trim what can go now before deferring pins.
                 var eventualTotal = total - retiredBytes
+                // The store never publishes extras above the retained cap. An
+                // unexpected overage (e.g. an enlarged file found on relaunch)
+                // must not cost a playable song. Explicit limit reductions
+                // still trim whole entries in the usual LRU order.
+                if !shrinking, eventualTotal > limitBytes {
+                    for entry in visible.reversed() where eventualTotal > limitBytes && !isPinned(entry.id) {
+                        guard let size = companionSizes[entry.id] else { continue }
+                        let url = entryDirectory(entry.id).appendingPathComponent(CachedMusicCompanionFile.name)
+                        try removeIfPresent(url)
+                        companionSizes[entry.id] = nil
+                        eventualTotal -= size
+                        total -= size
+                    }
+                }
                 for pinned in [false, true] {
                     for entry in visible.reversed() where eventualTotal > limitBytes && isPinned(entry.id) == pinned {
                         evicted.insert(entry.id)
+                        let size = retainedSize(of: entry)
                         let remaining = try discard(entry.id)
-                        eventualTotal -= entry.byteCount
-                        total -= entry.byteCount
+                        eventualTotal -= size
+                        total -= size
                         try add(remaining, to: &total)
                     }
                 }
@@ -670,6 +786,7 @@ final class OfflinePlaybackStore {
     /// Keep the directory and local URL in place until the last reader releases.
     private func discard(_ id: UUID) throws -> Int64 {
         deleting.insert(id)
+        companionSizes[id] = nil
         let directory = entryDirectory(id)
         let isDirectory = try node(at: directory)?.isDirectory == true
         if isDirectory { try removeIfPresent(index(in: directory)) }
@@ -687,8 +804,14 @@ final class OfflinePlaybackStore {
 
     private func readEntry(_ id: UUID, superseded: inout [String: Set<UUID>]) throws -> OfflinePlaybackEntry? {
         let directory = entryDirectory(id)
-        guard try node(at: directory)?.isDirectory == true,
-              let size = try regularSize(at: index(in: directory)), size > 0, size <= 16_384 else { return nil }
+        guard try node(at: directory)?.isDirectory == true else { return nil }
+        let contents = try children(of: directory)
+        // Unlink a bogus extra first: even a hard link to the index or
+        // payload must not make the real file fail its single-link test.
+        let extra = contents.first { $0.lastPathComponent == CachedMusicCompanionFile.name }
+        let item = extra.flatMap { try? node(at: $0) }
+        if let extra, item?.isCompanion != true { try? removeIfPresent(extra) }
+        guard let size = try regularSize(at: index(in: directory)), size > 0, size <= 16_384 else { return nil }
         let data = try Data(contentsOf: index(in: directory))
         guard let entry = try? JSONDecoder().decode(OfflinePlaybackEntry.self, from: data), entry.id == id,
               Self.validName(entry.name), Self.validScope(entry.scope), Self.validRevision(entry.revision),
@@ -698,10 +821,15 @@ final class OfflinePlaybackStore {
         if let prior = entry.supersededIDs { superseded[entry.scope, default: []].formUnion(prior) }
         let file = payload(in: directory, name: entry.name)
         guard try regularSize(at: file) == entry.byteCount else { return nil }
-        // A promotion contains only these two files. Remove interrupted atomic index-write artifacts.
-        for child in try children(of: directory) where child.lastPathComponent != file.lastPathComponent
+        // Reconciliation only stats the optional file. Hash and parse it
+        // off-main for a specific lease or merge, never for the whole list.
+        for child in contents where child.lastPathComponent != file.lastPathComponent
             && child.lastPathComponent != index(in: directory).lastPathComponent {
-            try removeIfPresent(child)
+            if child == extra {
+                if entry.isCachedMusic, let item, item.isCompanion {
+                    companionSizes[id] = item.size
+                } else { try? removeIfPresent(child) }
+            } else { try removeIfPresent(child) }
         }
         return entry
     }
@@ -773,6 +901,7 @@ final class OfflinePlaybackStore {
         // the parent index (LRU/Clear) must not break a reader's lease.
         let version: LocalTransferVersion
         let owner: uid_t
+        var isCompanion: Bool { isRegular && singleLink && owner == geteuid() && CachedMusicCompanion.fileSizes.contains(size) }
         var isPrivateDirectory: Bool { isDirectory && owner == geteuid() && mode & 0o077 == 0 }
         var isDirectory: Bool { mode & mode_t(S_IFMT) == mode_t(S_IFDIR) }
         var isRegular: Bool { mode & mode_t(S_IFMT) == mode_t(S_IFREG) }

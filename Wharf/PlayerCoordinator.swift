@@ -297,6 +297,7 @@ final class LyricsCoordinator: ObservableObject {
         let metadata: LyricsMetadata
         let offline: Bool
         let sync: LyricSyncSource?
+        let cached: (@MainActor () async -> TrackLyrics?)?
     }
 
     init(preferences: LyricsPreferences = .shared, provider: LRCLIBProvider = LRCLIBProvider()) {
@@ -334,9 +335,10 @@ final class LyricsCoordinator: ObservableObject {
     /// `spec` is rooted at the audio file's containing directory, exactly like
     /// StreamSession.open; `name` is the listed file name and is used only to
     /// read the same-folder sidecar through the engine, never sent online.
-    func start(asset: AVURLAsset, spec: EngineSpec, name: String, metadata: LyricsMetadata, offline: Bool = false, sync: LyricSyncSource? = nil) {
+    func start(asset: AVURLAsset, spec: EngineSpec, name: String, metadata: LyricsMetadata, offline: Bool = false, sync: LyricSyncSource? = nil,
+               cached: (@MainActor () async -> TrackLyrics?)? = nil) {
         cancel()
-        context = Context(asset: asset, spec: spec, name: name, metadata: metadata, offline: offline, sync: sync)
+        context = Context(asset: asset, spec: spec, name: name, metadata: metadata, offline: offline, sync: sync, cached: cached)
         reload()
     }
 
@@ -357,7 +359,11 @@ final class LyricsCoordinator: ObservableObject {
             let local: TrackLyrics?
             if let embedded {
                 local = TrackLyrics(contents: embedded, source: "Song file")
+            } else if context.spec.kind == "telegram", let saved = await context.cached?() {
+                guard !Task.isCancelled, generation == id else { return }
+                local = saved
             } else {
+                guard !Task.isCancelled, generation == id else { return }
                 let text = await Self.sidecar(spec:context.spec, name:context.name, offline:context.offline)
                 guard !Task.isCancelled, generation == id else {return}
                 local = text.map { TrackLyrics(contents:$0, source:"Lyrics file") }

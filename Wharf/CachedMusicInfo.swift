@@ -33,16 +33,22 @@ struct CachedMusicInfo: Codable, Equatable, Sendable {
     static func make(tags: AudioTags?, observed: SongMetadata?, duration: Double) -> Self {
         let title = label(tags?.title) ?? label(observed?.title)
         let artist = label(tags?.artist) ?? label(observed?.artist)
-        var thumbnail: Data?
-        for bytes in [tags?.artwork, observed?.artwork].compactMap({ $0 }) {
-            guard !Task.isCancelled else { break }
-            for edge in [160, 112, 80] {
-                guard let data = MusicArtwork.thumbnail(bytes, pixels: edge) else { break }
-                if data.count <= pictureLimit { thumbnail = data; break }
-            }
-            if thumbnail != nil { break }
-        }
+        let thumbnail = makeThumbnail(tags?.artwork) ?? makeThumbnail(observed?.artwork)
         return Self(title: title, artist: artist, duration: duration.isFinite && duration > 0 && duration < 1_000_000_000 ? duration : nil,
                     thumbnail: thumbnail)
+    }
+
+    func fillingThumbnail(from cover: Data) -> Self {
+        guard thumbnail == nil, let small = Self.makeThumbnail(cover) else { return self }
+        return Self(title: title, artist: artist, duration: duration, thumbnail: small, sourceVersion: sourceVersion)
+    }
+
+    private static func makeThumbnail(_ bytes: Data?) -> Data? {
+        guard let bytes else { return nil }
+        for edge in [160, 112, 80] {
+            guard let data = MusicArtwork.thumbnail(bytes, pixels: edge) else { break }
+            if data.count <= pictureLimit { return data }
+        }
+        return nil
     }
 }

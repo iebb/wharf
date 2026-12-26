@@ -477,7 +477,7 @@ private struct CachedMusicContents: View {
             }
         } else {
             WharfEmptyState("No Cached Music", systemImage: "headphones",
-                            description: Text("Open a Telegram chat in Wharf. In a track’s menu, choose Cache for Offline Playback."))
+                            description: Text("Add a Telegram track to a local playlist or choose Cache for Offline Playback in the track’s menu."))
         }
     }
 
