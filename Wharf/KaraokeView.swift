@@ -1,12 +1,22 @@
 import SwiftUI
 import UIKit
 
+enum KaraokePalette {
+    static let base = Color(WharfColor.hex(0x10182A))
+    static let past = Color(WharfColor.hex(0xBDC2D9))
+    static let next = Color(WharfColor.hex(0xE3E8FA))
+    static let accent = Color(WharfColor.hex(0xA3D7FF))
+}
+
 /// A second presentation of Now Playing, not a new player or lyric session.
 struct KaraokeView: View {
     @ObservedObject var lyrics: LyricsCoordinator
     @EnvironmentObject private var playback: PlaybackController
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ScaledMetric(relativeTo: .subheadline) private var artistSize: CGFloat = 14
 
     private var content: KaraokeContent {
         guard !playback.hasVideo, !playback.isPlayingEmail else { return .unavailable }
@@ -19,13 +29,15 @@ struct KaraokeView: View {
         GeometryReader { bounds in
             let compact = bounds.size.height < 480
             let inline = compact && bounds.size.width >= 520
-            VStack(spacing: compact ? 2 : 12) {
-                header(compact: compact)
+            let showArt = !compact && (!typeSize.isAccessibilitySize || bounds.size.width >= 520)
+            VStack(spacing: 0) {
+                header(state, showArt: showArt, compact: compact)
+                    .padding(.bottom, compact ? 4 : 18)
                 Group {
                     switch state {
                     case .ready(let value):
                         let cue = KaraokeCue(value, at: playback.lyricPosition, ended: playback.lyricsAtEnd)
-                        LoadedLyricsPanel(value: value, sharesPlayerScroll: false, karaoke: cue)
+                        LoadedLyricsPanel(value: value, sharesPlayerScroll: false, topInset: 0, karaoke: cue)
                             .id(playback.itemID)
                     case .waiting:
                         if playback.nowPlayingStatus.wait == nil {
@@ -38,19 +50,23 @@ struct KaraokeView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                let controls = inline ? AnyLayout(HStackLayout(spacing: 24)) : AnyLayout(VStackLayout(spacing: 6))
+                let controls = inline ? AnyLayout(HStackLayout(spacing: 24)) : AnyLayout(VStackLayout(spacing: 12))
                 controls {
-                    PlaybackScrubber()
+                    PlaybackScrubber(karaoke: true)
                     PlaybackTransport(tracksOnly: true)
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.vertical, compact ? 2 : 12)
-            .padding(.horizontal, bounds.size.width < 360 ? 16 : 24)
+            .padding(.top, compact ? 2 : 9)
+            .padding(.bottom, compact ? 2 : 11)
+            .padding(.horizontal, bounds.size.width < 350 ? 16 : 24)
             .frame(maxWidth: 820)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background { NowPlayingPalette.surface(scheme).ignoresSafeArea() }
+        .background { backdrop.ignoresSafeArea() }
+        .preferredColorScheme(.dark)
+        .foregroundStyle(.white)
+        .tint(.white)
         .accessibilityAction(.escape) { dismiss() }
         // A skip to a track with no words belongs in Lyrics, which already
         // handles instrumental, unavailable and retry states.
@@ -59,13 +75,36 @@ struct KaraokeView: View {
         }
     }
 
-    private func header(compact: Bool) -> some View {
-        HStack(spacing: 12) {
-            MusicSleeve(image: playback.artwork, side: 40, radius: 8)
+    private var backdrop: some View {
+        KaraokePalette.base.overlay {
+            if let image = playback.artwork, !reduceTransparency, contrast != .increased {
+                GeometryReader { bounds in
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: bounds.size.width, height: bounds.size.height)
+                        .scaleEffect(1.25)
+                        .blur(radius: 64, opaque: true)
+                        .overlay {
+                            LinearGradient(colors: [Color(WharfColor.hex(0x080E21)).opacity(0.69),
+                                                    Color(WharfColor.hex(0x050C1C)).opacity(0.72),
+                                                    Color(WharfColor.hex(0x070E21)).opacity(0.82)],
+                                           startPoint: .top, endPoint: .bottom)
+                        }
+                        .clipped()
+                }
+            }
+        }
+        .transaction { $0.animation = nil }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func header(_ state: KaraokeContent, showArt: Bool, compact: Bool) -> some View {
+        HStack(spacing: 10) {
+            if showArt { MusicSleeve(image: playback.artwork, side: 46, radius: 8) }
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: playback.title).font(.headline)
+                Text(verbatim: playback.title).font(.callout.weight(.semibold))
                 if !compact, let artist = playback.artist, !artist.isEmpty {
-                    Text(verbatim: artist).font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
+                    Text(verbatim: artist).font(.system(size: artistSize)).foregroundStyle(KaraokePalette.next)
                 }
             }
             .lineLimit(1)
@@ -74,11 +113,15 @@ struct KaraokeView: View {
             .accessibilityLabel(Text(verbatim: [playback.title, playback.artist].compactMap { $0 }.joined(separator: ", ")))
             .accessibilityValue(Text(verbatim: playback.nowPlayingStatus.wait ?? playback.playerStateLabel ?? ""))
             .accessibilityAddTraits(.isHeader)
+            if case .ready(let value) = state {
+                options(for: value).id(playback.itemID)
+            }
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 23, weight: .medium))
                     .frame(width: 44, height: 44)
-                    .background(Color(.tertiarySystemFill), in: Circle())
+                    .background(reduceTransparency || contrast == .increased ? Color(WharfColor.hex(0x31394D)) : .white.opacity(0.12), in: Circle())
+                    .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -88,57 +131,63 @@ struct KaraokeView: View {
         }
         .fixedSize(horizontal: false, vertical: true)
     }
+
+    private func options(for value: TrackLyrics) -> some View {
+        let item = playback.itemID
+        return Menu {
+            if let saved = value.savedSync, !playback.isOfflinePlayback {
+                LyricTimingChoice(saved: saved) { enabled in
+                    guard playback.itemID == item, lyrics.state == .loaded(value) else { return }
+                    lyrics.setSynced(enabled)
+                }
+                .disabled(lyrics.syncPhase == .changing)
+            }
+            Button("Copy Original Lyrics", systemImage: "doc.on.doc") {
+                guard playback.itemID == item, content == .ready(value) else { return }
+                UIPasteboard.general.string = value.original.text
+            }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 19, weight: .semibold))
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Lyrics Options")
+    }
 }
 
-/// Use exactly the same TextKit layout for every position of the underline,
-/// including inter-word rests. A word change must never rewrap the line.
-struct KaraokeLine: View {
-    let lyric: LyricWordText
-    let range: NSRange?
-    let ink: Color
-    let current: Bool
-    let next: Bool
-    let timed: Bool
-    let time: Double?
-    let seek: (Double) -> Void
-    @Environment(\.verticalSizeClass) private var verticalSize
-    @Environment(\.horizontalSizeClass) private var horizontalSize
-    @ScaledMetric(relativeTo: .title2) private var headline: CGFloat = 36
-    @ScaledMetric(relativeTo: .title2) private var other: CGFloat = 25
-
-    private var pointSize: CGFloat {
-        let scale: CGFloat = verticalSize == .compact ? 0.85 : horizontalSize == .regular ? 1.25 : 1
-        if current { return headline * scale }
-        if !timed { return headline * 0.84 * scale }
-        return other * (next ? 1.15 : 1) * scale
-    }
-
-    var body: some View {
-        if let time {
-            Button { seek(time) } label: { text.contentShape(Rectangle()) }
-                .buttonStyle(.plain)
-                .accessibilityLabel(label)
-                .accessibilityHint("Seeks to \(PlaybackSpeech.duration(time)).")
-                .contextMenu {
-                    Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = lyric.source }
-                }
-        } else {
-            text.accessibilityElement(children: .ignore).accessibilityLabel(label)
+/// Style only. Tracking, accessibility adjustments, seek commits and transport
+/// intent all remain with the same native controls as ordinary Now Playing.
+@MainActor enum KaraokeControls {
+    static func style(_ slider: UISlider) {
+        let thumb = UIGraphicsImageRenderer(size: CGSize(width: 14, height: 14)).image { context in
+            UIColor.white.setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: 0, y: 0, width: 14, height: 14))
         }
+        func track(alpha: CGFloat) -> UIImage {
+            UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in
+                UIColor.white.withAlphaComponent(alpha).setFill()
+                UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: 7, height: 5), cornerRadius: 2.5).fill()
+            }.resizableImage(withCapInsets: UIEdgeInsets(top: 0, left: 3, bottom: 0, right: 3))
+        }
+        slider.setThumbImage(thumb, for: .normal)
+        slider.setMinimumTrackImage(track(alpha: 1), for: .normal)
+        slider.setMaximumTrackImage(track(alpha: 0.25), for: .normal)
     }
 
-    private var text: some View {
-        LyricRubyText(line: lyric, range: range, ink: timed ? ink : .primary,
-                      weight: current ? .bold : next ? .semibold : .medium,
-                      selectable: time == nil, scaledFontSize: pointSize)
-            .allowsHitTesting(time == nil)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-    }
-
-    private var label: Text {
-        if current { return Text("Now: \(lyric.accessibilityLabel)") }
-        if next { return Text("Next line: \(lyric.accessibilityLabel)") }
-        return lyric.accessibilityLabel
+    @ViewBuilder static func icon(_ symbol: String) -> some View {
+        if symbol == "play.circle.fill" || symbol == "pause.circle.fill" {
+            let play = symbol == "play.circle.fill"
+            Image(systemName: play ? "play.fill" : "pause.fill")
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(KaraokePalette.base)
+                .offset(x: play ? 1.5 : 0)
+                .frame(width: 65, height: 65)
+                .background(.white, in: Circle())
+        } else {
+            Image(systemName: symbol).font(.system(size: 31, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
     }
 }

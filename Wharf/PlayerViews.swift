@@ -338,11 +338,13 @@ private struct PlaybackPositionSlider: UIViewRepresentable {
     let item: UUID
     let elapsed: Double
     let total: Double
+    let karaoke: Bool
     let preview: (UUID, Double?) -> Void
     let commit: (UUID, Double) -> Void
 
     func makeUIView(context: Context) -> UISlider {
         let control = UISlider()
+        if karaoke { KaraokeControls.style(control) }
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
         control.addTarget(context.coordinator, action: #selector(Coordinator.change), for: .valueChanged)
         control.addTarget(context.coordinator, action: #selector(Coordinator.finish), for: [.touchUpInside, .touchUpOutside])
@@ -376,6 +378,8 @@ private struct PlaybackTimeRow: View {
     let elapsed: Double
     let total: Double
     let wait: String?
+    let karaoke: Bool
+    @ScaledMetric(relativeTo: .footnote) private var karaokeSize: CGFloat = 14
 
     // Read the actual gap after both native clocks have taken their ideal widths.
     // The overlay never participates in sizing the time row or the transport.
@@ -396,7 +400,7 @@ private struct PlaybackTimeRow: View {
                 Text("−\(PlaybackText.time(total - elapsed))").monospacedDigit().fixedSize().accessibilityHidden(true)
             }
         }
-        .font(.footnote)
+        .font(karaoke ? .system(size: karaokeSize) : .footnote)
         .frame(minHeight: 18)
         .overlayPreferenceValue(ClockGap.self) { anchor in
             if let wait, let anchor {
@@ -871,6 +875,7 @@ struct NowPlayingView: View {
 /// The native scrubber is shared by Now Playing and its full-screen lyric reader.
 /// Preview is local to each surface; only touch-up changes the player position.
 struct PlaybackScrubber: View {
+    var karaoke = false
     @EnvironmentObject private var playback: PlaybackController
     @Environment(\.colorScheme) private var colorScheme
     @State private var scrubbing: Double?
@@ -882,7 +887,7 @@ struct PlaybackScrubber: View {
         let adjustable = playback.phase == .ready && playback.seekable && total > 0
         return VStack(spacing: 4) {
             if total > 0, total.isFinite {
-                PlaybackPositionSlider(item: id, elapsed: playback.elapsed, total: total) { item, target in
+                PlaybackPositionSlider(item: id, elapsed: playback.elapsed, total: total, karaoke: karaoke) { item, target in
                     if item == playback.itemID { scrubbing = target }
                 } commit: { item, target in
                     guard item == playback.itemID else { return }
@@ -906,8 +911,8 @@ struct PlaybackScrubber: View {
                     .accessibilityLabel("Playback Position")
                     .accessibilityValue(Text(verbatim: PlaybackText.time(value)))
             }
-            PlaybackTimeRow(elapsed: value, total: total, wait: playback.nowPlayingStatus.wait)
-                .foregroundStyle(NowPlayingPalette.detail(colorScheme))
+            PlaybackTimeRow(elapsed: value, total: total, wait: playback.nowPlayingStatus.wait, karaoke: karaoke)
+                .foregroundStyle(karaoke ? KaraokePalette.next : NowPlayingPalette.detail(colorScheme))
             if playback.phase == .ready && !playback.seekable {
                 Text("Seeking isn't available for this file.").font(.footnote)
                     .foregroundStyle(NowPlayingPalette.detail(colorScheme))
@@ -923,7 +928,7 @@ struct PlaybackTransport: View {
 
     var body: some View {
         if tracksOnly {
-            HStack(spacing: 24) { previousControl; playControl; nextControl }
+            HStack(spacing: 37) { previousControl; playControl; nextControl }
         } else if dynamicTypeSize.isAccessibilitySize {
             twoRowTransport
         } else {
@@ -984,11 +989,15 @@ struct PlaybackTransport: View {
 
     private func control(_ symbol: String, label: Text, size: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size == 64 ? 56 : (size == 56 ? 24 : 21), weight: .medium))
-                .foregroundStyle(size == 44 ? WharfColor.mutedForeground : Color.primary)
-                .frame(width: size, height: size)
-                .contentShape(Rectangle())
+            if tracksOnly {
+                KaraokeControls.icon(symbol)
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: size == 64 ? 56 : (size == 56 ? 24 : 21), weight: .medium))
+                    .foregroundStyle(size == 44 ? WharfColor.mutedForeground : Color.primary)
+                    .frame(width: size, height: size)
+                    .contentShape(Rectangle())
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

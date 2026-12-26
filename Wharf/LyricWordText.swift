@@ -144,12 +144,14 @@ struct LyricRubyText: UIViewRepresentable {
     let selectable: Bool
     let plain: Bool
     private let scaledFontSize: CGFloat?
+    private let karaoke: Bool
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 22
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 17
     @Environment(\.displayScale) private var scale
 
     init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool,
-         plain: Bool = false, scaledFontSize: CGFloat? = nil) {
+         plain: Bool = false, scaledFontSize: CGFloat? = nil, karaoke: Bool = false) {
+        self.karaoke = karaoke
         self.line = line
         self.range = line.validatedRange(range)
         self.ink = ink
@@ -163,9 +165,14 @@ struct LyricRubyText: UIViewRepresentable {
         let font: UIFont
         let ruby: [LyricWordText.Ruby]
         let ink, accent: UIColor
+        let thickness: CGFloat
         let range: NSRange?
         let selectable: Bool
         let scale: CGFloat
+    }
+
+    private final class ReadingAttachment: NSTextAttachment {
+        var baseWidth: CGFloat = 0
     }
 
     final class Reader: UITextView {
@@ -239,11 +246,23 @@ struct LyricRubyText: UIViewRepresentable {
                     anchor += 1
                 }
                 let baseline = rect.minY + layout.location(forGlyphAt: anchor).y + shift + offsetY
-                let top = min(ceil((baseline + descent + 2) * scale) / scale, height - 3)
+                let top = min(ceil((baseline + descent + 2) * scale) / scale, height - style.thickness - 1)
                 guard top >= 0 else { return }
                 func draw(_ box: CGRect) {
                     guard box.width > 0, box.width.isFinite else { return }
-                    path.addRect(CGRect(x: box.minX + offsetX, y: top, width: box.width, height: 2))
+                    path.addRect(CGRect(x: box.minX + offsetX, y: top, width: box.width, height: style.thickness))
+                }
+                // An unusually long reading can make the attachment wider than
+                // the sung base. The rule belongs to the base advance only.
+                if segment.length == 1 {
+                    let index = layout.characterIndexForGlyph(at: segment.location)
+                    if index < storage.length,
+                       let group = storage.attribute(.attachment, at: index, effectiveRange: nil) as? ReadingAttachment,
+                       group.baseWidth > 0, group.baseWidth.isFinite {
+                        let box = layout.boundingRect(forGlyphRange: segment, in: container)
+                        draw(box.insetBy(dx: max(0, (box.width - group.baseWidth) / 2), dy: 0))
+                        return
+                    }
                 }
                 // A bidi run can have multiple visual intervals. Some TextKit
                 // attachment runs have glyph bounds but no selection rectangles.
@@ -291,8 +310,8 @@ struct LyricRubyText: UIViewRepresentable {
         }
         let font = UIFont.systemFont(ofSize: scaledFontSize ?? (plain ? bodySize : titleSize), weight: weight)
         let color = resolved(ink)
-        let accent = resolved(WharfColor.accent)
-        let style = Style(font: font, ruby: line.ruby, ink: color, accent: accent, range: range,
+        let accent = resolved(karaoke ? KaraokePalette.accent : LyricsInk.action)
+        let style = Style(font: font, ruby: line.ruby, ink: color, accent: accent, thickness: karaoke ? 3 : 2, range: range,
                           selectable: selectable, scale: scale)
         // Don't invalidate text selection or rebuild Core Text runs at clock frequency.
         let sameLine = view.line?.source.utf8.elementsEqual(line.source.utf8) == true
@@ -362,7 +381,11 @@ struct LyricRubyText: UIViewRepresentable {
         guard size.width > 0, size.width * scale <= 4096, size.height * scale <= 1024 else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
-        let attachment = NSTextAttachment()
+        let attachment = ReadingAttachment()
+        let baseLine = CTLineCreateWithAttributedString(NSAttributedString(string: base, attributes: [
+            .font: font, NSAttributedString.Key(kCTLanguageAttributeName as String): "ja"
+        ]) as CFAttributedString)
+        attachment.baseWidth = CGFloat(CTLineGetTypographicBounds(baseLine, nil, nil, nil))
         attachment.image = UIGraphicsImageRenderer(size: size, format: format).image { context in
             let cg = context.cgContext
             cg.textMatrix = .identity
