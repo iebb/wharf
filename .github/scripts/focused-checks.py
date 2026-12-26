@@ -26,6 +26,13 @@ SUITES = {
 MESSAGE = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['head_commit']['message']
 PLAYER_ONLY = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [player-only] [no-app]')
 PLAYER_METHODS = {'testOpeningPlayer': 'L', 'testOpeningPlayerXXXL': 'XXXL'}
+SEARCH_PREFIX = 'Playlist checks: [cached-search]'
+CACHED_SEARCH = TOPIC == 'Playlist' and MESSAGE.startswith(SEARCH_PREFIX)
+SEARCH_METHODS = {
+    'testSearch100': {f'CachedSearch-100-{stage}' for stage in (
+        '01-entry', '02-artist', '03-title', '04-empty', '05-cleared', '06-confirm', '07-removed', '08-playing')},
+    'testSearch135': {'CachedSearch-135-01-entry', 'CachedSearch-135-03-title', 'CachedSearch-135-04-empty'},
+}
 CACHE = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [cache]')
 COMBINED = TOPIC == 'Playlist' and MESSAGE.startswith('Playlist checks: [combined] [music]')
 MUSIC = COMBINED or (TOPIC == 'Directory' and MESSAGE.startswith('Directory checks: [music]'))
@@ -50,6 +57,11 @@ SAVE_METHODS = {
     ),
 }
 COLD = CACHE or (MUSIC and sys.argv[1:] == ['cold'])
+if CACHED_SEARCH:
+    SUITES[TOPIC] = {
+        'app': ('CachedMusicSearchTests',),
+        'ui': ('CachedMusicSearchScreens',),
+    }
 if MUSIC:
     SUITES[TOPIC] = {
         'app': ('PlayerSectionTests', 'TelegramMusicCacheTests', 'TelegramMusicOwnerTests',
@@ -71,8 +83,14 @@ def build(*args):
     # Only the build phase may feed the existing public compiler diagnostic filter.
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if result.returncode:
-        subprocess.run(['bash', '.github/scripts/wifi-guards.sh', 'compile'], input=result.stdout,
-                       stderr=subprocess.DEVNULL)
+        diagnostics = subprocess.run(['bash', '.github/scripts/wifi-guards.sh', 'compile'], input=result.stdout,
+                                     stdout=subprocess.PIPE if CACHED_SEARCH else None, stderr=subprocess.DEVNULL)
+        if CACHED_SEARCH:
+            # Only the filter's fixed categories and tracked coordinates, not its word summaries.
+            for line in diagnostics.stdout.decode('ascii', errors='replace').splitlines():
+                if re.fullmatch(r'(?:[A-Za-z0-9_+-]+\.(?:swift|go|h):[0-9]{1,7}(?::[0-9]{1,7})?: )?'
+                                r'(?:fatal )?error: [a-z -]{1,64}', line):
+                    print(line, flush=True)
         raise SystemExit('Compilation failed')
 
 
@@ -189,11 +207,13 @@ def verify(result, suites, target):
         if len(parents) != 1:
             raise SystemExit('Unexpected test suite')
         suite, = parents
-        if PLAYER_ONLY:
+        if PLAYER_ONLY or CACHED_SEARCH:
             names = {unquote(node[key]).split('/')[-1].removesuffix('()')
                      for key in ('nodeIdentifier', 'nodeIdentifierURL') if node.get(key)}
-            if children or len(names) != 1 or not names.issubset(PLAYER_METHODS):
+            if PLAYER_ONLY and (children or len(names) != 1 or not names.issubset(PLAYER_METHODS)):
                 raise SystemExit('Unexpected player test or repetition')
+            if CACHED_SEARCH and (children or len(names) != 1 or not all(n.startswith('test') for n in names)):
+                raise SystemExit('Unexpected cached search test or repetition')
             methods[suite].update(names)
         if suite in SAVE_METHODS:
             label = ' '.join(node.get(key) or '' for key in ('name', 'nodeIdentifier', 'nodeIdentifierURL'))
@@ -218,7 +238,15 @@ def verify(result, suites, target):
     if PLAYER_ONLY and (methods != {'LocalPlaylistScreens': set(PLAYER_METHODS)} or cases != 2
                         or summary['passedTests'] != 2 or summary['totalTestCount'] != 2):
         return False
-    if MUSIC and not COLD:
+    if CACHED_SEARCH:
+        suite, = suites
+        required = 6 if target == 'WharfTests' else len(SEARCH_METHODS)
+        if target == 'HomeShareCaptures' and methods[suite] != set(SEARCH_METHODS):
+            return False
+        if not (len(methods[suite]) == cases == passed[suite] == summary['passedTests']
+                == summary['totalTestCount'] == required):
+            return False
+    elif MUSIC and not COLD:
         if CONTROL:
             return (cases == 2 and summary['failedTests'] == 2 and not summary['passedTests']
                     and not summary['skippedTests'] and not summary.get('expectedFailures', 0)
@@ -278,6 +306,8 @@ def player_frames(size):
 
 def screens(result, suites):
     source = TEMP / ('ColdAttachments' if COLD else 'FocusedAttachments')
+    if CACHED_SEARCH and (source.exists() or source.is_symlink()):
+        raise SystemExit('Expected a fresh cached search attachment export')
     export = subprocess.run(['xcrun', 'xcresulttool', 'export', 'attachments', '--path', result,
                              '--output-path', source], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     manifest = source / 'manifest.json'
@@ -285,8 +315,9 @@ def screens(result, suites):
         print('No attachment manifest')
         return False
     output = TEMP / 'WharfExamples'
-    output.mkdir(exist_ok=not PLAYER_ONLY)
-    player_files = set()
+    strict_frames = PLAYER_ONLY or CACHED_SEARCH
+    output.mkdir(exist_ok=not strict_frames)
+    frame_files = set()
     valid_frames = True
     labels = set()
     seen = set()
@@ -298,7 +329,11 @@ def screens(result, suites):
         suite = parts[-2].removeprefix('HomeShareCaptures.')
         if suite not in suites:
             continue
-        if PLAYER_ONLY:
+        if CACHED_SEARCH:
+            allowed_frames = SEARCH_METHODS.get(unquote(parts[-1]).removesuffix('()'))
+            if not allowed_frames:
+                continue
+        elif PLAYER_ONLY:
             size = PLAYER_METHODS.get(unquote(parts[-1]).removesuffix('()'))
             if not size:
                 continue
@@ -320,20 +355,26 @@ def screens(result, suites):
                         'local done noWindow timeout seedFailed sourceFailed external denied provider fileRPC '
                         'publicationFailed unreadable unavailable notHittable').split():
                     print('Offline checkpoint: ' + checkpoint[1])
+            name = item.get('suggestedHumanReadableName') or ''
             match = re.fullmatch(r'WharfExample-([A-Za-z0-9][A-Za-z0-9_-]{0,79}?)(?:_\d+_[A-Fa-f0-9-]+)?\.(png|jpe?g)',
-                                 item.get('suggestedHumanReadableName') or '')
+                                 name)
             filename = item.get('exportedFileName') or ''
             if not match or not filename or Path(filename).name != filename:
+                if CACHED_SEARCH and name.startswith('WharfExample-'):
+                    valid_frames = False
                 continue
             image = source / filename
             if image.is_symlink() or not image.is_file():
+                if CACHED_SEARCH:
+                    valid_frames = False
                 continue
             label, ext = match.groups()
-            if PLAYER_ONLY:
-                if label not in allowed_frames or label in labels or filename in player_files:
+            if strict_frames:
+                file_id = image.stat().st_ino if CACHED_SEARCH else filename
+                if label not in allowed_frames or label in labels or file_id in frame_files:
                     valid_frames = False
                     continue
-                player_files.add(filename)
+                frame_files.add(file_id)
             if COLD and label not in {'Offline-' + key for key in ('01-Telegram-actions', '03-Cached-Music',
                         '04-Download-action', '05-Download-To', '08-Empty-cache', '09-On-My-iPhone',
                         'cache-advancing', 'document-advancing')}:
@@ -341,15 +382,25 @@ def screens(result, suites):
             signature = b'\x89PNG\r\n\x1a\n' if ext == 'png' else b'\xff\xd8\xff'
             with image.open('rb') as stream:
                 if not stream.read(8).startswith(signature):
+                    if CACHED_SEARCH:
+                        valid_frames = False
                     continue
             count += 1
             shutil.copyfile(image, output / f'WharfExample-{count:02d}-{label}.{ext}')
             labels.add(label)
             seen.add(suite)
     print(f'Validated example screens: {count}')
+    # Only known fictional screens from the correct method may be inspected.
+    # A later assertion can fail without discarding an earlier valid capture;
+    # a partial set never passes the check.
+    if CACHED_SEARCH and (export.returncode or not valid_frames):
+        return False
     if count:
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             print('screens=true', file=outputs)
+    if CACHED_SEARCH and labels != set.union(*SEARCH_METHODS.values()):
+        print('Expected all 11 distinct cached search screens from their designated tests')
+        return False
     if PLAYER_ONLY and (not valid_frames or count != 22 or labels != player_frames('L') | player_frames('XXXL')):
         return False
     if MUSIC and not COLD:
@@ -420,7 +471,9 @@ def simulator(lane):
         if SAVES and lane == 'app':
             selected = [f'-only-testing:{target}/{suite}/{method}' for suite, methods in SAVE_METHODS.items()
                         for method in methods]
-        if COLD and lane == 'ui':
+        if CACHED_SEARCH and lane == 'ui':
+            selected = [f'-only-testing:{target}/CachedMusicSearchScreens/{method}' for method in SEARCH_METHODS]
+        elif COLD and lane == 'ui':
             selected = [f'-only-testing:{target}/OfflineMusicScreens/testColdCopies']
         elif lane == 'ui' and (MUSIC or TOPIC == 'Playlist'):
             selected = [f'-only-testing:{target}/LocalPlaylistScreens/{method}' for method in PLAYER_METHODS]
@@ -471,7 +524,13 @@ try:
             raise SystemExit('Unexpected test selection')
         subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True)
         print('Independent simulator: ' + ('Play then upgrade' if lane == 'app' else 'player and deletion'), flush=True)
-    if TOPIC == 'Playlist' and MESSAGE.lower().startswith('playlist checks: [player-only]'):
+    if TOPIC == 'Playlist' and MESSAGE.lower().startswith(SEARCH_PREFIX.lower()):
+        # Keep this opt-in separate from overlays and the ordinary playlist selection.
+        if (not CACHED_SEARCH or sys.argv[1:] not in (['app'], ['ui']) or os.getenv('GITHUB_RUN_ATTEMPT') != '1'
+                or os.getenv('GITHUB_REF') != 'refs/heads/ci/wharf-public-6463'):
+            raise SystemExit('Expected the initial cached search app or UI selection on the test branch')
+        simulator(lane)
+    elif TOPIC == 'Playlist' and MESSAGE.lower().startswith('playlist checks: [player-only]'):
         # One initial UI job only. Do not fall back to a broader selection on a malformed opt-in.
         if not PLAYER_ONLY or sys.argv[1:] != ['ui'] or os.getenv('GITHUB_RUN_ATTEMPT') != '1':
             raise SystemExit('Expected the initial player-only UI selection')

@@ -1,28 +1,30 @@
 #if DEBUG && targetEnvironment(simulator)
 import AVFoundation
+import CryptoKit
 import SwiftUI
 import WharfTelegram
 
 /// One isolated installation per UI test. A second launch uses the same files
 /// and owner, but no listing, queue, player or in-memory rendition survives.
 struct DebugPlaylistSample: Sendable {
+    private enum Mode: String, Sendable { case playing, paused, music, cached }
+
     static let launch: Self? = {
         let environment = ProcessInfo.processInfo.environment
-        guard let mode = environment["WHARF_SAMPLE_PLAYLIST"], ["playing", "paused", "music"].contains(mode),
+        guard let mode = environment["WHARF_SAMPLE_PLAYLIST"].flatMap(Mode.init(rawValue:)),
               let key = environment["WHARF_SAMPLE_PLAYLIST_ROOT"], let id = UUID(uuidString: key) else { return nil }
-        return Self(id: id, playing: mode != "music", paused: mode == "paused")
+        return Self(id: id, mode: mode)
     }()
 
     private let id: UUID
-    private let playing: Bool
-    private let paused: Bool
+    private let mode: Mode
     private var root: URL { URL.temporaryDirectory.appending(path: "PlaylistSamples/\(id.uuidString)", directoryHint: .isDirectory) }
     private static let artist = "Quay Lines"
     private static let folder = TelegramFolder(peer: TelegramPeer(kind: .basicGroup, id: 9))
     private static let first = Message(id: 1, title: "Lantern Row", seconds: 150, allowed: true)
     private static let next = Message(id: 2, title: "Crosswind", seconds: 135, allowed: false)
 
-    static func isolatedPlayer() -> Self { Self(id: UUID(), playing: true, paused: false) }
+    static func isolatedPlayer() -> Self { Self(id: UUID(), mode: .playing) }
 
     func discard() {
         try? FileManager.default.removeItem(at: root)
@@ -35,7 +37,7 @@ struct DebugPlaylistSample: Sendable {
                                         share: "", startFolder: "", guest: false, usesPrivateKey: false, hostKey: "", fingerprint: "")]
         if let defaults = UserDefaults(suiteName: "PlaylistSamples.\(id.uuidString)") {
             model.offlinePlayback = OfflinePlaybackStore(root: root.appending(path: "Cache"), defaults: defaults)
-            model.offlinePlayback.setLimit(0)
+            model.offlinePlayback.setLimit(mode == .cached ? OfflinePlaybackStore.defaultLimit : 0)
         }
         return model
     }
@@ -83,7 +85,8 @@ struct DebugPlaylistSample: Sendable {
     }
 
     @MainActor func open(viewer: ViewerCenter) async throws {
-        guard playing else { return }
+        if mode == .cached { return try await seedCache(in: viewer.model) }
+        guard mode != .music else { return }
         let location = LocationRef.connection(id)
         let local = viewer.model.localRoot.appending(path: Self.first.name)
         try await Self.tone(Self.first, at: root.appending(path: Self.first.name), frequency: 330)
@@ -97,10 +100,37 @@ struct DebugPlaylistSample: Sendable {
         viewer.open(first, location: location, directory: try TelegramRoute.folder(Self.folder).component(), siblings: [first, next])
         guard viewer.surface == .nowPlaying else { return }
         viewer.playback.addToQueue(FileRef(location: .local, directory: "", name: Self.first.name, size: version.size))
-        if paused { viewer.playback.pause() }
+        if mode == .paused { viewer.playback.pause() }
     }
 
-    private static func tone(_ message: Message, at url: URL, frequency: Double, seconds: Int? = nil) async throws {
+    /// Three generated tones, newest (the non-match) first in the real store.
+    /// Two copies share a filename and title, but not their artist or duration.
+    @MainActor private func seedCache(in model: AppModel) async throws {
+        guard let owner = model.musicOwner(id, create: true) else { throw OfflinePlaybackStoreError.storageUnavailable }
+        let store = model.offlinePlayback
+        let tracks = [(Self.first.title, Self.artist, 42, 330.0),
+                      (Self.first.title, "Saltmarsh", 24, 440.0),
+                      (Self.next.title, "The Moorings", 18, 392.0)]
+        for (index, track) in tracks.enumerated() {
+            let (title, artist, seconds, frequency) = track
+            let message = Message(id: Int32(index + 1), title: title, seconds: seconds, allowed: true)
+            let scope = PlayedMusicPolicy.telegramScope(owner: owner, peer: Self.folder.peer, recording: String(message.id))
+            let ticket = try store.begin(name: message.name, mediaKind: .audio, scope: scope,
+                                         revision: PlayedMusicPolicy.fingerprint([scope]), expectedBytes: nil, stageExtension: "m4a")
+            defer { store.abort(ticket.id) }
+            try await Self.tone(message, at: ticket.file, frequency: frequency, artist: artist)
+            let tags = SongMetadata(title: title, artist: artist)
+            guard let info = await MusicPayload.inspectAudio(at: ticket.file, observed: tags) else {
+                throw OfflinePlaybackStoreError.invalidPayload
+            }
+            let bytes = try Data(contentsOf: ticket.file)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            _ = try store.finish(ticket.id, verifiedBytes: Int64(bytes.count), contentDigest: digest, musicInfo: info)
+        }
+    }
+
+    private static func tone(_ message: Message, at url: URL, frequency: Double, seconds: Int? = nil,
+                             artist: String = DebugPlaylistSample.artist) async throws {
         guard !FileManager.default.fileExists(atPath: url.path) else { return }
         let title = AVMutableMetadataItem()
         title.identifier = .commonIdentifierTitle
