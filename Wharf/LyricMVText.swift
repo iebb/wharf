@@ -205,11 +205,21 @@ struct LyricMVText: View {
                 spans.removeFirst()
             } else {
                 let start = index, location = offset
-                repeat {
-                    offset += text[index].utf16.count
-                    text.formIndex(after: &index)
-                } while isLetter(c) && index < text.endIndex && !boundaries.contains(offset) && isLetter(text[index])
-                let ja = isJapanese(c)
+                // Preserve a short literal aside, including its parentheses,
+                // as one printable unit. Never join across a cue or reading.
+                if c == "（" || c == "(",
+                   let close = text[index...].prefix(10).firstIndex(of: c == "（" ? "）" : ")"),
+                   !text[text.index(after: index)..<close].contains(where: { $0 == "（" || $0 == "(" }),
+                   !boundaries.contains(where: { $0 > location && $0 < location + text[index...close].utf16.count }) {
+                    offset += text[index...close].utf16.count
+                    index = text.index(after: close)
+                } else {
+                    repeat {
+                        offset += text[index].utf16.count
+                        text.formIndex(after: &index)
+                    } while isLetter(c) && index < text.endIndex && !boundaries.contains(offset) && isLetter(text[index])
+                }
+                let ja = isJapanese(c) || text[start..<index].contains(where: isJapanese)
                 let ink = Ink(String(text[start..<index]), font: ja ? japanese : latin,
                               tracking: isLetter(c) ? -5 : 0, japanese: ja)
                 if c.isWhitespace { spaces += ink.width; continue }
