@@ -214,11 +214,12 @@ actor SyncedLyricsStore {
     }
 
     /// Only for a confirmed, single-file mutation in the app's own local root.
-    /// Keep this receipt on the caller's stack just across the engine operation.
+    /// Keep this receipt in memory only for the lifetime of the engine operation.
     /// No reverse index, persisted paths or inference from missing files.
     struct LocalChange: Sendable {
         fileprivate let key: String
-        fileprivate let version: Version
+        let version: Version
+        fileprivate let url: URL
         fileprivate let source, parent, record: FileHandle
         fileprivate let rename: (key: String, url: URL)?
     }
@@ -277,21 +278,30 @@ actor SyncedLyricsStore {
               file.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               Darwin.fstatat(parent.fileDescriptor, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
               entry.st_dev == file.st_dev, entry.st_ino == file.st_ino, Self.hasName(source, name) else { return nil }
-        return LocalChange(key: key, version: Self.version(file), source: source, parent: parent, record: record, rename: rename)
+        return LocalChange(key: key, version: Self.version(file), url: url, source: source, parent: parent, record: record, rename: rename)
     }
 
     /// Reopen under the authorized root AND check the pinned sibling directory.
-    /// The rename can change ctime but never the device, inode, length or mtime.
-    private func renamedVersion(_ change: LocalChange, at url: URL) -> Version? {
+    private func sibling(_ change: LocalChange, at url: URL) -> stat? {
         var file = stat(), entry = stat()
         let name = url.lastPathComponent
-        guard case let .local(device, inode, size, _, _, seconds, nanos) = change.version,
-              let target = Self.pin(url), Self.hasName(target, name),
+        guard let target = Self.pin(url), Self.hasName(target, name),
               Darwin.fstat(target.fileDescriptor, &file) == 0, file.st_nlink == 1,
-              file.st_dev == device, file.st_ino == inode, file.st_size == size,
-              Int64(file.st_mtimespec.tv_sec) == seconds, Int64(file.st_mtimespec.tv_nsec) == nanos,
+              file.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               Darwin.fstatat(change.parent.fileDescriptor, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
               entry.st_nlink == 1, Self.version(entry) == Self.version(file) else { return nil }
+        return file
+    }
+
+    /// Rename and unlink can change ctime but not the device, inode, length or mtime.
+    private func unchanged(_ file: stat, since change: LocalChange) -> Bool {
+        guard case let .local(device, inode, size, _, _, seconds, nanos) = change.version else { return false }
+        return file.st_dev == device && file.st_ino == inode && file.st_size == size &&
+            Int64(file.st_mtimespec.tv_sec) == seconds && Int64(file.st_mtimespec.tv_nsec) == nanos
+    }
+
+    private func renamedVersion(_ change: LocalChange, at url: URL) -> Version? {
+        guard let file = sibling(change, at: url), unchanged(file, since: change) else { return nil }
         return Self.version(file)
     }
 
@@ -318,7 +328,7 @@ actor SyncedLyricsStore {
 
     /// Only after engine success. Delete/replacement needs proof of unlink;
     /// rename must carry the entire save and never falls back to deletion.
-    func finishLocalChange(_ change: LocalChange) {
+    func finishLocalChange(_ change: LocalChange, replacementSize: Int64? = nil) {
         var source = stat(), record = stat()
         let parent = change.parent.fileDescriptor
         func stillPublished(in shelf: FileHandle) -> Bool {
@@ -336,7 +346,12 @@ actor SyncedLyricsStore {
         if let rename = change.rename {
             guard source.st_nlink == 1,
                   (try? migrate(saved, change: change, key: rename.key, url: rename.url, shelf: shelf)) == true else { return }
-        } else if source.st_nlink != 0 { return }
+        } else {
+            guard source.st_nlink == 0 else { return }
+            if let replacementSize {
+                guard unchanged(source, since: change), sibling(change, at: change.url)?.st_size == replacementSize else { return }
+            }
+        }
         guard stillPublished(in: shelf), !Task.isCancelled else { return }
         if pending[change.key]?.version == change.version { pending[change.key] = nil }
         _ = Darwin.unlinkat(shelf.fileDescriptor, change.key, 0)

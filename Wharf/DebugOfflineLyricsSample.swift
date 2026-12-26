@@ -7,7 +7,7 @@ import UIKit
 /// makes a recording and a Saved record. No model, provider or account.
 struct DebugOfflineLyricsSample: Sendable {
     private typealias Store = SyncedLyricsStore
-    private enum Phase: String, Sendable { case seed, reopen, replace }
+    private enum Phase: String, Sendable { case seed, reopen, replace, reclaim }
     private let phase: Phase
     let root: URL
 
@@ -24,12 +24,27 @@ struct DebugOfflineLyricsSample: Sendable {
             .appending(path: "WharfSyncQA/\(id.uuidString)", directoryHint: .isDirectory))
     }()
 
+    var showsSettings: Bool { phase == .reclaim }
+
     @MainActor func open(viewer: ViewerCenter) async throws {
         let model = viewer.model
         guard model.connections.isEmpty, model.pickedFolders.isEmpty, !LyricsPreferences.shared.lookUpOnline,
               model.localRoot == root.appendingPathComponent("Files", isDirectory: true) else { throw CancellationError() }
         let files = model.localRoot
-        if phase == .replace { try await verifyRename(model, in: files) }
+        if showsSettings {
+            guard let pin = LyricModelPin.current else { throw CancellationError() }
+            let broken = root.appending(path: "WharfLyricModel/current", directoryHint: .isDirectory)
+                .appending(path: pin.version, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: true)
+            try Data([1]).write(to: broken.appending(path: "tensors.bin"), options: .withoutOverwriting)
+            return
+        }
+        if phase == .replace {
+            guard !FileManager.default.fileExists(atPath: root.appending(path: "WharfLyricModel").path) else {
+                throw CancellationError()
+            }
+            try await verifyRename(model, in: files)
+        }
         try await prepare(in: files)
         try Task.checkCancellation()
         if phase == .reopen {
@@ -55,7 +70,7 @@ struct DebugOfflineLyricsSample: Sendable {
     // a nondefault timing choice in both directions before testing replacement.
     @MainActor private func verifyRename(_ model: AppModel, in files: URL) async throws {
         let shelf = LyricsCoordinator.shelf
-        let old = Self.file.name, new = "Evening Walk.wav"
+        let old = Self.file.name, new = "Evening Walk.wav", temporary = "Temporary name"
         func recording(_ name: String) throws -> Store.Recording {
             guard let stamp = Self.version(in: files, name: name) else { throw CancellationError() }
             return Store.Recording(scope: Store.localScope, id: name, version: stamp,
@@ -64,13 +79,47 @@ struct DebugOfflineLyricsSample: Sendable {
         let first = try recording(old)
         guard let saved = try await shelf.load(first), saved.useSyncedTiming else { throw CancellationError() }
         try await shelf.setUseSyncedTiming(false, for: first, matching: saved.original)
-        for (from, to) in [(old, new), (new, old)] {
+        for (from, to) in [(old, temporary), (temporary, new), (new, old)] {
             try await model.mutate(op: "rename", location: .local, path: from, newPath: to)
+            // A name without its extension is intentionally not playable.
+            // Require the unchanged save as soon as the audio suffix returns.
+            if to == temporary { continue }
             let renamed = try recording(to)
             guard let moved = try await shelf.load(renamed), !moved.useSyncedTiming,
                   saved.original == moved.original, saved.alignment == moved.alignment,
                   saved.producer == moved.producer else { throw CancellationError() }
         }
+        // One other song with an independent save. Only successful Delete can retire it.
+        let fm = FileManager.default
+        let records = root.appending(path: "WharfSyncedLyrics", directoryHint: .isDirectory)
+        func keys() throws -> [String] { try fm.contentsOfDirectory(atPath: records.path).filter { !$0.hasPrefix(".") } }
+        let retained = try keys()
+        guard retained.count == 1 else { throw CancellationError() }
+        let disposable = "Another.wav"
+        try fm.copyItem(at: files.appending(path: old), to: files.appending(path: disposable))
+        let second = try recording(disposable)
+        try await shelf.synchronize(second, original: saved.original, producer: saved.producer,
+                                    currentOriginal: { saved.original }) { saved.alignment }
+        guard try keys().count == 2 else { throw CancellationError() }
+        try await model.mutate(op: "delete", location: .local, path: disposable)
+        guard try keys() == retained, !fm.fileExists(atPath: files.appending(path: disposable).path),
+              let surviving = try await shelf.load(recording(old)), !surviving.useSyncedTiming,
+              surviving.alignment == saved.alignment else { throw CancellationError() }
+
+        // Replace the original via the real, approved, app-owned transfer route.
+        let target = TransferTarget(location: .local, directory: "", name: old)
+        let source = "Short take.wav"
+        try DebugPlaylistSample.writeTone(to: files.appending(path: source), seconds: 15, frequency: 494)
+        guard let approval = model.replacement(for: target) else { throw CancellationError() }
+        try await model.startTransfer(action: "copy", name: source, source: .local, sourceDirectory: "",
+            destination: .local, destinationDirectory: "", replace: true, destinationName: old, approval: approval)
+        for _ in 0..<100 {
+            await model.refreshTransfers()
+            if !model.hasPolledTransfers { break }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        guard model.transfers.count == 1, model.transfers.first?.state == "completed", try keys().isEmpty,
+              try await shelf.load(recording(old)) == nil else { throw CancellationError() }
     }
 
     private static func version(in files: URL, name: String = "Harbor.wav") -> Store.Version? {
@@ -120,14 +169,8 @@ struct DebugOfflineLyricsSample: Sendable {
             // Only remove our temporary synthetic source. Even the first open
             // must use the real player's saved-record resolver, not this task.
             try manager.removeItem(at: sidecar)
-        case .reopen:
+        case .reopen, .replace, .reclaim:
             break
-        case .replace:
-            // Replace the synthetic file at the *same* path. Leave the old
-            // record in place. The differing duration is observable via AX.
-            guard let prior = Self.version(in: files) else { throw CancellationError() }
-            try DebugPlaylistSample.writeTone(to: audio, seconds: 15, frequency: 494)
-            guard let replacement = Self.version(in: files), replacement != prior else { throw CancellationError() }
         }
         guard !LyricsSidecar.candidates(for: Self.file.name).contains(where: {
             manager.fileExists(atPath: files.appending(path: $0).path)
@@ -141,11 +184,15 @@ struct DebugOfflineLyricsRoot: View {
     @EnvironmentObject private var viewer: ViewerCenter
     @State private var started = false
 
+    @State private var settings = false
     var body: some View {
-        Color.clear.tint(WharfColor.accent).preferredColorScheme(.light).viewerRoot().task {
+        Group {
+            if settings { SettingsView() }
+            else { Color.clear.viewerRoot() }
+        }.tint(WharfColor.accent).preferredColorScheme(.light).task {
             guard !started else { return }
             started = true
-            do { try await sample.open(viewer: viewer) }
+            do { try await sample.open(viewer: viewer); settings = sample.showsSettings }
             catch { preconditionFailure("Isolated playback fixture unavailable") }
         }
     }
