@@ -8,6 +8,7 @@ void WharfFree(char *value);
 
 #include <stdint.h>
 #include "../Wharf/HyperSync/Native/WharfAlign.h"
+#include "../Wharf/Readings/Native/WharfReadings.h"
 #include <fcntl.h>
 
 // Swift cannot call a variadic C function directly. Separate existing

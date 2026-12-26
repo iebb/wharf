@@ -101,7 +101,7 @@ struct LyricsPanel: View {
     }
 }
 
-/// The offline reader gets this same entry point, with no lookup or model controls.
+/// Standalone cached lyrics share this reader without lookup or timing controls.
 struct LyricsReader: View {
     let value: TrackLyrics
     let sharesPlayerScroll: Bool
@@ -109,35 +109,47 @@ struct LyricsReader: View {
     @Binding var showingKaraoke: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
     @EnvironmentObject private var playback: PlaybackController
+    @ScaledMetric(relativeTo: .subheadline) private var fullRowWidth: CGFloat = 328
+    @State private var narrowRow = false
 
     var body: some View {
         let item = playback.itemID
+        let options = TrackReadingActions(readings: playback.readings)
         let stacked = typeSize >= .xxLarge || timing?.syncIssue != nil || (timing?.syncPhase ?? .idle) != .idle
+            || (timing != nil && narrowRow && options.isAvailable)
         let actions = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
                               : AnyLayout(HStackLayout(spacing: 12))
         VStack(alignment: .leading, spacing: 0) {
             if value.hasKaraokeLyrics {
                 actions {
                     if let timing { LyricSyncRow(lyrics: timing, value: value) }
-                    Button {
-                        if item == playback.itemID { showingKaraoke = true }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "viewfinder").font(.body).accessibilityHidden(true)
-                            Text("Karaoke").font(.subheadline.weight(.semibold))
+                    HStack(spacing: 6) {
+                        options.tint(LyricsInk.action)
+                        if timing == nil, options.isAvailable { Spacer(minLength: 0) }
+                        Button {
+                            if item == playback.itemID { showingKaraoke = true }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "viewfinder").font(.body).accessibilityHidden(true)
+                                Text("Karaoke").font(.subheadline.weight(.semibold))
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Karaoke")
+                        .accessibilityIdentifier("nowPlaying.lyrics.karaoke")
+                        .accessibilityHint("Shows lyrics full screen without changing playback.")
                     }
-                    .buttonStyle(.plain)
                     .foregroundStyle(LyricsInk.action)
                     .layoutPriority(1)
-                    .accessibilityLabel("Karaoke")
-                    .accessibilityIdentifier("nowPlaying.lyrics.karaoke")
-                    .accessibilityHint("Shows lyrics full screen without changing playback.")
                 }
                 .frame(maxWidth: .infinity, alignment: stacked && timing != nil ? .leading : .trailing)
                 .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: Bool.self) { [fullRowWidth] in
+                    $0.size.width < fullRowWidth
+                } action: { narrowRow = $0 }
+                TrackReadingStatus(readings: playback.readings)
                 Divider()
             }
             // Only the remaining space is a viewport. In compact layouts both
@@ -191,29 +203,35 @@ struct LoadedLyricsPanel: View {
 
     private struct CueSize: Equatable {
         let id: Int
+        let readings: UUID?
         let height: CGFloat
     }
 
     private struct CueMeasurement: View {
         let id: Int
+        let readings: UUID?
         @Binding var size: CueSize?
 
         var body: some View {
             Color.clear
-                .onGeometryChange(for: CueSize.self) { [id] geometry in
-                    CueSize(id: id, height: geometry.size.height)
+                .onGeometryChange(for: CueSize.self) { [id, readings] geometry in
+                    CueSize(id: id, readings: readings, height: geometry.size.height)
                 } action: { size = $0 }
+                .id(readings) // Re-measure even when only preceding lines rewrapped.
                 .accessibilityHidden(true)
         }
     }
 
+    // A show/hide can change wrapping above the current line even if its
+    // own height is identical. Re-anchor after layout, never as a cue advance.
     private struct FollowTarget: Equatable {
         let id: Int?
+        let readings: UUID?
         let viewport: CGSize
         let anchor: UnitPoint
 
         func advances(from previous: FollowTarget?) -> Bool {
-            guard let previous, let id, viewport == previous.viewport else { return false }
+            guard let previous, let id, viewport == previous.viewport, readings == previous.readings else { return false }
             return id == (previous.id ?? -1) + 1
         }
     }
@@ -272,7 +290,8 @@ struct LoadedLyricsPanel: View {
 
     private func lyricsViewport(active: LyricLine?) -> some View {
         let eager = Self.canMeasureEagerly(value.lines)
-        let cueHeight = measuredCue?.id == active?.id ? measuredCue?.height : nil
+        let readings = playback.readings.visibleSelection
+        let cueHeight = measuredCue?.id == active?.id && measuredCue?.readings == readings ? measuredCue?.height : nil
         // A long cue should start at its first word. For a lazy, offscreen
         // AX row, prefer the start until the actual wrapped height is known.
         let visibleHeight = viewportSize.height - (manualReveal ? backHeight : 0)
@@ -281,7 +300,7 @@ struct LoadedLyricsPanel: View {
         let limit = karaoke == nil ? visibleHeight : visibleHeight * 0.55
         let alignTop = (karaoke != nil && visibleHeight < 250) || (cueHeight.map { $0 > limit } ?? dynamicTypeSize.isAccessibilitySize)
         let anchor = karaoke == nil ? UnitPoint.center : UnitPoint(x: 0.5, y: 0.43)
-        let target = FollowTarget(id: active?.id, viewport: viewportSize, anchor: alignTop ? .top : anchor)
+        let target = FollowTarget(id: active?.id, readings: readings, viewport: viewportSize, anchor: alignTop ? .top : anchor)
         let isLaidOut = viewportSize.height > 0 && (!eager || active == nil || cueHeight != nil)
         // During a seek the scrubber may already show the proposed position;
         // wait for the player’s lyric clock before moving to the new row.
@@ -364,9 +383,10 @@ struct LoadedLyricsPanel: View {
             if value.isSynced {
                 let active = LoadedLyricsPanel.viewportLine(in: value, at: playback.lyricPosition)
                 let viewport = CGSize(width: backSize.width, height: max(0, paneHeight - backSize.height))
-                let height = measuredCue?.id == active?.id ? measuredCue?.height : nil
+                let readings = playback.readings.visibleSelection
+                let height = measuredCue?.id == active?.id && measuredCue?.readings == readings ? measuredCue?.height : nil
                 let top = height.map { $0 > viewport.height } ?? true
-                let target = FollowTarget(id: active?.id, viewport: viewport, anchor: top ? .top : .center)
+                let target = FollowTarget(id: active?.id, readings: readings, viewport: viewport, anchor: top ? .top : .center)
                 let ready = active == nil || active?.text.isEmpty == true || height != nil
                 let seeking = playback.elapsed != playback.lyricPosition
                 let canMove = scrollPhase == .idle || scrollPhase == .animating
@@ -383,12 +403,13 @@ struct LoadedLyricsPanel: View {
                     // The document is lazy: the active row can be far offscreen.
                     // Measure just that row at the same width, outside the layout.
                     if let active, !active.text.isEmpty {
-                        let line = LyricWordText(active.text, showsReadings: true)
+                        let suggestions = playback.readings.suggestions(itemID: playback.itemID, lyrics: value)
+                        let line = LyricWordText(active.text, showsReadings: true, suggestions: suggestions[active.id] ?? [])
                         LineText(lyric: line, range: nil, role: .current, timed: true, karaoke: false, selectable: false)
                             .frame(maxWidth: 520)
                             .fixedSize(horizontal: false, vertical: true)
                             .hidden().accessibilityHidden(true)
-                            .background { CueMeasurement(id: active.id, size: $measuredCue) }
+                            .background { CueMeasurement(id: active.id, readings: readings, size: $measuredCue) }
                     }
                 }
                 .background(NowPlayingPalette.surface(colorScheme))
@@ -486,6 +507,8 @@ struct LoadedLyricsPanel: View {
         // The playback clock chooses the word. The scroll target stays a line,
         // even when the current line contains a rest between verified words.
         let item = playback.itemID
+        let readings = playback.readings.visibleSelection
+        let suggestions = playback.readings.suggestions(itemID: item, lyrics: value)
         let highlight = if let karaoke {
             karaoke.highlight
         } else {
@@ -503,7 +526,8 @@ struct LoadedLyricsPanel: View {
                 if line.text.isEmpty {
                     Color.clear.frame(height: 12).accessibilityHidden(true)
                 } else {
-                    lyricLine(line, role: role, word: word, next: next, item: item)
+                    lyricLine(line, role: role, word: word, next: next, item: item,
+                              suggestions: suggestions[line.id] ?? [])
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -514,7 +538,7 @@ struct LoadedLyricsPanel: View {
             }
             .background {
                 if !sharesPlayerScroll && active?.id == line.id {
-                    CueMeasurement(id: line.id, size: $measuredCue)
+                    CueMeasurement(id: line.id, readings: readings, size: $measuredCue)
                 }
             }
             .onGeometryChange(for: Bool.self) { geometry in
@@ -572,8 +596,8 @@ struct LoadedLyricsPanel: View {
     }
 
     @ViewBuilder private func lyricLine(_ line: LyricLine, role: Emphasis, word: SyncedLyricsStore.Word?,
-                                        next: Bool, item: UUID) -> some View {
-        let lyric = LyricWordText(line.text, showsReadings: true)
+                                        next: Bool, item: UUID, suggestions: [LyricWordText.Ruby]) -> some View {
+        let lyric = LyricWordText(line.text, showsReadings: true, suggestions: suggestions)
         let range = lyric.validatedRange(word.map { NSRange(location: $0.location, length: $0.length) })
         let time = seekTime(line)
         let text = LineText(lyric: lyric, range: range, role: role, timed: value.isSynced,

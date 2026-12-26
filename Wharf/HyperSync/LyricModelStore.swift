@@ -9,6 +9,24 @@ actor LyricModelStore {
         case invalidManifest, busy, capacity, network, response, length, checksum, layout
     }
 
+    /// The caller selects a fixed root and wire layout, never the downloaded data.
+    enum Family: String, Sendable {
+        case alignment = "WharfLyricModel"
+        case readings = "WharfJapaneseReadings"
+
+        fileprivate var names: [String] {
+            switch self {
+            case .alignment:
+                ["CHANGES.txt", "LICENSE.md", "audio_config.json", "model_config.json", "tensors.bin", "tensors.idx",
+                 "text_config.json", "tokenizer/merges.txt", "tokenizer/tokenizer_config.json", "tokenizer/vocab.json",
+                 "vocab_map.json"]
+            case .readings:
+                ["CHANGES.txt", "LICENSE.md", "char_vocab.json", "encoder.raw", "kana_vocab.json", "lexicon.deflate",
+                 "model_meta.json", "scorer.raw"]
+            }
+        }
+    }
+
     struct File: Sendable {
         let name: String
         let bytes: Int64
@@ -39,7 +57,7 @@ actor LyricModelStore {
             return min(bytes, .max - reserve) + reserve
         }
 
-        fileprivate func validate() throws {
+        func validate(for family: Family) throws {
             let prefix = "https://github.com/iebb/wharf-models/releases/download/"
             let address = url.absoluteString
             let parts = address.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
@@ -53,23 +71,28 @@ actor LyricModelStore {
             }
             guard component(version), url.baseURL == nil, address.hasPrefix(prefix), parts.count == 2,
                   parts.allSatisfy({ component(String($0)) }), digest(sha256),
-                  files.map(\.name) == LyricModelStore.names, bytes < 2_147_483_648,
+                  files.map(\.name) == family.names, bytes < 2_147_483_648,
                   files.allSatisfy({ $0.bytes > 0 && digest($0.sha256) }) else { throw Failure.invalidManifest }
         }
     }
 
-    private static let names = [
-        "CHANGES.txt", "LICENSE.md", "audio_config.json", "model_config.json", "tensors.bin", "tensors.idx",
-        "text_config.json", "tokenizer/merges.txt", "tokenizer/tokenizer_config.json", "tokenizer/vocab.json",
-        "vocab_map.json"
-    ]
+    private let family: Family
     private let root: URL
     private var current: URL { root.appendingPathComponent("current", isDirectory: true) }
     private var pending: URL { root.appendingPathComponent("pending", isDirectory: true) }
     private var installing = false
 
-    init(applicationSupport: URL = .applicationSupportDirectory) {
-        root = applicationSupport.appendingPathComponent("WharfLyricModel", isDirectory: true)
+    init(applicationSupport: URL = .applicationSupportDirectory, family: Family = .alignment) {
+        self.family = family
+        root = applicationSupport.appendingPathComponent(family.rawValue, isDirectory: true)
+    }
+
+    /// Advisory only; replace checks again on the actual volume before any request.
+    func installationShortfall(for manifest: Manifest) -> Int64? {
+        let support = root.deletingLastPathComponent()
+        guard let free = try? support.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+              free >= 0, Int64(free) < manifest.requiredBytes else { return nil }
+        return manifest.requiredBytes - Int64(free)
     }
 
     func install(_ manifest: Manifest, progress: @escaping @Sendable (Int64) -> Void) async throws -> URL {
@@ -82,7 +105,7 @@ actor LyricModelStore {
     /// on the strength of a marker or a previous successful download alone.
     func installed(_ manifest: Manifest) throws -> URL? {
         try Task.checkCancellation()
-        try manifest.validate()
+        try manifest.validate(for: family)
         guard try hasRoot() else { return nil }
         if !installing { try discardPending() }
         guard try directoryExists(current) else { return nil }
@@ -138,7 +161,7 @@ actor LyricModelStore {
 
     private func replace(_ manifest: Manifest, receive: @Sendable (URL) async throws -> Void) async throws -> URL {
         try Task.checkCancellation()
-        try manifest.validate()
+        try manifest.validate(for: family)
         guard !installing else { throw Failure.busy }
         installing = true
         defer { installing = false }
@@ -155,8 +178,8 @@ actor LyricModelStore {
               Int64(free) >= manifest.requiredBytes else { throw Failure.capacity }
         let folder = pending.appendingPathComponent(manifest.version, isDirectory: true)
         defer { try? discardPending() }
-        try manager.createDirectory(at: folder.appendingPathComponent("tokenizer", isDirectory: true),
-                                    withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let target = family == .alignment ? folder.appendingPathComponent("tokenizer", isDirectory: true) : folder
+        try manager.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         do {
             try Task.checkCancellation()
             try await receive(folder)
@@ -198,12 +221,16 @@ actor LyricModelStore {
 
     private func verify(_ manifest: Manifest, in folder: URL) throws {
         let manager = FileManager.default
-        let tokenizer = folder.appendingPathComponent("tokenizer", isDirectory: true)
-        let entries = Self.names.filter { !$0.contains("/") } + ["tokenizer"]
-        let tokens = Self.names.filter { $0.hasPrefix("tokenizer/") }.map { String($0.dropFirst("tokenizer/".count)) }
-        guard try directoryExists(folder), try directoryExists(tokenizer),
-              Set(try manager.contentsOfDirectory(atPath: folder.path)) == Set(entries),
-              Set(try manager.contentsOfDirectory(atPath: tokenizer.path)) == Set(tokens) else { throw Failure.layout }
+        guard try directoryExists(folder) else { throw Failure.layout }
+        var entries = family.names
+        if family == .alignment {
+            let tokenizer = folder.appendingPathComponent("tokenizer", isDirectory: true)
+            let tokens = entries.filter { $0.hasPrefix("tokenizer/") }.map { String($0.dropFirst("tokenizer/".count)) }
+            guard try directoryExists(tokenizer),
+                  Set(try manager.contentsOfDirectory(atPath: tokenizer.path)) == Set(tokens) else { throw Failure.layout }
+            entries = entries.filter { !$0.contains("/") } + ["tokenizer"]
+        }
+        guard Set(try manager.contentsOfDirectory(atPath: folder.path)) == Set(entries) else { throw Failure.layout }
 
         // Read back the actual staged files in wire order, never mapping the
         // weight bank or interpreting its contents before both checks pass.

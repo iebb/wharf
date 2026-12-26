@@ -33,6 +33,11 @@ struct KaraokeView: View {
             VStack(spacing: 0) {
                 header(state, showArt: showArt, compact: compact)
                     .padding(.bottom, compact ? 4 : 18)
+                // In a short pane keep the lyric viewport available. All
+                // status and cancellation actions remain in Lyrics Options.
+                if case .ready = state, !compact, !typeSize.isAccessibilitySize {
+                    TrackReadingStatus(readings: playback.readings)
+                }
                 Group {
                     switch state {
                     case .ready(let value):
@@ -146,12 +151,14 @@ struct KaraokeView: View {
                 guard playback.itemID == item, content == .ready(value) else { return }
                 UIPasteboard.general.string = value.original.text
             }
+            TrackReadingMenuItems(readings: playback.readings)
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 19, weight: .semibold))
                 .frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .menuIndicator(.hidden)
         .accessibilityLabel("Lyrics Options")
+        .trackReadingPresentation(readings: playback.readings)
     }
 }
 

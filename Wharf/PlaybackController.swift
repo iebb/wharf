@@ -212,6 +212,9 @@ final class PlaybackController: ObservableObject {
     let player = AVPlayer()
     /// Lyrics for the current audio track; cancelled whenever the track changes.
     let lyrics: LyricsCoordinator
+    let readings = TrackReadings()
+    // Revoked before any failure can suspend, even if phase is still .ready.
+    private var readingItemID: UUID?
     let liveLyrics = LyricActivity()
     private var originalLyrics: TrackLyrics?
     private var cueBoundary: (time: Double, token: Any)?
@@ -283,6 +286,7 @@ final class PlaybackController: ObservableObject {
             guard let self, self.telegramLogin != nil else { return }
             if let music = self.cachedMusic, let file = self.current, let song = self.playlistQueue[file.id],
                !music.permits(song, in: self.model) { self.close(); return }
+            self.updateReadings()
             guard self.phase == .ready, self.mayDisplayOutside || self.liveLyrics.showing || self.lyricProtectionCheck != nil,
                   !self.sourceAllowsLiveLyrics else { return }
             self.lyricProtectionCheck?.cancel()
@@ -1108,6 +1112,7 @@ final class PlaybackController: ObservableObject {
                     }
                 }
                 phase = .ready
+                readingItemID = id
                 if verifiedAudio != nil, unprotected, visual?.isEmpty == true, !isRoutedVideo {
                     model.musicMetadataPlayer = self
                 }
@@ -1394,6 +1399,7 @@ final class PlaybackController: ObservableObject {
         capture?.stop()
         capture = nil
         // A failed session can suspend while fetching its error code.
+        clearReadings()
         enrichmentTask?.cancel()
         endHistory()
         liveLyrics.stop()
@@ -1492,6 +1498,7 @@ final class PlaybackController: ObservableObject {
     }
 
     private func clearEnrichment() {
+        clearReadings()
         if model.musicMetadataPlayer === self { model.musicMetadataPlayer = nil }
         enrichmentTask?.cancel()
         enrichmentTask = nil
@@ -1734,7 +1741,40 @@ extension PlaybackController {
                      paused: status == .paused, filtered: filteredCue?.words)
     }
 
+    private func clearReadings() {
+        readingItemID = nil
+        readings.reset()
+    }
+
+    /// Only the current player item may supply text. Standalone cache reads
+    /// use offlineLyrics; a cached *queue* item still uses the coordinator.
+    /// Neither timedLyrics nor asOriginal carries the full word evidence.
+    private func updateReadings() {
+        guard readingItemID == itemID, phase == .ready, !hasVideo, !isRoutedVideo, !isPlayingEmail,
+              let item = player.currentItem, item.status != .failed, current?.musicScope?.isCurrent != false,
+              cachedMusic?.retired != true else {
+            readings.reset()
+            return
+        }
+        if isOfflinePlayback {
+            readings.update(itemID: itemID, lyrics: offlineLyrics)
+        } else if case .loaded(let value) = lyrics.state {
+            let allowed: Bool
+            if let music = cachedMusic {
+                // A verified queue lease replaces the live rendition binding.
+                let song = current.flatMap { playlistQueue[$0.id] }
+                allowed = song.map { music.permits($0, in: model) } ?? false
+            } else {
+                allowed = sourceAllowsLiveLyrics
+            }
+            readings.update(itemID: itemID, lyrics: allowed ? value : nil)
+        } else {
+            readings.reset()
+        }
+    }
+
     private func lyricsChanged() {
+        updateReadings()
         resetCueObservation()
         // Rebuild the original cue index once, not at every clock sample.
         if case .loaded(let value) = lyrics.state {

@@ -127,12 +127,16 @@ struct SettingsView: View {
     private var musicCard: some View {
         VStack(spacing: 0) {
             let showsModel = LyricModelController.shared.isAvailable
+            let showsReader = JapaneseReaderModel.shared.isAvailable
+            if showsModel || showsReader { settingsHeader("Music") }
             if showsModel {
-                settingsHeader("Music")
                 LyricModelControls(offline: model.offline).padding(.bottom, 14)
             }
+            if showsReader {
+                JapaneseReaderControls(offline: model.offline).padding(.bottom, 14)
+            }
             VStack(spacing: 0) {
-                if !showsModel { settingsHeader("Music") }
+                if !showsModel && !showsReader { settingsHeader("Music") }
                 Toggle(isOn: lyricsToggle) {
                     Text("Look Up Lyrics Online").font(.body).fixedSize(horizontal: false, vertical: true)
                 }
