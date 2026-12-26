@@ -269,6 +269,9 @@ struct CachedMusicList: View {
         CachedMusicContents(tracks: failed ? [] : CachedMusicTrack.rows(from: snapshot.entries),
                             failed: failed, play: play, showingStorage: $showingStorage)
             .id(snapshot.owners)
+            // The footer leaves the hierarchy during search. Reconcile on
+            // entering the list, not on every return from a filtered result.
+            .onAppear { model.reconcileCachedMusic() }
             .background { MediaLibraryPrivacy(libraryVisible: true) }
             .privacySensitive()
             .opacity(scenePhase == .active ? 1 : 0)
@@ -321,20 +324,17 @@ private struct CachedMusicContents: View {
                     songList(matches, width: bounds.size.width)
                     if !searching { Divider() }
                 }
-                // This view reconciles on appearance. Keep it outside the lazy
-                // rows so scrolling never triggers another storage scan.
-                ScrollView {
-                    CachedMusicStorage(placement: .list)
-                        .padding(.horizontal, 4)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            if height > 0 { controlsHeight = height }
-                        }
+                if !searching {
+                    ScrollView {
+                        CachedMusicStorage(placement: .list)
+                            .padding(.horizontal, 4)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                if height > 0 { controlsHeight = height }
+                            }
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: failed ? bounds.size.height : min(controlsHeight, bounds.size.height / 2))
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: searching ? 0 : (failed ? bounds.size.height : min(controlsHeight, bounds.size.height / 2)))
-                .clipped()
-                .accessibilityHidden(searching)
-                .allowsHitTesting(!searching)
             }
         }
     }

@@ -60,7 +60,8 @@ final class CachedMusicSearchScreens: XCTestCase {
     func matchArtistAndClearInline() {
         field.typeText("quay")
         XCTAssertTrue(saltmarsh.waitForNonExistence(timeout: 3))
-        XCTAssertFalse(crosswind.exists || footer.exists)
+        XCTAssertTrue(crosswind.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(footer.waitForNonExistence(timeout: 3))
         XCTAssertEqual(field.value as? String, "quay")
         visible(quay)
         if scale == "100" { capture("02-artist", aboveKeyboard: quay) }
@@ -95,7 +96,11 @@ final class CachedMusicSearchScreens: XCTestCase {
         visible(saltmarsh)
         XCTAssertFalse(quay.exists || crosswind.exists)
         requestRemoval()
-        visible(app.buttons["Remove from Cache"].firstMatch).tap()
+        let confirm = app.buttons["Remove from Cache"].firstMatch
+        if confirm.waitForExistence(timeout: 3) && !confirm.isHittable {
+            app.swipeUp()
+        }
+        visible(confirm).tap()
         visible(app.buttons["cached-music-reset"].firstMatch)
         XCTAssertEqual(field.value as? String, "salt lan")
         XCTAssertFalse(footer.exists || keyboard.exists)
