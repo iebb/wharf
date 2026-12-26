@@ -12,9 +12,9 @@ struct LyricWordText: Sendable {
         /// Suggestions may collapse only the indicated base and, optionally,
         /// the same reading in parentheses. Never hide adjacent lyric text.
         fileprivate func isValidSuggestion(in text: String) -> Bool {
-            guard source.location >= 0, source.length > 0, source.location <= text.utf16.count - source.length,
-                  base.location == source.location, base.length > 0, base.length <= source.length,
-                  let full = Range(source, in: text), let word = Range(base, in: text),
+            guard base.location == source.location, base.length <= source.length,
+                  let full = LyricWordText.characterRange(source, in: text),
+                  let word = LyricWordText.characterRange(base, in: text),
                   text[word].allSatisfy(\.isLetter), !reading.isEmpty, reading.allSatisfy(LyricAnnotation.isKana)
             else { return false }
             let suffix = text[word.upperBound..<full.upperBound]
@@ -62,10 +62,26 @@ struct LyricWordText: Sendable {
         return Text(label)
     }
 
+    /// A bridged range can accept a UTF-16 offset within a surrogate pair.
+    /// Match the store's exact Character boundaries for both ends instead.
+    private static func characterRange(_ range: NSRange, in text: String) -> Range<String.Index>? {
+        guard range.location >= 0, range.length > 0, range.location <= text.utf16.count - range.length
+        else { return nil }
+        var index = text.startIndex
+        var offset = 0
+        func boundary(at target: Int) -> String.Index? {
+            while offset < target, index < text.endIndex {
+                offset += text[index].utf16.count
+                text.formIndex(after: &index)
+            }
+            return offset == target ? index : nil
+        }
+        guard let start = boundary(at: range.location), let end = boundary(at: NSMaxRange(range)) else { return nil }
+        return start..<end
+    }
+
     func validatedRange(_ range: NSRange?) -> NSRange? {
-        guard let range, range.location >= 0, range.length > 0,
-              range.location <= source.utf16.count - range.length,
-              Range(range, in: source) != nil else { return nil }
+        guard let range, Self.characterRange(range, in: source) != nil else { return nil }
         // A reading is not a second sung word. Never light it independently
         // or guess a subdivision of the associated base.
         for span in ruby where NSIntersectionRange(range, span.source).length > 0 {
@@ -113,7 +129,7 @@ struct LyricWordText: Sendable {
               selection.location <= displayLength - selection.length else { return nil }
         let start = sourceOffset(selection.location)
         let end = sourceOffset(NSMaxRange(selection))
-        guard let range = Range(NSRange(location: start, length: end - start), in: source) else { return nil }
+        guard let range = Self.characterRange(NSRange(location: start, length: end - start), in: source) else { return nil }
         return String(source[range])
     }
 }
