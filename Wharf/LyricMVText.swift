@@ -419,7 +419,7 @@ struct LyricMVText: View {
                 draw(item, on: row, in: cg, active: false)
             }
             if let first, let last {
-                activeBounds = activeBounds.union(row.frame)
+                activeBounds = activeBounds.union(row.frame.insetBy(dx: -13, dy: -13))
                 let left = row.tiles[first], right = row.tiles[last]
                 let end = right.x + right.tile.width * row.ratio
                 let pivot = CGPoint(x: (left.x + end) / 2, y: row.box.height * 0.57)
@@ -434,6 +434,15 @@ struct LyricMVText: View {
                 let start = left.x + left.tile.baseInset * row.ratio
                 let stop = end - right.tile.baseInset * row.ratio
                 let rule = CGRect(x: start, y: row.ruleY, width: stop - start, height: row.rule)
+                // A soft, dark print trap at the rule keeps bright ornaments
+                // distinct from both ends, even on compact, tilted rows.
+                cg.saveGState()
+                cg.setShadow(offset: .zero, blur: 5, color: Self.navy.cgColor)
+                cg.setFillColor(Self.navy.withAlphaComponent(0.89).cgColor)
+                let trap = rule.insetBy(dx: -7, dy: -2.5)
+                cg.addPath(CGPath(roundedRect: trap, cornerWidth: 3, cornerHeight: 3, transform: nil))
+                cg.fillPath()
+                cg.restoreGState()
                 if !reduced {
                     cg.setFillColor(Self.navy.cgColor)
                     cg.fill(rule.offsetBy(dx: 0, dy: row.rule * 0.65))
