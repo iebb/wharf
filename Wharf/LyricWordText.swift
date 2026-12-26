@@ -138,7 +138,7 @@ struct LyricRubyText: UIViewRepresentable {
         // Reserve the same space before and after a cue. TextKit needs room
         // between wrapped fragments as well as below the final baseline.
         static let ruleSpace: CGFloat = 5
-        private let underline = CAShapeLayer()
+        private lazy var underline = CAShapeLayer()
         var highlight: NSRange? { didSet { setNeedsLayout() } }
 
         override func layoutSubviews() {
@@ -180,7 +180,7 @@ struct LyricRubyText: UIViewRepresentable {
             let path = CGMutablePath()
             let offsetX = textContainerInset.left - bounds.minX
             let offsetY = textContainerInset.top - bounds.minY
-            let height = underline.bounds.height
+            let height = bounds.height
             let storage = textStorage
             layout.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, fragment, _ in
                 let segment = NSIntersectionRange(fragment, glyphs)
@@ -229,7 +229,10 @@ struct LyricRubyText: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> Reader {
-        let view = Reader(usingTextLayoutManager: false)
+        // The UITextView factory can bypass the Swift subclass's stored
+        // property initializers. Use the designated initializer instead.
+        let view = Reader(frame: .zero, textContainer: nil)
+        _ = view.layoutManager // Establish TextKit 1 before setting any text.
         view.clipsToBounds = false
         view.isEditable = false
         view.isScrollEnabled = false
