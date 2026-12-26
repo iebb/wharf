@@ -503,6 +503,7 @@ struct NowPlayingView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     var inColumn = false
     @State private var showingKaraoke = false
+    @State private var posterKaraoke = false
     @State private var lyricActivityConsent: UUID?
     @State private var playlistRequest: PlaylistTrackRequest?
     @State private var pendingPlaylist: PlaylistTrackRequest?
@@ -584,7 +585,7 @@ struct NowPlayingView: View {
         // Keep the presentation outside both the adaptive layout and the per-item
         // reader identity. A rotation or queue advance only replaces the lyrics.
         .fullScreenCover(isPresented: $showingKaraoke, onDismiss: { reading.returnFromKaraoke() }) {
-            KaraokeView(lyrics: playback.lyrics)
+            KaraokeView(lyrics: playback.lyrics, poster: $posterKaraoke)
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)

@@ -145,12 +145,14 @@ struct LyricRubyText: UIViewRepresentable {
     let plain: Bool
     private let scaledFontSize: CGFloat?
     private let karaoke: Bool
+    private let centered: Bool
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 22
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 17
     @Environment(\.displayScale) private var scale
 
     init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool,
-         plain: Bool = false, scaledFontSize: CGFloat? = nil, karaoke: Bool = false) {
+         plain: Bool = false, scaledFontSize: CGFloat? = nil, karaoke: Bool = false, centered: Bool = false) {
+        self.centered = centered
         self.karaoke = karaoke
         self.line = line
         self.range = line.validatedRange(range)
@@ -167,6 +169,7 @@ struct LyricRubyText: UIViewRepresentable {
         let ink, accent: UIColor
         let thickness: CGFloat
         let range: NSRange?
+        let centered: Bool
         let selectable: Bool
         let scale: CGFloat
     }
@@ -312,7 +315,7 @@ struct LyricRubyText: UIViewRepresentable {
         let color = resolved(ink)
         let accent = resolved(karaoke ? KaraokePalette.accent : LyricsInk.action)
         let style = Style(font: font, ruby: line.ruby, ink: color, accent: accent, thickness: karaoke ? 3 : 2, range: range,
-                          selectable: selectable, scale: scale)
+                          centered: centered, selectable: selectable, scale: scale)
         // Don't invalidate text selection or rebuild Core Text runs at clock frequency.
         let sameLine = view.line?.source.utf8.elementsEqual(line.source.utf8) == true
         guard !sameLine || style != view.style else { return }
@@ -325,6 +328,7 @@ struct LyricRubyText: UIViewRepresentable {
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = plain ? 0 : Reader.ruleSpace
+        if centered { paragraph.alignment = .center }
         let text = NSMutableAttributedString(string: line.source, attributes: [.font: font, .foregroundColor: color])
         if let range {
             text.addAttribute(.foregroundColor, value: accent, range: range)
