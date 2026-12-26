@@ -33,23 +33,85 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 import Foundation
 import Synchronization
 
-struct LyricLine: Identifiable, Equatable, Sendable {
+// The parser and the saved original share the same immutable display lines.
+// Only applying a sync needs a second array, with different seek times.
+typealias LyricLine = SyncedLyricsStore.Line
+
+extension SyncedLyricsStore.Line: Identifiable {
     var id: Int { sequence }
-    var sequence: Int
-    var time: TimeInterval?
-    var text: String
+
+    init(sequence: Int, time: TimeInterval?, text: String) {
+        self.init(sequence: sequence, text: text, time: time)
+    }
+}
+
+private extension SyncedLyricsStore.Original.Source {
+    var displayName: String {
+        switch self {
+        case .embedded: "Song file"
+        case .sidecar: "Lyrics file"
+        case .lrclib: "LRCLIB"
+        case .lyricsServer: "Lyrics server"
+        }
+    }
+
+    // Legacy callers pass a display label, including a localized song-file
+    // label for cached playback. Never persist a free-form label as provenance.
+    init(displayName: String) {
+        switch displayName {
+        case Self.sidecar.displayName: self = .sidecar
+        case Self.lrclib.displayName: self = .lrclib
+        case Self.lyricsServer.displayName: self = .lyricsServer
+        default: self = .embedded
+        }
+    }
 }
 
 struct TrackLyrics: Equatable, Sendable {
-    var source: String
-    var lines: [LyricLine]
-    var isSynced: Bool
+    let source: String
+    let lines: [LyricLine]
+    let isSynced: Bool
+    let original: SyncedLyricsStore.Original
+    private(set) var savedSync: SyncedLyricsStore.Saved? = nil
+
+    // Plain rows may be interspersed with timed ones after alignment. Index
+    // only the cues, never reorder the reader or treat sequence IDs as offsets.
+    private var cueIndices: [Int]?
 
     init(contents: String, source: String) {
         let parsed = LRCParser.lines(from: contents)
         self.source = source
         lines = parsed.lines
         isSynced = parsed.isSynced
+        original = .init(source: .init(displayName: source), text: contents, lines: parsed.lines)
+    }
+
+    init(saved: SyncedLyricsStore.Saved) {
+        self.init(original: saved.original, savedSync: saved)
+    }
+
+    var asOriginal: TrackLyrics {
+        savedSync == nil ? self : TrackLyrics(original: original)
+    }
+
+    private init(original: SyncedLyricsStore.Original, savedSync: SyncedLyricsStore.Saved? = nil) {
+        self.original = original
+        self.savedSync = savedSync
+        source = original.source.displayName
+        if let savedSync, savedSync.useSyncedTiming {
+            lines = zip(original.lines, savedSync.alignment.lines).map { line, timing in
+                guard let timing else { return line }
+                return LyricLine(sequence: line.sequence, time: timing.start, text: line.text)
+            }
+        } else {
+            lines = original.lines
+        }
+        let display = lines
+        let cues = display.indices.filter { display[$0].time != nil }.sorted {
+            (display[$0].time ?? .infinity) < (display[$1].time ?? .infinity)
+        }
+        isSynced = !cues.isEmpty
+        if isSynced, !cues.elementsEqual(display.indices) { cueIndices = cues }
     }
 
     /// The last timestamp at or before the actual playhead. An empty timed
@@ -58,15 +120,21 @@ struct TrackLyrics: Equatable, Sendable {
     func activeLine(at elapsed: TimeInterval) -> LyricLine? {
         guard isSynced, elapsed.isFinite else { return nil }
         var start = 0
-        var end = lines.count
+        var end = cueIndices?.count ?? lines.count
         while start < end {
             let middle = start + (end - start) / 2
-            if (lines[middle].time ?? .infinity) <= elapsed { start = middle + 1 }
+            let index = cueIndices?[middle] ?? middle
+            if (lines[index].time ?? .infinity) <= elapsed { start = middle + 1 }
             else { end = middle }
         }
-        return start > 0 ? lines[start - 1] : nil
+        guard start > 0 else { return nil }
+        let index = cueIndices?[start - 1] ?? (start - 1)
+        // Aligned intervals are half-open. Don't revive an earlier cue in a
+        // rest. Withheld rows keep only their original LRC cue, if any.
+        if let savedSync, savedSync.useSyncedTiming,
+           let timing = savedSync.alignment.lines[index], elapsed >= timing.end { return nil }
+        return lines[index]
     }
-
 }
 
 enum LyricsLoadState: Equatable {
