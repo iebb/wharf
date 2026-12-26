@@ -222,12 +222,17 @@ extension AppModel {
         return PlayedMusicPolicy.ownerPrefix(connection: connection, generation: generation)
     }
 
-    var cachedMusicEntries: [OfflinePlaybackEntry] {
-        guard PlayedMusicPolicy.manualAvailable, offlinePlayback.limitBytes > 0 else { return [] }
+    var cachedMusicEntries: [OfflinePlaybackEntry] { cachedMusicSnapshot.entries }
+
+    /// Changing a login resets the search, but removing its last track must
+    /// not erase a filter while other authorized copies are still visible.
+    var cachedMusicSnapshot: (owners: Set<String>, entries: [OfflinePlaybackEntry]) {
+        guard PlayedMusicPolicy.manualAvailable, offlinePlayback.limitBytes > 0 else { return ([], []) }
         let owners = Set(connections.compactMap { musicOwner($0.id) })
-        return offlinePlayback.entries.filter { entry in
+        let entries = offlinePlayback.entries.filter { entry in
             entry.mediaKind == .audio && owners.contains(where: { entry.scope.hasPrefix($0) })
         }
+        return (owners, entries)
     }
 
     func hasCachedMusic(for id: UUID) -> Bool {

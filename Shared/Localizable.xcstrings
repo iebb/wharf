@@ -386,7 +386,10 @@
       "comment" : "Empty state when Photos was chosen by hand and the folder has no photos."
     },
     "No Results" : {
-      "comment" : "Home: nothing matches the Find a Location search."
+      "comment" : "No matches for the search in this list."
+    },
+    "Search by title or artist" : {
+      "comment" : "Cached Music: search the tracks on this device."
     },
     "No Videos" : {
       "comment" : "Empty state when Videos was chosen by hand and the folder has no videos."
