@@ -146,12 +146,15 @@ struct LyricRubyText: UIViewRepresentable {
     private let scaledFontSize: CGFloat?
     private let karaoke: Bool
     private let centered: Bool
+    private let posterPreview: Bool
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 22
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 17
     @Environment(\.displayScale) private var scale
 
     init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool,
-         plain: Bool = false, scaledFontSize: CGFloat? = nil, karaoke: Bool = false, centered: Bool = false) {
+         plain: Bool = false, scaledFontSize: CGFloat? = nil, karaoke: Bool = false, centered: Bool = false,
+         posterPreview: Bool = false) {
+        self.posterPreview = posterPreview
         self.centered = centered
         self.karaoke = karaoke
         self.line = line
@@ -324,6 +327,13 @@ struct LyricRubyText: UIViewRepresentable {
             let color = ink.resolve(in: context.environment)
             return UIColor(red: CGFloat(color.red), green: CGFloat(color.green),
                            blue: CGFloat(color.blue), alpha: CGFloat(color.opacity))
+        }
+        // Never change the source, Copy action or accessibility label. Only
+        // the upcoming poster band limits the number of visible fragments.
+        let limit = posterPreview ? 2 : 0
+        if view.textContainer.maximumNumberOfLines != limit {
+            view.textContainer.maximumNumberOfLines = limit
+            view.textContainer.lineBreakMode = posterPreview ? .byTruncatingTail : .byWordWrapping
         }
         let font = UIFont.systemFont(ofSize: scaledFontSize ?? (plain ? bodySize : titleSize), weight: weight)
         let color = resolved(ink)

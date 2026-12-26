@@ -226,6 +226,29 @@ final class PlaybackController: ObservableObject {
     @Published private var mayDisplayOutside = false
     var lyricPosition: Double { lyricSeek?.previous ?? elapsed }
     var posterCanSample: Bool { lyricSeek == nil }
+    private(set) var posterListenID = UUID()
+    @Published private var posterDeck = LyricMVThemeDeck()
+    var posterTheme: Int { posterDeck.theme }
+
+    // Karaoke uses the reader's saved timing, not just the original cues
+    // available for export. Pausing does not revoke a presentation.
+    private var hasPosterTiming: Bool {
+        guard phase == .ready, !hasVideo, !isRoutedVideo, !isPlayingEmail else { return false }
+        if isOfflinePlayback { return offlineLyrics?.isSynced == true }
+        guard case .loaded(let track) = lyrics.state else { return false }
+        return track.isSynced
+    }
+
+    func presentPoster(listen: UUID) {
+        guard hasPosterTiming else { return }
+        posterDeck.draw(.presentation, listen: listen, activeListen: posterListenID)
+    }
+
+    func changePosterTheme(listen: UUID) {
+        guard hasPosterTiming else { return }
+        posterDeck.draw(.change, listen: listen, activeListen: posterListenID)
+    }
+
     private let model: AppModel
     private var capture: PlayedMusicCapture?
     private(set) var session: StreamSession?
@@ -654,7 +677,8 @@ final class PlaybackController: ObservableObject {
     func retry() {
         if let activeSource, isOfflinePlayback {
             guard cachedMusic?.retired != true else { close(); return }
-            load(activeSource, at: nil, resumeAt: elapsed, startPlaying: transportIntent.playing)
+            load(activeSource, at: nil, resumeAt: elapsed, startPlaying: transportIntent.playing,
+                 continuingListen: posterListenID)
         } else if let index {
             // A queued retry must reacquire and hash this exact copy. Clear,
             // eviction or revocation must never silently retry via Telegram.
@@ -672,7 +696,8 @@ final class PlaybackController: ObservableObject {
             }
             // Try Again replaces the stream, not the listen. Keep passive capture
             // without granting another download, even if nothing was saved.
-            load(index, resumeAt: elapsed, startPlaying: transportIntent.playing, allowMusicRefill: false)
+            load(index, resumeAt: elapsed, startPlaying: transportIntent.playing, allowMusicRefill: false,
+                 continuingListen: posterListenID)
         }
     }
 
@@ -706,7 +731,9 @@ final class PlaybackController: ObservableObject {
             continuingThroughBuffering = true
             player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         }
-        // A track that has played to the end starts again from the beginning.
+        // The item may be reused after EOF. The transport's fuzzy end test
+        // is not evidence of a completed listen.
+        if let replay = posterDeck.replayIfCompleted() { posterListenID = replay }
         if isAtEnd { seek(to: 0) }
         player.playImmediately(atRate: rate)
     }
@@ -774,6 +801,7 @@ final class PlaybackController: ObservableObject {
         verifiedPlaylistTrack = nil
         localVersion = nil
         itemID = UUID()
+        posterListenID = posterDeck.load(itemID: itemID)
         lyrics.cancel()
         teardownItem()
         stagedEmail = nil
@@ -826,15 +854,18 @@ final class PlaybackController: ObservableObject {
         publishNowPlaying()
     }
 
-    private func load(_ position: Int, resumeAt: Double = 0, startPlaying: Bool = true, allowMusicRefill: Bool = true) {
+    private func load(_ position: Int, resumeAt: Double = 0, startPlaying: Bool = true,
+                      allowMusicRefill: Bool = true, continuingListen: UUID? = nil) {
         guard queue.indices.contains(position) else { return }
         let file = queue[position]
         guard isAvailable(file) else { discardUnavailable(at: position); return }
-        load(.file(file), at: position, resumeAt: resumeAt, startPlaying: startPlaying, allowMusicRefill: allowMusicRefill)
+        load(.file(file), at: position, resumeAt: resumeAt, startPlaying: startPlaying,
+             allowMusicRefill: allowMusicRefill, continuingListen: continuingListen)
     }
 
     private func load(_ source: Source, at position: Int?, resumeAt: Double = 0, startPlaying: Bool = true,
-                      allowMusicRefill: Bool = true, sequential: (step: Int, audioOnly: Bool)? = nil) {
+                      allowMusicRefill: Bool = true, sequential: (step: Int, audioOnly: Bool)? = nil,
+                      continuingListen: UUID? = nil) {
         transportIntent.setPlaying(startPlaying)
         // Only a known, eligible outgoing song can pass on the session. Two
         // rapid skips must not bypass an unresolved, possibly untimed song.
@@ -847,6 +878,7 @@ final class PlaybackController: ObservableObject {
         localVersion = nil
         let id = UUID()
         itemID = id
+        posterListenID = posterDeck.load(itemID: id, continuingListen: continuingListen)
         lyrics.cancel()
         teardownItem()
         activeSource = source
@@ -1439,6 +1471,7 @@ final class PlaybackController: ObservableObject {
                 // A rejected login invalidates every occurrence, including
                 // earlier songs and files appended from the same source.
                 itemID = UUID()
+                posterListenID = posterDeck.load(itemID: itemID)
                 teardownItem()
                 verifiedPlaylistTrack = nil
                 embeddedTitle = nil; artist = nil; duration = nil; elapsed = 0
@@ -1487,6 +1520,7 @@ final class PlaybackController: ObservableObject {
                     if self.cachedMusic?.retired == true { self.close(); return }
                     self.liveLyrics.stop()
                     self.lyricsAtEnd = true
+                    self.posterDeck.didPlayToEnd()
                     self.samplePlaybackTime()
                     self.pause()
                 }

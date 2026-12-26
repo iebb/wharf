@@ -487,15 +487,15 @@ struct LicencesView: View {
     }()
 
     static var notice: String {
-        guard let url = Bundle.main.url(forResource: "ThirdPartyLicences", withExtension: "txt"),
-              let contents = try? String(contentsOf: url, encoding: .utf8) else { return fallbackNotice }
-        // The editor's Swift packages are listed separately; generate-licenses.sh
-        // rewrites ThirdPartyLicences.txt from the Go graph only.
-        if let editorURL = Bundle.main.url(forResource: "EditorLicences", withExtension: "txt"),
-           let editor = try? String(contentsOf: editorURL, encoding: .utf8) {
-            return contents + "\n\n" + String(repeating: "=", count: 78) + "\n\n" + editor
+        func load(_ resource: String) -> String? {
+            guard let url = Bundle.main.url(forResource: resource, withExtension: "txt") else { return nil }
+            return try? String(contentsOf: url, encoding: .utf8)
         }
-        return contents
+        // Keep the font and editor notices independent of the generated Go graph.
+        let fonts = load("Poster-Licences") ?? load("DelaGothicOne-OFL").map { "Dela Gothic One\n\n" + $0 }
+        let engine = load("ThirdPartyLicences") ?? fallbackNotice
+        let notices: [String?] = [fonts, engine, load("EditorLicences")]
+        return notices.compactMap { $0 }.joined(separator: "\n\n" + String(repeating: "=", count: 78) + "\n\n")
     }
 
     static let fallbackNotice = """

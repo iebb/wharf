@@ -195,6 +195,7 @@ struct LoadedLyricsPanel: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(LyricReadingPosition.self) private var reading: LyricReadingPosition?
     @State private var following = true
     @State private var userScrolling = false
@@ -286,18 +287,22 @@ struct LoadedLyricsPanel: View {
         let active = karaoke?.anchor ?? Self.viewportLine(in: value, at: playback.lyricPosition)
         if sharesPlayerScroll {
             lyricRows(active: active)
-        } else if let poster, let karaoke, following, !manualReveal,
-                  !userScrolling, !playback.lyricsAtEnd, !dynamicTypeSize.isAccessibilitySize,
-                  (poster.cue.current?.spoken.count ?? 0) <= 72, (poster.cue.next?.spoken.count ?? 0) <= 48 {
+        } else if let poster, let karaoke {
             GeometryReader { bounds in
-                if bounds.size.height >= 302 && bounds.size.width >= 248 {
+                let seam = bounds.lyricDivision.flatMap { $0.height > $0.width ? $0 : nil }
+                let panes = LyricMVPanes(width: bounds.size.width, division: seam, mirrored: layoutDirection == .rightToLeft)
+                let width = max(1, (seam?.minX ?? bounds.size.width) - (seam != nil ? 12 : 0))
+                let room = CGSize(width: panes?.left ?? width, height: bounds.size.height)
+                if following, !manualReveal, !userScrolling, !playback.lyricsAtEnd,
+                   dynamicTypeSize <= .accessibility1, room.height >= 96, width >= 170, seam == nil || panes != nil,
+                   (poster.cue.current?.spoken.count ?? 0) <= 72 {
                     ViewThatFits(in: .vertical) {
-                        posterStage(poster, cue: karaoke, size: bounds.size)
-                        lyricsViewport(active: active)
+                        posterStage(poster, cue: karaoke, size: room, panes: panes)
+                        posterReader(active: active, width: width)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 } else {
-                    lyricsViewport(active: active)
+                    posterReader(active: active, width: width)
                 }
             }
         } else if value.isSynced {
@@ -307,56 +312,82 @@ struct LoadedLyricsPanel: View {
         }
     }
 
-    // Only a fitted composition sits above the steady upcoming line. Text
-    // that needs more space stays readable in the original scrolling reader.
-    private func posterStage(_ frame: PosterFrame, cue: KaraokeCue, size: CGSize) -> some View {
+    private func posterReader(active: LyricLine?, width: CGFloat) -> some View {
+        lyricsViewport(active: active)
+            .frame(width: width)
+            .background(KaraokePalette.base, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // Budget for the preview before laying out a single glyph on the poster.
+    // Hold two rows at larger sizes, even between cues. At regular sizes a
+    // one-row preview keeps the existing composition. Only the preview elides.
+    static func previewHeight(_ line: LyricWordText?, fontSize: CGFloat, width: CGFloat, enlarged: Bool) -> CGFloat {
+        let normal = max(44, ceil(fontSize * 2.05))
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let ruby = line?.ruby.isEmpty == false
+        let wraps = enlarged || ruby || (line.map { ($0.source as NSString).size(withAttributes: [.font: font]).width > width } ?? false)
+        guard wraps else { return normal }
+        let row = ceil(font.lineHeight) + (ruby ? ceil(fontSize * 0.52) + 3 : 0)
+        return 2 * row + 3 * LyricRubyText.Reader.ruleSpace + 2
+    }
+
+    // Horizontal division is handled by the parent layout. In book pose the
+    // measures share a single current-line control, never two separate cues.
+    private func posterStage(_ frame: PosterFrame, cue: KaraokeCue, size: CGSize, panes: LyricMVPanes?) -> some View {
         let item = playback.itemID
-        let bounds = CGSize(width: size.width, height: max(1, size.height - 133))
-        return VStack(spacing: 0) {
-            Spacer(minLength: 16)
-            if let line = cue.current, let lyric = frame.cue.current {
-                lyricAction(line, item: item, lyric: lyric, label: Text("Now: \(lyric.accessibilityLabel)")) {
-                    LyricPosterLine(lyric: lyric, frame: frame, stage: bounds)
-                }
-                .accessibilityAddTraits(.isSelected)
-            }
-            Spacer(minLength: 16)
-            Group {
-                if let line = cue.next, let lyric = frame.cue.next {
-                    lyricAction(line, item: item, lyric: lyric, label: Text("Next line: \(lyric.accessibilityLabel)")) {
-                        LyricRubyText(line: lyric, range: nil, ink: Color(WharfColor.hex(0xF0F2FF)),
-                                      weight: .semibold, selectable: false, scaledFontSize: upcomingSize,
-                                      karaoke: true, centered: true)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .allowsHitTesting(false).accessibilityHidden(true)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                } else {
-                    Color.clear.frame(height: 1).accessibilityHidden(true)
-                }
-            }
-            .frame(minHeight: 82)
-            .padding(.bottom, 9)
-        }
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            if contrast != .increased, (frame.cue.current?.spoken.count ?? 0) <= 26 {
-                GeometryReader { proxy in
-                    Image("Screenprint").resizable().scaledToFit()
-                        .frame(width: proxy.size.width + 48)
-                        .position(x: proxy.size.width / 2, y: (proxy.size.height - 43) / 2)
-                }
-                .padding(.horizontal, -24)
-                .clipped()
-                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.11),
-                                            .init(color: .black, location: 0.82), .init(color: .clear, location: 1)],
-                                     startPoint: .top, endPoint: .bottom))
-                .opacity(reduceMotion ? 0.52 : 0.86)
-                .accessibilityHidden(true).allowsHitTesting(false)
+        let short = size.height < 285
+        let nextSize = min(upcomingSize, short ? 20 : 34)
+        let gap: CGFloat = short ? 2 : 14
+        let stage = frame.stage(for: cue)
+        let nextText = frame.holdsBand ? frame.cue.current : frame.cue.next
+        let cueHeight = Self.previewHeight(nextText, fontSize: nextSize, width: size.width,
+                                           enlarged: dynamicTypeSize > .large && !short)
+        // Keep the printed page in the same bounds when the final band clears.
+        let reservation = cueHeight + gap
+        // ViewThatFits uses the unabridged reader if two rows would cost
+        // more than half the usual stage or the current line needs more room.
+        let normal = max(44, size.height - 3 * gap - max(44, ceil(nextSize * 2.05)))
+        let bounds = CGSize(width: size.width, height: max(44, normal / 2, size.height - reservation - 2 * gap))
+        let pages = (frame.direction.theme == 1 ? panes : nil).flatMap { measures in
+            frame.cue.current.flatMap {
+                LyricMVPages(lyric: $0, groups: frame.cue.groups, scene: frame.direction.scene, panes: measures)
             }
         }
-        .contentShape(Rectangle())
+        let partition = frame.direction.theme == 1 ? pages?.panes : panes
+        return VStack(alignment: .leading, spacing: 0) {
+            Spacer(minLength: gap)
+            if let line = stage.line, let lyric = frame.cue.current {
+                // Halfway through the change the *visual* band has moved on.
+                // Keep the upcoming label on the real next cue until its onset.
+                let duplicate = !stage.selected && stage.band?.id == line.id
+                let label = stage.selected ? Text("Now: \(lyric.accessibilityLabel)") :
+                    (!duplicate && cue.next?.id == line.id ? Text("Next line: \(lyric.accessibilityLabel)") : lyric.accessibilityLabel)
+                lyricAction(line, item: item, lyric: lyric, label: label, panes: partition, duplicate: duplicate) {
+                    LyricPosterLine(lyric: lyric, frame: frame, stage: bounds, pages: pages, printPanes: partition)
+                        .frame(width: partition?.width ?? size.width)
+                }
+                .accessibilityAddTraits(stage.selected ? [.isSelected] : [])
+            }
+            Spacer(minLength: gap)
+            if let line = stage.band, let lyric = nextText {
+                let label = cue.next?.id == line.id ? Text("Next line: \(lyric.accessibilityLabel)") : lyric.accessibilityLabel
+                lyricAction(line, item: item, lyric: lyric, label: label) {
+                    LyricRubyText(line: lyric, range: nil, ink: panes == nil ? frame.band.ink.color : frame.band.muted.color,
+                                  weight: .semibold, selectable: false, scaledFontSize: nextSize,
+                                  karaoke: true, centered: false, posterPreview: true)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                        .frame(maxWidth: .infinity, minHeight: cueHeight, alignment: .leading)
+                }
+                .frame(width: size.width)
+                .padding(.bottom, gap)
+            } else {
+                Color.clear.frame(height: reservation).accessibilityHidden(true).allowsHitTesting(false)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .contentShape(panes.map { AnyShape($0) } ?? AnyShape(Rectangle()))
+        .environment(\.layoutDirection, panes == nil ? layoutDirection : .leftToRight)
         .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { event in
             guard abs(event.translation.height) > abs(event.translation.width) else { return }
             lastFollowTarget = nil
@@ -697,6 +728,7 @@ struct LoadedLyricsPanel: View {
 
     @ViewBuilder private func lyricAction<Content: View>(_ line: LyricLine, item: UUID,
                                                          lyric: LyricWordText, label: Text,
+                                                         panes: LyricMVPanes? = nil, duplicate: Bool = false,
                                                          @ViewBuilder ink: () -> Content) -> some View {
         let text = ink()
         let time = seekTime(line)
@@ -704,12 +736,16 @@ struct LoadedLyricsPanel: View {
             Button {
                 if playback.itemID == item { seek(to: time) }
             } label: {
-                text.contentShape(Rectangle())
+                if let panes {
+                    text.contentShape([.interaction, .contextMenuPreview], panes)
+                } else {
+                    text.contentShape(Rectangle())
+                }
             }
             .buttonStyle(.plain)
             .accessibilityLabel(label)
             .accessibilityHint("Seeks to \(PlaybackSpeech.duration(time)).")
-            .accessibilityHidden(covered)
+            .accessibilityHidden(covered || duplicate)
             .contextMenu {
                 Button("Copy", systemImage: "doc.on.doc") {
                     if playback.itemID == item { UIPasteboard.general.string = lyric.source }
@@ -718,7 +754,7 @@ struct LoadedLyricsPanel: View {
         } else {
             text.accessibilityElement(children: .ignore)
                 .accessibilityLabel(label)
-                .accessibilityHidden(covered)
+                .accessibilityHidden(covered || duplicate)
                 .accessibilityAction(named: Text("Copy")) {
                     if playback.itemID == item { UIPasteboard.general.string = lyric.source }
                 }

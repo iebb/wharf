@@ -332,6 +332,45 @@ enum NowPlayingPalette {
     }
 }
 
+extension EnvironmentValues {
+    /// Poster Pop supplies its foreground ink. Classic keeps its original white controls.
+    @Entry var posterTransportInk: Color? = nil
+}
+
+private extension KaraokeControls {
+    static func style(_ slider: UISlider, ink: Color?) {
+        style(slider)
+        guard let ink else { return }
+        // Preserve the Classic thumb, track end caps and unplayed track's alpha.
+        let tint = UIColor(ink)
+        func tinted(_ image: UIImage?) -> UIImage? {
+            guard let image else { return nil }
+            let result = image.withTintColor(tint, renderingMode: .alwaysOriginal)
+            return image.capInsets == .zero ? result : result.resizableImage(withCapInsets: image.capInsets)
+        }
+        slider.setThumbImage(tinted(slider.thumbImage(for: .normal)), for: .normal)
+        slider.setMinimumTrackImage(tinted(slider.minimumTrackImage(for: .normal)), for: .normal)
+        slider.setMaximumTrackImage(tinted(slider.maximumTrackImage(for: .normal)), for: .normal)
+    }
+
+    @ViewBuilder static func icon(_ symbol: String, ink: Color?) -> some View {
+        if let ink {
+            if symbol == "play.circle.fill" || symbol == "pause.circle.fill" {
+                // The monochrome symbol cuts through to the poster inside the Classic circle.
+                Image(systemName: symbol).resizable()
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(ink)
+                    .frame(width: 65, height: 65)
+                    .contentShape(Circle())
+            } else {
+                icon(symbol).colorMultiply(ink)
+            }
+        } else {
+            icon(symbol)
+        }
+    }
+}
+
 /// Commit directly from the native control on touch-up, rather than relying on
 /// the order SwiftUI delivers the binding and editing callbacks during layout.
 private struct PlaybackPositionSlider: UIViewRepresentable {
@@ -339,12 +378,13 @@ private struct PlaybackPositionSlider: UIViewRepresentable {
     let elapsed: Double
     let total: Double
     let karaoke: Bool
+    let ink: Color?
     let preview: (UUID, Double?) -> Void
     let commit: (UUID, Double) -> Void
 
     func makeUIView(context: Context) -> UISlider {
         let control = UISlider()
-        if karaoke { KaraokeControls.style(control) }
+        if karaoke { KaraokeControls.style(control, ink: ink) }
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
         control.addTarget(context.coordinator, action: #selector(Coordinator.change), for: .valueChanged)
         control.addTarget(context.coordinator, action: #selector(Coordinator.finish), for: [.touchUpInside, .touchUpOutside])
@@ -353,6 +393,9 @@ private struct PlaybackPositionSlider: UIViewRepresentable {
     }
 
     func updateUIView(_ slider: UISlider, context: Context) {
+        if karaoke, context.coordinator.owner.ink != ink {
+            KaraokeControls.style(slider, ink: ink)
+        }
         context.coordinator.owner = self
         slider.isEnabled = context.environment.isEnabled
         guard !slider.isTracking else { return }
@@ -880,16 +923,18 @@ struct PlaybackScrubber: View {
     var karaoke = false
     @EnvironmentObject private var playback: PlaybackController
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.posterTransportInk) private var posterTransportInk
     @State private var scrubbing: Double?
 
     var body: some View {
+        let ink = karaoke ? posterTransportInk : nil
         let total = playback.duration ?? 0
         let id = playback.itemID
         let value = max(0, min(scrubbing ?? playback.elapsed, total > 0 ? total : .greatestFiniteMagnitude))
         let adjustable = playback.phase == .ready && playback.seekable && total > 0
         return VStack(spacing: 4) {
             if total > 0, total.isFinite {
-                PlaybackPositionSlider(item: id, elapsed: playback.elapsed, total: total, karaoke: karaoke) { item, target in
+                PlaybackPositionSlider(item: id, elapsed: playback.elapsed, total: total, karaoke: karaoke, ink: ink) { item, target in
                     if item == playback.itemID { scrubbing = target }
                 } commit: { item, target in
                     guard item == playback.itemID else { return }
@@ -907,17 +952,17 @@ struct PlaybackScrubber: View {
                 .accessibilityValue(PlaybackSpeech.position(elapsed: value, duration: total))
                 .modifier(PlaybackAdjustment(enabled: adjustable))
             } else {
-                Capsule().fill(Color.secondary.opacity(0.22)).frame(height: 3)
+                Capsule().fill(ink?.opacity(0.25) ?? Color.secondary.opacity(0.22)).frame(height: 3)
                     .frame(height: 44)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Playback Position")
                     .accessibilityValue(Text(verbatim: PlaybackText.time(value)))
             }
             PlaybackTimeRow(elapsed: value, total: total, wait: playback.nowPlayingStatus.wait, karaoke: karaoke)
-                .foregroundStyle(karaoke ? KaraokePalette.next : NowPlayingPalette.detail(colorScheme))
+                .foregroundStyle(ink ?? (karaoke ? KaraokePalette.next : NowPlayingPalette.detail(colorScheme)))
             if playback.phase == .ready && !playback.seekable {
                 Text("Seeking isn't available for this file.").font(.footnote)
-                    .foregroundStyle(NowPlayingPalette.detail(colorScheme))
+                    .foregroundStyle(ink ?? NowPlayingPalette.detail(colorScheme))
             }
         }
     }
@@ -926,6 +971,7 @@ struct PlaybackScrubber: View {
 struct PlaybackTransport: View {
     @EnvironmentObject private var playback: PlaybackController
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.posterTransportInk) private var posterTransportInk
     var tracksOnly = false
 
     var body: some View {
@@ -992,7 +1038,7 @@ struct PlaybackTransport: View {
     private func control(_ symbol: String, label: Text, size: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             if tracksOnly {
-                KaraokeControls.icon(symbol)
+                KaraokeControls.icon(symbol, ink: posterTransportInk)
             } else {
                 Image(systemName: symbol)
                     .font(.system(size: size == 64 ? 56 : (size == 56 ? 24 : 21), weight: .medium))

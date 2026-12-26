@@ -75,14 +75,32 @@ struct LyricMVCue: Sendable {
         }
     }
 
+    /// A held or incoming page during a rest. These are the original seek
+    /// targets, not a KaraokeCue with a selected line or a word highlight.
+    struct QuietPage: Equatable, Sendable {
+        let current: LyricLine
+        let next: LyricLine?
+    }
+    let quietPage: QuietPage?
+    var isQuiet: Bool { quietPage != nil }
+
     let current: LyricWordText?
     let next: LyricWordText?
     /// All composable original word ranges, stable even between highlights.
     let groups: [NSRange]
+    struct Interval: Equatable {
+        let range: NSRange
+        let start, end: Double
+    }
+    private(set) var spans: [Interval] = []
+    /// Track order is stable across pauses, repeats, unlit rests and seeks.
+    private(set) var lineIndex = 0
     let pop: Pop?
 
     init(track: TrackLyrics, cue: KaraokeCue, at position: Double,
-         suggestions: [Int: [LyricWordText.Ruby]] = [:], itemID: UUID? = nil, showsReadings: Bool = true) {
+         suggestions: [Int: [LyricWordText.Ruby]] = [:], itemID: UUID? = nil, showsReadings: Bool = true,
+         quietPage: QuietPage? = nil) {
+        self.quietPage = quietPage
         guard track.isSynced, position.isFinite else {
             current = nil
             next = nil
@@ -94,15 +112,17 @@ struct LyricMVCue: Sendable {
             LyricWordText(line.text, showsReadings: showsReadings, suggestions: suggestions[line.id] ?? [])
         }
 
-        // The scroll anchor can survive a rest or EOF. Only Karaoke's current
-        // and next lines belong on stage.
-        next = cue.next.map(annotated)
-        guard let line = cue.current, let start = line.time, start.isFinite, start <= position else {
+        // The scroll anchor can survive a rest or EOF. Only an explicit quiet
+        // page can substitute for the live lines, without moving the clock.
+        next = (quietPage == nil ? cue.next : quietPage?.next).map(annotated)
+        guard let line = quietPage?.current ?? cue.current, let start = line.time, start.isFinite,
+              quietPage != nil || start <= position else {
             current = nil
             groups = []
             pop = nil
             return
         }
+        lineIndex = max(0, line.id)
         let phrase = annotated(line)
         current = phrase
         if let saved = track.savedSync, saved.useSyncedTiming,
@@ -110,10 +130,13 @@ struct LyricMVCue: Sendable {
            let timing = saved.alignment.lines[index] {
             // Resolve the whole phrase once for composition. A new suggested
             // reading can make a previously valid subdivision indivisible.
-            groups = timing.words.compactMap {
-                phrase.validatedRange(NSRange(location: $0.location, length: $0.length))
+            let valid = timing.words.compactMap { word -> Interval? in
+                guard let range = phrase.validatedRange(NSRange(location: word.location, length: word.length)) else { return nil }
+                return Interval(range: range, start: word.start, end: word.end)
             }
-            guard let highlight = cue.highlight, highlight.sequence == line.id else {
+            spans = valid
+            groups = valid.map(\.range)
+            guard quietPage == nil, let highlight = cue.highlight, highlight.sequence == line.id else {
                 pop = nil
                 return
             }
@@ -130,6 +153,7 @@ struct LyricMVCue: Sendable {
         }
 
         groups = []
+        guard quietPage == nil else { pop = nil; return }
         // The next visible line can skip a blank marker. Partial alignment can
         // also put the next timestamp earlier in source order.
         let end = track.lines.lazy.compactMap(\.time).filter { $0 > start }.min()
