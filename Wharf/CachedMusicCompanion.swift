@@ -146,23 +146,43 @@ struct CachedMusicCompanionFile: Sendable {
         return CachedMusicCompanion.decode(data, for: entry)
     }
 
+    struct Merge: Sendable {
+        let bytes: Data?
+        let filledInfo: CachedMusicInfo?
+    }
+
     @concurrent func merging(_ update: CachedMusicCompanion, for entry: OfflinePlaybackEntry,
-                             index: LocalTransferVersion, previous: LocalTransferVersion?) async throws -> Data? {
+                             index: LocalTransferVersion, previous: LocalTransferVersion?) async throws -> Merge? {
         try Task.checkCancellation()
         let data = try read("entry.json", version: index, limit: 16_384)
         let saved = try JSONDecoder().decode(OfflinePlaybackEntry.self, from: data)
-        guard saved.id == entry.id, saved.scope == entry.scope, saved.revision == entry.revision,
-              saved.byteCount == entry.byteCount, saved.name == entry.name, saved.mediaKind == .audio else { return nil }
-        if let previous, let old = try await load(previous, for: entry) {
-            let merged = old.merging(update)
-            return old == merged ? nil : merged.encoded(for: entry)
+        guard saved == entry else { return nil }
+        let old: CachedMusicCompanion?
+        if let previous { old = try await load(previous, for: entry) } else { old = nil }
+        try Task.checkCancellation()
+        let merged = old?.merging(update) ?? update
+        // Always use the winning cover. Even an identical second delivery can
+        // repair a missing row preview without rewriting the player record.
+        var filledInfo: CachedMusicInfo?
+        if saved.musicInfo?.thumbnail == nil, let cover = merged.cover {
+            let info = saved.musicInfo ?? CachedMusicInfo(title: nil, artist: nil, duration: nil, thumbnail: nil)
+            let filled = info.fillingThumbnail(from: cover)
+            if filled.thumbnail != nil, filled.isValid { filledInfo = filled }
         }
-        return update.encoded(for: entry)
+        return Merge(bytes: old == merged ? nil : merged.encoded(for: entry), filledInfo: filledInfo)
+    }
+
+    func install(_ bytes: Data, replacing previous: LocalTransferVersion?) throws {
+        try publish(bytes, as: Self.name, replacing: previous)
+    }
+
+    func replaceIndex(_ bytes: Data, replacing previous: LocalTransferVersion) throws {
+        try publish(bytes, as: "entry.json", replacing: previous)
     }
 
     /// Exclusive private staging, then one descriptor-relative rename. No
     /// failure truncates the previous record or overwrites another cache file.
-    func install(_ bytes: Data, replacing previous: LocalTransferVersion?) throws {
+    private func publish(_ bytes: Data, as destination: String, replacing previous: LocalTransferVersion?) throws {
         let dir = parent.fileDescriptor
         let name = "." + UUID().uuidString
         let fd = WharfCreateCapture(dir, name)
@@ -180,10 +200,10 @@ struct CachedMusicCompanionFile: Sendable {
         }
         try handle.close()
         if let previous {
-            guard fstatat(dir, Self.name, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_nlink == 1,
+            guard fstatat(dir, destination, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_nlink == 1,
                   DownloadDestination.version(of: current) == previous else { throw OfflinePlaybackStoreError.notCached }
         }
-        guard renameatx_np(dir, name, dir, Self.name, previous == nil ? UInt32(RENAME_EXCL) : 0) == 0 else {
+        guard renameatx_np(dir, name, dir, destination, previous == nil ? UInt32(RENAME_EXCL) : 0) == 0 else {
             throw OfflinePlaybackStoreError.storageUnavailable
         }
     }

@@ -91,6 +91,90 @@ struct CachedMusicCompanionTests {
         #expect(await store.companion(for: lease)?.lyrics == text.lyrics)
     }
 
+    @Test func lateCoverFillsLiveAndColdRowsWithoutChangingPlaybackOrRecency() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        let info = CachedMusicInfo(title: "Morning", artist: "June", duration: 30, thumbnail: nil,
+                                   sourceVersion: String(repeating: "b", count: 64))
+        let entry = try f.save(store, "late", info: info)
+        let lease = try store.acquire(entry.id)
+        defer { lease.release() }
+        let index = f.record(entry).deletingLastPathComponent().appendingPathComponent("entry.json")
+        let originalIndex = try #require(DownloadDestination.version(at: index))
+        #expect(await store.mergeCompanion(text, into: entry))
+        #expect(DownloadDestination.version(at: index) == originalIndex)
+        f.now += 15
+        store.markPlayed(entry.id)
+        let art = CachedMusicCompanion(cover: cover(512), lyrics: nil, source: nil)
+        #expect(await store.mergeCompanion(art, into: entry))
+        let row = try #require(store.entries.first)
+        let updated = try #require(row.musicInfo)
+        let thumbnail = try #require(updated.thumbnail)
+        #expect(thumbnail.count <= 8_000 && thumbnail != art.cover)
+        #expect(CachedMusicTrack.rows(from: store.entries).first?.image != nil)
+        #expect(updated.title == info.title && updated.artist == info.artist && updated.duration == info.duration)
+        #expect(updated.sourceVersion == info.sourceVersion && row.lastPlayedAt == f.now)
+        #expect(row.hasSamePayload(as: lease.entry))
+        #expect(try lease.validatedURL() == lease.url)
+        #expect(await store.companion(for: lease)?.lyrics == text.lyrics)
+        #expect(await store.companion(for: lease)?.cover == art.cover)
+        let json = try Data(contentsOf: index)
+        #expect(json.count <= 16_384)
+        #expect(try JSONDecoder().decode(OfflinePlaybackEntry.self, from: json) == row)
+        let currentIndex = try #require(DownloadDestination.version(at: index))
+        #expect(await store.mergeCompanion(art, into: entry) == false)
+        #expect(DownloadDestination.version(at: index) == currentIndex)
+        let cold = f.store()
+        #expect(cold.entries == [row])
+        #expect(CachedMusicTrack.rows(from: cold.entries).first?.thumbnail == thumbnail)
+        #expect(cold.usedBytes == store.usedBytes)
+    }
+
+    @Test func duplicateCoverCanRepairMissingThumbnailWithoutRewritingCompanion() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        let art = CachedMusicCompanion(cover: cover(320), lyrics: nil, source: nil)
+        let entry = try f.save(store, "repair", extra: art)
+        let file = f.record(entry)
+        let original = try #require(DownloadDestination.version(at: file))
+        let used = store.usedBytes
+        f.free = 0
+        #expect(await store.mergeCompanion(art, into: entry) == false)
+        #expect(store.entries == [entry] && !store.loadFailed)
+        f.free = 1_000_000
+        #expect(await store.mergeCompanion(art, into: entry))
+        #expect(DownloadDestination.version(at: file) == original)
+        #expect(store.usedBytes == used)
+        #expect(f.store().entries.first?.musicInfo?.thumbnail != nil)
+    }
+
+    @Test func fullIndexSkipsPreviewWithoutDamagingEitherPayload() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        let entry = try f.save(store, "full")
+        let index = f.record(entry).deletingLastPathComponent().appendingPathComponent("entry.json")
+        let base = try Data(contentsOf: index)
+        let object = try JSONSerialization.jsonObject(with: base)
+        var fields = try #require(object as? [String: Any])
+        // A committed replacement can carry retirement markers. Leave room
+        // for the original index but not even a tiny JPEG in base64.
+        fields["supersededIDs"] = Array(repeating: UUID().uuidString, count: (16_320 - base.count) / 39)
+        let full = try JSONSerialization.data(withJSONObject: fields)
+        try #require(full.count <= 16_384)
+        try full.write(to: index)
+        let lease = try store.acquire(entry.id)
+        defer { lease.release() }
+        let art = CachedMusicCompanion(cover: cover(320), lyrics: nil, source: nil)
+        #expect(await store.mergeCompanion(art, into: lease.entry))
+        #expect(try Data(contentsOf: index) == full)
+        #expect(store.entries == [lease.entry] && !store.loadFailed)
+        #expect(try lease.validatedURL() == lease.url)
+        #expect(await store.companion(for: lease) == art)
+    }
+
     @Test func concurrentPartialMergesOnLegacyRowKeepBothAndDoNotDowngrade() async throws {
         let f = try Fixture()
         defer { f.cleanUp() }
@@ -105,6 +189,7 @@ struct CachedMusicCompanionTests {
         async let b = store.mergeCompanion(lyrics, into: entry)
         let results = await (a, b)
         #expect(results.0 && results.1)
+        #expect(store.entries.first?.musicInfo?.thumbnail != nil)
         let combined = CachedMusicCompanion(cover: art.cover, lyrics: lyrics.lyrics, source: lyrics.source)
         #expect(await store.companion(for: lease) == combined)
         let preview = CachedMusicCompanion(cover: cover(32), lyrics: "A plain fallback", source: .lrclib)
@@ -143,6 +228,7 @@ struct CachedMusicCompanionTests {
             fields["scope"] = scope
             fields["revision"] = revision
             let wrong = try JSONDecoder().decode(OfflinePlaybackEntry.self, from: JSONSerialization.data(withJSONObject: fields))
+            #expect(!wrong.hasSamePayload(as: first))
             #expect(await store.mergeCompanion(text, into: wrong) == false)
         }
         #expect(!FileManager.default.fileExists(atPath: file.path))
@@ -246,6 +332,7 @@ struct CachedMusicCompanionTests {
         store.setLimit(used)
         let upgrade = CachedMusicCompanion(cover: cover(128), lyrics: nil, source: nil)
         #expect(await store.mergeCompanion(upgrade, into: a) == false)
+        #expect(store.entries == [b, a])
         let lease = try store.acquire(a.id)
         #expect(await store.companion(for: lease) == text)
         lease.release()
