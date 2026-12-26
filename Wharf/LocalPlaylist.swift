@@ -71,6 +71,18 @@ private struct PlaylistMessage: Codable, Equatable, Sendable {
         return model.telegramCache.chats[TelegramCache.key(connection, key)]
     }
 
+    /// Identity for the cache only. No peer access hash or online route is
+    /// needed to check an already verified copy after a cold launch.
+    @MainActor func cacheMedia(in model: AppModel) -> TelegramMediaID? {
+        guard let id = peerID(in: model) else { return nil }
+        if let known = chat(in: model) {
+            guard known.peer.kind == kind, known.peer.id == id, !known.isProtected,
+                  topic == nil || known.isForum else { return nil }
+        }
+        let folder = TelegramFolder(peer: TelegramPeer(kind: kind, id: id), topicID: topic)
+        return TelegramMediaID(folder: folder, messageID: message, attachment: "document:\(document)")
+    }
+
     /// Reconstruct only the pinned ID. Ordinary messages are fetched by ID;
     /// channels additionally require a peer from this login's chat listing.
     @MainActor func file(named name: String, in model: AppModel) -> FileRef? {
@@ -101,7 +113,11 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
     // A still-open Add sheet must expire with the login or attachment. This
     // proof never crosses the persistence boundary or authorizes a replay.
     private var draftBinding: TelegramMusicBinding?
-    private enum CodingKeys: String, CodingKey { case id, title, artist, duration, name, source }
+    private var draftSource: FileRef?
+    // Only older manual exports lack a sourceVersion. Keep a one-way proof
+    // for that exact scope, never the login, route, revision or access hash.
+    private var legacyCacheProof: String?
+    private enum CodingKeys: String, CodingKey { case id, title, artist, duration, name, source, legacyCacheProof }
 
     private static func label(_ value: String?) -> String? {
         guard let value = AudioTags.cleaned(value), value.utf8.count <= 1024,
@@ -144,10 +160,14 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
                   artist: Self.label(artist) ?? Self.label(presented?.artist) ?? presentation.artist,
                   duration: duration ?? presented?.duration ?? audio.duration, source: .telegram(message))
         draftBinding = audio.binding
+        // A player can also open a reconstructed route with no listing
+        // metadata. That grants playlist membership, not a fresh export.
+        if file.audio == audio { draftSource = file }
     }
 
     var valid: Bool {
-        guard Self.label(name) != nil, DownloadDestination.isComponent(name),
+        guard legacyCacheProof.map({ $0.utf8.count == 64 && $0.allSatisfy(\.isHexDigit) }) ?? true,
+              Self.label(name) != nil, DownloadDestination.isComponent(name),
               ViewerRouter.audioExtensions.contains((name as NSString).pathExtension.lowercased()),
               Self.label(title) != nil, artist == nil || Self.label(artist) != nil else { return false }
         switch source {
@@ -207,7 +227,7 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
     /// Never suggest a source for a masked row or infer one from a failed open.
     @MainActor func needsSourceChat(in model: AppModel) -> Bool {
         guard case .telegram(let message) = source, message.kind == .channel,
-              draftBinding == nil, !model.offline, isCurrent(in: model) else { return false }
+              draftBinding == nil, !model.offline, isCurrent(in: model), cachedEntry(in: model) == nil else { return false }
         return message.chat(in: model) == nil
     }
 
@@ -217,7 +237,11 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
         }
         var saved = self
         saved.id = UUID()
+        if let entry = cachedEntry(in: model), entry.musicInfo?.sourceVersion == nil {
+            saved.legacyCacheProof = cacheProof(scope: entry.scope)
+        }
         saved.draftBinding = nil
+        saved.draftSource = nil
         return saved
     }
 
@@ -229,12 +253,65 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
         return message.file(named: name, in: model)
     }
 
+    @MainActor func cacheRequest(in model: AppModel) -> TelegramMusicSave? {
+        guard let draftSource, draftSource.audio?.binding == draftBinding, isCurrent(in: model) else { return nil }
+        return TelegramMusicSave(file: draftSource, in: model)
+    }
+
+    private func cacheProof(scope: String) -> String? {
+        guard case .telegram(let message) = source else { return nil }
+        return PlaylistMusicCache.sourceVersion(scope: scope, attachment: "document:\(message.document)",
+                                                revisionDigest: message.revision)
+    }
+
+    /// Never infer a rendition from its name, length or message prefix. The
+    /// prefix checks the *current* owner, peer and message; the second proof
+    /// binds that scope to the pinned document and revision. As for a manual
+    /// save, the player hashes the leased payload before playback.
+    @MainActor func cachedEntry(in model: AppModel) -> OfflinePlaybackEntry? {
+        guard case .telegram(let message) = source, isCurrent(in: model),
+              let media = message.cacheMedia(in: model) else { return nil }
+        let store = model.offlinePlayback
+        guard store.limitBytes > 0, !store.loadFailed, !store.entries.isEmpty,
+              let owner = model.musicOwner(message.connection) else { return nil }
+        let prefix = PlayedMusicPolicy.telegramMessagePrefix(owner: owner, media: media)
+        return store.entries.first { entry in
+            guard entry.mediaKind == .audio, entry.byteCount == message.size,
+                  entry.scope.hasPrefix(prefix), entry.scope.utf8.count == prefix.utf8.count + 24,
+                  entry.musicInfo?.duration != nil, let expected = cacheProof(scope: entry.scope) else { return false }
+            if let proof = entry.musicInfo?.sourceVersion ?? legacyCacheProof {
+                guard proof == expected else { return false }
+            } else {
+                // A v1 manual export can be linked only by a matching live
+                // draft. A cold, legacy playlist alone lacks that evidence.
+                guard let draftBinding,
+                      entry.scope == PlayedMusicPolicy.telegramScope(owner: owner, media: media, revision: draftBinding.revision)
+                else { return false }
+            }
+            return store.contains(scope: entry.scope, revision: entry.revision)
+        }
+    }
+
     @MainActor func resolve(in model: AppModel) -> PlaylistQueueEntry? {
         if let localFile { return PlaylistQueueEntry(track: self, file: localFile, login: nil) }
-        guard case .telegram(let message) = source, isCurrent(in: model), !model.offline,
-              let login = model.telegramBrowseSession(.connection(message.connection)),
-              let file = message.file(named: name, in: model) else { return nil }
+        guard case .telegram(let message) = source, isCurrent(in: model),
+              let login = model.telegramBrowseSession(.connection(message.connection)) else { return nil }
+        let cached = cachedEntry(in: model)
+        let file: FileRef
+        if !model.offline, let route = message.file(named: name, in: model) {
+            file = route
+        } else if let cached {
+            // A queue marker only, not a provider route or an unrestricted
+            // local file. When its copy disappears it cannot fall back by name.
+            file = FileRef(location: .connection(message.connection), directory: "", name: name, size: message.size,
+                           handle: "playlist-cache:\(cached.id)")
+        } else { return nil }
         return PlaylistQueueEntry(track: self, file: file, login: login)
+    }
+
+    var cacheKey: String? {
+        guard case .telegram(let message) = source, let recordingKey else { return nil }
+        return recordingKey + "-" + String(message.size)
     }
 
     var recordingKey: String? {
@@ -264,7 +341,9 @@ struct PlaylistQueueEntry: Sendable {
 
     @MainActor func available(in model: AppModel) -> Bool {
         if file.location == .local { return track.localIssue(root: model.localRoot) == nil }
-        return login != nil && login == model.telegramBrowseSession(file.location) && track.isCurrent(in: model) && !model.offline
+        guard let login, login == model.telegramBrowseSession(file.location), track.isCurrent(in: model) else { return false }
+        if track.cachedEntry(in: model) != nil { return true }
+        return !model.offline && file.telegramSource != nil
     }
 
     /// The normal Telegram opener re-fetches this exact message, attachment

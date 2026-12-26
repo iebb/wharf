@@ -338,11 +338,13 @@ private struct PlaybackPositionSlider: UIViewRepresentable {
     let item: UUID
     let elapsed: Double
     let total: Double
+    let karaoke: Bool
     let preview: (UUID, Double?) -> Void
     let commit: (UUID, Double) -> Void
 
     func makeUIView(context: Context) -> UISlider {
         let control = UISlider()
+        if karaoke { KaraokeControls.style(control) }
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
         control.addTarget(context.coordinator, action: #selector(Coordinator.change), for: .valueChanged)
         control.addTarget(context.coordinator, action: #selector(Coordinator.finish), for: [.touchUpInside, .touchUpOutside])
@@ -376,6 +378,8 @@ private struct PlaybackTimeRow: View {
     let elapsed: Double
     let total: Double
     let wait: String?
+    let karaoke: Bool
+    @ScaledMetric(relativeTo: .footnote) private var karaokeSize: CGFloat = 14
 
     // Read the actual gap after both native clocks have taken their ideal widths.
     // The overlay never participates in sizing the time row or the transport.
@@ -396,7 +400,7 @@ private struct PlaybackTimeRow: View {
                 Text("−\(PlaybackText.time(total - elapsed))").monospacedDigit().fixedSize().accessibilityHidden(true)
             }
         }
-        .font(.footnote)
+        .font(karaoke ? .system(size: karaokeSize) : .footnote)
         .frame(minHeight: 18)
         .overlayPreferenceValue(ClockGap.self) { anchor in
             if let wait, let anchor {
@@ -498,7 +502,7 @@ struct NowPlayingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     var inColumn = false
-    @State private var scrubbing: Double?
+    @State private var showingKaraoke = false
     @State private var lyricActivityConsent: UUID?
     @State private var playlistRequest: PlaylistTrackRequest?
     @State private var pendingPlaylist: PlaylistTrackRequest?
@@ -576,6 +580,11 @@ struct NowPlayingView: View {
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { paneSize = $0 }
                 .modifier(LyricActivityPresentation(liveLyrics: playback.liveLyrics, consent: $lyricActivityConsent))
                 .background { NowPlayingPalette.surface(colorScheme).ignoresSafeArea() }
+        }
+        // Keep the presentation outside both the adaptive layout and the per-item
+        // reader identity. A rotation or queue advance only replaces the lyrics.
+        .fullScreenCover(isPresented: $showingKaraoke, onDismiss: { reading.returnFromKaraoke() }) {
+            KaraokeView(lyrics: playback.lyrics)
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -764,12 +773,13 @@ struct NowPlayingView: View {
         Group {
             if playback.isOfflinePlayback {
                 if let lyrics = playback.offlineLyrics {
-                    // The cached route uses only words already embedded in the leased asset.
-                    LoadedLyricsPanel(value: lyrics, sharesPlayerScroll: sharesPlayerScroll)
+                    // The cached route uses only the authorized local snapshot and its embedded words.
+                    LyricsReader(value: lyrics, sharesPlayerScroll: sharesPlayerScroll,
+                                 showingKaraoke: $showingKaraoke)
                 }
             } else {
                 LyricsPanel(lyrics: playback.lyrics, playbackStatus: playback.nowPlayingStatus,
-                            sharesPlayerScroll: sharesPlayerScroll)
+                            sharesPlayerScroll: sharesPlayerScroll, showingKaraoke: $showingKaraoke)
             }
         }
         .id(playback.itemID)
@@ -780,8 +790,8 @@ struct NowPlayingView: View {
     private var playerControls: some View {
         VStack(spacing: 8) {
             identity
-            scrubber
-            transport
+            PlaybackScrubber()
+            PlaybackTransport()
             PlayerSectionPicker(sections: sections)
                 .id(PlayerScrollAnchor.reader)
         }
@@ -853,22 +863,31 @@ struct NowPlayingView: View {
 
     private var auxiliaryControls: some View {
         HStack(spacing: 4) {
-            speedControl
+            PlaybackSpeedControl()
             if playback.multipleRoutes {
                 RoutePicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay")
             }
         }
         .fixedSize()
     }
+}
 
-    private var scrubber: some View {
+/// The native scrubber is shared by Now Playing and its full-screen lyric reader.
+/// Preview is local to each surface; only touch-up changes the player position.
+struct PlaybackScrubber: View {
+    var karaoke = false
+    @EnvironmentObject private var playback: PlaybackController
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var scrubbing: Double?
+
+    var body: some View {
         let total = playback.duration ?? 0
         let id = playback.itemID
         let value = max(0, min(scrubbing ?? playback.elapsed, total > 0 ? total : .greatestFiniteMagnitude))
         let adjustable = playback.phase == .ready && playback.seekable && total > 0
         return VStack(spacing: 4) {
             if total > 0, total.isFinite {
-                PlaybackPositionSlider(item: id, elapsed: playback.elapsed, total: total) { item, target in
+                PlaybackPositionSlider(item: id, elapsed: playback.elapsed, total: total, karaoke: karaoke) { item, target in
                     if item == playback.itemID { scrubbing = target }
                 } commit: { item, target in
                     guard item == playback.itemID else { return }
@@ -892,17 +911,25 @@ struct NowPlayingView: View {
                     .accessibilityLabel("Playback Position")
                     .accessibilityValue(Text(verbatim: PlaybackText.time(value)))
             }
-            PlaybackTimeRow(elapsed: value, total: total, wait: playback.nowPlayingStatus.wait)
-                .foregroundStyle(NowPlayingPalette.detail(colorScheme))
+            PlaybackTimeRow(elapsed: value, total: total, wait: playback.nowPlayingStatus.wait, karaoke: karaoke)
+                .foregroundStyle(karaoke ? KaraokePalette.next : NowPlayingPalette.detail(colorScheme))
             if playback.phase == .ready && !playback.seekable {
                 Text("Seeking isn't available for this file.").font(.footnote)
                     .foregroundStyle(NowPlayingPalette.detail(colorScheme))
             }
         }
     }
+}
 
-    @ViewBuilder private var transport: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+struct PlaybackTransport: View {
+    @EnvironmentObject private var playback: PlaybackController
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    var tracksOnly = false
+
+    var body: some View {
+        if tracksOnly {
+            HStack(spacing: 37) { previousControl; playControl; nextControl }
+        } else if dynamicTypeSize.isAccessibilitySize {
             twoRowTransport
         } else {
             ViewThatFits(in: .horizontal) {
@@ -923,7 +950,7 @@ struct NowPlayingView: View {
             HStack(spacing: 18) { previousControl; playControl; nextControl }
             HStack(spacing: 18) {
                 backControl
-                if dynamicTypeSize.isAccessibilitySize { speedControl }
+                if dynamicTypeSize.isAccessibilitySize { PlaybackSpeedControl() }
                 forwardControl
             }
         }
@@ -938,7 +965,8 @@ struct NowPlayingView: View {
     }
 
     private var playControl: some View {
-        control(playback.isPlaying ? "pause.circle.fill" : "play.circle.fill", label: playback.playActionLabel, size: 64) {
+        let label = tracksOnly ? (playback.isPlaying ? Text("Pause") : Text("Play")) : playback.playActionLabel
+        return control(playback.isPlaying ? "pause.circle.fill" : "play.circle.fill", label: label, size: 64) {
             playback.togglePlayPause()
         }
         .disabled(playback.phase != .ready)
@@ -961,17 +989,25 @@ struct NowPlayingView: View {
 
     private func control(_ symbol: String, label: Text, size: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size == 64 ? 56 : (size == 56 ? 24 : 21), weight: .medium))
-                .foregroundStyle(size == 44 ? WharfColor.mutedForeground : Color.primary)
-                .frame(width: size, height: size)
-                .contentShape(Rectangle())
+            if tracksOnly {
+                KaraokeControls.icon(symbol)
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: size == 64 ? 56 : (size == 56 ? 24 : 21), weight: .medium))
+                    .foregroundStyle(size == 44 ? WharfColor.mutedForeground : Color.primary)
+                    .frame(width: size, height: size)
+                    .contentShape(Rectangle())
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
+}
 
-    private var speedControl: some View {
+private struct PlaybackSpeedControl: View {
+    @EnvironmentObject private var playback: PlaybackController
+
+    var body: some View {
         Menu {
             Picker("Playback Speed", selection: Binding(get: { playback.rate }, set: { playback.setRate($0) })) {
                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { speed in

@@ -1,5 +1,23 @@
 import SwiftUI
 
+/// The same explicit preference is available from Lyrics and Karaoke. The
+/// caller checks that the menu still belongs to the current item on selection.
+struct LyricTimingChoice: View {
+    let saved: SyncedLyricsStore.Saved
+    let choose: (Bool) -> Void
+
+    var body: some View {
+        if saved.useSyncedTiming {
+            let timed = saved.original.lines.contains { $0.time != nil }
+            let original: LocalizedStringKey = timed ? "Use Original Timing" : "Show Untimed Lyrics"
+            Button(original) { choose(false) }
+        } else {
+            Button("Use Synced Timing") { choose(true) }
+                .accessibilityHint("Uses the timing saved in Wharf.")
+        }
+    }
+}
+
 /// Presentation only. The coordinator owns the operation across section changes.
 struct LyricSyncRow: View {
     @ObservedObject var lyrics: LyricsCoordinator
@@ -32,11 +50,10 @@ struct LyricSyncRow: View {
             content(for: target)
                 .font(.subheadline.weight(.semibold))
                 .buttonStyle(.plain)
-                .foregroundStyle(WharfColor.accent)
-                .tint(WharfColor.accent)
+                .foregroundStyle(LyricsInk.action)
+                .tint(LyricsInk.action)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            Divider()
         }
         .fixedSize(horizontal: false, vertical: true)
         .task(id: needsModel) {
@@ -137,16 +154,8 @@ struct LyricSyncRow: View {
         let currentTitle: LocalizedStringKey = saved.useSyncedTiming ? "Synced Timing" : (timed ? "Original Timing" : "Untimed Lyrics")
         let receipt = if case .saved = lyrics.syncPhase { true } else { false }
         return Menu {
-            if saved.useSyncedTiming {
-                let original: LocalizedStringKey = timed ? "Use Original Timing" : "Show Untimed Lyrics"
-                Button(original) {
-                    if current(target) { lyrics.setSynced(false) }
-                }
-            } else {
-                Button("Use Synced Timing") {
-                    if current(target) { lyrics.setSynced(true) }
-                }
-                .accessibilityHint("Uses the timing saved in Wharf.")
+            LyricTimingChoice(saved: saved) { enabled in
+                if current(target) { lyrics.setSynced(enabled) }
             }
             Divider()
             Button("Remove Saved Lyrics", systemImage: "trash", role: .destructive) {

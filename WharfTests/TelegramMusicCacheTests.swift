@@ -3,22 +3,26 @@ import AVFoundation
 import CryptoKit
 import Foundation
 import Testing
+import UIKit
 @testable import Wharf
 @testable import WharfTelegram
 
 /// No registry, credential, preview, network or real session. The service
 /// receives the very same pinned arguments as the release transport.
-private actor MusicExportProbe: TelegramMusicExportService {
+actor MusicExportProbe: TelegramMusicExportService {
     enum Change { case none, chat, message, topic, voice, absentToken, truncated, interrupted, restrictedRead, lateChat, lateItem, lateOwner, lateToken, lateRevision }
     let chatValue: TelegramChat
     let track: TelegramMediaItem
     let bytes: Data
     let change: Change
+    private let onRead: (@MainActor @Sendable () -> Void)?
     private(set) var chats = 0
     private(set) var lookups = 0
     private(set) var offsets: [Int64] = []
 
-    init(_ track: TelegramMediaItem, chat: TelegramChat, bytes: Data, change: Change = .none) {
+    init(_ track: TelegramMediaItem, chat: TelegramChat, bytes: Data, change: Change = .none,
+         onRead: (@MainActor @Sendable () -> Void)? = nil) {
+        self.onRead = onRead
         self.track = track
         self.chatValue = chat
         self.bytes = bytes
@@ -65,6 +69,7 @@ private actor MusicExportProbe: TelegramMusicExportService {
         #expect(rendition?.isCurrent == true && lookups == 1)
         #expect(length > 0 && length <= TelegramRangeServer.chunkSize)
         offsets.append(offset)
+        await onRead?()
         if change == .interrupted && offset > 0 { throw TelegramError.network }
         if change == .restrictedRead { throw TelegramError.protectedContent }
         let count = change == .truncated ? length - 1 : length
@@ -129,7 +134,7 @@ struct TelegramMusicCacheTests {
         return try #require(TelegramMusicSave(file: listed, in: model))
     }
 
-    @Test func playPlaylistAddAndUnplayedQueueEntriesNeverStartCacheTransfers() async throws {
+    @Test func onlyPlaylistAddsRequestAdmissionNotPlaybackOrUnplayedQueueEntries() async throws {
         defer { clean() }
         // Count even aborted reservations. Zero capacity stops any regression before service lookup.
         var capacityChecks = 0
@@ -208,6 +213,11 @@ struct TelegramMusicCacheTests {
         try #require(player.timeControlStatus == .playing)
         try #require(player.currentTime().seconds > 0.1)
 
+        #expect(capacityChecks == 0)
+        #expect(model.musicOwners.generation(id, refresh: true) == nil)
+        #expect(model.transfers.isEmpty && model.offlineCacheJob == nil && model.musicCapture == nil)
+        #expect(model.telegramMusicStage == nil && !store.hasAdmittedWriter && store.entries.isEmpty)
+
         let playlists = model.localPlaylists
         let selected = try #require(playback.playlistTrack)
         let waiting = try #require(playlists.track(for: queued))
@@ -220,12 +230,16 @@ struct TelegramMusicCacheTests {
         #expect(playback.queue == [played, queued, later])
         #expect(await opens.handles == [played.openPath])
 
-        #expect(capacityChecks == 0)
+        // Both explicit membership saves attempted admission. Zero capacity
+        // rejects them before export, without disturbing playback or the queue.
+        await playlists.musicCache.waitForIdle()
+        #expect(capacityChecks == 2)
+        #expect(saved.tracks.allSatisfy { playlists.musicCache.status(for: $0) == .failed })
         #expect(model.transfers.isEmpty)
         #expect(model.offlineCacheJob == nil)
         #expect(model.telegramMusicStage == nil)
         #expect(model.musicCapture == nil)
-        #expect(model.musicOwners.generation(id, refresh: true) == nil)
+        #expect(model.musicOwner(id, refresh: true) != nil)
         #expect(!store.hasAdmittedWriter)
         #expect(!store.pendingRemoval)
         #expect(store.entries.isEmpty)
@@ -233,6 +247,128 @@ struct TelegramMusicCacheTests {
         for directory in [".staging", "entries"] {
             #expect(try FileManager.default.contentsOfDirectory(atPath: cache.appending(path: directory).path).isEmpty)
         }
+    }
+
+    @Test func exactPlayerMetadataSurvivesAColdReplay() async throws { try await checkCapture(lyricsFirst: true) }
+    @Test func delayedPlayerMetadataSurvivesAColdReplay() async throws { try await checkCapture(lyricsFirst: false) }
+    @Test func addImmediatelyFollowedByNextRetainsOnlyTheSelectedSong() async throws {
+        try await checkCapture(lyricsFirst: true, advance: true)
+    }
+
+    private func checkCapture(lyricsFirst: Bool, advance: Bool = false) async throws {
+        defer { clean() }
+        let first = try model()
+        let bytes = try await song(seconds: 12)
+        var source = track(bytes.count)
+        source.audio?.artworkKey = "image"
+        source.duration = 12
+        let selected = try request(source, in: first)
+        let file = selected.file
+        let unrelated = try request(track(bytes.count, message: 337), in: first)
+        let otherFile = unrelated.file
+        let audio = try #require(file.audio)
+        let binding = try #require(audio.binding)
+        let url = root.appending(path: "Fixture.m4a")
+        try bytes.write(to: url)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 310, height: 240)).image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 310, height: 240))
+        }
+        let key = TelegramMusicCoverID(session: selected.session, handle: file.openPath, artworkKey: binding.artworkKey)
+        first.telegramCache.musicCovers[key] = (binding, try #require(file.telegramSource), image)
+        let player = PlaybackController(model: first, telegramNetwork: .unmetered, telegramCoverFetch: { _, _, _, _, _ in
+            Issue.record("Covered synthetic song must not request a second cover"); return nil
+        }, telegramOpen: { _, handle, login, expected in
+            let opening = try #require(handle == binding.handle ? audio : otherFile.audio)
+            try #require(login == binding.session && expected == opening)
+            return StreamSession(id: "local-" + UUID().uuidString, url: url, size: Int64(bytes.count), seekable: true, openedAudio: opening)
+        })
+        defer { player.close() }
+        player.player.isMuted = true
+        try #require(player.start(advance ? [file, otherFile] : [file], at: 0))
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(12)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+            try #require(condition())
+        }
+        try await waitFor { player.phase == .ready }
+        player.pause()
+        let text = "[00:00.20]列車（ルビ：れっしゃ）です。\n[00:04.22]Platform 3."
+        let words = TrackLyrics(contents: text, source: lyricsFirst ? "Lyrics file" : "Lyrics server")
+        func acceptWords() async throws {
+            // Enter through the real coordinator's successful-load callback,
+            // with no adapter, online provider, account or sidecar search.
+            player.lyrics.start(asset: AVURLAsset(url: url), spec: EngineSpec(kind: "telegram"), name: file.name,
+                                metadata: .init(title: "", artist: "", album: "", duration: 12), offline: true,
+                                cached: { words })
+            try await waitFor { player.originalForCache(file) == words.original }
+        }
+        if lyricsFirst { try await acceptWords() }
+        let saved: OfflinePlaybackEntry
+        if advance {
+            // Hold the only writer. The request must still know what was on
+            // screen before the playlist write, not what is playing at export.
+            let store = first.offlinePlayback
+            let writer = try store.begin(name: "Busy.m4a", mediaKind: .audio, scope: "occupied", revision: String(repeating: "a", count: 64), expectedBytes: 500)
+            defer { store.abort(writer.id) }
+            let playlist = first.localPlaylists
+            let provider = MusicExportProbe(source, chat: chat, bytes: bytes)
+            playlist.musicCache.exportService = provider
+            let draft = try #require(player.playlistTrack)
+            _ = try await playlist.create(name: "Before Next", adding: draft)
+            player.next()
+            try await waitFor { player.index == 1 && player.phase == .ready }
+            player.pause()
+            let otherWords = TrackLyrics(contents: "[00:00.1]Other marker", source: "Lyrics file")
+            player.lyrics.start(asset: AVURLAsset(url: url), spec: EngineSpec(kind: "telegram"), name: otherFile.name,
+                                metadata: .init(title: "", artist: "", album: "", duration: 12), offline: true, cached: { otherWords })
+            try await waitFor { player.originalForCache(otherFile) == otherWords.original }
+            #expect(player.originalForCache(file) == nil)
+            first.telegramCache.musicCovers[key] = nil
+            #expect(await provider.offsets.isEmpty)
+            store.abort(writer.id)
+            await playlist.musicCache.waitForIdle()
+            saved = try #require(selected.existingRecording(in: first))
+            #expect(!((await provider.offsets).isEmpty))
+        } else {
+            let provider = MusicExportProbe(source, chat: chat, bytes: bytes)
+            saved = try await selected.save(in: first, resolve: { provider }) { _,_ in }
+        }
+        try #require(saved.musicInfo?.thumbnail != nil)
+        if !lyricsFirst { try await acceptWords() }
+        let store = first.offlinePlayback
+        let pin = try store.acquire(saved.id)
+        var result = await store.companion(for: pin)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while result?.lyrics == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+            result = await store.companion(for: pin)
+        }
+        pin.release()
+        #expect(result?.cover != nil && result?.lyrics == text && result?.source == words.original.source)
+        #expect(unrelated.existingRecording(in: first) == nil)
+        if !advance { #expect(player.originalForCache(unrelated.file) == nil) }
+        player.close()
+        try FileManager.default.removeItem(at: url)
+        let cold = try model()
+        let replay = PlaybackController(model: cold, telegramCoverFetch: { _,_,_,_,_ in
+            Issue.record("Offline replay queried artwork"); return nil
+        }, telegramOpen: { _,_,_,_ in
+            Issue.record("Offline replay opened a stream"); throw CancellationError()
+        })
+        defer { replay.close() }
+        replay.player.isMuted = true
+        let viewer = ViewerCenter(model: cold, playback: replay) { _ in
+            Issue.record("Offline replay requested a connection"); throw CancellationError()
+        }
+        try await viewer.openCachedMusic(saved.id)
+        try await waitFor { replay.offlineLyrics != nil && replay.artwork != nil }
+        #expect(replay.offlineLyrics == words && replay.offlineLyrics?.isSynced == true)
+        #expect(replay.lyrics.state == .idle && replay.session == nil)
+        #expect((replay.artwork?.cgImage?.width ?? 0) > 160)
+        cold.offlinePlayback.clear()
+        try await waitFor { replay.offlineLyrics == nil && replay.artwork == nil }
+        #expect(replay.isActive && cold.cachedMusicEntries.isEmpty)
     }
 
     @Test func exactExportVerifiedReadbackAndDuplicateAcrossProjections() async throws {

@@ -160,7 +160,7 @@ struct CopySourceSummary: View {
                     Button("Add to Local Playlist", systemImage: "text.badge.plus") { addToPlaylist() }
                         .labelStyle(PlaylistLabel()).buttonStyle(.wharfRowAction)
                         .accessibilityLabel("Add to Local Playlist")
-                        .accessibilityHint("Choose or create a playlist without copying the file.")
+                        .accessibilityHint("Choose or create a playlist for this track.")
                         .accessibilityIdentifier("copy-playlist-add")
                         .accessibilityFocused($playlistFocused)
                         .onChange(of: showingPlaylist) { _, presented in
@@ -182,6 +182,7 @@ struct CopySourceSummary: View {
                 configuration.title
             }
             .font(.body.weight(.medium))
+            .foregroundStyle(PlaylistStyle.accent)
         }
     }
 }

@@ -1,6 +1,7 @@
 import AVFoundation
 import CryptoKit
 import Foundation
+import UIKit
 import WharfTelegram
 
 /// The normal Telegram transport. A test can supply a synthetic account and
@@ -16,8 +17,8 @@ protocol TelegramMusicExportService: Sendable {
 
 extension TelegramService: TelegramMusicExportService {}
 
-/// A single deliberate export from a live file listing. No player, queue,
-/// preview buffer or name-based lookup participates in this operation.
+/// Only a deliberate export can write audio. A matching player may donate
+/// already-displayed metadata, never a stream, a path, or a preview buffer.
 @MainActor
 struct TelegramMusicSave {
     let file: FileRef
@@ -29,6 +30,25 @@ struct TelegramMusicSave {
     private let suffix: String
     private let placeRevision: UUID?
     private let generation: UUID
+
+    /// Only a pending, explicitly requested transfer may retain what is on screen.
+    /// Never copied into playlist rows, retry handles, or history.
+    private struct Presentation {
+        let original: SyncedLyricsStore.Original?
+        let cover: UIImage?
+        let epoch: UUID
+    }
+    private var presentation: Presentation?
+
+    mutating func capturePresentation(in model: AppModel) {
+        guard generation == model.offlinePlayback.captureGeneration, isCurrent(in: model),
+              model.offlinePlayback.limitBytes > 0, !model.offline else { return }
+        let original = model.musicMetadataPlayer?.originalForCache(file)
+        presentation = Presentation(original: original.flatMap { $0.text.utf8.count <= 256 * 1024 ? $0 : nil },
+                                    cover: availableCover(in: model), epoch: model.telegramCache.musicImageGeneration)
+    }
+
+    mutating func clearPresentation() { presentation = nil }
 
     init?(file: FileRef, in model: AppModel) {
         let suffix = (file.name as NSString).pathExtension.lowercased()
@@ -64,6 +84,36 @@ struct TelegramMusicSave {
     func isCurrent(in model: AppModel) -> Bool {
         model.telegramBrowseSession(file.location) == session && model.placeRevisions[file.location] == placeRevision
             && binding.isCurrent() && Self.permitted(model.telegramCachedChat(file.location, path: file.directory), in: media.folder)
+    }
+
+    /// Match the account, message, attachment and revision before consulting any
+    /// local metadata. This never creates an owner during ordinary playback.
+    func existingRecording(in model: AppModel) -> OfflinePlaybackEntry? {
+        let store = model.offlinePlayback
+        guard store.limitBytes > 0, !store.entries.isEmpty, !store.loadFailed,
+              isCurrent(in: model), let owner = model.musicOwner(session.connection) else { return nil }
+        let key = PlayedMusicPolicy.telegramScope(owner: owner, media: media, revision: binding.revision)
+        return store.entries.first { $0.scope == key && $0.mediaKind == .audio && $0.byteCount == size && $0.musicInfo?.duration != nil }
+    }
+
+    private func availableCover(in model: AppModel) -> UIImage? {
+        if let cover = model.musicMetadataPlayer?.musicPresentation(for: file)?.artwork { return cover }
+        guard let key = file.audio?.artworkKey, key == binding.artworkKey else { return nil }
+        return model.cachedTelegramMusicCover(location: file.location, path: file.openPath, artworkKey: key)
+    }
+
+    /// A listing thumbnail can arrive after the export. Never start a read to
+    /// populate it, and never write to a replacement or a just-cleared cache.
+    func rememberCover(_ image: UIImage, in model: AppModel) {
+        guard let entry = existingRecording(in: model) else { return }
+        let epoch = model.telegramCache.musicImageGeneration
+        Task { [weak model] in
+            guard let bytes = await CachedMusicArtwork.encoded(image), let model,
+                  epoch == model.telegramCache.musicImageGeneration,
+                  generation == model.offlinePlayback.captureGeneration,
+                  existingRecording(in: model)?.id == entry.id else { return }
+            await model.offlinePlayback.mergeCompanion(.init(cover: bytes, lyrics: nil, source: nil), into: entry)
+        }
     }
 
     func isCached(in model: AppModel) -> Bool {
@@ -116,6 +166,8 @@ struct TelegramMusicSave {
         let stem = (file.name as NSString).deletingPathExtension
         let name = stem.hasSuffix(" - \(media.messageID)") ? "Audio.\(suffix)" : file.name
         guard store.captureGeneration == generation else { throw OfflinePlaybackStoreError.cancelled }
+        var selection = self
+        if selection.presentation == nil { selection.capturePresentation(in: model) }
         let ticket = try store.begin(name: name, mediaKind: .audio, scope: scope,
                                      revision: PlayedMusicPolicy.fingerprint([scope]), expectedBytes: size,
                                      diskHeadroom: PlayedMusicPolicy.headroom, stageExtension: suffix)
@@ -158,10 +210,17 @@ struct TelegramMusicSave {
         let observed = SongMetadata(title: file.audio?.title ?? item.originalName.map { MusicTitle.display(metadata: nil, filename: $0) },
                                     artist: file.audio?.artist)
         guard let version = DownloadDestination.version(at: ticket.file), version.size == size,
-              let info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed), info.duration != nil else {
+              var info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed), info.duration != nil else {
             try check()
             throw OfflinePlaybackStoreError.invalidPayload
         }
+        // Bind the verified export to the exact rendition in older playlists,
+        // without storing the message route, original revision or login token.
+        info.sourceVersion = PlaylistMusicCache.sourceVersion(scope: scope, media: media, revision: binding.revision)
+        try check()
+        let artworkEpoch = model.telegramCache.musicImageGeneration
+        let fallback = availableCover(in: model) ?? (selection.presentation?.epoch == artworkEpoch ? selection.presentation?.cover : nil)
+        let prepared = await CachedMusicArtwork.prepare(file: ticket.file, fallback: fallback, info: info)
         try check()
         try await Self.validate(ticket.file, duration: item.duration)
         try check()
@@ -177,11 +236,19 @@ struct TelegramMusicSave {
         try check()
         // Keep the final synchronous publication serialized with revocation.
         // check() reads the same lease, so it must stay outside this closure.
+        let original = model.musicMetadataPlayer?.originalForCache(file) ?? selection.presentation?.original
+        let keepCover = fallback == nil || artworkEpoch == model.telegramCache.musicImageGeneration
+        let companion = CachedMusicCompanion(cover: keepCover ? prepared.cover : nil,
+                                             lyrics: original?.text, source: original?.source)
+        let latestCover = availableCover(in: model)
+        try check()
         var published: OfflinePlaybackEntry?
         try rendition.commitExportIfCurrent {
-            published = try store.finish(ticket.id, verifiedBytes: size, contentDigest: digest, musicInfo: info)
+            published = try store.finish(ticket.id, verifiedBytes: size, contentDigest: digest,
+                                         musicInfo: keepCover ? prepared.info : info, companion: companion)
         }
         guard let published else { throw OfflinePlaybackStoreError.cancelled }
+        if let latestCover, latestCover !== fallback { rememberCover(latestCover, in: model) }
         return published
     }
 

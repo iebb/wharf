@@ -45,12 +45,9 @@ public struct HyperSyncTokens: Sendable {
     }
 
     private let bpe: QwenBPE
-    private static let lexical = try? NSRegularExpression(pattern: ruby + "|" + unit)
+    private static let lexical = try? NSRegularExpression(pattern: unit)
     private let metadata: NSRegularExpression
 
-    // Group 1 is the authored base, group 2 the reading. No implicit guessing of
-    // the base length, and parentheses are never a reading delimiter.
-    private static let ruby = #"｜([^\s｜|《》()（）]+)《([^\s｜|《》()（）]+)》"#
     private static let unit = #"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]"#
         + #"|[\u3040-\u309f\u30a0-\u30ff][\u3099\u309aーゃゅょャュョぁぃぅぇぉァィゥェォっッ]*"#
         + #"|[\uac00-\ud7af]"#
@@ -111,7 +108,7 @@ public struct HyperSyncTokens: Sendable {
             result.words.append(Word(lineIndex: lineIndex, utf16: occurrence.base,
                                      units: first..<result.spans.count, readingUTF16: occurrence.reading,
                                      markupUTF16: occurrence.markup))
-        }, endLine: { lineIndex, text, issue in
+        }, endLine: { lineIndex, line, issue in
             if let issue {
                 let full = 0..<lines[lineIndex].utf16.count
                 result.unsafeSpans.append(UnsafeSpan(lineIndex: lineIndex, utf16: full, reason: issue))
@@ -120,7 +117,7 @@ public struct HyperSyncTokens: Sendable {
             if result.spans.count > start {
                 result.sourceLineIndices.append(lineIndex)
                 result.lineUnitSpans.append(start..<result.spans.count)
-                result.lineMetaPrior.append(prior(text, first: result.lineMetaPrior.isEmpty))
+                result.lineMetaPrior.append(prior(line, first: result.lineMetaPrior.isEmpty))
             }
         })
         return result
@@ -131,7 +128,7 @@ public struct HyperSyncTokens: Sendable {
     private nonisolated static func segment(
         _ lines: [String], unitLimit: Int,
         onWord: (Int, Occurrence, [String]) throws -> Void,
-        endLine: (Int, String, UnsafeSpan.Reason?) -> Void = { _, _, _ in }
+        endLine: (Int, Line, UnsafeSpan.Reason?) -> Void = { _, _, _ in }
     ) throws -> Int {
         try Task.checkCancellation()
         guard lines.count <= 2_048 else { throw Failure.sizeLimit }
@@ -159,7 +156,7 @@ public struct HyperSyncTokens: Sendable {
                 }
                 try onWord(index, occurrence, pieces)
             }
-            endLine(index, line.text, issue)
+            endLine(index, line, issue)
         }
         return count
     }
@@ -184,8 +181,14 @@ public struct HyperSyncTokens: Sendable {
         input.bytes.append(contentsOf: repeatElement(Int32(0), count: 16 - bytes.count))
     }
 
-    private func prior(_ text: String, first: Bool) -> Float {
-        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func prior(_ line: Line, first: Bool) -> Float {
+        // A colon in a ruby label isn't a credit. Keep real metadata outside
+        // annotations visible to the prior, without changing the source line.
+        let visible = NSMutableString(string: line.text)
+        for span in line.annotations.reversed() {
+            visible.replaceCharacters(in: span.source, with: visible.substring(with: span.base))
+        }
+        let s = visible.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.isEmpty { return 1 }
         if metadata.firstMatch(in: s, range: NSRange(location: 0, length: s.utf16.count)) != nil { return 0.97 }
         if s.contains(" - ") && s.unicodeScalars.count <= 50 { return first ? 0.95 : 0.85 }
@@ -202,7 +205,6 @@ public struct HyperSyncTokens: Sendable {
 
     private nonisolated static func parse(_ line: Line, source: NSString, lexical: NSRegularExpression)
         -> ([Occurrence], UnsafeSpan.Reason?) {
-        let full = NSRange(location: 0, length: source.length)
         var words = [Occurrence]()
         var reason: UnsafeSpan.Reason?
         var cursor = 0
@@ -221,46 +223,50 @@ public struct HyperSyncTokens: Sendable {
                 reason = .unsupportedText
             }
         }
-        for m in lexical.matches(in: line.text, range: full) {
-            inspectGap(to: m.range.location)
-            cursor = NSMaxRange(m.range)
-            let authored = m.range(at: 1).location != NSNotFound
-            let base = authored ? m.range(at: 1) : m.range
-            // Match UTF-16 offsets directly, not by searching for the text of a
-            // word. Extend a terminal combining mark to the grapheme boundary.
-            guard line.ends[base.location] == base.location else {
-                reason = .unsupportedText
-                continue
-            }
-            let span = base.location..<line.ends[NSMaxRange(base)]
-            if authored {
-                let reading = m.range(at: 2)
-                let parts = lexical.matches(in: line.text, range: reading).map(\.range)
-                guard parts.reduce(0, { $0 + $1.length }) == reading.length,
-                      line.ends[NSMaxRange(base)] == NSMaxRange(base),
-                      line.ends[reading.location] == reading.location,
-                      line.ends[NSMaxRange(reading)] == NSMaxRange(reading) else {
-                    reason = .ambiguousRuby
+        func plainText(to end: Int) {
+            guard cursor < end else { return }
+            let range = NSRange(location: cursor, length: end - cursor)
+            for match in lexical.matches(in: line.text, range: range) {
+                let base = match.range
+                inspectGap(to: base.location)
+                cursor = NSMaxRange(base)
+                // Extend a terminal combining mark to the grapheme boundary.
+                guard line.ends[base.location] == base.location else {
+                    reason = .unsupportedText
                     continue
                 }
-                words.append(Occurrence(base: span, reading: reading.location..<NSMaxRange(reading),
-                                        markup: m.range.location..<cursor, spoken: parts))
-            } else {
-                words.append(Occurrence(base: span, reading: nil, markup: nil, spoken: [m.range]))
+                let span = base.location..<line.ends[cursor]
+                words.append(Occurrence(base: span, reading: nil, markup: nil, spoken: [base]))
             }
+            inspectGap(to: end)
         }
-        inspectGap(to: source.length)
+        for annotation in line.annotations {
+            plainText(to: annotation.source.location)
+            cursor = NSMaxRange(annotation.source)
+            let base = annotation.base, reading = annotation.reading
+            let parts = lexical.matches(in: line.text, range: reading).map(\.range)
+            guard annotation.supportsTiming, parts.reduce(0, { $0 + $1.length }) == reading.length else {
+                reason = .ambiguousRuby
+                continue
+            }
+            // Only the reading contributes units. Its whole base gets one cue.
+            words.append(Occurrence(base: base.location..<NSMaxRange(base), reading: reading.location..<NSMaxRange(reading),
+                                    markup: annotation.source.location..<cursor, spoken: parts))
+        }
+        plainText(to: source.length)
         return (words, reason)
     }
 }
 
 private struct Line: Sendable {
     let text: String
+    let annotations: [LyricAnnotation]
     let ends: [Int]
     let kana: Bool
     let han: Bool
 
     nonisolated init(_ source: String) {
+        annotations = LyricAnnotation.parse(source)
         // Only the upstream one-to-one full-width translations. Do not trim,
         // fold case, normalize or otherwise shift source UTF-16 coordinates.
         var converted = String.UnicodeScalarView()

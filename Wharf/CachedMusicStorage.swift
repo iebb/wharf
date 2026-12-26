@@ -14,8 +14,9 @@ enum CachedMusicConfirmation: Equatable {
         if store.loadFailed { return .reduce(bytes) }
         var remaining = bytes
         for entry in store.entries {
-            if entry.byteCount > remaining { return .reduce(bytes) }
-            remaining -= entry.byteCount
+            let size = store.retainedSize(of: entry)
+            if size > remaining { return .reduce(bytes) }
+            remaining -= size
         }
         // Lowering the limit also fences a transfer even when all published
         // tracks fit. Don't tell the user we'll be removing tracks in this case.
@@ -47,7 +48,7 @@ enum CachedMusicConfirmation: Equatable {
         case .stopTransfer:
             String(localized: "Your downloads won’t change.")
         case .clear:
-            String(localized: "This removes only cached music. Your downloads, original files, history and playlists won’t change.")
+            String(localized: "This removes cached tracks, covers and lyrics. Your playlists, downloaded files and saved synced lyrics won’t change.")
         }
         var sentences = [message]
         if stopsTransfer { sentences.append(String(localized: "This also stops the current cache transfer.")) }
@@ -74,7 +75,7 @@ struct CachedMusicStorage: View {
             if placement != .list {
                 settingsHeader("Music Cache")
                 limitPicker
-                footnote("Playing a track doesn’t cache it. Choose Cache for Offline Playback in the track’s menu.")
+                footnote("Wharf caches eligible Telegram tracks when you add them to a local playlist. It keeps the cover and lyrics when available.")
                 settingsSeparator()
             }
             usage

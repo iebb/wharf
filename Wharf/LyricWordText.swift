@@ -3,40 +3,56 @@ import SwiftUI
 import UIKit
 
 /// Index the original display line, never the model's tokens or the spoken label.
-struct LyricWordText {
-    struct Ruby {
+struct LyricWordText: Sendable {
+    struct Ruby: Sendable, Equatable {
         let source: NSRange
         let base: NSRange
         let reading: String
+
+        /// Suggestions may collapse only the indicated base and, optionally,
+        /// the same reading in parentheses. Never hide adjacent lyric text.
+        fileprivate func isValidSuggestion(in text: String) -> Bool {
+            guard base.location == source.location, base.length <= source.length,
+                  let full = LyricWordText.characterRange(source, in: text),
+                  let word = LyricWordText.characterRange(base, in: text),
+                  text[word].allSatisfy(\.isLetter), !reading.isEmpty, reading.allSatisfy(LyricAnnotation.isKana)
+            else { return false }
+            let suffix = text[word.upperBound..<full.upperBound]
+            return suffix.isEmpty || suffix == "（\(reading)）" || suffix == "(\(reading))"
+        }
     }
 
     let source: String
     let ruby: [Ruby]
     let spoken: String
 
-    init(_ source: String, showsReadings: Bool) {
+    init(_ source: String, showsReadings: Bool, suggestions: [Ruby] = []) {
         self.source = source
-        guard showsReadings, source.contains("｜") else {
-            ruby = []
-            spoken = source
-            return
-        }
-
-        // Explicit, delimited occurrences only. Parentheses are ordinary lyrics.
         var spans = [Ruby]()
-        var label = ""
-        var cursor = source.startIndex
-        for match in source.matches(of: #/｜([^｜《》\s]+)《([^｜《》\s]+)》/#) {
-            let (_, base, reading) = match.output
-            spans.append(Ruby(source: NSRange(match.range, in: source),
-                              base: NSRange(base.startIndex..<base.endIndex, in: source),
-                              reading: String(reading)))
-            label += source[cursor..<match.range.lowerBound]
-            label += reading
-            cursor = match.range.upperBound
+        if showsReadings {
+            let authored = LyricAnnotation.parse(source)
+            spans = authored.map {
+                Ruby(source: $0.source, base: $0.base, reading: (source as NSString).substring(with: $0.reading))
+            }
+            if !suggestions.isEmpty {
+                // Authored readings win. Ignore stale, duplicate or overlapping
+                // suggestions rather than applying replacements out of bounds.
+                var end = 0
+                for span in suggestions.sorted(by: { $0.source.location < $1.source.location }) {
+                    guard span.source.location >= end, span.isValidSuggestion(in: source),
+                          !authored.contains(where: { NSIntersectionRange($0.source, span.source).length > 0 })
+                    else { continue }
+                    spans.append(span)
+                    end = NSMaxRange(span.source)
+                }
+                spans.sort { $0.source.location < $1.source.location }
+            }
         }
         ruby = spans
-        spoken = label + source[cursor...]
+        guard !spans.isEmpty else { spoken = source; return }
+        let label = NSMutableString(string: source)
+        for span in spans.reversed() { label.replaceCharacters(in: span.source, with: span.reading) }
+        spoken = label as String
     }
 
     @MainActor var accessibilityLabel: Text {
@@ -46,10 +62,26 @@ struct LyricWordText {
         return Text(label)
     }
 
+    /// A bridged range can accept a UTF-16 offset within a surrogate pair.
+    /// Match the store's exact Character boundaries for both ends instead.
+    private static func characterRange(_ range: NSRange, in text: String) -> Range<String.Index>? {
+        guard range.location >= 0, range.length > 0, range.location <= text.utf16.count - range.length
+        else { return nil }
+        var index = text.startIndex
+        var offset = 0
+        func boundary(at target: Int) -> String.Index? {
+            while offset < target, index < text.endIndex {
+                offset += text[index].utf16.count
+                text.formIndex(after: &index)
+            }
+            return offset == target ? index : nil
+        }
+        guard let start = boundary(at: range.location), let end = boundary(at: NSMaxRange(range)) else { return nil }
+        return start..<end
+    }
+
     func validatedRange(_ range: NSRange?) -> NSRange? {
-        guard let range, range.location >= 0, range.length > 0,
-              range.location <= source.utf16.count - range.length,
-              Range(range, in: source) != nil else { return nil }
+        guard let range, Self.characterRange(range, in: source) != nil else { return nil }
         // A reading is not a second sung word. Never light it independently
         // or guess a subdivision of the associated base.
         for span in ruby where NSIntersectionRange(range, span.source).length > 0 {
@@ -68,7 +100,7 @@ struct LyricWordText {
         return Text(line)
     }
 
-    /// All explicit groups consume one display character even when the
+    /// All ruby groups consume one display character even when the
     /// alignment range covers the base rather than the delimiters.
     func displayRange(_ range: NSRange) -> NSRange? {
         guard let range = validatedRange(range) else { return nil }
@@ -92,11 +124,12 @@ struct LyricWordText {
             }
             return offset
         }
+        let displayLength = ruby.reduce(source.utf16.count) { $0 - ($1.source.length - 1) }
         guard selection.location >= 0, selection.length > 0,
-              selection.location <= source.utf16.count - selection.length else { return nil }
+              selection.location <= displayLength - selection.length else { return nil }
         let start = sourceOffset(selection.location)
         let end = sourceOffset(NSMaxRange(selection))
-        guard let range = Range(NSRange(location: start, length: end - start), in: source) else { return nil }
+        guard let range = Self.characterRange(NSRange(location: start, length: end - start), in: source) else { return nil }
         return String(source[range])
     }
 }
@@ -110,25 +143,36 @@ struct LyricRubyText: UIViewRepresentable {
     let weight: UIFont.Weight
     let selectable: Bool
     let plain: Bool
+    private let scaledFontSize: CGFloat?
+    private let karaoke: Bool
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 22
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 17
     @Environment(\.displayScale) private var scale
 
-    init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool, plain: Bool = false) {
+    init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool,
+         plain: Bool = false, scaledFontSize: CGFloat? = nil, karaoke: Bool = false) {
+        self.karaoke = karaoke
         self.line = line
-        self.range = range
+        self.range = line.validatedRange(range)
         self.ink = ink
         self.weight = weight
         self.selectable = selectable
         self.plain = plain
+        self.scaledFontSize = scaledFontSize
     }
 
     struct Style: Equatable {
         let font: UIFont
+        let ruby: [LyricWordText.Ruby]
         let ink, accent: UIColor
+        let thickness: CGFloat
         let range: NSRange?
         let selectable: Bool
         let scale: CGFloat
+    }
+
+    private final class ReadingAttachment: NSTextAttachment {
+        var baseWidth: CGFloat = 0
     }
 
     final class Reader: UITextView {
@@ -202,11 +246,23 @@ struct LyricRubyText: UIViewRepresentable {
                     anchor += 1
                 }
                 let baseline = rect.minY + layout.location(forGlyphAt: anchor).y + shift + offsetY
-                let top = min(ceil((baseline + descent + 2) * scale) / scale, height - 3)
+                let top = min(ceil((baseline + descent + 2) * scale) / scale, height - style.thickness - 1)
                 guard top >= 0 else { return }
                 func draw(_ box: CGRect) {
                     guard box.width > 0, box.width.isFinite else { return }
-                    path.addRect(CGRect(x: box.minX + offsetX, y: top, width: box.width, height: 2))
+                    path.addRect(CGRect(x: box.minX + offsetX, y: top, width: box.width, height: style.thickness))
+                }
+                // An unusually long reading can make the attachment wider than
+                // the sung base. The rule belongs to the base advance only.
+                if segment.length == 1 {
+                    let index = layout.characterIndexForGlyph(at: segment.location)
+                    if index < storage.length,
+                       let group = storage.attribute(.attachment, at: index, effectiveRange: nil) as? ReadingAttachment,
+                       group.baseWidth > 0, group.baseWidth.isFinite {
+                        let box = layout.boundingRect(forGlyphRange: segment, in: container)
+                        draw(box.insetBy(dx: max(0, (box.width - group.baseWidth) / 2), dy: 0))
+                        return
+                    }
                 }
                 // A bidi run can have multiple visual intervals. Some TextKit
                 // attachment runs have glyph bounds but no selection rectangles.
@@ -252,14 +308,15 @@ struct LyricRubyText: UIViewRepresentable {
             return UIColor(red: CGFloat(color.red), green: CGFloat(color.green),
                            blue: CGFloat(color.blue), alpha: CGFloat(color.opacity))
         }
-        let font = UIFont.systemFont(ofSize: plain ? bodySize : titleSize, weight: weight)
+        let font = UIFont.systemFont(ofSize: scaledFontSize ?? (plain ? bodySize : titleSize), weight: weight)
         let color = resolved(ink)
-        let accent = resolved(WharfColor.accent)
-        let style = Style(font: font, ink: color, accent: accent, range: range, selectable: selectable, scale: scale)
+        let accent = resolved(karaoke ? KaraokePalette.accent : LyricsInk.action)
+        let style = Style(font: font, ruby: line.ruby, ink: color, accent: accent, thickness: karaoke ? 3 : 2, range: range,
+                          selectable: selectable, scale: scale)
         // Don't invalidate text selection or rebuild Core Text runs at clock frequency.
         let sameLine = view.line?.source.utf8.elementsEqual(line.source.utf8) == true
         guard !sameLine || style != view.style else { return }
-        let selection = sameLine && selectable ? view.selectedRange : nil
+        let selection = sameLine && selectable && view.line?.ruby == line.ruby ? view.selectedRange : nil
         view.style = style
         view.isSelectable = selectable
         view.isUserInteractionEnabled = selectable
@@ -324,7 +381,11 @@ struct LyricRubyText: UIViewRepresentable {
         guard size.width > 0, size.width * scale <= 4096, size.height * scale <= 1024 else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
-        let attachment = NSTextAttachment()
+        let attachment = ReadingAttachment()
+        let baseLine = CTLineCreateWithAttributedString(NSAttributedString(string: base, attributes: [
+            .font: font, NSAttributedString.Key(kCTLanguageAttributeName as String): "ja"
+        ]) as CFAttributedString)
+        attachment.baseWidth = CGFloat(CTLineGetTypographicBounds(baseLine, nil, nil, nil))
         attachment.image = UIGraphicsImageRenderer(size: size, format: format).image { context in
             let cg = context.cgContext
             cg.textMatrix = .identity

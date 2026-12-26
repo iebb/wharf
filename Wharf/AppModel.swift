@@ -590,6 +590,9 @@ final class AppModel: ObservableObject {
     // of this message has been published yet. Never persist the reservation.
     var telegramMusicStage: (id: UUID, scope: String)?
     weak var musicViewer: ViewerCenter?
+    // Only a currently validated stream can contribute its displayed words/art.
+    // No separate song history or foreground metadata survives a player teardown.
+    weak var musicMetadataPlayer: PlaybackController?
     lazy var localPlaylists = LocalPlaylistStore(model: self, support: support)
     private var loadedHistory: MediaHistoryStore?
     var mediaHistory: MediaHistoryStore {
@@ -615,6 +618,9 @@ final class AppModel: ObservableObject {
     #if DEBUG
     // Only sandboxed libraries may inject a synthetic, offline session.
     var isolatedPlaylistOwner: ((Connection) -> Int64?)?
+    func setIsolatedOffline(_ value: Bool) {
+        if !publishesSharedPlaces { offline = value }
+    }
     #endif
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "ad.neko.wharf.network")

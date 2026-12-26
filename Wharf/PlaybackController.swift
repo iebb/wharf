@@ -164,11 +164,20 @@ final class PlaybackController: ObservableObject {
     private enum Source {
         case file(FileRef)
         case offline(OfflinePlaybackLease)
+        case music(VerifiedMusicLease)
     }
 
-    // The player owns the pin, not the viewer. Offline Playback is a single-item
-    // pilot: the browser queue is never reachable while an offline lease is active.
-    private var offlineLease: OfflinePlaybackLease?
+    // The player owns a single pin. A playlist item still has a normal queue
+    // occurrence and transport; only the standalone routes exclude Up Next.
+    private var activeSource: Source?
+    var cachedMusic: VerifiedMusicLease? {
+        guard case .music(let music) = activeSource else { return nil }
+        return music
+    }
+    private var offlineLease: OfflinePlaybackLease? {
+        if case .offline(let lease) = activeSource { return lease }
+        return cachedMusic?.lease
+    }
     private var recordedOfflineStart = false
 
     // Keep replay authorization attached to each queue entry across edits,
@@ -189,12 +198,20 @@ final class PlaybackController: ObservableObject {
         guard phase == .ready, !hasVideo, let verifiedPlaylistTrack, verifiedPlaylistTrack.isCurrent(in: model) else { return nil }
         return verifiedPlaylistTrack
     }
+
+    /// A verified cached reference can light up its playlist row, not grant
+    /// the live rendition binding required for a new Add to Playlist draft.
+    var playingPlaylistTrack: LocalPlaylistTrack? {
+        guard let cachedMusic, let current, let song = playlistQueue[current.id] else { return playlistTrack }
+        return phase == .ready && cachedMusic.permits(song, in: model) ? song.track : nil
+    }
+
     private var history: MediaHistoryStore?
     private var localVersion: LocalTransferVersion?
 
     let player = AVPlayer()
     /// Lyrics for the current audio track; cancelled whenever the track changes.
-    let lyrics = LyricsCoordinator()
+    let lyrics: LyricsCoordinator
     let liveLyrics = LyricActivity()
     private var originalLyrics: TrackLyrics?
     private var cueBoundary: (time: Double, token: Any)?
@@ -253,17 +270,20 @@ final class PlaybackController: ObservableObject {
     private let remoteAdmission = OSAllocatedUnfairLock(initialState: (id: UUID?.none, commands: Set<RemoteCommand>()))
     private let routeDetector = AVRouteDetector()
 
-    init(model: AppModel, telegramNetwork: MediaNetwork = .system,
+    init(model: AppModel, lyrics: LyricsCoordinator = LyricsCoordinator(), telegramNetwork: MediaNetwork = .system,
          telegramCoverFetch: @escaping AppModel.TelegramMusicFetch = AppModel.telegramMusicFetch,
          telegramOpen: @escaping TelegramOpen = { try await StreamSession.open(spec: $0, path: $1, telegramBrowseSession: $2, expectedAudio: $3) }) {
         self.model = model
+        self.lyrics = lyrics
         self.telegramNetwork = telegramNetwork
         self.telegramCoverFetch = telegramCoverFetch
         self.telegramOpen = telegramOpen
         lyrics.stateChanged = { [weak self] in self?.lyricsChanged() }
         telegramPermissions = model.telegramCache.permissionsChanged.sink { [weak self] in
-            guard let self, self.telegramLogin != nil, self.phase == .ready,
-                  self.mayDisplayOutside || self.liveLyrics.showing || self.lyricProtectionCheck != nil,
+            guard let self, self.telegramLogin != nil else { return }
+            if let music = self.cachedMusic, let file = self.current, let song = self.playlistQueue[file.id],
+               !music.permits(song, in: self.model) { self.close(); return }
+            guard self.phase == .ready, self.mayDisplayOutside || self.liveLyrics.showing || self.lyricProtectionCheck != nil,
                   !self.sourceAllowsLiveLyrics else { return }
             self.lyricProtectionCheck?.cancel()
             self.lyricProtectionCheck = nil
@@ -348,13 +368,13 @@ final class PlaybackController: ObservableObject {
 
     var current: FileRef? { index.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
     var offlineEntryID: UUID? { offlineLease?.entry.id }
-    var isOfflinePlayback: Bool { offlineLease != nil }
+    var isOfflinePlayback: Bool { index == nil && offlineLease != nil }
     var currentName: String? {
         if rejectedPosition != nil { return String(localized: "Unavailable") }
         if let current, let entry = playlistQueue[current.id], !entry.track.isCurrent(in: model) {
             return String(localized: "Unavailable")
         }
-        return offlineLease?.entry.name ?? current?.name
+        return current?.name ?? offlineLease?.entry.name
     }
     var upNext: [FileRef] { upNextStart.map { Array(queue.dropFirst($0)) } ?? [] }
     var hasNext: Bool { upNextStart.map { $0 < queue.count } ?? false }
@@ -527,16 +547,20 @@ final class PlaybackController: ObservableObject {
         return startQueue(entries.map(\.file), at: index, replay: replay, resumeAt: startOver ? 0 : entries[index].resumeAt ?? 0)
     }
 
-    func startPlaylist(_ entries: [PlaylistQueueEntry], at index: Int) -> Bool {
+    func startPlaylist(_ entries: [PlaylistQueueEntry], at index: Int, verified: VerifiedMusicLease? = nil) -> Bool {
         guard entries.indices.contains(index), entries[index].available(in: model),
               entries.allSatisfy({ $0.login == nil || $0.available(in: model) }) else { return false }
+        if let verified {
+            guard verified.permits(entries[index], in: model),
+                  verified.matches(entries[index].track.cachedEntry(in: model)) else { return false }
+        }
         let playlist = Dictionary(entries.map { ($0.file.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard playlist.count == entries.count else { return false }
-        return startQueue(entries.map(\.file), at: index, replay: [:], resumeAt: 0, playlist: playlist)
+        return startQueue(entries.map(\.file), at: index, replay: [:], resumeAt: 0, playlist: playlist, verified: verified)
     }
 
     private func startQueue(_ files: [FileRef], at start: Int, replay: [UUID: MediaHistoryEntry], resumeAt: Double,
-                            playlist: [UUID: PlaylistQueueEntry] = [:]) -> Bool {
+                            playlist: [UUID: PlaylistQueueEntry] = [:], verified: VerifiedMusicLease? = nil) -> Bool {
         guard !files.isEmpty, files.allSatisfy({ canQueue($0) }) else { return false }
         let position = min(max(0, start), files.count - 1)
         // The editor can defer a validated selection. Don't displace another
@@ -547,18 +571,20 @@ final class PlaybackController: ObservableObject {
         historyQueue = replay
         playlistQueue = playlist
         queue = files
-        load(.file(files[position]), at: position, resumeAt: resumeAt)
+        load(verified.map(Source.music) ?? .file(files[position]), at: position, resumeAt: resumeAt)
         return true
     }
 
-    func startOffline(_ lease: OfflinePlaybackLease) {
+    func startOffline(_ lease: OfflinePlaybackLease) { startStandalone(.offline(lease)) }
+    func startCachedMusic(_ music: VerifiedMusicLease) { startStandalone(.music(music)) }
+
+    private func startStandalone(_ source: Source) {
         liveLyrics.stop()
         if stagedEmail != nil { close() }
         historyQueue = [:]
         playlistQueue = [:]
         queue = []
-        recordedOfflineStart = false
-        load(.offline(lease), at: nil)
+        load(source, at: nil)
     }
 
     func startEmail(_ file: FileRef, preview: EmailPreviewFile) {
@@ -621,9 +647,18 @@ final class PlaybackController: ObservableObject {
     }
 
     func retry() {
-        if let offlineLease {
-            load(.offline(offlineLease), at: nil, resumeAt: elapsed, startPlaying: transportIntent.playing)
+        if let activeSource, isOfflinePlayback {
+            guard cachedMusic?.retired != true else { close(); return }
+            load(activeSource, at: nil, resumeAt: elapsed, startPlaying: transportIntent.playing)
         } else if let index {
+            // A queued retry must reacquire and hash this exact copy. Clear,
+            // eviction or revocation must never silently retry via Telegram.
+            if phase == .failed(.cacheMissing), let current, let song = playlistQueue[current.id],
+               song.track.cachedEntry(in: model) == nil { return }
+            if let music = cachedMusic {
+                guard let current, let song = playlistQueue[current.id], music.permits(song, in: model),
+                      music.matches(song.track.cachedEntry(in: model)) else { close(); return }
+            }
             // Retry is not consent to play a replacement at the same path.
             if let localVersion, let current, HistoryFile.version(current, root: model.localRoot) != localVersion {
                 model.mediaHistory.reconcile()
@@ -642,7 +677,21 @@ final class PlaybackController: ObservableObject {
 
     private func startPlayback(request: VideoBackgroundPlayback.StartRequest) {
         guard canStartPlayback(request: request) else { return }
-        if let current, let entry = playlistQueue[current.id], !entry.available(in: model) { close(); return }
+        if let music = cachedMusic {
+            guard !music.retired || (!lyricsAtEnd && !isAtEnd) else { close(); return }
+            guard (try? music.lease.validatedURL()) != nil else { close(); return }
+            if lyricsAtEnd, let index, let current, let entry = playlistQueue[current.id] {
+                // Play after EOF is a fresh listen, not a resume of the pin.
+                guard music.permits(entry, in: model), music.matches(entry.track.cachedEntry(in: model)) else {
+                    close(); return
+                }
+                load(index, startPlaying: true)
+                return
+            }
+        }
+        if let current, let entry = playlistQueue[current.id] {
+            guard cachedMusic?.permits(entry, in: model) ?? entry.available(in: model) else { close(); return }
+        }
         transportIntent.setPlaying(true)
         activateSession()
         // A paused video leaves the policy at `.pauses`. An explicit Lock
@@ -722,7 +771,6 @@ final class PlaybackController: ObservableObject {
         itemID = UUID()
         lyrics.cancel()
         teardownItem()
-        offlineLease = nil
         stagedEmail = nil
         queue = []
         rejectedPosition = nil
@@ -755,7 +803,7 @@ final class PlaybackController: ObservableObject {
             let file = queue[cursor]
             if isAvailable(file) {
                 if audioOnly, ViewerRouter.route(for: file.name) != .audio { return false }
-                load(.file(file), at: cursor, startPlaying: startPlaying)
+                load(.file(file), at: cursor, startPlaying: startPlaying, sequential: (step, audioOnly))
                 return true
             }
             discardUnavailable(at: cursor)
@@ -781,7 +829,7 @@ final class PlaybackController: ObservableObject {
     }
 
     private func load(_ source: Source, at position: Int?, resumeAt: Double = 0, startPlaying: Bool = true,
-                      allowMusicRefill: Bool = true) {
+                      allowMusicRefill: Bool = true, sequential: (step: Int, audioOnly: Bool)? = nil) {
         transportIntent.setPlaying(startPlaying)
         // Only a known, eligible outgoing song can pass on the session. Two
         // rapid skips must not bypass an unresolved, possibly untimed song.
@@ -796,10 +844,8 @@ final class PlaybackController: ObservableObject {
         itemID = id
         lyrics.cancel()
         teardownItem()
-        switch source {
-        case .offline(let lease): offlineLease = lease
-        case .file: offlineLease = nil
-        }
+        activeSource = source
+        recordedOfflineStart = false
         rejectedPosition = nil
         index = position
         telegramLogin = current.flatMap { model.telegramBrowseSession($0.location) }
@@ -807,6 +853,9 @@ final class PlaybackController: ObservableObject {
         let email = current.flatMap { emailPreview(for: $0) }
         let replay = current.flatMap { historyQueue[$0.id] }
         let playlist = current.flatMap { playlistQueue[$0.id] }
+        // Pin the choice, not the whole queue. A removal before the task runs
+        // must never turn a cached skip into an implicit provider open.
+        let candidate = offlineLease == nil ? playlist?.track.cachedEntry(in: model) : nil
         verifiedPlaylistTrack = nil
         if case .file(let file) = source, email == nil, HistoryFile.kind(file) != nil {
             history = model.mediaHistory
@@ -832,25 +881,52 @@ final class PlaybackController: ObservableObject {
         loadTask = Task {
             do {
                 guard id == itemID, !Task.isCancelled else { return }
+                if case .file = source, let playlist, let hit = candidate ?? playlist.track.cachedEntry(in: model) {
+                    // Up Next, automatic advance and Previous enter here. The
+                    // first playlist tap was already preflighted by the viewer.
+                    do {
+                        let music = try await VerifiedMusicLease.acquire(hit.id, in: model, matching: hit) { self.itemID == id }
+                        guard id == itemID, !Task.isCancelled else { return }
+                        guard music.permits(playlist, in: model), music.matches(playlist.track.cachedEntry(in: model)) else {
+                            throw OfflinePlaybackStoreError.notCached
+                        }
+                        activeSource = .music(music)
+                    } catch {
+                        guard id == itemID, !Task.isCancelled else { return }
+                        // An invalid hash is an unavailable occurrence, not
+                        // permission to stream or redirect an explicit tap.
+                        if let sequential, let rejected = index,
+                           advance(by: sequential.step, startPlaying: transportIntent.playing, audioOnly: sequential.audioOnly),
+                           let selected = index {
+                            // Previous may have removed missing rows before the
+                            // gap. Remove this occurrence, not a repeated ID.
+                            discardUnavailable(at: sequential.step > 0 ? rejected : selected + 1)
+                            return
+                        }
+                        throw OfflinePlaybackStoreError.notCached
+                    }
+                }
                 let url: URL
                 let options: [String: Any]?
                 let folderSource: (file: FileRef, spec: EngineSpec)?
                 var opened: StreamSession?
-                switch source {
-                case .offline(let lease):
-                    // No FileRef or provider context exists for this route. Even a
-                    // file-backed container must not pull in referenced assets.
+                let snapshot = offlineLease
+                if let lease = snapshot {
+                    // Even file-backed containers must not pull in referenced
+                    // assets. No provider spec, session, cover or refill here.
                     url = try lease.validatedURL()
                     options = [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)]
                     folderSource = nil
-                case .file(let file):
-                    if let email {
-                        url = email.url
-                        options = [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)]
-                        folderSource = (file, EngineSpec(kind: "email"))
-                        break
-                    }
+                    if cachedMusic != nil { watchMusicRemoval(for: id) }
+                } else if case .file(let file) = source, let email {
+                    url = email.url
+                    options = [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)]
+                    folderSource = (file, EngineSpec(kind: "email"))
+                } else if case .file(let file) = source {
                     guard canQueue(file), playlist?.available(in: model) != false else { close(); return }
+                    if playlist?.login != nil, model.offline || file.telegramSource == nil {
+                        throw OfflinePlaybackStoreError.notCached
+                    }
                     let spec = try model.spec(for: file.location, directory: file.directory)
                     guard spec.kind != "email" else { throw EngineFailure(code: "denied", message: "", data: nil) }
                     folderSource = (file, spec)
@@ -906,11 +982,15 @@ final class PlaybackController: ObservableObject {
                         opened = stream
                         url = stream.url
                     }
-                }
+                } else { throw OfflinePlaybackStoreError.notCached }
                 guard id == itemID, !Task.isCancelled else { await opened?.close(); return }
                 session = opened
                 let verifiedAudio = opened?.openedAudio
                 @MainActor func verifiedLogin() -> Bool {
+                    if let cachedMusic, let playlist {
+                        return telegramLogin == playlist.login && cachedMusic.permits(playlist, in: model)
+                            && cachedMusic.matches(playlist.track.cachedEntry(in: model))
+                    }
                     guard playlist?.track.isCurrent(in: model) != false else { return false }
                     guard let login = telegramLogin else { return verifiedAudio == nil && current?.musicScope?.isCurrent != false }
                     guard let file = current, login == model.telegramBrowseSession(file.location),
@@ -926,12 +1006,13 @@ final class PlaybackController: ObservableObject {
                 player.allowsExternalPlayback = opened == nil && email == nil
                 let asset = AVURLAsset(url: url, options: options)
                 let protected: Bool
-                if case .offline = source { protected = try await asset.load(.hasProtectedContent) }
+                if snapshot != nil { protected = try await asset.load(.hasProtectedContent) }
                 else { protected = false }
                 // Ordinary playback isn't contingent on history eligibility.
                 // A replay, however, cannot use protected or unverifiable media.
                 let unprotected: Bool
-                if history != nil || playlist != nil || verifiedAudio?.allowsPlaylist == true {
+                if snapshot != nil { unprotected = !protected }
+                else if history != nil || playlist != nil || verifiedAudio?.allowsPlaylist == true {
                     unprotected = (try? await asset.load(.hasProtectedContent)) == false
                 } else { unprotected = false }
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
@@ -946,7 +1027,7 @@ final class PlaybackController: ObservableObject {
                 guard id == itemID, !Task.isCancelled else { return }
                 // AV property loading suspended above. Recheck the same lease
                 // before installing the item and letting AVPlayer reopen it.
-                if case .offline(let lease) = source { _ = try lease.validatedURL() }
+                _ = try snapshot?.validatedURL()
                 if let localVersion, let file = folderSource?.file {
                     _ = try verifyLocal(file, expected: localVersion, replay: replay)
                     if let replay, !unprotected {
@@ -976,8 +1057,9 @@ final class PlaybackController: ObservableObject {
                     presentTelegramSong(file, listing: verifiedAudio, embedded: metadata)
                 } else {
                     telegramDisplayTitle = nil
-                    embeddedTitle = offlineLease?.entry.musicInfo?.title ?? metadata.title
-                    artist = offlineLease?.entry.musicInfo?.artist ?? metadata.artist
+                    let saved = snapshot == nil ? nil : playlist?.track
+                    embeddedTitle = snapshot?.entry.musicInfo?.title ?? metadata.title ?? saved?.title
+                    artist = snapshot?.entry.musicInfo?.artist ?? metadata.artist ?? saved?.artist
                 }
                 let item = AVPlayerItem(asset: asset)
                 observe(item, id: id)
@@ -1026,14 +1108,31 @@ final class PlaybackController: ObservableObject {
                     }
                 }
                 phase = .ready
+                if verifiedAudio != nil, unprotected, visual?.isEmpty == true, !isRoutedVideo {
+                    model.musicMetadataPlayer = self
+                }
                 updateVideoBackgroundPolicy()
                 routeDetector.isRouteDetectionEnabled = true
                 multipleRoutes = routeDetector.multipleRoutesDetected
                 if transportIntent.playing { play() }
                 publishNowPlaying()
                 guard let (file, spec) = folderSource else {
-                    if case .offline(let lease) = source {
+                    if let lease = snapshot, id == itemID {
                         enrichOffline(asset: asset, picture: picture, lease: lease, id: id, item: item)
+                        if let playlist {
+                            // Normal queue lyrics use the already-open asset.
+                            // Offline + nonlocal forbids sidecars and lookups.
+                            lyrics.start(asset: asset, spec: EngineSpec(kind: "telegram"), name: playlist.file.name,
+                                         metadata: metadata.lyricsMetadata(duration: assetDuration), offline: true,
+                                         cached: { [weak self, weak lease] in
+                                guard let self, let lease, self.itemID == id, self.offlineLease === lease,
+                                      self.cachedMusic?.retired == false else { return nil }
+                                let saved = await self.model.offlinePlayback.companion(for: lease)
+                                guard self.itemID == id, self.offlineLease === lease,
+                                      self.cachedMusic?.retired == false else { return nil }
+                                return TrackLyrics(companion: saved)
+                            })
+                        }
                     }
                     return
                 }
@@ -1109,6 +1208,7 @@ final class PlaybackController: ObservableObject {
                         guard let self, authorized(),
                               self.telegramLogin == nil || self.telegramImageGeneration == self.model.telegramCache.musicImageGeneration else { return }
                         self.artwork = cover
+                        if let cover, let recording = self.metadataRecording { recording.rememberCover(cover, in: self.model) }
                         self.history?.rememberCover(cover, id: id)
                         self.publishNowPlaying()
                     }
@@ -1131,7 +1231,8 @@ final class PlaybackController: ObservableObject {
                     if spec.kind == "telegram", url.isFileURL { offline = true }
                     #endif
                     lyrics.start(asset: asset, spec: spec, name: file.name,
-                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: offline, sync: sync)
+                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: offline, sync: sync,
+                                 cached: { [weak self] in await self?.cachedOriginal(for: id) })
                 }
             } catch {
                 guard id == itemID, !Task.isCancelled else { return }
@@ -1206,15 +1307,20 @@ final class PlaybackController: ObservableObject {
 
     private func enrichOffline(asset: AVURLAsset, picture: SongMetadata.EmbeddedArtwork?, lease: OfflinePlaybackLease,
                                id: UUID, item: AVPlayerItem) {
-        let readLyrics = !isRoutedVideo && !hasVideo
+        let readLyrics = isOfflinePlayback && !isRoutedVideo && !hasVideo
         enrichmentTask = Task { [weak self] in
             // Keep the pin until in-flight reads of this asset finish, including after cancellation.
             defer { withExtendedLifetime(lease) {} }
             guard self?.acceptsArtwork(id: id, item: item) == true else { return }
             let bytes = await picture?.read()
             guard self?.acceptsArtwork(id: id, item: item) == true else { return }
-            let cover = await MusicArtwork.forPlayback(embedded: bytes ?? lease.entry.musicInfo?.thumbnail, from: asset.url,
-                                                       cacheKey: nil, allowHeaderFallback: false)
+            let saved = await self?.model.offlinePlayback.companion(for: lease)
+            guard self?.acceptsArtwork(id: id, item: item) == true else { return }
+            var cover: UIImage?
+            for data in [saved?.cover, bytes, lease.entry.musicInfo?.thumbnail].compactMap({ $0 }) {
+                cover = await MusicArtwork.forPlayback(embedded: data, from: asset.url, cacheKey: nil, allowHeaderFallback: false)
+                if cover != nil || Task.isCancelled { break }
+            }
             guard let self, self.acceptsArtwork(id: id, item: item), self.offlineLease === lease else { return }
             do {
                 _ = try lease.validatedURL()
@@ -1222,17 +1328,65 @@ final class PlaybackController: ObservableObject {
                 await self.fail(error, id: id)
                 return
             }
-            // Clear may retire the row while the authorized lease keeps
-            // playing. Do not bring its cover back after that removal.
-            if self.model.offlinePlayback.entries.contains(where: { $0.id == lease.id }) {
-                self.artwork = cover
-                self.publishNowPlaying()
-            }
-            guard readLyrics, let text = await EmbeddedLyricsReader.read(from: asset),
-                  self.acceptsArtwork(id: id, item: item) else { return }
-            self.offlineLyrics = TrackLyrics(contents: text, source: String(localized: "Song file"))
+            // Clear retires metadata immediately even when audio is still pinned.
+            guard self.model.offlinePlayback.entries.contains(where: { $0.id == lease.id }) else { return }
+            self.artwork = cover
+            self.publishNowPlaying()
+            guard readLyrics else { return }
+            let text = await EmbeddedLyricsReader.read(from: asset)
+            guard self.acceptsArtwork(id: id, item: item), self.offlineLease === lease,
+                  self.model.offlinePlayback.entries.contains(where: { $0.id == lease.id }),
+                  (try? lease.validatedURL()) != nil else { return }
+            self.offlineLyrics = text.map { TrackLyrics(contents: $0, source: String(localized: "Song file")) }
+                ?? TrackLyrics(companion: saved)
             self.lyricsChanged()
         }
+    }
+
+    func retireCachedMetadata(for id: UUID) {
+        guard offlineEntryID == id else { return }
+        if !isOfflinePlayback { lyrics.cancel() }
+        clearEnrichment()
+        lyricsChanged()
+        liveLyrics.stop()
+        publishNowPlaying()
+    }
+
+    private var metadataRecording: TelegramMusicSave? {
+        guard model.musicMetadataPlayer === self, !isOfflinePlayback, phase == .ready,
+              !isRoutedVideo, !hasVideo, sourceAllowsLiveLyrics, let current else { return nil }
+        return TelegramMusicSave(file: current, in: model)
+    }
+
+    // The only pre-export handoff is this live player. Match the verified
+    // occurrence and rendition, not the title or even identical audio bytes.
+    func originalForCache(_ file: FileRef) -> SyncedLyricsStore.Original? {
+        guard let recording = metadataRecording, recording.file.matchesMusicItem(file),
+              case .loaded(let value) = lyrics.state, !value.lines.isEmpty,
+              value.original.source != .embedded else { return nil }
+        return value.original
+    }
+
+    private func rememberAvailableLyrics() {
+        guard let recording = metadataRecording, let entry = recording.existingRecording(in: model),
+              let original = originalForCache(recording.file) else { return }
+        let trackID = itemID
+        Task { [weak self] in
+            guard let self, self.itemID == trackID,
+                  self.originalForCache(recording.file) == original,
+                  recording.existingRecording(in: self.model)?.id == entry.id else { return }
+            await self.model.offlinePlayback.mergeCompanion(.init(cover: nil, lyrics: original.text, source: original.source), into: entry)
+        }
+    }
+
+    private func cachedOriginal(for trackID: UUID) async -> TrackLyrics? {
+        guard trackID == itemID, let recording = metadataRecording,
+              let entry = recording.existingRecording(in: model),
+              let lease = try? model.offlinePlayback.acquire(entry.id) else { return nil }
+        defer { lease.release() }
+        guard let data = await model.offlinePlayback.companion(for: lease),
+              trackID == itemID, metadataRecording?.existingRecording(in: model)?.id == entry.id else { return nil }
+        return TrackLyrics(companion: data)
     }
 
     private func fail(_ error: Error, id: UUID) async {
@@ -1263,6 +1417,8 @@ final class PlaybackController: ObservableObject {
                 // acquire must not bless a same-sized replacement at its path.
                 model.offlinePlayback.remove(offlineLease.entry.id)
             }
+        } else if error as? OfflinePlaybackStoreError == .notCached {
+            failure = .cacheMissing
         } else {
             var streamCode: String?
             if !(error is EngineFailure) { streamCode = await session?.stats()?.code }
@@ -1301,7 +1457,7 @@ final class PlaybackController: ObservableObject {
         phase = .failed(failure)
         updateVideoBackgroundPolicy()
         // There is no viewer to show a failure when the video is floating.
-        if wasInPiP { close() } else { publishNowPlaying() }
+        if wasInPiP || cachedMusic?.retired == true { close() } else { publishNowPlaying() }
     }
 
     private func observe(_ item: AVPlayerItem, id: UUID) {
@@ -1321,6 +1477,7 @@ final class PlaybackController: ObservableObject {
                    self.advance(by: 1, startPlaying: true, audioOnly: true) {
                     return
                 } else {
+                    if self.cachedMusic?.retired == true { self.close(); return }
                     self.liveLyrics.stop()
                     self.lyricsAtEnd = true
                     self.samplePlaybackTime()
@@ -1335,6 +1492,7 @@ final class PlaybackController: ObservableObject {
     }
 
     private func clearEnrichment() {
+        if model.musicMetadataPlayer === self { model.musicMetadataPlayer = nil }
         enrichmentTask?.cancel()
         enrichmentTask = nil
         usingTelegramThumbnail = false
@@ -1372,6 +1530,7 @@ final class PlaybackController: ObservableObject {
         player.pause()
         player.currentItem?.cancelPendingSeeks()
         player.replaceCurrentItem(with: nil)
+        activeSource = nil
         itemObservation = nil
         for token in itemTokens { NotificationCenter.default.removeObserver(token) }
         itemTokens = []
@@ -1578,8 +1737,10 @@ extension PlaybackController {
     private func lyricsChanged() {
         resetCueObservation()
         // Rebuild the original cue index once, not at every clock sample.
-        if case .loaded(let value) = lyrics.state { originalLyrics = value.asOriginal }
-        else { originalLyrics = nil }
+        if case .loaded(let value) = lyrics.state {
+            originalLyrics = value.asOriginal
+            rememberAvailableLyrics()
+        } else { originalLyrics = nil }
         guard let track = timedLyrics, LyricExcerpt(lyrics: track, elapsed: lyricPosition) != nil,
               let asset = player.currentItem?.asset else {
             switch lyrics.state {

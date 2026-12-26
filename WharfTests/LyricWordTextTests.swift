@@ -2,6 +2,66 @@ import XCTest
 @testable import Wharf
 
 final class LyricWordTextTests: XCTestCase {
+    @MainActor func testLabelledAndDelimitedRubyWithoutSavedTiming() throws {
+        let source = "🌕の茶室(ルビ：ちゃしつ)、青空（ルビ: あおぞら ）｜宇宙《そら》！"
+        for prefix in ["", "[00:01.00]"] {
+            let track = TrackLyrics(contents: prefix + source, source: "Fixture")
+            XCTAssertNil(track.savedSync)
+            XCTAssertEqual(track.isSynced, !prefix.isEmpty)
+            XCTAssertTrue(track.original.text.utf8.elementsEqual((prefix + source).utf8))
+            let text = try XCTUnwrap(track.lines.first?.text)
+            let line = LyricWordText(text, showsReadings: true)
+            XCTAssertEqual(line.spoken, "🌕のちゃしつ、あおぞらそら！")
+            XCTAssertEqual(line.ruby.map(\.reading), ["ちゃしつ", "あおぞら", "そら"])
+            let first = try XCTUnwrap(line.ruby.first)
+            XCTAssertEqual(first.base, NSRange(location: 3, length: 2))
+            XCTAssertEqual(first.source, (source as NSString).range(of: "茶室(ルビ：ちゃしつ)"))
+            XCTAssertEqual(line.displayRange(first.base), NSRange(location: 3, length: 1))
+            XCTAssertNil(line.validatedRange((source as NSString).range(of: "室")))
+            XCTAssertNil(line.validatedRange((source as NSString).range(of: "ルビ")))
+            XCTAssertNil(line.validatedRange((source as NSString).range(of: "ちゃしつ")))
+            XCTAssertEqual(line.displayRange((source as NSString).range(of: "！")), NSRange(location: 7, length: 1))
+            XCTAssertEqual(line.originalSelection(NSRange(location: 5, length: 1)), "青空（ルビ: あおぞら ）")
+            let copied = try XCTUnwrap(line.originalSelection(NSRange(location: 0, length: 8)))
+            XCTAssertTrue(copied.utf8.elementsEqual(source.utf8))
+            XCTAssertNil(line.originalSelection(NSRange(location: 0, length: 9)))
+            XCTAssertEqual(LyricWordText(text, showsReadings: false).spoken, source)
+        }
+    }
+
+    @MainActor func testUnlabelledOrMalformedParenthesesAreLiteral() {
+        for source in ["（ええと）", "夜（ああ）", "夜(ああ)", "青空（あおぞら）", "山(ルビ：)", "山(ルビ：やま）",
+                       "山（ルビ: やま", "山(ルビやま)", "山 (ルビ：やま)", "山（読み：やま）", "やま(ルビ：やま)",
+                       "（ルビ：やま）", "山(ルビ：やま！)", "山(ルビ：\nやま)"] {
+            let line = LyricWordText(source, showsReadings: true)
+            XCTAssertTrue(line.ruby.isEmpty, source)
+            XCTAssertEqual(line.spoken, source)
+        }
+    }
+
+    @MainActor func testOnlySuppliedSuggestionsCollapsePlainText() {
+        let source = "｜宇宙《そら》青空（あおぞら）白雲"
+        let raw = source as NSString
+        let sky = LyricWordText.Ruby(source: raw.range(of: "青空（あおぞら）"), base: raw.range(of: "青空"), reading: "あおぞら")
+        let cloud = LyricWordText.Ruby(source: raw.range(of: "白雲"), base: raw.range(of: "白雲"), reading: "しらくも")
+        let conflict = LyricWordText.Ruby(source: raw.range(of: "宇宙"), base: raw.range(of: "宇宙"), reading: "うちゅう")
+        let invalid = LyricWordText.Ruby(source: NSRange(location: NSNotFound, length: Int.max), base: sky.base, reading: "あおぞら")
+        let unrelated = LyricWordText.Ruby(source: sky.source, base: sky.base, reading: "べつ")
+        let guesses = [cloud, conflict, unrelated, sky, invalid, sky]
+        let line = LyricWordText(source, showsReadings: true, suggestions: guesses)
+        XCTAssertEqual(line.spoken, "そらあおぞらしらくも")
+        XCTAssertEqual(line.ruby.map(\.reading), ["そら", "あおぞら", "しらくも"])
+        XCTAssertEqual(line.displayRange(sky.base), NSRange(location: 1, length: 1))
+        XCTAssertEqual(line.displayRange(cloud.base), NSRange(location: 2, length: 1))
+        XCTAssertNil(line.validatedRange(raw.range(of: "青")))
+        XCTAssertNil(line.validatedRange(raw.range(of: "あおぞら")))
+        XCTAssertEqual(line.originalSelection(NSRange(location: 1, length: 1)), "青空（あおぞら）")
+        XCTAssertEqual(line.originalSelection(NSRange(location: 0, length: 3)), source)
+        XCTAssertEqual(LyricWordText(source, showsReadings: false, suggestions: guesses).spoken, source)
+        XCTAssertEqual(LyricWordText(source, showsReadings: true).spoken, "そら青空（あおぞら）白雲")
+        XCTAssertFalse(HyperSyncTokens.accepts(lines: [source]))
+    }
+
     @MainActor func testOnlyExplicitReadingsInSavedVersions() throws {
         let source = "  ｜宇宙《そら》、宇宙 夜（ああ） 夜(ああ) ｜欠《  "
         let literal = LyricWordText(source, showsReadings: false)
@@ -26,6 +86,14 @@ final class LyricWordTextTests: XCTestCase {
         XCTAssertEqual(line.validatedRange(last), last)
         XCTAssertNil(line.validatedRange(nil))
         XCTAssertNil(line.validatedRange(NSRange(location: 1, length: 1)))
+        XCTAssertNil(line.validatedRange(NSRange(location: 0, length: 1)))
+        XCTAssertNil(line.originalSelection(NSRange(location: 1, length: 1)))
+        XCTAssertNil(line.validatedRange(NSRange(location: 3, length: 1)))
+        XCTAssertNil(line.validatedRange(NSRange(location: 4, length: 1)))
+        let emoji = NSRange(location: 0, length: 2)
+        let accented = NSRange(location: 3, length: 2)
+        XCTAssertEqual(line.validatedRange(emoji), emoji)
+        XCTAssertEqual(line.validatedRange(accented), accented)
         XCTAssertNil(line.validatedRange(NSRange(location: 0, length: 0)))
         XCTAssertNil(line.validatedRange(NSRange(location: NSNotFound, length: 1)))
         XCTAssertNil(line.validatedRange(NSRange(location: 3, length: Int.max)))

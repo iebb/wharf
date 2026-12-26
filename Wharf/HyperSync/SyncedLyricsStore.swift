@@ -396,33 +396,26 @@ actor SyncedLyricsStore {
         let base: Range<String.Index>
     }
 
-    /// Only an explicit ｜base《kana》 licenses skipping a reading. Parenthetical
-    /// kana after a word may instead be an ad-lib: keep that entire line original.
+    /// Only authored, timing-compatible notation can collapse to a single
+    /// source word. Display suggestions must never change a saved alignment.
     private func rubySpans(in text: String) throws -> [Ruby] {
-        func isKana(_ character: Character) -> Bool {
-            guard character.isLetter, let scalar = character.unicodeScalars.first else { return false }
-            switch scalar.value {
-            case 0x3041...0x309F, 0x30A1...0x30FF, 0x31F0...0x31FF, 0xFF66...0xFF9F: return true
-            default: return false
-            }
-        }
         var spans = [Ruby]()
-        var i = text.startIndex
-        while i < text.endIndex {
-            let next = text.index(after: i)
-            if text[i] == "｜", let open = text[next...].firstIndex(where: { !$0.isLetter && !$0.isNumber }), text[open] == "《" {
-                let reading = text.index(after: open)
-                guard next < open, let close = text[reading...].firstIndex(of: "》"), reading < close,
-                      text[reading..<close].allSatisfy(isKana) else { throw Failure.invalidAlignment }
-                let end = text.index(after: close)
-                spans.append(Ruby(whole: i..<end, base: next..<open))
-                i = end
-                continue
-            }
-            if "（(《".contains(text[i]), i > text.startIndex, text[text.index(before: i)].isLetter,
-               next < text.endIndex, isKana(text[next]) { throw Failure.invalidAlignment }
-            i = next
+        var cursor = text.startIndex
+        func checkGap(to end: String.Index) throws {
+            // Match the tokenizer's abstention for ambiguous parentheses or
+            // incomplete ruby, even if a proposed word covers the entire gap.
+            guard cursor <= end, !text[cursor..<end].unicodeScalars.contains(where: {
+                "()（）《》".unicodeScalars.contains($0)
+            }) else { throw Failure.invalidAlignment }
         }
+        for annotation in LyricAnnotation.parse(text) {
+            guard annotation.supportsTiming, let whole = Range(annotation.source, in: text),
+                  let base = Range(annotation.base, in: text) else { throw Failure.invalidAlignment }
+            try checkGap(to: whole.lowerBound)
+            spans.append(Ruby(whole: whole, base: base))
+            cursor = whole.upperBound
+        }
+        try checkGap(to: text.endIndex)
         return spans
     }
 

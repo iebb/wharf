@@ -1,7 +1,5 @@
-import AVFoundation
 import Combine
 import ImageIO
-import Observation
 import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
@@ -383,69 +381,17 @@ final class ViewerCenter: ObservableObject {
     }
 
     private var pendingCachedMusic: UUID?
-    private var playingCachedMusic: (connection: UUID, entry: UUID, scope: String)?
-    private var cachedMusicEnd: AnyCancellable?
-    private var cachedMusicPhase: AnyCancellable?
 
-    /// Clear/Off removes the index immediately but keeps the current play
-    /// pinned. Close at EOF or failure instead of leaving a replayable item.
-    private func watchCachedMusic(_ id: UUID) {
-        let end = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
-                                                         object: nil, queue: .main) { [weak self] event in
-            guard let ended = event.object as? AVPlayerItem else { return }
-            let identity = ObjectIdentifier(ended)
-            MainActor.assumeIsolated {
-                guard let self, let item = self.playback.player.currentItem, ObjectIdentifier(item) == identity else { return }
-                self.closeRetiredMusic(id)
-            }
-        }
-        cachedMusicEnd = AnyCancellable { NotificationCenter.default.removeObserver(end) }
-        cachedMusicPhase = playback.$phase.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] phase in
-            guard let self, let active = playingCachedMusic, active.entry == id else { return }
-            guard playback.offlineEntryID == id else { revokeMusicOwner(active.connection); return }
-            switch phase {
-            case .failed, .loading: closeRetiredMusic(id)
-            default: break
-            }
-        }
-        watchMusicRemoval(id)
-    }
-
-    private func closeRetiredMusic(_ id: UUID) {
-        guard let active = playingCachedMusic, active.entry == id,
-              !model.offlinePlayback.entries.contains(where: { $0.id == id }) else { return }
+    /// The player owns the pin across queue changes, including after Clear.
+    /// A generation or permission change, unlike Clear, ends it immediately.
+    func checkMusicAuthorization(_ owners: Set<String>) {
+        guard let active = playback.cachedMusic, !owners.contains(where: { active.scope.hasPrefix($0) }) else { return }
         revokeMusicOwner(active.connection)
     }
 
-    // Clear can also arrive *after* the item ended or failed.
-    private func watchMusicRemoval(_ id: UUID) {
-        guard playingCachedMusic?.entry == id, playback.offlineEntryID == id else { return }
-        let listed = withObservationTracking {
-            model.offlinePlayback.entries.contains { $0.id == id }
-        } onChange: { [weak self] in
-            Task { @MainActor [weak self] in self?.watchMusicRemoval(id) }
-        }
-        guard !listed else { return }
-        if playback.lyricsAtEnd { closeRetiredMusic(id) }
-        else if case .failed = playback.phase { closeRetiredMusic(id) }
-    }
-
-    /// A removed cache row can still be pinned during ordinary Clear/Off.
-    /// Only loss of the original authorization should interrupt playback.
-    func checkMusicAuthorization(_ owners: Set<String>) {
-        guard let active = playingCachedMusic else { return }
-        guard playback.offlineEntryID == active.entry else { revokeMusicOwner(active.connection); return }
-        if !owners.contains(where: { active.scope.hasPrefix($0) }) { revokeMusicOwner(active.connection) }
-    }
-
-    /// Unlike Clear Music Cache, losing this authorization ends any lease.
     func revokeMusicOwner(_ id: UUID, matching prefix: String? = nil) {
-        guard let active = playingCachedMusic, active.connection == id,
+        guard let active = playback.cachedMusic, active.connection == id,
               prefix.map({ active.scope.hasPrefix($0) }) ?? true else { return }
-        playingCachedMusic = nil
-        cachedMusicEnd = nil
-        cachedMusicPhase = nil
-        guard playback.offlineEntryID == active.entry else { return }
         playback.close()
         if surface == .nowPlaying { surface = nil }
     }
@@ -460,32 +406,13 @@ final class ViewerCenter: ObservableObject {
         openingHistory = nil
         pendingCachedMusic = request
         defer { if pendingCachedMusic == request { pendingCachedMusic = nil } }
-        model.reconcileCachedMusic()
-        guard let entry = model.cachedMusicEntries.first(where: { $0.id == id }) else {
-            throw OfflinePlaybackStoreError.notCached
+        let music = try await VerifiedMusicLease.acquire(id, in: model) {
+            self.pendingCachedMusic == request && self.playback.itemID == current && self.surface == nil && !self.needsEditorDecision
         }
-        let lease = try model.offlinePlayback.acquire(id)
-        guard lease.entry == entry else { throw OfflinePlaybackStoreError.notCached }
-        let url = try lease.validatedURL()
-        let valid = await MusicPayload.matches(url: url, size: entry.byteCount, digest: entry.revision)
-        try Task.checkCancellation()
-        guard pendingCachedMusic == request, playback.itemID == current,
-              surface == nil, !needsEditorDecision else { throw OfflinePlaybackStoreError.cancelled }
-        model.reconcileCachedMusic()
-        guard let owner = model.musicConnection(for: entry.scope), model.cachedMusicEntries.contains(entry) else {
-            throw OfflinePlaybackStoreError.notCached
-        }
-        guard valid else {
-            model.offlinePlayback.remove(id)
-            throw OfflinePlaybackStoreError.notCached
-        }
-        _ = try lease.validatedURL()
         cancelFetch()
         emailDocument = nil
         model.musicViewer = self
-        playingCachedMusic = (owner, entry.id, entry.scope)
-        playback.startOffline(lease)
-        watchCachedMusic(entry.id)
+        playback.startCachedMusic(music)
         surface = .nowPlaying
     }
 
@@ -498,10 +425,28 @@ final class ViewerCenter: ObservableObject {
         openingHistory = token
         defer { if openingHistory == token { openingHistory = nil } }
         let selection = try await model.localPlaylists.selection(playlist, startingAt: trackID)
+        @MainActor func current() -> Bool {
+            openingHistory == token && previous == playback.itemID && surface == nil && !needsEditorDecision
+        }
+        guard current() else { throw CancellationError() }
+        let verified: VerifiedMusicLease?
+        if let entry = selection.entries[selection.index].track.cachedEntry(in: model) {
+            // Reject a corrupt or expired tap before replacing the previous
+            // queue. Only the requested occurrence is pinned, never Up Next.
+            do {
+                verified = try await VerifiedMusicLease.acquire(entry.id, in: model, matching: entry, whileCurrent: current)
+            } catch {
+                guard current(), !Task.isCancelled else { throw CancellationError() }
+                throw LocalPlaylistError.unavailable
+            }
+        } else { verified = nil }
         try Task.checkCancellation()
-        guard openingHistory == token, previous == playback.itemID, surface == nil,
-              !needsEditorDecision else { throw CancellationError() }
-        guard playback.startPlaylist(selection.entries, at: selection.index) else { throw LocalPlaylistError.unavailable }
+        guard current() else { throw CancellationError() }
+        guard !model.localPlaylists.isSaving, model.localPlaylists.playlists.contains(playlist),
+              playback.startPlaylist(selection.entries, at: selection.index, verified: verified) else {
+            throw LocalPlaylistError.unavailable
+        }
+        model.musicViewer = self
         cancelFetch()
         emailDocument = nil
         surface = .nowPlaying
