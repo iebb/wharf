@@ -382,14 +382,19 @@ private struct CachedMusicContents: View {
             .onTapGesture { editing = true }
             if !query.isEmpty {
                 Button { query = "" } label: {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 18)).foregroundStyle(WharfColor.mutedForeground)
+                    Label("Clear Search", systemImage: "xmark.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .font(.system(size: 18))
+                        .foregroundStyle(WharfColor.mutedForeground)
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear Search")
+                .accessibilityAddTraits(.isButton)
                 .accessibilityIdentifier("cached-music-search-clear")
             }
         }
+        .accessibilityElement(children: .contain)
         .background(Color(reduceTransparency ? UIColor.secondarySystemBackground : UIColor.secondarySystemFill),
                     in: Capsule())
         .padding(.horizontal, 20)
