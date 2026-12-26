@@ -22,6 +22,14 @@ struct OfflinePlaybackEntry: Codable, Identifiable, Equatable, Sendable {
     fileprivate(set) var musicInfo: CachedMusicInfo?
 
     fileprivate var isCachedMusic: Bool { mediaKind == .audio && scope.hasPrefix(PlayedMusicPolicy.scopePrefix) }
+
+    /// Compare an authorized row across playback preflight. Recency and an
+    /// asynchronously filled thumbnail can change without replacing the audio.
+    func hasSamePayload(as other: Self) -> Bool {
+        id == other.id && scope == other.scope && revision == other.revision && mediaKind == other.mediaKind
+            && byteCount == other.byteCount && name.utf8.elementsEqual(other.name.utf8) && insertedAt == other.insertedAt
+            && musicInfo?.sourceVersion == other.musicInfo?.sourceVersion
+    }
 }
 
 /// One-shot start permit shared by the store and the serial fixture bridge.
@@ -547,21 +555,34 @@ final class OfflinePlaybackStore {
         @MainActor func visible() -> OfflinePlaybackEntry? {
             guard !Task.isCancelled, !loadFailed, limitBytes > 0, !clearRequested,
                   generation == captureGeneration, !deleting.contains(entry.id) else { return nil }
-            return entries.first {
-                $0.id == entry.id && $0.scope == entry.scope && $0.revision == entry.revision && $0.isCachedMusic
-            }
+            return entries.first { $0.hasSamePayload(as: entry) }
         }
         while let current = visible(), let before = try? snapshot(of: current),
               let file = CachedMusicCompanionFile(in: entryDirectory(current.id)) {
-            let data = try? await file.merging(companion, for: current, index: before.index, previous: before.companion)
+            let plan = try? await file.merging(companion, for: current, index: before.index, previous: before.companion)
             guard let live = visible(), let now = try? snapshot(of: live),
                   before.parent == now.parent, before.audio == now.audio else { return false }
             if now.index != before.index || now.companion != before.companion { continue }
-            guard let data, let used = completedBytes,
-                  let updated = install(data, for: live.id, in: file, replacing: now.companion,
-                                        used: used, headroom: active?.diskHeadroom ?? 0) else { return false }
-            completedBytes = updated
-            return true
+            guard let plan, let used = completedBytes else { return false }
+            let headroom = active?.diskHeadroom ?? 0
+            if let bytes = plan.bytes {
+                guard let updated = install(bytes, for: live.id, in: file, replacing: now.companion,
+                                            used: used, headroom: headroom) else { return false }
+                completedBytes = updated
+            }
+            // Fill only after the companion is durable. A missing/oversized
+            // preview or a failed index rename cannot undo either payload.
+            if let info = plan.filledInfo, live.musicInfo?.thumbnail == nil,
+               let position = entries.firstIndex(where: { $0.id == live.id }) {
+                var row = live
+                row.musicInfo = info
+                if let data = try? indexData(row), canWrite(Int64(data.count), in: file, headroom: headroom),
+                   (try? file.replaceIndex(data, replacing: now.index)) != nil {
+                    entries[position] = row
+                    return true
+                }
+            }
+            return plan.bytes != nil
         }
         return false
     }
@@ -572,12 +593,16 @@ final class OfflinePlaybackStore {
         let retained = used - (previous?.size ?? 0)
         // Never spend the allowance or free space promised to an active audio writer.
         let reserved = active?.reservation.allowance ?? 0
-        let unwritten = reserved - (active?.written ?? 0)
-        guard retained >= 0, retained <= limitBytes - reserved - size,
-              let free = capacity(file.directory), free >= size + unwritten, free - size - unwritten >= headroom,
+        guard retained >= 0, retained <= limitBytes - reserved - size, canWrite(size, in: file, headroom: headroom),
               (try? file.install(bytes, replacing: previous)) != nil else { return nil }
         companionSizes[id] = size
         return retained + size
+    }
+
+    private func canWrite(_ size: Int64, in file: CachedMusicCompanionFile, headroom: Int64) -> Bool {
+        let unwritten = (active?.reservation.allowance ?? 0) - (active?.written ?? 0)
+        guard let free = capacity(file.directory), free >= size + unwritten else { return false }
+        return free - size - unwritten >= headroom
     }
 
     func markPlayed(_ id: UUID) {
@@ -838,10 +863,14 @@ final class OfflinePlaybackStore {
         guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
     }
 
-    private func writeIndex(_ entry: OfflinePlaybackEntry, in directory: URL) throws {
+    private func indexData(_ entry: OfflinePlaybackEntry) throws -> Data {
         let data = try JSONEncoder().encode(entry)
         guard data.count <= 16_384 else { throw OfflinePlaybackStoreError.storageUnavailable }
-        try data.write(to: index(in: directory), options: .atomic)
+        return data
+    }
+
+    private func writeIndex(_ entry: OfflinePlaybackEntry, in directory: URL) throws {
+        try indexData(entry).write(to: index(in: directory), options: .atomic)
     }
 
     private func add(_ bytes: Int64, to total: inout Int64) throws {
