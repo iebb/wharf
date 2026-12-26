@@ -487,50 +487,30 @@ private extension LocalPlaylist {
 /// The history list can recycle a shortcut while the current song changes.
 /// The library, not its cell, owns the presentation through dismissal.
 struct PlaylistLibraryPresentation {
-    struct Session: Identifiable { let id = UUID() }
+    struct Session: Identifiable {
+        let id = UUID()
+        var initialPlaylist: UUID?
+    }
     var session: Session?
     var startingPlayback = false
 }
 
 struct LocalPlaylistSection: View {
-    @EnvironmentObject private var model: AppModel
-    @Environment(\.scenePhase) private var phase
+    let style: MusicHomeShortcut.Style
     @Binding var presentation: PlaylistLibraryPresentation
     let focused: AccessibilityFocusState<Bool>.Binding
-
-    private var count: Int? {
-        let store = model.localPlaylists
-        return store.isRestoring || store.loadFailed || phase != .active ? nil : store.playlists.count
-    }
 
     var body: some View {
         Button {
             guard presentation.session == nil, !presentation.startingPlayback else { return }
             presentation.session = .init()
         } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "music.note.list").font(.title3).frame(width: 24)
-                Text("Playlists").font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                if presentation.startingPlayback { ProgressView() }
-                else {
-                    if let count {
-                        Text(count, format: .number).font(.subheadline.monospacedDigit())
-                            .foregroundStyle(WharfColor.mutedForeground).privacySensitive()
-                    }
-                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                }
-            }
-            .foregroundStyle(WharfColor.accent)
-            .padding(.vertical, 6).frame(minHeight: 55).contentShape(Rectangle())
+            MusicHomeShortcut(title: "Playlists", icon: "music.note.list", style: style,
+                              busy: presentation.startingPlayback)
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-        .listRowSeparator(.visible, edges: .all)
         .disabled(presentation.startingPlayback)
         .accessibilityLabel("Playlists")
-        .accessibilityValue(count.map { $0 == 1 ? Text("1 playlist") : Text("\($0) playlists") } ?? Text(""))
         .accessibilityIdentifier("playlists")
         .accessibilityFocused(focused)
     }
@@ -560,7 +540,7 @@ struct PlaylistLibraryPresenter: ViewModifier {
                 self.selection = nil
             } else { focused.wrappedValue = true }
         }) { session in
-            PlaylistIndex { playlist, trackID in
+            PlaylistIndex(selected: session.initialPlaylist) { playlist, trackID in
                 guard presentation.session?.id == session.id, selection == nil, phase == .active else { return }
                 selection = Selection(playlist: playlist.id, order: playlist.tracks.map(\.id), start: trackID)
                 presentation.startingPlayback = true
@@ -601,7 +581,7 @@ struct PlaylistLibraryPresenter: ViewModifier {
     }
 }
 
-private struct PlaylistLabel: View {
+struct PlaylistLabel: View {
     let playlist: LocalPlaylist
     var alreadyAdded = false
 
@@ -628,6 +608,12 @@ private struct PlaylistLabel: View {
 private struct PlaylistIndex: View {
     @State private var selected: UUID?
     let play: (LocalPlaylist, UUID?) -> Void
+
+    init(selected: UUID?, play: @escaping (LocalPlaylist, UUID?) -> Void) {
+        _selected = State(initialValue: selected)
+        self.play = play
+    }
+
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var creating = false
