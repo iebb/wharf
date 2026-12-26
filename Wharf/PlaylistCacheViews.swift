@@ -12,13 +12,13 @@ struct PlaylistCacheNote: View {
                 if track.isTelegram {
                     telegramNote
                 } else if track.localIssue(root: model.localRoot) == nil {
-                    PlaylistOfflineLabel()
+                    Text("Ready to Play Offline")
                 } else {
                     Text("Unavailable")
                 }
             }
             .font(.footnote)
-            .foregroundStyle(WharfColor.mutedForeground)
+            .foregroundStyle(PlaylistStyle.secondary)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("playlist-cache-note")
@@ -28,7 +28,7 @@ struct PlaylistCacheNote: View {
     @ViewBuilder private var telegramNote: some View {
         switch model.localPlaylists.musicCache.status(for: track) {
         case .ready:
-            PlaylistOfflineLabel()
+            Text("Ready to Play Offline")
         case .waiting, .caching:
             Text("Caching…")
         case .off:
@@ -53,117 +53,146 @@ struct PlaylistCacheNote: View {
     }
 }
 
-private struct PlaylistOfflineLabel: View {
-    var body: some View {
-        WharfStatusLabel("Ready to Play Offline", systemImage: "checkmark.circle.fill", tone: .success)
-            .labelStyle(.titleAndIcon)
-            .accessibilityLabel("Ready to Play Offline")
+/// Separate the status spoken with Play from its optional, independently
+/// actionable remedy. A percentage change is not a new announcement.
+struct PlaylistSongStatus {
+    enum Action: Equatable { case cancel, retry, cache, storage }
+    var title: String?
+    var detail: String?
+    var reason: String?
+    var progress: Double?
+    var failed = false
+    var action: Action?
+
+    @MainActor init(track: LocalPlaylistTrack, playable: Bool?, model: AppModel) {
+        if !track.isTelegram {
+            if playable == true { title = String(localized: "Ready to Play Offline") }
+            return
+        }
+        let cache = model.localPlaylists.musicCache
+        let status = cache.status(for: track)
+        switch status {
+        case .ready:
+            title = String(localized: "Ready to Play Offline")
+        case .waiting:
+            title = String(localized: "Caching…")
+            action = .cancel
+        case .caching(let fraction):
+            if let fraction {
+                if fraction < 1 {
+                    title = String(localized: "Caching…")
+                    progress = fraction
+                } else { title = String(localized: "Checking track…") }
+            } else { title = String(localized: "Checking permission…") }
+            action = .cancel
+        case .off:
+            title = String(localized: "Music Cache is off.")
+            action = .storage
+        case .offline:
+            title = String(localized: "Not Cached")
+        case .failed, nil:
+            if playable == false, !model.offline {
+                title = String(localized: "Unavailable")
+                return
+            }
+            failed = status == .failed
+            if failed {
+                title = String(localized: "Couldn’t Cache Track")
+                detail = String(localized: "The track is still in your playlist.")
+            } else { title = String(localized: "Not Cached") }
+            let canRetry = cache.canRetry(track)
+            guard failed || canRetry else { return }
+            let limit = model.offlinePlayback.limitBytes
+            if model.offlinePlayback.loadFailed {
+                reason = String(localized: "Couldn’t Load Cached Music")
+                action = .storage
+            } else if let bytes = track.resolve(in: model)?.file.size, bytes > limit {
+                reason = String(localized: "This track is larger than your \(PlaybackCacheLimit.formattedBytes(limit)) music cache limit.")
+                if PlaybackCacheLimit.choices.contains(where: { $0 >= bytes }) { action = .storage }
+            } else if canRetry {
+                action = failed ? .retry : .cache
+            }
+        }
+    }
+
+    var spoken: String {
+        [title, progress?.formatted(.percent.precision(.fractionLength(0))), detail, reason]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
+
+    @MainActor @ViewBuilder var caption: some View {
+        if let title {
+            VStack(alignment: .leading, spacing: 2) {
+                if let progress {
+                    Text("\(title) \(progress, format: .percent.precision(.fractionLength(0)))").monospacedDigit()
+                } else {
+                    Text(verbatim: title).fontWeight(failed ? .semibold : .regular)
+                        .foregroundStyle(failed ? PlaylistStyle.error : PlaylistStyle.secondary)
+                }
+                if let detail { Text(verbatim: detail) }
+                if let reason { Text(verbatim: reason) }
+            }
+            .font(.footnote).foregroundStyle(PlaylistStyle.secondary)
+        }
     }
 }
 
-/// Keep transfer controls outside the Play button. A failed download doesn't
-/// disable streaming, and an unavailable Play action mustn't disable Storage.
+/// A failed download doesn't disable streaming. Conversely a disabled Play
+/// button shouldn't block Cancel, retry, or the storage shortcut.
 struct PlaylistCacheRow: View {
     let track: LocalPlaylistTrack
+    let current: Bool
+    let playable: Bool?
+    let focused: AccessibilityFocusState<UUID?>.Binding
+    let play: () -> Void
     let openStorage: () -> Void
     @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var textSize
 
-    private var cache: PlaylistMusicCache { model.localPlaylists.musicCache }
-
     var body: some View {
-        if track.isCurrent(in: model) {
-            VStack(alignment: .leading, spacing: 4) {
-                if track.isTelegram {
-                    telegramStatus
-                } else {
-                    // Only shown for local rows that passed the playlist's filesystem check.
-                    PlaylistOfflineLabel()
+        let status = current ? PlaylistSongStatus(track: track, playable: playable, model: model) : nil
+        let stacked = textSize >= .xLarge || status?.action == .cache || status?.action == .storage
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                             : AnyLayout(HStackLayout(spacing: 12))
+        VStack(alignment: .leading, spacing: 3) {
+            layout {
+                Button(action: play) {
+                    PlaylistSong(track: track, current: current, status: status)
+                }
+                .buttonStyle(.plain)
+                .disabled(!current || playable != true)
+                .accessibilityLabel(current ? Text("Play \(track.title)") : Text("Unavailable"))
+                .accessibilityHint(current && playable == true ? Text("Plays from this track in playlist order.") : Text(""))
+                .accessibilityIdentifier("playlist-track-\(track.id.uuidString)")
+                .accessibilityFocused(focused, equals: track.id)
+                if let action = status?.action {
+                    control(action)
+                        .buttonStyle(PlaylistRecoveryStyle())
+                        .fixedSize(horizontal: !stacked, vertical: true)
+                        .padding(.leading, stacked && !textSize.isAccessibilitySize ? 64 : 0)
                 }
             }
-            .font(.footnote)
-            .foregroundStyle(WharfColor.mutedForeground)
-            .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.leading, textSize >= .xLarge ? 0 : 64)
-            .padding(.bottom, 8)
-        }
-    }
-
-    @ViewBuilder private var telegramStatus: some View {
-        switch cache.status(for: track) {
-        case .ready:
-            PlaylistOfflineLabel()
-        case .waiting:
-            PlaylistCacheProgress(track: track, waiting: true, fraction: nil)
-        case .caching(let fraction):
-            PlaylistCacheProgress(track: track, waiting: false, fraction: fraction)
-        case .off:
-            Text("Music Cache is off.")
-            storageButton
-        case .offline:
-            Text("Not Cached")
-        case .failed:
-            WharfStatusLabel("Couldn’t Cache Track", systemImage: "exclamationmark.circle", tone: .failure)
-                .labelStyle(.titleAndIcon)
-            Text("The track is still in your playlist.")
-            recovery(failed: true)
-        case nil:
-            Text("Not Cached")
-            if cache.canRetry(track) { recovery(failed: false) }
-        }
-    }
-
-    @ViewBuilder private func recovery(failed: Bool) -> some View {
-        let limit = model.offlinePlayback.limitBytes
-        if model.offlinePlayback.loadFailed {
-            Text("Couldn’t Load Cached Music")
-            storageButton
-        } else if let bytes = track.resolve(in: model)?.file.size, bytes > limit {
-            Text("This track is larger than your \(PlaybackCacheLimit.formattedBytes(limit)) music cache limit.")
-            if PlaybackCacheLimit.choices.contains(where: { $0 >= bytes }) { storageButton }
-        } else if cache.canRetry(track) {
-            Button(failed ? LocalizedStringKey("Try Again") : "Cache for Offline Playback") {
-                cache.retry(track)
+            if playable == false, track.needsSourceChat(in: model) {
+                Text("Open the source chat in Wharf, then return here.")
+                    .font(.footnote).foregroundStyle(PlaylistStyle.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("playlist-open-source-chat-\(track.id.uuidString)")
             }
-            .buttonStyle(.wharfRowAction)
-            .accessibilityValue(Text(verbatim: track.title))
-            .accessibilityIdentifier("playlist-cache-retry-\(track.id.uuidString)")
+        }
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 78, alignment: .leading)
+        .onChange(of: status?.title) { previous, next in
+            guard phase == .active, current, previous != nil, let next, track.isTelegram,
+                  track.isCurrent(in: model) else { return }
+            let announcement = status?.failed == true ? status?.spoken ?? next : next
+            AccessibilityNotification.Announcement(String(localized: "\(track.title), \(announcement)")).post()
         }
     }
 
-    private var storageButton: some View {
-        Button("Open Storage", action: openStorage)
-            .buttonStyle(.wharfRowAction)
-            .accessibilityIdentifier("playlist-cache-storage-\(track.id.uuidString)")
-    }
-}
-
-private struct PlaylistCacheProgress: View {
-    let track: LocalPlaylistTrack
-    let waiting: Bool
-    let fraction: Double?
-    @EnvironmentObject private var model: AppModel
-    @State private var receivedBytes = false
-
-    private var stage: LocalizedStringKey {
-        if waiting { return "Caching…" }
-        if let fraction { return fraction < 1 ? "Caching…" : "Checking track…" }
-        return receivedBytes ? "Checking track…" : "Checking permission…"
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ProgressView(value: fraction).progressViewStyle(.circular).controlSize(.small)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(stage)
-                if let fraction, fraction < 1 {
-                    Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
-                }
-            }
-            .accessibilityElement(children: .combine)
-            Spacer(minLength: 0)
+    @ViewBuilder private func control(_ action: PlaylistSongStatus.Action) -> some View {
+        switch action {
+        case .cancel:
             Button {
                 model.localPlaylists.musicCache.cancel(track)
             } label: {
@@ -171,13 +200,30 @@ private struct PlaylistCacheProgress: View {
                     .labelStyle(.iconOnly).font(.title3)
                     .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
-            .buttonStyle(.wharfRowAction)
             .accessibilityLabel("Cancel Transfer for \(track.title)")
             .accessibilityIdentifier("playlist-cache-cancel-\(track.id.uuidString)")
+        case .storage:
+            Button("Open Storage", action: openStorage)
+                .accessibilityIdentifier("playlist-cache-storage-\(track.id.uuidString)")
+        case .retry, .cache:
+            Button(action == .retry ? LocalizedStringKey("Try Again") : "Cache for Offline Playback") {
+                model.localPlaylists.musicCache.retry(track)
+            }
+            .accessibilityValue(Text(verbatim: track.title))
+            .accessibilityIdentifier("playlist-cache-retry-\(track.id.uuidString)")
         }
-        .onChange(of: fraction, initial: true) { _, progress in
-            if progress != nil && !receivedBytes { receivedBytes = true }
-        }
+    }
+}
+
+private struct PlaylistRecoveryStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.medium))
+            .multilineTextAlignment(.leading)
+            .foregroundStyle(PlaylistStyle.accent)
+            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.6 : 1)
     }
 }
 

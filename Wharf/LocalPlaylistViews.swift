@@ -73,7 +73,8 @@ private struct PlaylistPrivacy: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .tint(WharfColor.accent)
+            .tint(PlaylistStyle.accent)
+            .presentationBackground(PlaylistStyle.page)
             .background { MediaLibraryPrivacy(libraryVisible: true) }
             .privacySensitive()
             .opacity(phase == .active ? 1 : 0)
@@ -148,7 +149,7 @@ private struct PlaylistTrackSheet: ViewModifier {
                 expired = false
             }) { choice in
                 NavigationStack {
-                    if let track = choice.track, track.isCurrent(in: model) {
+                    if let track = choice.track, track.canStartPlaylistDraft(in: model) {
                         PlaylistLoadGate {
                             PlaylistTrackForm(track: track, destination: choice.destination) { id in
                                 guard request?.id == choice.id else { return }
@@ -215,7 +216,7 @@ private struct PlaylistLoadGate<Content: View>: View {
     var body: some View {
         let store = model.localPlaylists
         if store.isRestoring {
-            ProgressView().opacity(showProgress ? 1 : 0)
+            ProgressView("Loading Playlists…").opacity(showProgress ? 1 : 0)
                 .task {
                     showProgress = false
                     try? await Task.sleep(for: .milliseconds(300))
@@ -285,28 +286,30 @@ private struct PlaylistTrackForm: View {
             PlaylistNameEditor(track: track, saved: saved)
         } else {
             List {
-                Text("Add to Local Playlist")
-                    .font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                    .listRowSeparator(.hidden)
-                VStack(alignment: .leading, spacing: 0) {
-                    PlaylistSong(track: track)
-                    PlaylistCacheNote(track: track)
+                VStack(alignment: .leading, spacing: 20) {
+                    Text("Add to Local Playlist")
+                        .font(.largeTitle.bold()).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    PlaylistDraftPreview(track: track)
                 }
+                .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 12, trailing: 20))
                 .listRowSeparator(.hidden)
                 Button("Create a Local Playlist", systemImage: "plus") { creating = true }
-                    .frame(minHeight: 44)
+                    .font(.body.weight(.medium)).frame(minHeight: 55)
+                    .listRowInsets(PlaylistStyle.rowInsets)
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                     .accessibilityHint("Starts a playlist with \(track.title).")
                     .accessibilityIdentifier("playlist-create")
                 ForEach(model.localPlaylists.playlists) { playlist in
                     destinationRow(playlist)
+                        .listRowInsets(PlaylistStyle.rowInsets)
                 }
             }
-            .listStyle(.plain)
+            .playlistListStyle()
             .disabled(adding != nil)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+                ToolbarItem(placement: .topBarTrailing) {
                     Button("Cancel", role: .cancel) { dismiss() }.disabled(adding != nil)
                         .accessibilityIdentifier("playlist-cancel")
                 }
@@ -320,7 +323,7 @@ private struct PlaylistTrackForm: View {
         if playlist.tracks.contains(where: { $0.hasSameSource(as: track) }) {
             HStack {
                 PlaylistLabel(playlist: playlist, alreadyAdded: true)
-                Image(systemName: "checkmark").foregroundStyle(WharfColor.accent)
+                Image(systemName: "checkmark").foregroundStyle(PlaylistStyle.accent)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(verbatim: playlist.name))
@@ -343,7 +346,6 @@ private struct PlaylistTrackForm: View {
                 HStack {
                     PlaylistLabel(playlist: playlist)
                     if adding == playlist.id { ProgressView() }
-                    else { Image(systemName: "plus").foregroundStyle(WharfColor.accent) }
                 }
                 .contentShape(Rectangle())
             }
@@ -380,48 +382,45 @@ private struct PlaylistNameEditor: View {
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private var nameError: String? {
+        if trimmed.count > 80 { return String(localized: "Use 80 characters or fewer.") }
+        if trimmed.utf8.count > 1024 { return LocalPlaylistError.invalidName.localizedDescription }
+        return validation
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 20) {
                 Text(renaming == nil ? LocalizedStringKey("Create a Local Playlist") : "Rename Playlist")
-                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    .font(.largeTitle.bold()).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
                 if let track {
-                    let current = track.isCurrent(in: model)
-                    let source = track.isTelegram ? String(localized: "From Telegram") : model.deviceName
-                    let details = [track.artist, source].compactMap { $0 }.joined(separator: ", ")
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("First Track").font(.footnote.weight(.medium)).foregroundStyle(WharfColor.mutedForeground)
-                            .accessibilityHidden(true)
-                        PlaylistSong(track: track)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(current ? Text("First Track, \(track.title)") : Text("Unavailable"))
-                            .accessibilityValue(Text(verbatim: current ? details : ""))
-                            .accessibilityIdentifier("playlist-first-track")
-                        PlaylistCacheNote(track: track)
-                    }
+                    PlaylistDraftPreview(track: track, first: true)
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Playlist Name").font(.footnote.weight(.medium)).accessibilityHidden(true)
                     TextField("Playlist Name", text: $name, selection: $selection)
                         .focused($focused).autocorrectionDisabled()
                         .submitLabel(.done).onSubmit(submit)
-                        .padding(.horizontal, 12).padding(.vertical, 8).frame(minHeight: 48)
-                        .background(WharfColor.dynamic(light: 0xF2F2F7, dark: 0x303034), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 14).padding(.vertical, 8).frame(minHeight: 48)
+                        .background(PlaylistStyle.inset, in: RoundedRectangle(cornerRadius: 12))
+                        .accessibilityLabel("Playlist Name")
                         .accessibilityIdentifier("playlist-name")
                         .onChange(of: name) { validation = nil }
                         .allowsHitTesting(!saving)
-                    if let validation {
-                        Text(verbatim: validation).font(.footnote).foregroundStyle(WharfColor.error)
+                    if let nameError {
+                        Text(verbatim: nameError).font(.footnote).foregroundStyle(PlaylistStyle.error)
                     }
                     if renaming == nil && track == nil {
                         Text("The playlist stays on this device.")
-                            .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                            .font(.footnote).foregroundStyle(PlaylistStyle.secondary)
                     }
                 }
             }
             .frame(maxWidth: 520, alignment: .leading)
-            .padding(.horizontal, 20).padding(.vertical, 16)
+            .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
         }
+        .frame(maxWidth: .infinity)
+        .background(PlaylistStyle.page)
         .scrollBounceBehavior(.basedOnSize)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -432,7 +431,7 @@ private struct PlaylistNameEditor: View {
             ToolbarItem(placement: .confirmationAction) {
                 if saving { ProgressView() }
                 else {
-                    Button("Save", action: submit).disabled(trimmed.isEmpty)
+                    Button("Save", action: submit).disabled(trimmed.isEmpty || nameError != nil)
                         .accessibilityIdentifier("playlist-save")
                 }
             }
@@ -450,7 +449,7 @@ private struct PlaylistNameEditor: View {
         guard !saving else { return }
         let value = trimmed
         guard !value.isEmpty else { reject(LocalPlaylistError.invalidName.localizedDescription); return }
-        guard value.count <= 80 else { reject(String(localized: "Use 80 characters or fewer.")); return }
+        if let nameError { reject(nameError); return }
         saving = true
         Task {
             defer { saving = false }
@@ -608,21 +607,21 @@ private struct PlaylistLabel: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "music.note.list").font(.title3).foregroundStyle(WharfColor.accent)
+            Image(systemName: "music.note.list").font(.title3).foregroundStyle(PlaylistStyle.accent)
                 .frame(width: 44, height: 44)
-                .background(WharfColor.dynamic(light: 0xE9F1FB, dark: 0x23354A), in: RoundedRectangle(cornerRadius: 9))
+                .background(PlaylistStyle.quiet, in: RoundedRectangle(cornerRadius: 8))
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: playlist.name).font(.body.weight(.semibold)).foregroundStyle(Color.primary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: playlist.name).font(.callout.weight(.semibold)).foregroundStyle(Color.primary)
                 Text(verbatim: playlist.trackCount)
-                if alreadyAdded { Text("Already Added") }
+                if alreadyAdded { Text("Already Added").font(.footnote) }
             }
-            .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+            .font(.subheadline).foregroundStyle(PlaylistStyle.secondary)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
         }
-        .multilineTextAlignment(.leading).frame(minHeight: 64)
+        .multilineTextAlignment(.leading).padding(.vertical, 8).frame(minHeight: 64)
     }
 }
 
@@ -684,6 +683,7 @@ private struct PlaylistIndex: View {
                 Button("Create a Local Playlist", systemImage: "plus") { creating = true }
                     .font(.body.weight(.medium)).frame(minHeight: 55)
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                     .accessibilityHint("Creates an empty playlist on this device.")
                     .accessibilityIdentifier("playlist-create")
                     .accessibilityFocused($createFocused)
@@ -706,7 +706,7 @@ private struct PlaylistIndex: View {
                 .accessibilityFocused($focused, equals: list.id)
             }
         }
-        .listStyle(.plain)
+        .playlistListStyle()
         .wharfEmptyState(when: lists.isEmpty, listIsEmpty: true) {
             WharfEmptyState("No Playlists", systemImage: "music.note.list",
                             description: Text("Create a playlist here or start one from a track’s menu.")) {
@@ -729,6 +729,7 @@ private struct PlaylistDetail: View {
     let play: (LocalPlaylist, UUID?) -> Void
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var editing = false
     @State private var renaming = false
     @State private var showingStorage = false
@@ -770,6 +771,7 @@ private struct PlaylistDetail: View {
             let check = availabilityCheck(playlist)
             List {
                 header(playlist)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 14, trailing: 20))
                     .environment(\.editMode, .constant(.inactive))
                     .listRowSeparator(.hidden)
                 ForEach(playlist.tracks) { track in
@@ -787,7 +789,7 @@ private struct PlaylistDetail: View {
                     }
                 }
             }
-            .listStyle(.plain)
+            .playlistListStyle()
             .environment(\.editMode, .constant(editing ? .active : .inactive))
             .disabled(writing)
             .navigationBarTitleDisplayMode(.inline)
@@ -865,22 +867,28 @@ private struct PlaylistDetail: View {
     }
 
     private func header(_ list: LocalPlaylist) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: list.name).font(.title.bold()).foregroundStyle(Color.primary)
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: list.name).font(.largeTitle.bold()).foregroundStyle(Color.primary)
                     .accessibilityAddTraits(.isHeader).accessibilityIdentifier("playlist-title")
-                Text(verbatim: list.trackCount)
-                if list.tracks.contains(where: { $0.isTelegram && $0.isCurrent(in: model) && $0.cachedEntry(in: model) == nil }) {
-                    Text("Some tracks may need an internet connection.")
+                if let available, !list.tracks.isEmpty, !editing {
+                    let ready = list.tracks.count { track in
+                        available.contains(track.id) && (!track.isTelegram || track.cachedEntry(in: model) != nil)
+                    }
+                    Text("\(list.trackCount) · \(ready) ready offline")
+                        .accessibilityHint(ready < list.tracks.count && list.tracks.contains(where: \.isTelegram)
+                            ? Text("Some tracks may need an internet connection.") : Text(""))
+                } else {
+                    Text(verbatim: list.trackCount)
                 }
             }
-            .font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
+            .font(.subheadline).foregroundStyle(PlaylistStyle.secondary)
             if list.tracks.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "music.note").font(.system(size: 48))
                         .foregroundStyle(.secondary).accessibilityHidden(true)
                     Text("No Tracks").font(.title2.bold())
-                    guidance.foregroundStyle(WharfColor.mutedForeground)
+                    guidance.foregroundStyle(PlaylistStyle.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     musicButton
                         .buttonStyle(.wharfPrimary)
@@ -892,28 +900,24 @@ private struct PlaylistDetail: View {
                 .padding(.horizontal, 16).padding(.vertical, 36)
             } else if editing {
                 Text("Editing this playlist won’t change Up Next.")
-                    .font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
+                    .font(.subheadline).foregroundStyle(PlaylistStyle.secondary)
             } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        playButton(list).fixedSize()
-                        musicButton.wharfSecondaryButton().fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: 12) {
-                        playButton(list)
-                        musicButton.wharfSecondaryButton()
-                    }
+                let layout = textSize >= .xxLarge
+                    ? AnyLayout(VStackLayout(spacing: 12))
+                    : AnyLayout(HStackLayout(spacing: 12))
+                layout {
+                    playButton(list)
+                    musicButton.buttonStyle(PlaylistActionStyle(primary: false))
                 }
-                guidance.font(.footnote).foregroundStyle(WharfColor.mutedForeground)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, 8)
     }
 
     private var musicButton: some View {
-        Button("Go to Music", action: goToMusic)
+        Button("Go to Music", systemImage: "music.note", action: goToMusic)
+            .labelStyle(.titleAndIcon)
             .accessibilityIdentifier("playlist-go-to-music")
             .accessibilityFocused($goFocused)
     }
@@ -922,21 +926,22 @@ private struct PlaylistDetail: View {
         let first = list.tracks.first
         return Button("Play All", systemImage: "play.fill") { play(list, nil) }
             .labelStyle(.titleAndIcon)
-            .buttonStyle(WharfPrimaryButtonStyle(width: .intrinsic, minHeight: 46))
+            .buttonStyle(PlaylistActionStyle(primary: true))
             .disabled(first.map { available?.contains($0.id) != true || !$0.isCurrent(in: model) } ?? true)
             .accessibilityHint("Plays this playlist in order.")
             .accessibilityIdentifier("playlist-play-all")
     }
 
     private func trackRow(_ track: LocalPlaylistTrack, in list: LocalPlaylist) -> some View {
-        let current = track.isCurrent(in: model)
-        let unavailable = !current || available?.contains(track.id) == false
+        let playable = available?.contains(track.id)
+        let current = track.isCurrent(in: model) && (track.isTelegram || playable == true)
         let label = current ? Text("Remove \(track.title) from Playlist") : Text("Remove from Playlist")
         let remove = { removeTrack(track.id, from: list) }
-        let offlineMiss = unavailable && current && track.isTelegram && model.offline
-        let song = PlaylistSong(track: track, editing: editing, unavailable: unavailable && !offlineMiss, indicatesPlayback: true)
         return HStack(spacing: 4) {
-            if editing {
+            if !track.isTelegram, playable == nil {
+                ProgressView("Checking track…")
+                    .frame(maxWidth: .infinity, minHeight: 78)
+            } else if editing {
                 Button(role: .destructive, action: remove) {
                     Image(systemName: "minus.circle.fill").font(.title2)
                         .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
@@ -944,28 +949,13 @@ private struct PlaylistDetail: View {
                 .buttonStyle(.borderless)
                 .accessibilityLabel(label).accessibilityHint("Removes only this entry.")
                 .accessibilityIdentifier("playlist-remove-\(track.id.uuidString)")
-                song.accessibilityFocused($focused, equals: track.id)
+                PlaylistSong(track: track, current: current)
+                    .frame(minHeight: 68)
+                    .accessibilityFocused($focused, equals: track.id)
                     .accessibilityIdentifier("playlist-track-\(track.id.uuidString)")
             } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    Button { play(list, track.id) } label: { song }
-                        .buttonStyle(.plain)
-                        .disabled(unavailable || available == nil)
-                        .accessibilityLabel(current ? Text("Play \(track.title)") : Text("Unavailable"))
-                        .accessibilityHint(unavailable ? Text("") : Text("Plays from this track in playlist order."))
-                        .accessibilityIdentifier("playlist-track-\(track.id.uuidString)")
-                        .accessibilityFocused($focused, equals: track.id)
-                    // Keep the guidance readable independently of the disabled Play button.
-                    if unavailable && track.needsSourceChat(in: model) {
-                        Text("Open the source chat in Wharf, then return here.")
-                            .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.bottom, 8)
-                            .accessibilityIdentifier("playlist-open-source-chat-\(track.id.uuidString)")
-                    } else if current && (available?.contains(track.id) == true || offlineMiss) {
-                        PlaylistCacheRow(track: track) { showingStorage = true }
-                    }
-                }
+                PlaylistCacheRow(track: track, current: current, playable: playable, focused: $focused,
+                                 play: { play(list, track.id) }, openStorage: { showingStorage = true })
             }
         }
         .swipeActions(allowsFullSwipe: false) {
@@ -996,71 +986,204 @@ private struct PlaylistDetail: View {
     }
 }
 
-/// Only the verified display snapshot and an existing cover are used. Neither
-/// showing a row nor focusing it should open a song or request new artwork.
-private struct PlaylistSong: View {
+// MARK: - Shared playlist layout
+
+enum PlaylistStyle {
+    static let page = WharfColor.dynamic(light: 0xFFFFFF, dark: 0x000000)
+    static let inset = WharfColor.dynamic(light: 0xF2F2F6, dark: 0x1C1C1E)
+    static let secondary = Color(WharfColor.dynamicUIColor(light: 0x62646B, dark: 0xB1B2BB,
+                                                           increasedLight: 0x48484A, increasedDark: 0xD1D1D6))
+    static let accent = WharfColor.dynamic(light: 0x005AC1, dark: 0x78B5FF)
+    static let fill = WharfColor.dynamic(light: 0x005AC1, dark: 0x115FC4)
+    static let quiet = WharfColor.dynamic(light: 0xE9F1FE, dark: 0x172941)
+    static let error = WharfColor.dynamic(light: 0xB22024, dark: 0xFF9285)
+    static let rowInsets = EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20)
+}
+
+private extension View {
+    func playlistListStyle() -> some View {
+        listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(PlaylistStyle.page)
+    }
+}
+
+private struct PlaylistActionStyle: ButtonStyle {
+    let primary: Bool
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .foregroundStyle(primary ? Color.white : PlaylistStyle.accent)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(8)
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .background(primary ? PlaylistStyle.fill : PlaylistStyle.quiet, in: Capsule())
+            .contentShape(Capsule())
+            .opacity(!enabled ? 0.5 : (configuration.isPressed ? 0.7 : 1))
+    }
+}
+
+private struct PlaylistDraftPreview: View {
     let track: LocalPlaylistTrack
-    var editing = false
-    var unavailable = false
-    var indicatesPlayback = false
+    var first = false
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        let current = track.canStartPlaylistDraft(in: model)
+        VStack(alignment: .leading, spacing: 8) {
+            if first {
+                Text("First Track").font(.headline).padding(.bottom, 2).accessibilityHidden(true)
+            }
+            PlaylistSong(track: track, current: current)
+                .accessibilityLabel(current ? (first ? Text("First Track, \(track.title)") : Text(verbatim: track.title)) : Text("Unavailable"))
+                .accessibilityIdentifier("playlist-first-track", isEnabled: first)
+            if current { PlaylistCacheNote(track: track) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The editor and the saved row have the same sleeve and title dimensions.
+/// A cache caption appears only on saved rows, inside the Play label; its
+/// independent recovery control lives beside the button, never inside it.
+struct PlaylistSong: View {
+    let track: LocalPlaylistTrack
+    let current: Bool
+    var status: PlaylistSongStatus? = nil
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var viewer: ViewerCenter
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var playing: Bool?
+
+    var body: some View {
+        let playback = viewer.playback
+        let large = textSize >= .xxLarge
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: large ? .top : .center, spacing: 12))
+        layout {
+            if current {
+                PlaylistCover(track: track)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: track.title)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(playing == nil ? Color.primary : PlaylistStyle.accent)
+                    if let artist = track.artist {
+                        Text(verbatim: artist).font(.subheadline).foregroundStyle(PlaylistStyle.secondary)
+                    }
+                    if let status { status.caption }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                if let status, status.action == nil, !large {
+                    if let playing {
+                        Image(systemName: playing ? "waveform" : "speaker.wave.2.fill")
+                            .foregroundStyle(PlaylistStyle.accent)
+                    } else if let time = MediaText.duration(track.duration) {
+                        Text(verbatim: time).font(.footnote.monospacedDigit())
+                            .foregroundStyle(PlaylistStyle.secondary).fixedSize()
+                    }
+                }
+            } else {
+                Label("Unavailable", systemImage: "music.note")
+                    .foregroundStyle(PlaylistStyle.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(current ? Text(verbatim: track.title) : Text("Unavailable"))
+        .accessibilityValue(Text(verbatim: current ? spokenDetails : ""))
+        .onReceive(playback.$phase.removeDuplicates().combineLatest(playback.$isPlaying.removeDuplicates())
+            .receive(on: DispatchQueue.main)) { _ in
+            guard current, status != nil else { playing = nil; return }
+            playing = playback.playingPlaylistTrack?.hasSameSource(as: track) == true ? playback.isPlaying : nil
+        }
+    }
+
+    private var spokenDetails: String {
+        let source = track.isTelegram ? String(localized: "From Telegram") : model.deviceName
+        let playback = playing.map { $0 ? String(localized: "Playing") : String(localized: "Paused") }
+        return [track.artist, source, MediaText.spokenDuration(track.duration), playback, status?.spoken]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
+}
+
+/// No provider, tag or lyric reads. An in-place thumbnail fill is a new
+/// rendering key even if the cache UUID and the saved track never changed.
+private struct PlaylistCover: View {
+    let track: LocalPlaylistTrack
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.scenePhase) private var phase
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var artwork: (key: CoverKey, image: UIImage)?
-    @State private var playing: Bool?
+    @State private var playerImage: ObjectIdentifier?
 
     private struct CoverKey: Equatable {
         let track: LocalPlaylistTrack
         let entryID: UUID?
         let thumbnail: Data?
+        let playerImage: ObjectIdentifier?
     }
 
     private var coverKey: CoverKey? {
         guard phase == .active, track.isCurrent(in: model) else { return nil }
         let copy = track.cachedEntry(in: model)
-        return CoverKey(track: track, entryID: copy?.id, thumbnail: copy?.musicInfo?.thumbnail)
+        return CoverKey(track: track, entryID: copy?.id, thumbnail: copy?.musicInfo?.thumbnail,
+                        playerImage: playerImage)
+    }
+
+    private var liveCover: UIImage? {
+        let playback = viewer.playback
+        guard playback.playingPlaylistTrack?.hasSameSource(as: track) == true,
+              playback.cachedMusic?.matches(track.cachedEntry(in: model)) != false else { return nil }
+        return playback.artwork
     }
 
     var body: some View {
-        let playback = viewer.playback
         let key = coverKey
-        let image = artwork?.key == key ? artwork?.image : nil
-        let current = track.isCurrent(in: model)
-        let source = track.isTelegram ? String(localized: "From Telegram") : model.deviceName
-        let duration = editing ? nil : track.duration
-        let details = [track.artist, source, MediaText.spokenDuration(duration),
-                       unavailable ? String(localized: "Unavailable") : nil].compactMap { $0 }.joined(separator: ", ")
-        Group {
-            if current {
-                TrackRow(filename: track.title,
-                         details: MediaDetails(duration: duration, title: track.title, artist: track.artist),
-                         active: nil, telegram: nil, artwork: image, grouped: false, columns: false, albumArtist: nil,
-                         hasLinkedLyrics: false, nowPlaying: !editing && playing != nil, playing: playing == true,
-                         buffering: false, selecting: false, selected: false,
-                         playlistSource: source, playlistUnavailable: unavailable)
-                    .accessibilityLabel(Text(verbatim: track.title))
-                    .accessibilityValue(Text(verbatim: details))
-            } else {
-                Label("Unavailable", systemImage: "music.note").foregroundStyle(WharfColor.mutedForeground)
-                    .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+        let playback = viewer.playback
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        shape.fill(PlaylistStyle.inset)
+            .frame(width: 52, height: 52)
+            .overlay {
+                if let artwork, artwork.key == key {
+                    Image(uiImage: artwork.image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "music.note").font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(PlaylistStyle.secondary)
+                }
             }
-        }
-        .task(id: key) {
-            artwork = nil
-            guard let key else { return }
-            let cover = await model.localPlaylists.cover(for: track, playback: playback)
-            guard !Task.isCancelled, key == coverKey else { return }
-            if let image = cover ?? key.thumbnail.flatMap({ UIImage(data: $0) }) {
-                artwork = (key, image)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Color(.separator), lineWidth: contrast == .increased ? 1 : 0.5))
+            .accessibilityHidden(true)
+            .task(id: key) {
+                artwork = nil
+                guard let key else { return }
+                if let liveCover {
+                    artwork = (key, liveCover)
+                    return
+                }
+                let cover = await model.localPlaylists.cover(for: track, playback: playback)
+                guard !Task.isCancelled, key == coverKey else { return }
+                if let image = cover ?? key.thumbnail.flatMap({ UIImage(data: $0) }) {
+                    artwork = (key, image)
+                }
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramImagesCleared)) { _ in
-            if track.isTelegram { artwork = nil }
-        }
-        .onReceive(playback.$phase.removeDuplicates().combineLatest(playback.$isPlaying.removeDuplicates())
-            .receive(on: DispatchQueue.main)) { _ in
-            guard indicatesPlayback else { return }
-            playing = playback.playingPlaylistTrack?.hasSameSource(as: track) == true ? playback.isPlaying : nil
-        }
+            .onReceive(playback.$artwork.combineLatest(playback.$phase.removeDuplicates())
+                .receive(on: DispatchQueue.main)) { _ in
+                // Re-read the verified player after publication. Never apply the
+                // publisher payload directly: Next may already have replaced it.
+                if phase == .active, let liveCover { playerImage = ObjectIdentifier(liveCover) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramImagesCleared)) { _ in
+                if track.isTelegram { artwork = nil }
+            }
     }
 }

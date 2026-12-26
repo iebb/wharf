@@ -182,6 +182,7 @@ struct CopySourceSummary: View {
                 configuration.title
             }
             .font(.body.weight(.medium))
+            .foregroundStyle(PlaylistStyle.accent)
         }
     }
 }
