@@ -426,6 +426,7 @@ final class ViewerCenter: ObservableObject {
             Task { @MainActor [weak self] in self?.watchMusicRemoval(id) }
         }
         guard !listed else { return }
+        playback.retireCachedMetadata(for: id)
         if playback.lyricsAtEnd { closeRetiredMusic(id) }
         else if case .failed = playback.phase { closeRetiredMusic(id) }
     }

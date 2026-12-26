@@ -769,7 +769,7 @@ struct NowPlayingView: View {
         Group {
             if playback.isOfflinePlayback {
                 if let lyrics = playback.offlineLyrics {
-                    // The cached route uses only words already embedded in the leased asset.
+                    // The cached route uses only the authorized local snapshot and its embedded words.
                     LyricsReader(value: lyrics, sharesPlayerScroll: sharesPlayerScroll,
                                  showingKaraoke: $showingKaraoke)
                 }

@@ -1026,6 +1026,9 @@ final class PlaybackController: ObservableObject {
                     }
                 }
                 phase = .ready
+                if verifiedAudio != nil, unprotected, visual?.isEmpty == true, !isRoutedVideo {
+                    model.musicMetadataPlayer = self
+                }
                 updateVideoBackgroundPolicy()
                 routeDetector.isRouteDetectionEnabled = true
                 multipleRoutes = routeDetector.multipleRoutesDetected
@@ -1109,6 +1112,7 @@ final class PlaybackController: ObservableObject {
                         guard let self, authorized(),
                               self.telegramLogin == nil || self.telegramImageGeneration == self.model.telegramCache.musicImageGeneration else { return }
                         self.artwork = cover
+                        if let cover, let recording = self.metadataRecording { recording.rememberCover(cover, in: self.model) }
                         self.history?.rememberCover(cover, id: id)
                         self.publishNowPlaying()
                     }
@@ -1131,7 +1135,8 @@ final class PlaybackController: ObservableObject {
                     if spec.kind == "telegram", url.isFileURL { offline = true }
                     #endif
                     lyrics.start(asset: asset, spec: spec, name: file.name,
-                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: offline, sync: sync)
+                                 metadata: metadata.lyricsMetadata(duration: assetDuration), offline: offline, sync: sync,
+                                 cached: { [weak self] in await self?.cachedOriginal(for: id) })
                 }
             } catch {
                 guard id == itemID, !Task.isCancelled else { return }
@@ -1213,8 +1218,13 @@ final class PlaybackController: ObservableObject {
             guard self?.acceptsArtwork(id: id, item: item) == true else { return }
             let bytes = await picture?.read()
             guard self?.acceptsArtwork(id: id, item: item) == true else { return }
-            let cover = await MusicArtwork.forPlayback(embedded: bytes ?? lease.entry.musicInfo?.thumbnail, from: asset.url,
-                                                       cacheKey: nil, allowHeaderFallback: false)
+            let saved = await self?.model.offlinePlayback.companion(for: lease)
+            guard self?.acceptsArtwork(id: id, item: item) == true else { return }
+            var cover: UIImage?
+            for data in [saved?.cover, bytes, lease.entry.musicInfo?.thumbnail].compactMap({ $0 }) {
+                cover = await MusicArtwork.forPlayback(embedded: data, from: asset.url, cacheKey: nil, allowHeaderFallback: false)
+                if cover != nil || Task.isCancelled { break }
+            }
             guard let self, self.acceptsArtwork(id: id, item: item), self.offlineLease === lease else { return }
             do {
                 _ = try lease.validatedURL()
@@ -1222,17 +1232,64 @@ final class PlaybackController: ObservableObject {
                 await self.fail(error, id: id)
                 return
             }
-            // Clear may retire the row while the authorized lease keeps
-            // playing. Do not bring its cover back after that removal.
-            if self.model.offlinePlayback.entries.contains(where: { $0.id == lease.id }) {
-                self.artwork = cover
-                self.publishNowPlaying()
-            }
-            guard readLyrics, let text = await EmbeddedLyricsReader.read(from: asset),
-                  self.acceptsArtwork(id: id, item: item) else { return }
-            self.offlineLyrics = TrackLyrics(contents: text, source: String(localized: "Song file"))
+            // Clear retires metadata immediately even when audio is still pinned.
+            guard self.model.offlinePlayback.entries.contains(where: { $0.id == lease.id }) else { return }
+            self.artwork = cover
+            self.publishNowPlaying()
+            guard readLyrics else { return }
+            let text = await EmbeddedLyricsReader.read(from: asset)
+            guard self.acceptsArtwork(id: id, item: item), self.offlineLease === lease,
+                  self.model.offlinePlayback.entries.contains(where: { $0.id == lease.id }),
+                  (try? lease.validatedURL()) != nil else { return }
+            self.offlineLyrics = text.map { TrackLyrics(contents: $0, source: String(localized: "Song file")) }
+                ?? TrackLyrics(companion: saved)
             self.lyricsChanged()
         }
+    }
+
+    func retireCachedMetadata(for id: UUID) {
+        guard offlineEntryID == id else { return }
+        clearEnrichment()
+        lyricsChanged()
+        liveLyrics.stop()
+        publishNowPlaying()
+    }
+
+    private var metadataRecording: TelegramMusicSave? {
+        guard model.musicMetadataPlayer === self, !isOfflinePlayback, phase == .ready,
+              !isRoutedVideo, !hasVideo, sourceAllowsLiveLyrics, let current else { return nil }
+        return TelegramMusicSave(file: current, in: model)
+    }
+
+    // The only pre-export handoff is this live player. Match the verified
+    // occurrence and rendition, not the title or even identical audio bytes.
+    func originalForCache(_ file: FileRef) -> SyncedLyricsStore.Original? {
+        guard let recording = metadataRecording, recording.file.matchesMusicItem(file),
+              case .loaded(let value) = lyrics.state, !value.lines.isEmpty,
+              value.original.source != .embedded else { return nil }
+        return value.original
+    }
+
+    private func rememberAvailableLyrics() {
+        guard let recording = metadataRecording, let entry = recording.existingRecording(in: model),
+              let original = originalForCache(recording.file) else { return }
+        let trackID = itemID
+        Task { [weak self] in
+            guard let self, self.itemID == trackID,
+                  self.originalForCache(recording.file) == original,
+                  recording.existingRecording(in: self.model)?.id == entry.id else { return }
+            await self.model.offlinePlayback.mergeCompanion(.init(cover: nil, lyrics: original.text, source: original.source), into: entry)
+        }
+    }
+
+    private func cachedOriginal(for trackID: UUID) async -> TrackLyrics? {
+        guard trackID == itemID, let recording = metadataRecording,
+              let entry = recording.existingRecording(in: model),
+              let lease = try? model.offlinePlayback.acquire(entry.id) else { return nil }
+        defer { lease.release() }
+        guard let data = await model.offlinePlayback.companion(for: lease),
+              trackID == itemID, metadataRecording?.existingRecording(in: model)?.id == entry.id else { return nil }
+        return TrackLyrics(companion: data)
     }
 
     private func fail(_ error: Error, id: UUID) async {
@@ -1335,6 +1392,7 @@ final class PlaybackController: ObservableObject {
     }
 
     private func clearEnrichment() {
+        if model.musicMetadataPlayer === self { model.musicMetadataPlayer = nil }
         enrichmentTask?.cancel()
         enrichmentTask = nil
         usingTelegramThumbnail = false
@@ -1578,8 +1636,10 @@ extension PlaybackController {
     private func lyricsChanged() {
         resetCueObservation()
         // Rebuild the original cue index once, not at every clock sample.
-        if case .loaded(let value) = lyrics.state { originalLyrics = value.asOriginal }
-        else { originalLyrics = nil }
+        if case .loaded(let value) = lyrics.state {
+            originalLyrics = value.asOriginal
+            rememberAvailableLyrics()
+        } else { originalLyrics = nil }
         guard let track = timedLyrics, LyricExcerpt(lyrics: track, elapsed: lyricPosition) != nil,
               let asset = player.currentItem?.asset else {
             switch lyrics.state {

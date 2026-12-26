@@ -86,6 +86,12 @@ struct TrackLyrics: Equatable, Sendable {
         original = .init(source: .init(displayName: source), text: contents, lines: parsed.lines)
     }
 
+    init?(companion: CachedMusicCompanion?) {
+        guard let text = companion?.lyrics, let source = companion?.source else { return nil }
+        self.init(contents: text, source: source.displayName)
+        guard !lines.isEmpty else { return nil }
+    }
+
     init(saved: SyncedLyricsStore.Saved) {
         self.init(original: saved.original, savedSync: saved)
     }
