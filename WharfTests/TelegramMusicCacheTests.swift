@@ -249,8 +249,13 @@ struct TelegramMusicCacheTests {
         }
     }
 
-    @Test(arguments: [true, false])
-    func exactPlayerMetadataSurvivesAColdReplay(lyricsFirst: Bool) async throws {
+    @Test func exactPlayerMetadataSurvivesAColdReplay() async throws { try await checkCapture(lyricsFirst: true) }
+    @Test func delayedPlayerMetadataSurvivesAColdReplay() async throws { try await checkCapture(lyricsFirst: false) }
+    @Test func addImmediatelyFollowedByNextRetainsOnlyTheSelectedSong() async throws {
+        try await checkCapture(lyricsFirst: true, advance: true)
+    }
+
+    private func checkCapture(lyricsFirst: Bool, advance: Bool = false) async throws {
         defer { clean() }
         let first = try model()
         let bytes = try await song(seconds: 12)
@@ -259,6 +264,8 @@ struct TelegramMusicCacheTests {
         source.duration = 12
         let selected = try request(source, in: first)
         let file = selected.file
+        let unrelated = try request(track(bytes.count, message: 337), in: first)
+        let otherFile = unrelated.file
         let audio = try #require(file.audio)
         let binding = try #require(audio.binding)
         let url = root.appending(path: "Fixture.m4a")
@@ -272,12 +279,13 @@ struct TelegramMusicCacheTests {
         let player = PlaybackController(model: first, telegramNetwork: .unmetered, telegramCoverFetch: { _, _, _, _, _ in
             Issue.record("Covered synthetic song must not request a second cover"); return nil
         }, telegramOpen: { _, handle, login, expected in
-            try #require(login == binding.session && handle == binding.handle && expected == audio)
-            return StreamSession(id: "local-" + UUID().uuidString, url: url, size: Int64(bytes.count), seekable: true, openedAudio: audio)
+            let opening = try #require(handle == binding.handle ? audio : otherFile.audio)
+            try #require(login == binding.session && expected == opening)
+            return StreamSession(id: "local-" + UUID().uuidString, url: url, size: Int64(bytes.count), seekable: true, openedAudio: opening)
         })
         defer { player.close() }
         player.player.isMuted = true
-        try #require(player.start([file], at: 0))
+        try #require(player.start(advance ? [file, otherFile] : [file], at: 0))
         func waitFor(_ condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(12)
             while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
@@ -296,8 +304,36 @@ struct TelegramMusicCacheTests {
             try await waitFor { player.originalForCache(file) == words.original }
         }
         if lyricsFirst { try await acceptWords() }
-        let provider = MusicExportProbe(source, chat: chat, bytes: bytes)
-        let saved = try await selected.save(in: first, resolve: { provider }) { _,_ in }
+        let saved: OfflinePlaybackEntry
+        if advance {
+            // Hold the only writer. The request must still know what was on
+            // screen before the playlist write, not what is playing at export.
+            let store = first.offlinePlayback
+            let writer = try store.begin(name: "Busy.m4a", mediaKind: .audio, scope: "occupied", revision: String(repeating: "a", count: 64), expectedBytes: 500)
+            defer { store.abort(writer.id) }
+            let playlist = first.localPlaylists
+            let provider = MusicExportProbe(source, chat: chat, bytes: bytes)
+            playlist.musicCache.exportService = provider
+            let draft = try #require(player.playlistTrack)
+            _ = try await playlist.create(name: "Before Next", adding: draft)
+            player.next()
+            try await waitFor { player.index == 1 && player.phase == .ready }
+            player.pause()
+            let otherWords = TrackLyrics(contents: "[00:00.1]Other marker", source: "Lyrics file")
+            player.lyrics.start(asset: AVURLAsset(url: url), spec: EngineSpec(kind: "telegram"), name: otherFile.name,
+                                metadata: .init(title: "", artist: "", album: "", duration: 12), offline: true, cached: { otherWords })
+            try await waitFor { player.originalForCache(otherFile) == otherWords.original }
+            #expect(player.originalForCache(file) == nil)
+            first.telegramCache.musicCovers[key] = nil
+            #expect(await provider.offsets.isEmpty)
+            store.abort(writer.id)
+            await playlist.musicCache.waitForIdle()
+            saved = try #require(selected.existingRecording(in: first))
+            #expect(!((await provider.offsets).isEmpty))
+        } else {
+            let provider = MusicExportProbe(source, chat: chat, bytes: bytes)
+            saved = try await selected.save(in: first, resolve: { provider }) { _,_ in }
+        }
         try #require(saved.musicInfo?.thumbnail != nil)
         if !lyricsFirst { try await acceptWords() }
         let store = first.offlinePlayback
@@ -310,8 +346,8 @@ struct TelegramMusicCacheTests {
         }
         pin.release()
         #expect(result?.cover != nil && result?.lyrics == text && result?.source == words.original.source)
-        let unrelated = try request(track(bytes.count, message: 337), in: first)
-        #expect(player.originalForCache(unrelated.file) == nil && unrelated.existingRecording(in: first) == nil)
+        #expect(unrelated.existingRecording(in: first) == nil)
+        if !advance { #expect(player.originalForCache(unrelated.file) == nil) }
         player.close()
         try FileManager.default.removeItem(at: url)
         let cold = try model()

@@ -2,6 +2,7 @@
 import AVFoundation
 import Foundation
 import Testing
+import UIKit
 @testable import Wharf
 @testable import WharfTelegram
 
@@ -29,7 +30,8 @@ struct PlaylistOfflinePlaybackTests {
         return model
     }
 
-    private func seed(embedded: Bool = true) async throws -> (playlist: UUID, cached: OfflinePlaybackEntry) {
+    private func seed(embedded: Bool = true, companion: CachedMusicCompanion? = nil) async throws
+        -> (playlist: UUID, cached: OfflinePlaybackEntry) {
         let model = try installation()
         model.connections = [Connection(id: connection, name: "Fixture", service: .telegram, address: "", port: nil,
                                         user: "101", share: "", startFolder: "", guest: false, usesPrivateKey: false,
@@ -48,7 +50,6 @@ struct PlaylistOfflinePlaybackTests {
         let title = AVMutableMetadataItem()
         title.identifier = .commonIdentifierTitle
         title.value = "Channel" as NSString
-        // Companion proof: pass embedded: false for no embedded art or words.
         try await DebugMediaFixtures.writeAudio(to: url, seconds: 9, frequency: 440,
                                                tags: embedded ? [title, words, art] : [title])
         let bytes = try Data(contentsOf: url)
@@ -74,8 +75,11 @@ struct PlaylistOfflinePlaybackTests {
         try #require(model.cachedMusicEntries.count == 1)
         let entry = try #require(model.cachedMusicEntries.first)
         #expect(store.playlists.allSatisfy { $0.tracks.first?.cachedEntry(in: model)?.id == entry.id })
-        // Companion proof: attach late artwork and nonembedded words to this
-        // exact entry before releasing the installation and its live binding.
+        // The cover and sidecar arrived after the audio finished saving.
+        if let companion {
+            try #require(entry.musicInfo?.thumbnail == nil)
+            try #require(await model.offlinePlayback.mergeCompanion(companion, into: entry))
+        }
         let local = model.localRoot.appending(path: name)
         try await DebugMediaFixtures.writeAudio(to: local, seconds: 12, frequency: 220, tags: [])
         let version = try #require(DownloadDestination.version(at: local))
@@ -167,6 +171,74 @@ struct PlaylistOfflinePlaybackTests {
         await model.mediaHistory.waitForPersistence()
     }
 
+    @Test func coldPlaylistRestoresLateCoverAndSidecarForLyricsAndKaraoke() async throws {
+        defer { clean() }
+        let jpg = DebugMediaFixtures.albumArt(title: "Platform", hue: 0.24)
+        let text = "[00:00.20]列車（ルビ：れっしゃ）です。\n[00:03.00]Second marker"
+        let saved = try await seed(embedded: false, companion: .init(cover: jpg, lyrics: text, source: .sidecar))
+        let model = try installation()
+        model.setIsolatedOffline(true)
+        let store = model.localPlaylists
+        await store.waitForPersistence()
+        try #require(model.offline && model.telegramCache.chats.isEmpty)
+        let memberships = store.playlists
+        let list = try #require(memberships.first { $0.id == saved.playlist })
+        try #require(memberships.count == 2 && list.tracks.count == 2)
+
+        // Both indices must be ready before any playback enriches the player.
+        let cached = try #require(CachedMusicTrack.rows(from: model.cachedMusicEntries).first)
+        #expect(cached.id == saved.cached.id && cached.title == "Channel" && cached.image != nil)
+        for membership in memberships {
+            let song = try #require(membership.tracks.first)
+            let entry = try #require(song.cachedEntry(in: model))
+            #expect(song.title == cached.title && entry.id == cached.id && store.musicCache.status(for: song) == .ready)
+            let thumbnail = entry.musicInfo?.thumbnail
+            #expect(thumbnail == cached.thumbnail && thumbnail.flatMap { UIImage(data: $0) } != nil)
+        }
+
+        let center = try viewer(in: model)
+        let player = center.playback
+        defer { player.close() }
+        try await center.openPlaylist(list)
+        try await until { player.elapsed > 0.1 && player.artwork != nil && player.timedLyrics != nil }
+        #expect(player.index == 0 && player.queue.count == 2 && player.offlineEntryID == saved.cached.id)
+        #expect(player.session == nil && !player.isOfflinePlayback && player.current?.telegramSource == nil)
+        #expect(player.title == "Channel" && player.artist == "Test Tones")
+        #expect((player.artwork?.cgImage?.width ?? 0) > 160) // Full cover, not just the row thumbnail.
+        let words = try #require(player.timedLyrics)
+        #expect(words.source == "Lyrics file" && words.original.source == .sidecar)
+        #expect(words.original.text.utf8.elementsEqual(text.utf8))
+        let first = try #require(words.activeLine(at: 0.2))
+        #expect(first.text == "列車（ルビ：れっしゃ）です。")
+        let ruby = LyricWordText(first.text, showsReadings: true)
+        #expect(ruby.spoken == "れっしゃです。" && ruby.ruby.map(\.reading) == ["れっしゃ"])
+        #expect(ruby.originalSelection(NSRange(location: 0, length: 1)) == "列車（ルビ：れっしゃ）")
+        let content = KaraokeContent(status: player.nowPlayingStatus, offline: player.isOfflinePlayback,
+                                     cached: player.offlineLyrics, lyrics: player.lyrics.state)
+        #expect(content == .ready(words))
+        let line = try #require(words.activeLine(at: 3.5))
+        let cue = KaraokeCue(words, at: 3.5, ended: false)
+        #expect(line.text == "Second marker" && line.time == 3 && line.id == 1)
+        #expect(cue.current == line && cue.anchor == line && cue.highlight == nil)
+
+        player.next()
+        try await until { player.phase == .ready && player.index == 1 && player.elapsed > 0.1 }
+        #expect(player.current?.location == .local && player.session == nil && player.offlineEntryID == nil)
+        #expect(player.artwork == nil && player.timedLyrics == nil && player.offlineLyrics == nil)
+        model.offlinePlayback.clear()
+        try await until { model.offlinePlayback.usedBytes == 0 }
+        #expect(model.cachedMusicEntries.isEmpty && store.playlists == memberships)
+        for membership in memberships {
+            let song = try #require(membership.tracks.first)
+            #expect(song.cachedEntry(in: model) == nil && store.musicCache.status(for: song) == .offline)
+        }
+        #expect(await store.availability(in: list) == Set([list.tracks[1].id]))
+        #expect(player.current?.location == .local && player.phase == .ready)
+        #expect(model.transfers.isEmpty && !store.musicCache.hasPendingWork)
+        player.close()
+        await model.mediaHistory.waitForPersistence()
+    }
+
     @Test(arguments: ["end", "message", "peer", "logout"])
     func clearedPinAllowsOnlyThisPlayAndOnlyWhileAuthorized(_ event: String) async throws {
         defer { clean() }
@@ -184,10 +256,13 @@ struct PlaylistOfflinePlaybackTests {
         try #require(player.current?.telegramSource != nil && player.offlineEntryID == saved.cached.id)
         player.pause()
         let item = try #require(player.player.currentItem)
+        // The pinned directory now includes the cover companion as well as audio.
+        let pinnedBytes = try #require(model.offlinePlayback.usedBytes)
+        #expect(pinnedBytes >= saved.cached.byteCount)
         model.offlinePlayback.clear()
         model.reconcileCachedMusic()
         #expect(model.localPlaylists.playlists.contains(list) && list.tracks[0].cachedEntry(in: model) == nil)
-        #expect(player.player.currentItem === item && model.offlinePlayback.usedBytes == saved.cached.byteCount)
+        #expect(player.player.currentItem === item && model.offlinePlayback.usedBytes == pinnedBytes)
         var other = message
         other.messageID += 1
         model.revokeTelegramMessage(connection, media: other)
