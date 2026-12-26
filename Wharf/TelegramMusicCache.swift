@@ -158,10 +158,13 @@ struct TelegramMusicSave {
         let observed = SongMetadata(title: file.audio?.title ?? item.originalName.map { MusicTitle.display(metadata: nil, filename: $0) },
                                     artist: file.audio?.artist)
         guard let version = DownloadDestination.version(at: ticket.file), version.size == size,
-              let info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed), info.duration != nil else {
+              var info = await MusicPayload.inspectAudio(at: ticket.file, observed: observed), info.duration != nil else {
             try check()
             throw OfflinePlaybackStoreError.invalidPayload
         }
+        // Bind the verified export to the exact rendition in older playlists,
+        // without storing the message route, original revision or login token.
+        info.sourceVersion = PlaylistMusicCache.sourceVersion(scope: scope, media: media, revision: binding.revision)
         try check()
         try await Self.validate(ticket.file, duration: item.duration)
         try check()

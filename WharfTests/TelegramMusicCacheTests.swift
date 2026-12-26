@@ -8,17 +8,20 @@ import Testing
 
 /// No registry, credential, preview, network or real session. The service
 /// receives the very same pinned arguments as the release transport.
-private actor MusicExportProbe: TelegramMusicExportService {
+actor MusicExportProbe: TelegramMusicExportService {
     enum Change { case none, chat, message, topic, voice, absentToken, truncated, interrupted, restrictedRead, lateChat, lateItem, lateOwner, lateToken, lateRevision }
     let chatValue: TelegramChat
     let track: TelegramMediaItem
     let bytes: Data
     let change: Change
+    private let onRead: (@MainActor @Sendable () -> Void)?
     private(set) var chats = 0
     private(set) var lookups = 0
     private(set) var offsets: [Int64] = []
 
-    init(_ track: TelegramMediaItem, chat: TelegramChat, bytes: Data, change: Change = .none) {
+    init(_ track: TelegramMediaItem, chat: TelegramChat, bytes: Data, change: Change = .none,
+         onRead: (@MainActor @Sendable () -> Void)? = nil) {
+        self.onRead = onRead
         self.track = track
         self.chatValue = chat
         self.bytes = bytes
@@ -65,6 +68,7 @@ private actor MusicExportProbe: TelegramMusicExportService {
         #expect(rendition?.isCurrent == true && lookups == 1)
         #expect(length > 0 && length <= TelegramRangeServer.chunkSize)
         offsets.append(offset)
+        await onRead?()
         if change == .interrupted && offset > 0 { throw TelegramError.network }
         if change == .restrictedRead { throw TelegramError.protectedContent }
         let count = change == .truncated ? length - 1 : length
@@ -129,7 +133,7 @@ struct TelegramMusicCacheTests {
         return try #require(TelegramMusicSave(file: listed, in: model))
     }
 
-    @Test func playPlaylistAddAndUnplayedQueueEntriesNeverStartCacheTransfers() async throws {
+    @Test func onlyPlaylistAddsRequestAdmissionNotPlaybackOrUnplayedQueueEntries() async throws {
         defer { clean() }
         // Count even aborted reservations. Zero capacity stops any regression before service lookup.
         var capacityChecks = 0
@@ -208,6 +212,11 @@ struct TelegramMusicCacheTests {
         try #require(player.timeControlStatus == .playing)
         try #require(player.currentTime().seconds > 0.1)
 
+        #expect(capacityChecks == 0)
+        #expect(model.musicOwners.generation(id, refresh: true) == nil)
+        #expect(model.transfers.isEmpty && model.offlineCacheJob == nil && model.musicCapture == nil)
+        #expect(model.telegramMusicStage == nil && !store.hasAdmittedWriter && store.entries.isEmpty)
+
         let playlists = model.localPlaylists
         let selected = try #require(playback.playlistTrack)
         let waiting = try #require(playlists.track(for: queued))
@@ -220,12 +229,16 @@ struct TelegramMusicCacheTests {
         #expect(playback.queue == [played, queued, later])
         #expect(await opens.handles == [played.openPath])
 
-        #expect(capacityChecks == 0)
+        // Both explicit membership saves attempted admission. Zero capacity
+        // rejects them before export, without disturbing playback or the queue.
+        await playlists.musicCache.waitForIdle()
+        #expect(capacityChecks == 2)
+        #expect(saved.tracks.allSatisfy { playlists.musicCache.status(for: $0) == .failed })
         #expect(model.transfers.isEmpty)
         #expect(model.offlineCacheJob == nil)
         #expect(model.telegramMusicStage == nil)
         #expect(model.musicCapture == nil)
-        #expect(model.musicOwners.generation(id, refresh: true) == nil)
+        #expect(model.musicOwner(id, refresh: true) != nil)
         #expect(!store.hasAdmittedWriter)
         #expect(!store.pendingRemoval)
         #expect(store.entries.isEmpty)

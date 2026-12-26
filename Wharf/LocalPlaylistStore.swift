@@ -26,6 +26,7 @@ final class LocalPlaylistStore {
     private(set) var isRestoring = true
     private(set) var isSaving = false
     private(set) var loadFailed = false
+    let musicCache: PlaylistMusicCache
 
     @ObservationIgnored private weak var model: AppModel?
     @ObservationIgnored private var restore: Task<Void, Never>?
@@ -41,6 +42,7 @@ final class LocalPlaylistStore {
 
     init(model: AppModel, support: URL) {
         self.model = model
+        musicCache = PlaylistMusicCache(model: model)
         disk = PlaylistDisk(directory: support.appending(path: "LocalPlaylists", directoryHint: .isDirectory))
         load()
     }
@@ -110,8 +112,13 @@ final class LocalPlaylistStore {
     /// Do not infer account removal from a read failure or connectivity loss.
     func hide(_ entry: PlaylistQueueEntry, session: Bool) {
         guard let login = entry.login else { return }
-        if session { hiddenLogins.insert(login) }
-        else if let key = entry.track.recordingKey { hiddenSongs[login, default: []].insert(key) }
+        if session {
+            hiddenLogins.insert(login)
+            musicCache.revoke(login.connection)
+        } else if let key = entry.track.recordingKey {
+            hiddenSongs[login, default: []].insert(key)
+            musicCache.forget(entry.track)
+        }
     }
 
     func didSignIn(_ connection: UUID) { unverified.remove(connection) }
@@ -125,6 +132,7 @@ final class LocalPlaylistStore {
     /// Suppress synchronously even during restore or Save. The disk operation
     /// runs after any already submitted write, including a first-track create.
     func retireTelegram(_ connection: UUID) {
+        musicCache.revoke(connection)
         retirements[connection] = UUID()
         hiddenLogins = hiddenLogins.filter { $0.connection != connection }
         hiddenSongs = hiddenSongs.filter { $0.key.connection != connection }
@@ -162,7 +170,7 @@ final class LocalPlaylistStore {
 
     /// No optimistic publication. A failed edit leaves the draft and the
     /// last durable version intact. Only an account retirement may interrupt.
-    private func update(_ change: (inout [LocalPlaylist], AppModel) throws -> Void) async throws {
+    private func update(adding track: LocalPlaylistTrack? = nil, _ change: (inout [LocalPlaylist], AppModel) throws -> Void) async throws {
         await restore?.value
         try Task.checkCancellation()
         guard let model, !loadFailed, pendingPurge.isEmpty else { throw LocalPlaylistError.loadFailed }
@@ -170,18 +178,22 @@ final class LocalPlaylistStore {
         var draft = playlists
         try change(&draft, model)
         let rows = draft, stamp = retirements
+        // Snapshot authorization and Clear/Off fences before yielding to disk.
+        // Nothing is admitted or transferred until the membership is durable.
+        let intent = track.flatMap { musicCache.prepare($0) }
         isSaving = true
         defer { isSaving = false }
         do { try await perform { try $0.write(rows) } }
         catch { throw LocalPlaylistError.saveFailed }
         playlists = allowed(rows, since: stamp)
         if rows != playlists { throw LocalPlaylistError.unavailable }
+        if let intent, track?.isCurrent(in: model) == true { musicCache.enqueue(intent) }
     }
 
     @discardableResult
     func create(name value: String, adding track: LocalPlaylistTrack? = nil) async throws -> UUID {
         let id = UUID()
-        try await update { rows, model in
+        try await update(adding: track) { rows, model in
             let name = try self.name(value)
             let tracks = try track.map { [try $0.saved(in: model)] } ?? []
             rows.insert(LocalPlaylist(id: id, name: name, tracks: tracks), at: 0)
@@ -189,15 +201,16 @@ final class LocalPlaylistStore {
         return id
     }
 
-    private func edit(_ id: UUID, _ action: (inout LocalPlaylist, AppModel) throws -> Void) async throws {
-        try await update { rows, model in
+    private func edit(_ id: UUID, adding track: LocalPlaylistTrack? = nil,
+                      _ action: (inout LocalPlaylist, AppModel) throws -> Void) async throws {
+        try await update(adding: track) { rows, model in
             guard let index = rows.firstIndex(where: { $0.id == id }) else { throw LocalPlaylistError.playlistUnavailable }
             try action(&rows[index], model)
         }
     }
 
     func add(_ track: LocalPlaylistTrack, to playlistID: UUID) async throws {
-        try await edit(playlistID) { list, model in
+        try await edit(playlistID, adding: track) { list, model in
             let saved = try track.saved(in: model)
             guard !list.tracks.contains(where: { $0.hasSameSource(as: saved) }) else { throw LocalPlaylistError.duplicateTrack }
             list.tracks.append(saved)
@@ -213,6 +226,7 @@ final class LocalPlaylistStore {
             guard let index = list.tracks.firstIndex(where: { $0.id == trackID }) else { throw LocalPlaylistError.unavailable }
             list.tracks.remove(at: index)
         }
+        musicCache.retainMemberships(in: playlists)
     }
 
     func move(in playlist: LocalPlaylist, from source: IndexSet, to destination: Int) async throws {
@@ -228,6 +242,7 @@ final class LocalPlaylistStore {
             guard let index = rows.firstIndex(where: { $0.id == playlistID }) else { throw LocalPlaylistError.playlistUnavailable }
             rows.remove(at: index)
         }
+        musicCache.retainMemberships(in: playlists)
     }
 
     // MARK: Listing commands
