@@ -345,7 +345,7 @@ struct LoadedLyricsPanel: View {
                     // The document is lazy: the active row can be far offscreen.
                     // Measure just that row at the same width, outside the layout.
                     if let active, !active.text.isEmpty {
-                        let line = LyricWordText(active.text, showsReadings: value.savedSync != nil)
+                        let line = LyricWordText(active.text, showsReadings: true)
                         LoadedLyricsPanel.timedText(line, emphasis: .current)
                             .frame(maxWidth: 520)
                             .fixedSize(horizontal: false, vertical: true)
@@ -482,7 +482,7 @@ struct LoadedLyricsPanel: View {
     }
 
     @ViewBuilder private func lyricLine(_ line: LyricLine, emphasis: Emphasis, word: SyncedLyricsStore.Word?) -> some View {
-        let lyric = LyricWordText(line.text, showsReadings: value.savedSync != nil)
+        let lyric = LyricWordText(line.text, showsReadings: true)
         let range = lyric.validatedRange(word.map { NSRange(location: $0.location, length: $0.length) })
         if line.text.isEmpty {
             Color.clear.frame(height: 12).accessibilityHidden(true)
