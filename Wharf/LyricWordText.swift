@@ -3,40 +3,56 @@ import SwiftUI
 import UIKit
 
 /// Index the original display line, never the model's tokens or the spoken label.
-struct LyricWordText {
-    struct Ruby {
+struct LyricWordText: Sendable {
+    struct Ruby: Sendable, Equatable {
         let source: NSRange
         let base: NSRange
         let reading: String
+
+        /// Suggestions may collapse only the indicated base and, optionally,
+        /// the same reading in parentheses. Never hide adjacent lyric text.
+        fileprivate func isValidSuggestion(in text: String) -> Bool {
+            guard source.location >= 0, source.length > 0, source.location <= text.utf16.count - source.length,
+                  base.location == source.location, base.length > 0, base.length <= source.length,
+                  let full = Range(source, in: text), let word = Range(base, in: text),
+                  text[word].allSatisfy(\.isLetter), !reading.isEmpty, reading.allSatisfy(LyricAnnotation.isKana)
+            else { return false }
+            let suffix = text[word.upperBound..<full.upperBound]
+            return suffix.isEmpty || suffix == "（\(reading)）" || suffix == "(\(reading))"
+        }
     }
 
     let source: String
     let ruby: [Ruby]
     let spoken: String
 
-    init(_ source: String, showsReadings: Bool) {
+    init(_ source: String, showsReadings: Bool, suggestions: [Ruby] = []) {
         self.source = source
-        guard showsReadings, source.contains("｜") else {
-            ruby = []
-            spoken = source
-            return
-        }
-
-        // Explicit, delimited occurrences only. Parentheses are ordinary lyrics.
         var spans = [Ruby]()
-        var label = ""
-        var cursor = source.startIndex
-        for match in source.matches(of: #/｜([^｜《》\s]+)《([^｜《》\s]+)》/#) {
-            let (_, base, reading) = match.output
-            spans.append(Ruby(source: NSRange(match.range, in: source),
-                              base: NSRange(base.startIndex..<base.endIndex, in: source),
-                              reading: String(reading)))
-            label += source[cursor..<match.range.lowerBound]
-            label += reading
-            cursor = match.range.upperBound
+        if showsReadings {
+            let authored = LyricAnnotation.parse(source)
+            spans = authored.map {
+                Ruby(source: $0.source, base: $0.base, reading: (source as NSString).substring(with: $0.reading))
+            }
+            if !suggestions.isEmpty {
+                // Authored readings win. Ignore stale, duplicate or overlapping
+                // suggestions rather than applying replacements out of bounds.
+                var end = 0
+                for span in suggestions.sorted(by: { $0.source.location < $1.source.location }) {
+                    guard span.source.location >= end, span.isValidSuggestion(in: source),
+                          !authored.contains(where: { NSIntersectionRange($0.source, span.source).length > 0 })
+                    else { continue }
+                    spans.append(span)
+                    end = NSMaxRange(span.source)
+                }
+                spans.sort { $0.source.location < $1.source.location }
+            }
         }
         ruby = spans
-        spoken = label + source[cursor...]
+        guard !spans.isEmpty else { spoken = source; return }
+        let label = NSMutableString(string: source)
+        for span in spans.reversed() { label.replaceCharacters(in: span.source, with: span.reading) }
+        spoken = label as String
     }
 
     @MainActor var accessibilityLabel: Text {
@@ -68,7 +84,7 @@ struct LyricWordText {
         return Text(line)
     }
 
-    /// All explicit groups consume one display character even when the
+    /// All ruby groups consume one display character even when the
     /// alignment range covers the base rather than the delimiters.
     func displayRange(_ range: NSRange) -> NSRange? {
         guard let range = validatedRange(range) else { return nil }
@@ -92,8 +108,9 @@ struct LyricWordText {
             }
             return offset
         }
+        let displayLength = ruby.reduce(source.utf16.count) { $0 - ($1.source.length - 1) }
         guard selection.location >= 0, selection.length > 0,
-              selection.location <= source.utf16.count - selection.length else { return nil }
+              selection.location <= displayLength - selection.length else { return nil }
         let start = sourceOffset(selection.location)
         let end = sourceOffset(NSMaxRange(selection))
         guard let range = Range(NSRange(location: start, length: end - start), in: source) else { return nil }
@@ -116,7 +133,7 @@ struct LyricRubyText: UIViewRepresentable {
 
     init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool, plain: Bool = false) {
         self.line = line
-        self.range = range
+        self.range = line.validatedRange(range)
         self.ink = ink
         self.weight = weight
         self.selectable = selectable
@@ -125,6 +142,7 @@ struct LyricRubyText: UIViewRepresentable {
 
     struct Style: Equatable {
         let font: UIFont
+        let ruby: [LyricWordText.Ruby]
         let ink, accent: UIColor
         let range: NSRange?
         let selectable: Bool
@@ -255,11 +273,12 @@ struct LyricRubyText: UIViewRepresentable {
         let font = UIFont.systemFont(ofSize: plain ? bodySize : titleSize, weight: weight)
         let color = resolved(ink)
         let accent = resolved(WharfColor.accent)
-        let style = Style(font: font, ink: color, accent: accent, range: range, selectable: selectable, scale: scale)
+        let style = Style(font: font, ruby: line.ruby, ink: color, accent: accent, range: range,
+                          selectable: selectable, scale: scale)
         // Don't invalidate text selection or rebuild Core Text runs at clock frequency.
         let sameLine = view.line?.source.utf8.elementsEqual(line.source.utf8) == true
         guard !sameLine || style != view.style else { return }
-        let selection = sameLine && selectable ? view.selectedRange : nil
+        let selection = sameLine && selectable && view.line?.ruby == line.ruby ? view.selectedRange : nil
         view.style = style
         view.isSelectable = selectable
         view.isUserInteractionEnabled = selectable
