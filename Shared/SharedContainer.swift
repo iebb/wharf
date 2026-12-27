@@ -81,6 +81,8 @@ struct SharedPlaces: Codable, Equatable {
 
     var connections: [Entry] = []
     var folders: [PickedFolder] = []
+    /// Opaque edit generations. Includes reauthorization with unchanged visible fields.
+    var revisions: [LocationRef: UUID]?
     /// Telegram chats the app has listed, by connection ID. Title, kind and
     /// posting right only: never message text, previews or unread counts.
     var telegram: [UUID: [TelegramDestination]] = [:]

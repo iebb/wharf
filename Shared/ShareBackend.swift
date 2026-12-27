@@ -29,6 +29,8 @@ struct ShareFolderEntry: Identifiable, Hashable {
 protocol ShareBackend: AnyObject {
     var deviceName: String { get }
     func places() -> SharePlaceList
+    func initialDestination() -> ShareDestination?
+    func currentChoice(_ destination: ShareDestination) -> ShareDestination?
     func recents() -> [ShareDestination]
     func remember(_ destination: ShareDestination)
     func folders(in destination: ShareDestination) async throws -> [ShareFolderEntry]
@@ -56,8 +58,10 @@ extension ShareBackend {
         try await save(item, as: name, replace: approval != nil, to: destination, progress: progress)
     }
 
+    func currentChoice(_ destination: ShareDestination) -> ShareDestination? { destination }
+
     /// The sheet's first destination: the last one used, else On My iPhone.
-    func initialDestination() -> ShareDestination {
+    func initialDestination() -> ShareDestination? {
         recents().first ?? ShareDestination.top(.local, placeName: deviceName, kind: .device)
     }
 }
@@ -66,14 +70,34 @@ extension ShareBackend {
 /// picked folders and storage connections; Telegram is handed to the app.
 @MainActor
 final class EngineShareBackend: ShareBackend {
-    private let snapshot: SharedPlaces
-    private var granted: [UUID: URL] = [:]
+    private var snapshot: SharedPlaces
+    private let loadPlaces: () -> SharedPlaces
+    private let readRecents: () -> [ShareDestination]
+    private let writeRecents: ([ShareDestination]) -> Void
+    private let call: @MainActor (EngineRequest) async throws -> EngineResponse
+    private let resolveFolder: (PickedFolder) -> URL?
+    private let localRoot: URL?
+    private var granted: [PickedFolder: URL] = [:]
     let deviceName: String
 
-    /// Picked folders stay accessible until the extension ends.
-    init(deviceName: String, snapshot: SharedPlaces = SharedPlaces.load()) {
+    convenience init(deviceName: String, snapshot: SharedPlaces) {
+        self.init(deviceName: deviceName, loadPlaces: { snapshot })
+    }
+
+    init(deviceName: String, loadPlaces: @escaping () -> SharedPlaces = SharedPlaces.load,
+         readRecents: @escaping () -> [ShareDestination] = ShareRecents.load,
+         writeRecents: @escaping ([ShareDestination]) -> Void = ShareRecents.save,
+         localRoot: URL? = SharedContainer.localRoot,
+         resolveFolder: @escaping (PickedFolder) -> URL? = EngineShareBackend.openFolder,
+         call: @escaping @MainActor (EngineRequest) async throws -> EngineResponse = EngineClient.call) {
         self.deviceName = deviceName
-        self.snapshot = snapshot
+        self.loadPlaces = loadPlaces
+        self.snapshot = loadPlaces()
+        self.readRecents = readRecents
+        self.writeRecents = writeRecents
+        self.localRoot = localRoot
+        self.resolveFolder = resolveFolder
+        self.call = call
     }
 
     private func connection(_ id: UUID) -> SharedPlaces.Entry? {
@@ -86,20 +110,29 @@ final class EngineShareBackend: ShareBackend {
         return account
     }
 
-    func places() -> SharePlaceList {
+    func places() -> SharePlaceList { places(bindingRoots: true) }
+
+    private func places(bindingRoots: Bool) -> SharePlaceList {
+        snapshot = loadPlaces()
         var list = SharePlaceList()
         var device = SharePlace(destination: .top(.local, placeName: deviceName, kind: .device))
-        if SharedContainer.localRoot == nil { device.unavailable = String(localized: "Open Wharf to Sign In") }
+        if localRoot == nil { device.unavailable = String(localized: "Open Wharf to Sign In") }
         list.locations.append(device)
         for folder in snapshot.folders {
-            var place = SharePlace(destination: .top(.folder(folder.id), placeName: folder.name, kind: .files), detail: String(localized: "From Files"))
-            if folderURL(folder.id) == nil { place.unavailable = String(localized: "Access Needed") }
+            var place = SharePlace(destination: snapshot.destination(for: folder), detail: String(localized: "From Files"))
+            // Bind even a top-level choice when presented. Refreshing a recent
+            // must never learn a replacement root or probe unrelated directories.
+            if bindingRoots {
+                if let url = folderURL(folder), let grant = place.destination.rootBinding,
+                   let binding = PickedDirectoryBinding.capture(root: url, directory: "", grant: grant) {
+                    place.destination.pickedDirectory = binding
+                } else { place.unavailable = String(localized: "Access Needed") }
+            }
             list.locations.append(place)
         }
         for entry in snapshot.connections where entry.connection.service.isWritableDestination {
             let connection = entry.connection
-            var place = SharePlace(destination: .top(.connection(connection.id), placeName: connection.name, kind: PlaceKind(connection.service)),
-                                   detail: PlaceText.connectionDetail(connection))
+            var place = SharePlace(destination: snapshot.destination(for: connection), detail: PlaceText.connectionDetail(connection))
             let telegramReady = !(snapshot.telegram[connection.id] ?? []).isEmpty && telegramAccountID(connection.id) != nil
             if connection.service == .telegram ? !telegramReady : entry.needsApp {
                 place.unavailable = String(localized: "Open Wharf to Sign In")
@@ -109,40 +142,70 @@ final class EngineShareBackend: ShareBackend {
         return list
     }
 
+    func initialDestination() -> ShareDestination? {
+        guard let last = readRecents().first else { return .top(.local, placeName: deviceName, kind: .device) }
+        // A lost default must not silently select the second recent or the device.
+        return currentChoice(last)
+    }
+
+    func currentChoice(_ destination: ShareDestination) -> ShareDestination? {
+        current(destination, in: places(bindingRoots: false))
+    }
+
     func recents() -> [ShareDestination] {
-        let usable = places()
-        let ready = Set((usable.locations + usable.connections).filter { $0.unavailable == nil }.map { FolderKeyText.key($0.destination.location, path: "") })
-        return ShareRecents.load().compactMap { recent in
-            guard !recent.kind.isSampleFixture, ready.contains(FolderKeyText.key(recent.location, path: "")) else { return nil }
-            guard recent.isTelegram else { return recent }
-            // Recents can outlive a change of title or posting rights.
-            guard case .connection(let id) = recent.location,
-                  let owner = recent.chat?.accountID, owner == telegramAccountID(id),
-                  let chat = snapshot.telegram[id]?.first(where: { $0.path == recent.path }), chat.kind != .forum else { return nil }
-            return telegramEntries(id, in: ShareDestination(location: recent.location, path: chat.parent ?? "",
-                                                            placeName: recent.placeName, kind: .telegram))
-                .first { $0.destination.path == recent.path }?.destination
+        let available = places(bindingRoots: false)
+        return readRecents().compactMap { current($0, in: available) }
+    }
+
+    private func current(_ recent: ShareDestination, in places: SharePlaceList) -> ShareDestination? {
+        guard let place = (places.locations + places.connections).first(where: { $0.destination.location == recent.location }),
+              place.unavailable == nil, recent.kind == place.destination.kind else { return nil }
+        guard recent.isTelegram else {
+            var target = recent
+            target.startFolder = place.destination.startFolder
+            guard target.belongs(to: place.destination) else { return nil }
+            if case .folder(let id) = target.location, (try? pickedSpec(id, for: target)) == nil { return nil }
+            return target
         }
+        // Recents can outlive a change of title or posting rights.
+        guard case .connection(let id) = recent.location,
+              let owner = recent.chat?.accountID, owner == telegramAccountID(id),
+              let chat = snapshot.telegram[id]?.first(where: { $0.path == recent.path }), chat.kind != .forum else { return nil }
+        var parent = place.destination
+        parent.path = chat.parent ?? ""
+        return telegramEntries(id, in: parent).first { $0.destination.path == recent.path }?.destination
     }
 
     func remember(_ destination: ShareDestination) {
-        guard !destination.kind.isSampleFixture else { return }
-        if case .connection(let id) = destination.location, connection(id) == nil { return }
-        ShareRecents.save(ShareRecents.adding(destination, to: ShareRecents.load()))
+        let available = places(bindingRoots: false)
+        guard let target = current(destination, in: available) else { return }
+        let valid = readRecents().compactMap { current($0, in: available) }
+        writeRecents(ShareRecents.adding(target, to: valid))
     }
 
     func folders(in destination: ShareDestination) async throws -> [ShareFolderEntry] {
         guard !destination.kind.isSampleFixture else { throw EngineFailure(code: "denied", message: "", data: nil) }
-        if case .connection(let id) = destination.location, connection(id)?.connection.service == .telegram {
+        if case .connection(let id) = destination.location, destination.kind == .telegram {
+            snapshot = loadPlaces()
             return telegramEntries(id, in: destination)
         }
-        let items = try await EngineClient.call(EngineRequest(op: "list", spec: try spec(destination), path: "")).data?.items ?? []
+        let items = try await call(EngineRequest(op: "list", spec: try spec(destination), path: "")).data?.items ?? []
+        // Bind the rows being presented, not whatever is at their paths when
+        // Save Here is tapped. The parent can also change during the listing.
+        let root: URL?
+        if case .folder(let id) = destination.location { root = try pickedSpec(id, for: destination).root }
+        else { root = nil }
         return items.filter(\.isDir)
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            .map { item in
+            .compactMap { item in
                 var child = destination
                 child.path = ConnectionSpec.joined(destination.path, item.name)
                 child.folders.append(item.name)
+                if let root {
+                    guard NameRules.problem(for: item.name) == nil, let grant = child.rootBinding,
+                          let binding = PickedDirectoryBinding.capture(root: root, directory: child.path, grant: grant) else { return nil }
+                    child.pickedDirectory = binding
+                }
                 return ShareFolderEntry(destination: child)
             }
     }
@@ -166,15 +229,15 @@ final class EngineShareBackend: ShareBackend {
     func existingNames(in destination: ShareDestination) async throws -> Set<String> {
         guard !destination.kind.isSampleFixture else { throw EngineFailure(code: "denied", message: "", data: nil) }
         guard !destination.isTelegram else { return [] }
-        let items = try await EngineClient.call(EngineRequest(op: "list", spec: try spec(destination), path: "")).data?.items ?? []
+        let items = try await call(EngineRequest(op: "list", spec: try spec(destination), path: "")).data?.items ?? []
         return Set(items.map(\.name))
     }
 
     func replacementDirectory(in destination: ShareDestination) -> URL? {
         let base: URL?
         switch destination.location {
-        case .local: base = SharedContainer.localRoot
-        case .folder(let id): base = folderURL(id)
+        case .local: base = localRoot
+        case .folder(let id): base = try? pickedSpec(id, for: destination).root
         case .connection, .shareInbox: return nil
         }
         func validFolder(_ url: URL) -> Bool {
@@ -204,14 +267,14 @@ final class EngineShareBackend: ShareBackend {
         }
         let target = try spec(destination)
         if let approval, replacementDirectory(in: destination) != approval.directory { throw ShareReplacement.Changed() }
-        try await Self.transfer(file, as: name, replacing: approval, to: target, progress: progress, call: EngineClient.call)
+        try await Self.transfer(file, as: name, replacing: approval, to: target, progress: progress, call: call)
     }
 
     static func transfer(_ file: URL, as name: String, replacing approval: ShareReplacement?, to target: EngineSpec,
                          progress: @MainActor (Int64, Int64?) -> Void,
                          call: @MainActor (EngineRequest) async throws -> EngineResponse) async throws {
-        // Final validation is per write, after all conflict sheets and any
-        // earlier copies. No suspension before dispatching the engine request.
+        // Validate each write here and pass the original approval through
+        // the asynchronous queue to native transfer admission.
         if let approval {
             guard target.kind == "local", target.root.utf8.elementsEqual(approval.directory.path.utf8) else {
                 throw ShareReplacement.Changed()
@@ -220,8 +283,14 @@ final class EngineShareBackend: ShareBackend {
         }
         try Task.checkCancellation()
         let source = EngineSpec(kind: "local", root: file.deletingLastPathComponent().path)
-        let started = try await call(EngineRequest(op: "transferStart", action: "copy", src: source, dst: target,
-                                                  srcPath: file.lastPathComponent, dstPath: name, replace: approval != nil))
+        let started: EngineResponse
+        do {
+            started = try await call(EngineRequest(op: "transferStart", action: "copy", src: source, dst: target,
+                                                   srcPath: file.lastPathComponent, dstPath: name, replace: approval != nil,
+                                                   expectedReplacementFile: approval?.localFile))
+        } catch let failure as EngineFailure where approval != nil && failure.code == "changed" {
+            throw ShareReplacement.Changed()
+        }
         guard let id = started.data?.id else { throw EngineFailure(code: "save-unconfirmed", message: "", data: nil) }
         var canceled = false
         while true {
@@ -278,6 +347,7 @@ final class EngineShareBackend: ShareBackend {
     }
 
     func handOff(_ items: [ShareItem], to destination: ShareDestination) throws {
+        snapshot = loadPlaces()
         guard !destination.kind.isSampleFixture, case .connection(let id) = destination.location,
               let owner = destination.chat?.accountID, owner == telegramAccountID(id), destination.canSendFiles,
               let chat = snapshot.telegram[id]?.first(where: { $0.path == destination.path }),
@@ -317,28 +387,48 @@ final class EngineShareBackend: ShareBackend {
         }
     }
 
-    private func folderURL(_ id: UUID) -> URL? {
-        if let url = granted[id] { return url }
-        guard let folder = snapshot.folders.first(where: { $0.id == id }) else { return nil }
+    nonisolated private static func openFolder(_ folder: PickedFolder) -> URL? {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: folder.bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
               !stale, url.startAccessingSecurityScopedResource() else { return nil }
-        granted[id] = url
         return url
+    }
+
+    /// Keep grants for the extension lifetime, never reuse one for a new bookmark.
+    private func folderURL(_ folder: PickedFolder) -> URL? {
+        if let url = granted[folder] { return url }
+        guard let url = resolveFolder(folder), url.isFileURL else { return nil }
+        granted[folder] = url
+        return url
+    }
+
+    private func pickedSpec(_ id: UUID, for destination: ShareDestination) throws -> (root: URL, spec: EngineSpec) {
+        snapshot = loadPlaces()
+        guard let folder = snapshot.folders.first(where: { $0.id == id }),
+              destination.belongs(to: snapshot.destination(for: folder)), let url = folderURL(folder),
+              let selected = destination.pickedDirectory, let grant = destination.rootBinding else {
+            throw ShareDestinationChanged()
+        }
+        let proof = PickedDirectoryProof(root: url, directory: destination.path, grant: grant,
+                                         selected: selected, failure: ShareDestinationChanged())
+        let target = EngineSpec(kind: "local", root: appending(url, destination.path).path, pickedDestination: proof)
+        try proof.verify(target)
+        return (url, target)
     }
 
     private func spec(_ destination: ShareDestination) throws -> EngineSpec {
         guard !destination.kind.isSampleFixture else { throw EngineFailure(code: "denied", message: "", data: nil) }
         switch destination.location {
         case .local:
-            guard let root = SharedContainer.localRoot else { throw EngineFailure(code: "notfound", message: "", data: nil) }
+            guard let root = localRoot else { throw EngineFailure(code: "notfound", message: "", data: nil) }
             return EngineSpec(kind: "local", root: appending(root, destination.path).path)
         case .folder(let id):
-            guard let url = folderURL(id) else { throw EngineFailure(code: "denied", message: "", data: nil) }
-            return EngineSpec(kind: "local", root: appending(url, destination.path).path)
+            return try pickedSpec(id, for: destination).spec
         case .connection(let id):
+            snapshot = loadPlaces()
             guard let entry = connection(id), !entry.needsApp,
-                  let spec = ConnectionSpec.make(entry.connection, relative: ConnectionSpec.joined(entry.connection.startFolder, destination.path)) else {
+                  destination.belongs(to: snapshot.destination(for: entry.connection)) else { throw ShareDestinationChanged() }
+            guard let spec = ConnectionSpec.make(entry.connection, relative: ConnectionSpec.joined(entry.connection.startFolder, destination.path)) else {
                 throw EngineFailure(code: "auth", message: "", data: nil)
             }
             return spec

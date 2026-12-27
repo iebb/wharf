@@ -1,3 +1,4 @@
+import Combine
 import Synchronization
 import XCTest
 @testable import Wharf
@@ -64,24 +65,38 @@ final class TrackReadingsTests: XCTestCase {
     }
 
     @MainActor private final class Model: TrackReadingModel {
+        let readerUnavailable = PassthroughSubject<Void, Never>()
+        var installed = true
         var requests = [Bool]()
         var holdsNextRequest = false
         var pending: CheckedContinuation<Void, Never>?
+        var failure: JapaneseReaderModel.Failure?
+        var completions = 0
         var uses = 0
         var releases = 0
         var cancellations = 0
 
         func requireModel(allowDownload: Bool) async throws -> URL {
             requests.append(allowDownload)
+            defer { completions += 1 }
             if holdsNextRequest {
                 holdsNextRequest = false
+                // Deliberately allow late success after cancellation, including
+                // the case in which a package was already atomically published.
                 await withCheckedContinuation { pending = $0 }
+            }
+            if let failure { throw failure }
+            if allowDownload { installed = true }
+            guard installed else {
+                readerUnavailable.send()
+                throw JapaneseReaderModel.Failure.notInstalled
             }
             return .temporaryDirectory
         }
 
         func resume() { pending?.resume(); pending = nil }
         func beginUse() -> Bool {
+            XCTAssertTrue(installed)
             XCTAssertEqual(uses, releases)
             uses += 1
             return true
@@ -90,31 +105,108 @@ final class TrackReadingsTests: XCTestCase {
         func cancel() { cancellations += 1 }
     }
 
+    private let suite = "TrackReadingsTests.\(UUID().uuidString)"
+
+    override func tearDown() {
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        super.tearDown()
+    }
+
+    @MainActor private func settings(_ model: Model) throws -> JapaneseReadingPreference {
+        JapaneseReadingPreference(model: model, defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+    }
+
     @MainActor private func wait(until ready: () -> Bool) async throws {
         let limit = ContinuousClock.now + .seconds(5)
         while !ready(), ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(ready())
     }
 
-    @MainActor func testVisibilityAndConsentAreScopedToExactSourceAndRecording() async throws {
+    @MainActor func testOptInFollowsSongsAndAuthorizedOfflineLyricsAcrossRelaunch() async throws {
+        let a = TrackLyrics(contents: "[00:01]これは電車（デンシャ）です。", source: "Song file")
+        let b = TrackLyrics(contents: "[00:04]これが電車(でんしゃ)です。", source: "Lyrics file")
+        let plain = TrackLyrics(contents: "an ordinary line", source: "Song file")
+        let raw = "[00:07]これは電車（でんしゃ）です。"
+        let companion = CachedMusicCompanion(cover: nil, lyrics: raw, source: .embedded)
+        let offline = try XCTUnwrap(TrackLyrics(companion: companion))
+        let first = UUID(), next = UUID(), cached = UUID()
+        do {
+            let model = Model()
+            let preference = try settings(model)
+            let readings = TrackReadings(preference: preference) { _ in Self.train }
+            readings.update(itemID: first, lyrics: a)
+            XCTAssertFalse(preference.enabled)
+            XCTAssertEqual(readings.phase, .idle)
+            XCTAssertTrue(model.requests.isEmpty)
+            XCTAssertTrue(preference.enableIfInstalled())
+            XCTAssertTrue(preference.enableIfInstalled()) // same switch on a second surface
+            try await wait { readings.phase == .shown }
+            XCTAssertEqual(readings.suggestions(itemID: first, lyrics: a)[0]?.first?.reading, "デンシャ")
+            readings.update(itemID: next, lyrics: b)
+            XCTAssertNil(readings.visibleSelection)
+            XCTAssertTrue(readings.suggestions(itemID: first, lyrics: a).isEmpty)
+            XCTAssertTrue(readings.suggestions(itemID: next, lyrics: b).isEmpty)
+            try await wait { readings.phase == .shown }
+            XCTAssertEqual(readings.suggestions(itemID: next, lyrics: b)[0]?.first?.reading, "でんしゃ")
+            readings.update(itemID: UUID(), lyrics: plain)
+            XCTAssertTrue(preference.enabled)
+            XCTAssertNil(readings.selection)
+            XCTAssertEqual(readings.phase, .idle)
+            XCTAssertTrue(readings.suggestions(itemID: next, lyrics: b).isEmpty)
+            readings.update(itemID: cached, lyrics: offline)
+            try await wait { readings.phase == .shown }
+            XCTAssertEqual(readings.suggestions(itemID: cached, lyrics: offline)[0]?.first?.reading, "でんしゃ")
+            XCTAssertEqual(offline.lines.first?.time, 7)
+            XCTAssertEqual(Data(offline.original.text.utf8), Data(raw.utf8))
+            XCTAssertEqual(model.requests, [false, false, false])
+            XCTAssertEqual(model.releases, 3)
+            readings.reset()
+            XCTAssertTrue(preference.enabled)
+        }
+        let persisted = try XCTUnwrap(UserDefaults(suiteName: suite)?.persistentDomain(forName: suite))
+        XCTAssertEqual(persisted.count, 1)
+        XCTAssertEqual(persisted.values.first as? Bool, true)
+        let reopened = Model()
+        let preference = try settings(reopened)
+        let readings = TrackReadings(preference: preference) { _ in Self.train }
+        XCTAssertTrue(preference.enabled)
+        XCTAssertTrue(readings.suggestions(itemID: cached, lyrics: offline).isEmpty)
+        readings.update(itemID: first, lyrics: a)
+        try await wait { readings.phase == .shown }
+        XCTAssertEqual(readings.suggestions(itemID: first, lyrics: a)[0]?.first?.reading, "デンシャ")
+        XCTAssertEqual(reopened.requests, [false])
+    }
+
+    @MainActor func testSwitchOffImmediatelyRestoresParenthesesAndRetainsMarkedRuby() async throws {
         let model = Model()
-        let readings = TrackReadings(model: model) { _ in Self.train }
-        let raw = "[00:01]これが電車（デンシャ）です。"
+        let preference = try settings(model)
+        let readings = TrackReadings(preference: preference) { _ in Self.train }
+        let raw = "[00:01]これが電車（デンシャ）です。\n[00:03]これは電車です。\n[00:06]｜車《くるま》と駅（ルビ：えき）"
         let lyrics = TrackLyrics(contents: raw, source: "Song file")
         let item = UUID()
         readings.update(itemID: item, lyrics: lyrics)
         let id = try XCTUnwrap(readings.selection)
-        XCTAssertTrue(model.requests.isEmpty)
-        readings.suggest(for: id)
-        readings.suggest(for: id)
+        XCTAssertTrue(preference.enableIfInstalled())
         try await wait { readings.phase == .shown }
         let rows = readings.suggestions(itemID: item, lyrics: lyrics)
         XCTAssertEqual(rows[0]?.first?.reading, "デンシャ")
-        readings.setVisible(false, for: id)
+        XCTAssertEqual(rows[1]?.first?.reading, "でんしゃ")
+        XCTAssertEqual(readings.visibleSelection, id)
+        preference.turnOff()
+        XCTAssertNil(readings.visibleSelection)
+        let hidden = readings.suggestions(itemID: item, lyrics: lyrics)
+        XCTAssertTrue(hidden.isEmpty)
+        let displayed = lyrics.lines.map { LyricWordText($0.text, showsReadings: true, suggestions: hidden[$0.id] ?? []) }
+        XCTAssertEqual(displayed[0].spoken, "これが電車（デンシャ）です。")
+        XCTAssertEqual(displayed[1].spoken, "これは電車です。")
+        XCTAssertEqual(displayed[2].ruby.map(\.reading), ["くるま", "えき"])
+        XCTAssertEqual(Data(lyrics.original.text.utf8), Data(raw.utf8))
+        XCTAssertEqual(lyrics.lines.compactMap(\.time), [1, 3, 6])
         readings.update(itemID: item, lyrics: lyrics)
-        XCTAssertEqual(readings.phase, .hidden)
-        XCTAssertTrue(readings.suggestions(itemID: item, lyrics: lyrics).isEmpty)
-        readings.setVisible(true, for: id)
+        XCTAssertEqual(readings.phase, .idle)
+        XCTAssertFalse(try settings(Model()).enabled)
+        XCTAssertTrue(preference.enableIfInstalled())
+        try await wait { readings.phase == .shown }
         XCTAssertEqual(readings.suggestions(itemID: item, lyrics: lyrics), rows)
         XCTAssertTrue(readings.suggestions(itemID: UUID(), lyrics: lyrics).isEmpty)
         let otherTime = TrackLyrics(contents: raw.replacingOccurrences(of: "00:01", with: "00:02"), source: "Song file")
@@ -123,52 +215,195 @@ final class TrackReadingsTests: XCTestCase {
         XCTAssertEqual(lyrics.original.text, otherBytes.original.text) // Canonically equal, unsafe offsets.
         XCTAssertTrue(readings.suggestions(itemID: item, lyrics: otherBytes).isEmpty)
         readings.update(itemID: item, lyrics: otherBytes)
-        readings.suggest(for: id, allowDownload: true) // Confirmation from the previous document.
-        XCTAssertEqual(readings.phase, .idle)
+        XCTAssertNil(readings.visibleSelection)
         XCTAssertNotEqual(id, readings.selection)
-        XCTAssertEqual(model.requests, [false])
-        XCTAssertEqual(model.releases, 1)
         readings.reset()
         XCTAssertNil(readings.selection)
+        XCTAssertEqual(model.requests, [false, false])
+        XCTAssertEqual(model.releases, 2)
     }
 
-    @MainActor func testTrackSwitchDropsWaiterButExplicitCancelStopsTheTransfer() async throws {
+    @MainActor func testTrackSwitchDropsWaiterAndNeverPublishesPreviousRowsOnEmptyResult() async throws {
         let model = Model()
         defer { model.resume() }
-        let readings = TrackReadings(model: model) { _ in Self.train }
-        let lyrics = TrackLyrics(contents: "これは電車です。", source: "Song file")
-        readings.update(itemID: UUID(), lyrics: lyrics)
+        let preference = try settings(model)
+        let readings = TrackReadings(preference: preference) { _ in Self.train }
+        let a = TrackLyrics(contents: "これは電車です。", source: "Song file")
+        let empty = TrackLyrics(contents: "これは駅（えき）です。", source: "Song file")
+        let item = UUID()
         model.holdsNextRequest = true
-        readings.suggest(for: try XCTUnwrap(readings.selection), allowDownload: true)
+        XCTAssertTrue(preference.enableIfInstalled())
+        readings.update(itemID: UUID(), lyrics: a)
         try await wait { model.pending != nil }
-        readings.update(itemID: UUID(), lyrics: lyrics)
+        readings.update(itemID: item, lyrics: empty)
         XCTAssertEqual(model.cancellations, 0)
-        let id = try XCTUnwrap(readings.selection)
         model.resume()
-        model.holdsNextRequest = true
-        readings.suggest(for: id)
-        try await wait { model.pending != nil }
-        readings.cancel()
-        XCTAssertEqual(readings.phase, .idle)
-        XCTAssertEqual(model.cancellations, 1)
-        model.resume()
-        readings.suggest(for: id)
-        try await wait { readings.phase == .shown }
-        XCTAssertEqual(model.requests, [true, false, false])
+        try await wait { readings.phase == .empty }
+        XCTAssertTrue(readings.suggestions(itemID: item, lyrics: empty).isEmpty)
+        XCTAssertTrue(preference.enabled)
+        XCTAssertEqual(model.requests, [false, false])
         XCTAssertEqual(model.uses, 1)
         XCTAssertEqual(model.releases, 1)
+        readings.update(itemID: UUID(), lyrics: a)
+        try await wait { readings.phase == .shown }
+        readings.update(itemID: item, lyrics: nil) // authorization withdrawn
+        XCTAssertNil(readings.visibleSelection)
+        XCTAssertTrue(preference.enabled)
+    }
+
+    @MainActor func testLateNativeCallbackCannotUndoSwitchOff() async throws {
+        let model = Model()
+        let preference = try settings(model)
+        let trace = Trace()
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let readings = TrackReadings(preference: preference) { _ in
+            { control in
+                trace.inputs.withLock { $0.append(Data(control.utf8)) }
+                _ = gate.wait(timeout: .now() + 5)
+                return Self.train(control)
+            }
+        }
+        let lyrics = TrackLyrics(contents: "これは電車（でんしゃ）です。", source: "Song file")
+        let item = UUID()
+        XCTAssertTrue(preference.enableIfInstalled())
+        readings.update(itemID: item, lyrics: lyrics)
+        try await wait { !trace.inputs.withLock { $0.isEmpty } }
+        XCTAssertEqual(readings.phase, .suggesting)
+        preference.turnOff()
+        XCTAssertEqual(readings.phase, .idle)
+        gate.signal()
+        try await wait { model.releases == 1 }
+        XCTAssertTrue(readings.suggestions(itemID: item, lyrics: lyrics).isEmpty)
+        readings.update(itemID: UUID(), lyrics: lyrics)
+        XCTAssertEqual(readings.phase, .idle)
+        XCTAssertEqual(model.requests, [false])
+        XCTAssertEqual(model.cancellations, 0)
+    }
+
+    @MainActor func testConsentCancellationFailureAndLateInstallationAllLeaveSwitchOff() async throws {
+        let model = Model()
+        defer { model.resume() }
+        model.installed = false
+        let preference = try settings(model)
+        let readings = TrackReadings(preference: preference) { _ in Self.train }
+        let lyrics = TrackLyrics(contents: "これは電車です。", source: "Song file")
+        readings.update(itemID: UUID(), lyrics: lyrics)
+        XCTAssertFalse(preference.enableIfInstalled()) // Dismiss the sheet without confirming.
+        XCTAssertFalse(preference.enabled)
+        XCTAssertFalse(preference.enabling)
+        XCTAssertTrue(model.requests.isEmpty)
+        model.failure = .offline
+        preference.confirmDownload(.turnOn)
+        try await wait { !preference.enabling }
+        XCTAssertEqual(preference.setupIssue, .offline)
+        XCTAssertFalse(preference.enabled)
+        readings.update(itemID: UUID(), lyrics: lyrics)
+        XCTAssertEqual(model.requests, [true])
+        model.failure = nil
+        model.holdsNextRequest = true
+        preference.confirmDownload(.turnOn)
+        try await wait { model.pending != nil }
+        preference.turnOff()
+        XCTAssertFalse(preference.enabling)
+        XCTAssertEqual(model.cancellations, 1)
+        model.resume()
+        try await wait { model.completions == 2 }
+        XCTAssertTrue(model.installed)
+        XCTAssertFalse(preference.enabled)
+        XCTAssertFalse(try settings(Model()).enabled)
+        XCTAssertEqual(readings.phase, .idle)
+        XCTAssertEqual(model.requests, [true, true])
+        XCTAssertEqual(model.uses, 0)
+    }
+
+    @MainActor func testMissingReaderOnReopenNeverRequestsAnAutomaticDownload() async throws {
+        let original = try settings(Model())
+        XCTAssertTrue(original.enableIfInstalled())
+        let model = Model()
+        model.installed = false
+        let preference = try settings(model)
+        let readings = TrackReadings(preference: preference) { _ in Self.train }
+        let lyrics = TrackLyrics(contents: "これは電車です。", source: "Song file")
+        XCTAssertTrue(preference.enabled)
+        readings.update(itemID: UUID(), lyrics: lyrics)
+        try await wait { !preference.enabled }
+        XCTAssertNil(preference.setupIssue)
+        XCTAssertNil(preference.pendingDownload)
+        XCTAssertEqual(readings.phase, .idle)
+        readings.update(itemID: UUID(), lyrics: lyrics)
+        XCTAssertEqual(model.requests, [false])
+        XCTAssertEqual(model.uses, 0)
+        XCTAssertFalse(try settings(Model()).enabled)
+    }
+
+    @MainActor func testInstallOnlyAfterFailedOptInDoesNotEnableSuggestions() async throws {
+        let model = Model()
+        model.installed = false
+        model.failure = .download
+        let preference = try settings(model)
+        let readings = TrackReadings(preference: preference) { _ in Self.train }
+        preference.confirmDownload(.turnOn)
+        try await wait { preference.setupIssue == .download }
+        model.failure = nil
+        preference.confirmDownload(.modelOnly)
+        try await wait { preference.pendingDownload == nil }
+        XCTAssertTrue(model.installed)
+        XCTAssertFalse(preference.enabled)
+        XCTAssertNil(preference.setupIssue)
+        let lyrics = TrackLyrics(contents: "これは電車です。", source: "Song file")
+        readings.update(itemID: UUID(), lyrics: lyrics)
+        XCTAssertEqual(readings.phase, .idle)
+        XCTAssertEqual(model.requests, [true, true])
+        XCTAssertFalse(try settings(Model()).enabled)
+    }
+
+    @MainActor func testConfirmedSetupOutlivesSongAndAppliesOnlyToCurrentLyrics() async throws {
+        let model = Model()
+        defer { model.resume() }
+        model.installed = false
+        model.holdsNextRequest = true
+        let preference = try settings(model)
+        let readings = TrackReadings(preference: preference) { _ in Self.train }
+        let first = UUID(), next = UUID()
+        let lyrics = TrackLyrics(contents: "これは電車（でんしゃ）です。", source: "Song file")
+        readings.update(itemID: first, lyrics: lyrics)
+        XCTAssertFalse(preference.enableIfInstalled())
+        preference.confirmDownload(.turnOn)
+        try await wait { model.pending != nil }
+        XCTAssertFalse(preference.enabled)
+        readings.reset()
+        readings.update(itemID: next, lyrics: lyrics)
+        XCTAssertEqual(model.cancellations, 0)
+        XCTAssertEqual(model.requests, [true])
+        model.resume()
+        try await wait { readings.phase == .shown }
+        XCTAssertTrue(preference.enabled)
+        XCTAssertTrue(readings.suggestions(itemID: first, lyrics: lyrics).isEmpty)
+        XCTAssertEqual(readings.suggestions(itemID: next, lyrics: lyrics)[0]?.first?.reading, "でんしゃ")
+        XCTAssertEqual(model.requests, [true, false])
+        XCTAssertEqual(model.uses, 1)
+        XCTAssertEqual(model.releases, 1)
+        model.installed = false
+        model.readerUnavailable.send()
+        XCTAssertFalse(preference.enabled)
+        XCTAssertEqual(readings.phase, .idle)
+        XCTAssertTrue(readings.suggestions(itemID: next, lyrics: lyrics).isEmpty)
+        XCTAssertFalse(try settings(Model()).enabled)
     }
 
     @MainActor func testNativeFailureIsNotAnEmptySuccessAndReleasesTheModel() async throws {
         let model = Model()
-        let readings = TrackReadings(model: model) { _ in
+        let preference = try settings(model)
+        let readings = TrackReadings(preference: preference) { _ in
             { _ in throw JapaneseContextReader.Failure.invalidData }
         }
         let item = UUID()
         let lyrics = TrackLyrics(contents: "これは電車です。", source: "Song file")
         readings.update(itemID: item, lyrics: lyrics)
-        readings.suggest(for: try XCTUnwrap(readings.selection))
+        XCTAssertTrue(preference.enableIfInstalled())
         try await wait { readings.phase == .failed(nil) }
+        XCTAssertTrue(preference.enabled)
         XCTAssertTrue(readings.suggestions(itemID: item, lyrics: lyrics).isEmpty)
         XCTAssertEqual(model.releases, 1)
     }

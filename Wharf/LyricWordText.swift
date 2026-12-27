@@ -9,6 +9,34 @@ struct LyricWordText: Sendable {
         let base: NSRange
         let reading: String
 
+        /// Only the mark drawn above the line. An inline group such as
+        /// ｜待つ《まつ》 still consumes its full source, prints and times 待つ,
+        /// and speaks まつ, but the mark is ま over the original range of 待.
+        struct Placement: Sendable, Equatable {
+            let base: NSRange
+            let reading: String
+        }
+        private(set) var placement: Placement
+
+        init(source: NSRange, base: NSRange, reading: String) {
+            self.source = source
+            self.base = base
+            self.reading = reading
+            placement = Placement(base: base, reading: reading)
+        }
+
+        fileprivate func aligned(in text: String) -> Self? {
+            guard let word = Range(base, in: text), let stem = JapaneseReadingSuggestions.Stem(text[word]),
+                  let kana = stem.reading(in: reading) else { return nil }
+            let target = NSRange(stem.kanji.startIndex..<stem.kanji.endIndex, in: text)
+            // A plain suggestion has no markup to remove. Leave its surrounding
+            // kana as ordinary glyphs, just like a stem supplied by the model.
+            if source == base { return Self(source: target, base: target, reading: kana) }
+            var group = self
+            group.placement = Placement(base: target, reading: kana)
+            return group
+        }
+
         /// Suggestions may collapse only the indicated base and, optionally,
         /// the same reading in parentheses. Never hide adjacent lyric text.
         fileprivate func isValidSuggestion(in text: String) -> Bool {
@@ -32,7 +60,10 @@ struct LyricWordText: Sendable {
         if showsReadings {
             let authored = LyricAnnotation.parse(source)
             spans = authored.map {
-                Ruby(source: $0.source, base: $0.base, reading: (source as NSString).substring(with: $0.reading))
+                let group = Ruby(source: $0.source, base: $0.base, reading: (source as NSString).substring(with: $0.reading))
+                // Unmatched, artistic or non-Japanese authored readings are
+                // intentional. Never infer, rewrite or discard them.
+                return group.aligned(in: source) ?? group
             }
             if !suggestions.isEmpty {
                 // Authored readings win. Ignore stale, duplicate or overlapping
@@ -40,9 +71,9 @@ struct LyricWordText: Sendable {
                 var end = 0
                 for span in suggestions.sorted(by: { $0.source.location < $1.source.location }) {
                     guard span.source.location >= end, span.isValidSuggestion(in: source),
-                          !authored.contains(where: { NSIntersectionRange($0.source, span.source).length > 0 })
-                    else { continue }
-                    spans.append(span)
+                          !authored.contains(where: { NSIntersectionRange($0.source, span.source).length > 0 }),
+                          let aligned = span.aligned(in: source) else { continue }
+                    spans.append(aligned)
                     end = NSMaxRange(span.source)
                 }
                 spans.sort { $0.source.location < $1.source.location }
@@ -137,8 +168,15 @@ struct LyricWordText: Sendable {
 /// One wrapping attributed line, with native Core Text ruby only for the
 /// annotated runs. The text view is selectable only outside a seek button.
 struct LyricRubyText: UIViewRepresentable {
+    struct Rule: Equatable {
+        let source: NSRange
+        let display: NSRange
+        let active: Bool
+    }
+
     let line: LyricWordText
-    let range: NSRange?
+    let rules: [Rule]
+    let wrapWords: [SyncedLyricsStore.Word]
     let ink: Color
     let weight: UIFont.Weight
     let selectable: Bool
@@ -153,12 +191,26 @@ struct LyricRubyText: UIViewRepresentable {
 
     init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool,
          plain: Bool = false, scaledFontSize: CGFloat? = nil, karaoke: Bool = false, centered: Bool = false,
-         posterPreview: Bool = false) {
+         posterPreview: Bool = false, sung: [NSRange] = [], wrapWords: [SyncedLyricsStore.Word] = []) {
         self.posterPreview = posterPreview
         self.centered = centered
         self.karaoke = karaoke
         self.line = line
-        self.range = line.validatedRange(range)
+        // displayRange validates both Character boundaries and whole ruby
+        // groups. Keep ink and rules on exactly the same occurrences.
+        var rules = [Rule]()
+        if !posterPreview {
+            for word in sung {
+                if let display = line.displayRange(word) {
+                    rules.append(Rule(source: word, display: display, active: false))
+                }
+            }
+            if let range, let display = line.displayRange(range) {
+                rules.append(Rule(source: range, display: display, active: true))
+            }
+        }
+        self.rules = rules
+        self.wrapWords = wrapWords
         self.ink = ink
         self.weight = weight
         self.selectable = selectable
@@ -169,9 +221,11 @@ struct LyricRubyText: UIViewRepresentable {
     struct Style: Equatable {
         let font: UIFont
         let ruby: [LyricWordText.Ruby]
-        let ink, accent: UIColor
+        let ink, accent, sungInk: UIColor
         let thickness: CGFloat
-        let range: NSRange?
+        let rules: [Rule]
+        let wrapWords: [SyncedLyricsStore.Word]
+        let reader: Bool
         let centered: Bool
         let selectable: Bool
         let scale: CGFloat
@@ -181,7 +235,52 @@ struct LyricRubyText: UIViewRepresentable {
         var baseWidth: CGFloat = 0
     }
 
+    /// A ruby attachment is one TextKit character. Keep its short hiragana
+    /// ending or particle beside it without collapsing any more characters:
+    /// the stem and each syllable still have their own marks and copy ranges.
+    final class ReaderWrap: NSObject, NSLayoutManagerDelegate {
+        private(set) var joined = IndexSet()
+
+        func prepare(_ line: LyricWordText, words: [SyncedLyricsStore.Word] = []) {
+            joined.removeAll()
+            let source = line.source
+            // A timed token can be a whole phrase. Protect only short words
+            // without separators, and only their interior display boundaries.
+            for word in words where (2...8).contains(word.length) {
+                let range = NSRange(location: word.location, length: word.length)
+                guard let display = line.displayRange(range), display.length > 1,
+                      let indices = Range(range, in: source) else { continue }
+                let text = source[indices]
+                guard (2...4).contains(text.count), text.allSatisfy({ $0.isLetter || $0.isNumber }) else { continue }
+                joined.insert(integersIn: (display.location + 1)..<NSMaxRange(display))
+            }
+            var collapsed = 0
+            for group in line.ruby {
+                let after = group.source.location - collapsed + 1
+                collapsed += group.source.length - 1
+                guard let notation = Range(group.source, in: source), let base = Range(group.base, in: source),
+                      source[base].unicodeScalars.contains(where: { $0.properties.isIdeographic }) else { continue }
+                // Don't turn a long kana phrase into an unbreakable column.
+                let ending = source[notation.upperBound...].prefix(4).prefix { character in
+                    guard let scalar = character.unicodeScalars.first else { return false }
+                    return (0x3041...0x3096).contains(scalar.value)
+                }
+                guard ending.count < 4 else { continue }
+                var offset = after
+                for character in ending {
+                    joined.insert(offset)
+                    offset += character.utf16.count
+                }
+            }
+        }
+
+        func layoutManager(_ layoutManager: NSLayoutManager, shouldBreakLineByWordBeforeCharacterAt index: Int) -> Bool {
+            !joined.contains(index)
+        }
+    }
+
     final class Reader: UITextView {
+        let wrap = ReaderWrap()
         var line: LyricWordText?
         var style: Style?
 
@@ -189,7 +288,8 @@ struct LyricRubyText: UIViewRepresentable {
         // between wrapped fragments as well as below the final baseline.
         static let ruleSpace: CGFloat = 5
         private lazy var underline = CAShapeLayer()
-        var highlight: NSRange? { didSet { setNeedsLayout() } }
+        private lazy var trail = CAShapeLayer()
+        var rules: [Rule] = [] { didSet { setNeedsLayout() } }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -197,23 +297,36 @@ struct LyricRubyText: UIViewRepresentable {
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
             underline.path = nil
-            guard !bounds.isEmpty, let highlight, NSMaxRange(highlight) <= textStorage.length,
-                  let line, let style, let range = style.range else { return }
+            trail.path = nil
+            guard !bounds.isEmpty, !rules.isEmpty, let line, let style else { return }
+            layoutManager.ensureLayout(for: textContainer)
+            let now = CGMutablePath(), played = CGMutablePath()
+            for rule in rules where NSMaxRange(rule.display) <= textStorage.length {
+                appendRule(rule, line: line, style: style, to: rule.active ? now : played)
+            }
+            // One thin rule for played words and a stronger live cue keep all
+            // three states distinct without relying on hue, motion or a face.
+            func draw(_ path: CGPath, in shape: CAShapeLayer, color: UIColor) {
+                guard !path.isEmpty else { return }
+                if shape.superlayer !== layer { layer.addSublayer(shape) }
+                shape.frame = bounds
+                shape.zPosition = 1
+                shape.contentsScale = max(1, style.scale)
+                shape.fillColor = color.cgColor
+                shape.path = path
+            }
+            draw(played, in: trail, color: style.sungInk)
+            draw(now, in: underline, color: style.accent)
+        }
+
+        private func appendRule(_ rule: Rule, line: LyricWordText, style: Style, to path: CGMutablePath) {
             let layout = layoutManager
             let container = textContainer
-            layout.ensureLayout(for: container)
-            let glyphs = layout.glyphRange(forCharacterRange: highlight, actualCharacterRange: nil)
+            let glyphs = layout.glyphRange(forCharacterRange: rule.display, actualCharacterRange: nil)
             guard glyphs.length > 0 else { return }
-
-            // The path uses text-view coordinates, not a zero-sized layer.
-            // Keep it above UITextView's internal content even after relayout.
-            if underline.superlayer !== layer { layer.addSublayer(underline) }
-            underline.frame = bounds
-            underline.zPosition = 1
             let scale = max(1, style.scale)
-            underline.contentsScale = scale
-            underline.fillColor = style.accent.cgColor
-
+            let thickness = rule.active ? style.thickness : 1
+            let range = rule.source
             // Measure only the base, never the pronunciation above it. Offsets
             // in the marked substring vary when a preceding group collapses.
             var ink = (line.source as NSString).substring(with: range)
@@ -227,7 +340,6 @@ struct LyricRubyText: UIViewRepresentable {
             ]) as CFAttributedString)
             let pixels = CTLineGetBoundsWithOptions(run, .useGlyphPathBounds)
             let descent = pixels.isEmpty || !pixels.minY.isFinite ? -style.font.descender : max(0, -pixels.minY)
-            let path = CGMutablePath()
             let offsetX = textContainerInset.left - bounds.minX
             let offsetY = textContainerInset.top - bounds.minY
             let height = bounds.height
@@ -256,7 +368,7 @@ struct LyricRubyText: UIViewRepresentable {
                 guard top >= 0 else { return }
                 func draw(_ box: CGRect) {
                     guard box.width > 0, box.width.isFinite else { return }
-                    path.addRect(CGRect(x: box.minX + offsetX, y: top, width: box.width, height: style.thickness))
+                    path.addRect(CGRect(x: box.minX + offsetX, y: top, width: box.width, height: thickness))
                 }
                 // An unusually long reading can make the attachment wider than
                 // the sung base. The rule belongs to the base advance only.
@@ -281,7 +393,6 @@ struct LyricRubyText: UIViewRepresentable {
                 }
                 if !found { draw(layout.boundingRect(forGlyphRange: segment, in: container)) }
             }
-            underline.path = path
         }
 
         override func copy(_ sender: Any?) {
@@ -321,6 +432,10 @@ struct LyricRubyText: UIViewRepresentable {
         return ink
     }
 
+    // Negative is fill + stroke, in percent of the em. A small optical
+    // weight increase leaves every advance and every attachment size alone.
+    private static let extraInk: CGFloat = -1.5
+
     func updateUIView(_ inkView: Ink, context: Context) {
         let view = inkView.reader
         func resolved(_ ink: Color) -> UIColor {
@@ -337,15 +452,30 @@ struct LyricRubyText: UIViewRepresentable {
         }
         let font = UIFont.systemFont(ofSize: scaledFontSize ?? (plain ? bodySize : titleSize), weight: weight)
         let color = resolved(ink)
-        let accent = resolved(karaoke ? KaraokePalette.accent : LyricsInk.action)
-        let style = Style(font: font, ruby: line.ruby, ink: color, accent: accent, thickness: karaoke ? 3 : 2, range: range,
+        let high = context.environment.colorSchemeContrast == .increased
+        let accent = karaoke ? (high ? WharfColor.hex(0xCCEDFF) : resolved(KaraokePalette.accent)) : resolved(LyricsInk.singing)
+        let sungInk = karaoke ? WharfColor.hex(high ? 0xB8D4EB : 0xAECBE3) : resolved(LyricsInk.sung)
+        let reader = !karaoke && !plain && !posterPreview
+        let style = Style(font: font, ruby: line.ruby, ink: color, accent: accent, sungInk: sungInk,
+                          thickness: karaoke || high ? 3 : 2, rules: rules, wrapWords: wrapWords, reader: reader,
                           centered: centered, selectable: selectable, scale: scale)
+        apply(style, to: view)
+    }
+
+    private func apply(_ style: Style, to view: Reader) {
+        let font = style.font, color = style.ink, reader = style.reader
         // Don't invalidate text selection or rebuild Core Text runs at clock frequency.
         let sameLine = view.line?.source.utf8.elementsEqual(line.source.utf8) == true
         guard !sameLine || style != view.style else { return }
-        let selection = sameLine && selectable && view.line?.ruby == line.ruby ? view.selectedRange : nil
+        let sameText = sameLine && view.line?.ruby == line.ruby
+        let selection = sameText && selectable ? view.selectedRange : nil
+        if !sameText || view.style?.reader != reader || view.style?.wrapWords != wrapWords {
+            if reader { view.wrap.prepare(line, words: wrapWords) }
+            if reader, !view.wrap.joined.isEmpty { view.layoutManager.delegate = view.wrap }
+            else if view.layoutManager.delegate === view.wrap { view.layoutManager.delegate = nil }
+        }
         view.style = style
-        view.isSelectable = selectable
+        if view.isSelectable != selectable { view.isSelectable = selectable }
         view.isUserInteractionEnabled = selectable
         // A single parent announces the entire phrase, including ruby,
         // and supplies Copy. TextKit remains selectable by touch.
@@ -355,29 +485,60 @@ struct LyricRubyText: UIViewRepresentable {
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = plain ? 0 : Reader.ruleSpace
+        if reader {
+            // The reading is already in the attachment's ascent. Reserve the
+            // rule gap even on tall fragments; don't double-add the ascent.
+            let pitch = ceil(font.pointSize * 1.85)
+            if line.ruby.isEmpty {
+                paragraph.lineSpacing = max(Reader.ruleSpace, pitch - font.lineHeight)
+            } else {
+                paragraph.minimumLineHeight = pitch - Reader.ruleSpace
+            }
+        }
         if centered { paragraph.alignment = .center }
         let text = NSMutableAttributedString(string: line.source, attributes: [.font: font, .foregroundColor: color])
-        if let range {
-            text.addAttribute(.foregroundColor, value: accent, range: range)
+        for rule in rules {
+            if rule.active {
+                text.addAttributes([.foregroundColor: style.accent, .strokeWidth: Self.extraInk], range: rule.source)
+            } else {
+                text.addAttribute(.foregroundColor, value: style.sungInk, range: rule.source)
+            }
         }
         // Apply all styling in original UTF-16 coordinates before replacing
         // right-to-left. Repeated bases and words after ruby need no searches.
         for span in line.ruby.reversed() {
-            let active = range.map { NSIntersectionRange($0, span.base) == span.base } ?? false
+            let attributes = text.attributes(at: span.base.location, effectiveRange: nil)
             let base = (line.source as NSString).substring(with: span.base)
-            guard let attachment = rubyGroup(base: base, reading: span.reading, font: font,
-                                             color: active ? accent : color) else {
-                view.highlight = nil
+            let mark = span.placement
+            let anchor = NSRange(location: mark.base.location - span.base.location, length: mark.base.length)
+            guard let attachment = rubyGroup(base: base, anchor: anchor, reading: mark.reading, font: font,
+                                             color: attributes[.foregroundColor] as? UIColor ?? color,
+                                             active: attributes[.strokeWidth] != nil, scale: style.scale) else {
+                view.rules = []
+                if view.layoutManager.delegate === view.wrap { view.layoutManager.delegate = nil }
                 view.line = LyricWordText(line.source, showsReadings: false)
                 view.attributedText = NSAttributedString(string: line.source, attributes: [.font: font, .foregroundColor: color])
                 return
             }
             text.replaceCharacters(in: span.source, with: NSAttributedString(attachment: attachment))
         }
-        text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
-        view.attributedText = text
-        view.highlight = range.flatMap { line.displayRange($0) }
-        if let selection, NSMaxRange(selection) <= text.length { view.selectedRange = selection }
+        let full = NSRange(location: 0, length: text.length)
+        text.addAttribute(.paragraphStyle, value: paragraph, range: full)
+        if selection != nil, view.textStorage.length == text.length {
+            // Don't replace the selected text beneath a live selection handle.
+            let storage = view.textStorage
+            storage.beginEditing()
+            text.enumerateAttributes(in: full, options: []) { attributes, span, _ in
+                storage.setAttributes(attributes, range: span)
+            }
+            storage.endEditing()
+        } else {
+            view.attributedText = text
+        }
+        view.rules = rules
+        if let selection, view.selectedRange != selection, NSMaxRange(selection) <= text.length {
+            view.selectedRange = selection
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: Ink, context: Context) -> CGSize? {
@@ -386,18 +547,60 @@ struct LyricRubyText: UIViewRepresentable {
         return CGSize(width: width, height: ceil(size.height))
     }
 
-    private func rubyGroup(base: String, reading: String, font: UIFont, color: UIColor) -> NSTextAttachment? {
+    // An AX cue can be taller than the scroll view and still offscreen when
+    // Back to Now is tapped. Use the same TextKit layout, attachments and word
+    // breaks, without changing ink or waiting for a lazy row to appear.
+    @MainActor final class WordLayout {
+        private lazy var view: Reader = {
+            let view = Reader(frame: .zero, textContainer: nil)
+            _ = view.layoutManager
+            view.isEditable = false
+            view.isScrollEnabled = false
+            view.textContainer.widthTracksTextView = false
+            view.textContainer.heightTracksTextView = false
+            view.textContainer.lineFragmentPadding = 0
+            return view
+        }()
+
+        func fragment(_ word: NSRange, in line: LyricWordText, words: [SyncedLyricsStore.Word],
+                      width: CGFloat, size: CGFloat, scale: CGFloat) -> (rect: CGRect, height: CGFloat)? {
+            guard width > 0, width.isFinite, let display = line.displayRange(word) else { return nil }
+            // Stable style: advancing the word queries the same stored glyphs.
+            let row = LyricRubyText(line: line, range: nil, ink: .primary, weight: .regular, selectable: false,
+                                    wrapWords: words)
+            let style = Style(font: .systemFont(ofSize: size), ruby: line.ruby, ink: .label, accent: .label,
+                              sungInk: .label, thickness: 2, rules: [], wrapWords: words, reader: true,
+                              centered: false, selectable: false, scale: scale)
+            row.apply(style, to: view)
+            guard view.line?.ruby == line.ruby, NSMaxRange(display) <= view.textStorage.length else { return nil }
+            let container = view.textContainer, layout = view.layoutManager
+            let room = CGSize(width: width, height: .greatestFiniteMagnitude)
+            if container.size != room { container.size = room }
+            layout.ensureLayout(for: container)
+            let glyphs = layout.glyphRange(forCharacterRange: display, actualCharacterRange: nil)
+            guard glyphs.length > 0 else { return nil }
+            let first = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+            let last = layout.lineFragmentUsedRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
+            let rect = first.union(last).offsetBy(dx: 0, dy: Reader.ruleSpace).insetBy(dx: 0, dy: -Reader.ruleSpace)
+            return (rect, ceil(layout.usedRect(for: container).height + 2 * Reader.ruleSpace))
+        }
+    }
+
+    private func rubyGroup(base: String, anchor: NSRange, reading: String, font: UIFont, color: UIColor,
+                           active: Bool, scale: CGFloat) -> NSTextAttachment? {
         let annotation = CTRubyAnnotationCreateWithAttributes(.center, .none, .before, reading as CFString, [
             kCTRubyAnnotationSizeFactorAttributeName as String: 0.52,
             kCTForegroundColorAttributeName as String: color.cgColor,
+            kCTStrokeWidthAttributeName as String: 0,
             kCTUnderlineStyleAttributeName as String: 0
         ] as CFDictionary)
-        let attributed = NSAttributedString(string: base, attributes: [
+        let attributed = NSMutableAttributedString(string: base, attributes: [
             .font: font,
             NSAttributedString.Key(kCTLanguageAttributeName as String): "ja",
-            NSAttributedString.Key(kCTRubyAnnotationAttributeName as String): annotation,
+            NSAttributedString.Key(kCTStrokeWidthAttributeName as String): active ? Self.extraInk : 0,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor
         ])
+        attributed.addAttribute(NSAttributedString.Key(kCTRubyAnnotationAttributeName as String), value: annotation, range: anchor)
         let run = CTLineCreateWithAttributedString(attributed as CFAttributedString)
         var ascent: CGFloat = 0
         var descent: CGFloat = 0

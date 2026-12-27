@@ -5,7 +5,7 @@ import NaturalLanguage
 nonisolated enum JapaneseReadingSuggestions {
     /// One raw alternative per row, without gloss overrides or cross-occurrence
     /// forcing. `base` is UTF-16 in the supplied control line. If it includes
-    /// trailing okurigana, `reading` must include that same suffix.
+    /// surrounding kana, `reading` must include those same kana.
     struct Prediction: Sendable {
         let base: NSRange
         let reading: String
@@ -72,7 +72,7 @@ nonisolated enum JapaneseReadingSuggestions {
                   let line = extract(source, excluding: marks, timing: timing),
                   !line.candidates.isEmpty || (selection != .supplied && line.groups == 0) else { continue }
             groups[i] = line.groups
-            let ranks = ranking(await predict(line.control), in: line.control)
+            let ranks = ranking(await predict(line.control), in: line)
             guard !Task.isCancelled else { return empty }
             for candidate in line.candidates {
                 let base = candidate.controlBase, kana = candidate.pair.kana
@@ -86,10 +86,9 @@ nonisolated enum JapaneseReadingSuggestions {
             }
             guard selection != .supplied else { continue }
             for (base, values) in ranks {
-                guard let best = values.first, let kana = best.kana, best.confidence >= 0.75,
-                      best.confidence - (values.dropFirst().first?.confidence ?? 0) >= 0.50,
-                      let original = line.unmarked(base, in: source), fitsTiming(original, timing) else { continue }
-                result[i].append(Ruby(source: original, base: original, reading: kana))
+                guard let best = trusted(values), let original = line.unmarked(base, in: source),
+                      fitsTiming(original, timing) else { continue }
+                result[i].append(Ruby(source: original, base: original, reading: best.kana))
             }
         }
 
@@ -112,46 +111,105 @@ nonisolated enum JapaneseReadingSuggestions {
         return Task.isCancelled ? empty : result
     }
 
+    /// One unambiguous kanji run, as in the lattice decoder. For a whole
+    /// inflected word, compare the kana on *both* sides, never an estimated
+    /// syllable count. Keep indices in the original line and the spelling of
+    /// the supplied reading; script folding is for comparison only.
+    struct Stem {
+        let kanji: Substring
+        private let leading, trailing: Substring
+
+        init?(_ word: Substring) {
+            let body = word.drop(while: LyricAnnotation.isKana)
+            kanji = body.prefix(while: JapaneseReadingSuggestions.isKanji)
+            guard !kanji.isEmpty else { return nil }
+            leading = word[..<kanji.startIndex]
+            trailing = word[kanji.endIndex...]
+            guard trailing.allSatisfy(LyricAnnotation.isKana) else { return nil }
+        }
+
+        func reading(in full: String) -> String? {
+            guard !leading.isEmpty || !trailing.isEmpty else { return full }
+            func matches(_ edge: Substring, _ sound: Substring) -> Bool {
+                if edge == sound { return true }
+                guard let kana = JapaneseReadingSuggestions.hiragana(String(edge)) else { return false }
+                return kana == JapaneseReadingSuggestions.hiragana(String(sound))
+            }
+            let middle = full.dropFirst(leading.count).dropLast(trailing.count)
+            guard !middle.isEmpty, full.allSatisfy(LyricAnnotation.isKana),
+                  matches(leading, full[..<middle.startIndex]), matches(trailing, full[middle.endIndex...]) else { return nil }
+            return String(middle)
+        }
+    }
+
+    private static func trusted(_ values: [Alternative]) -> (kana: String, confidence: Double)? {
+        guard let best = values.first, let kana = best.kana, best.confidence >= 0.75,
+              best.confidence - (values.dropFirst().first?.confidence ?? 0) >= 0.50 else { return nil }
+        return (kana, best.confidence)
+    }
+
     /// Allow either a stem or the full inflected token from the reader. Strip
     /// only a literal matching kana suffix, never a guessed syllable count.
-    private static func ranking(_ values: [Prediction], in text: String) -> [NSRange: [Alternative]] {
+    private static func ranking(_ values: [Prediction], in line: Line) -> [NSRange: [Alternative]] {
         guard !Task.isCancelled, (1...256).contains(values.count) else { return [:] }
+        let text = line.control
         let tokenizer = NLTokenizer(unit: .word)
         tokenizer.setLanguage(.japanese)
         tokenizer.string = text
         let tokens = tokenizer.tokens(for: text.startIndex..<text.endIndex)
+        // The reader and tokenizer can disagree on internal cuts. Only a
+        // supplied gloss may join predictions, and only over whole tokens.
+        let compounds = line.candidates.map(\.controlBase).filter { base in
+            guard let range = Range(base, in: text) else { return false }
+            return covers(text[range], in: text, tokens: tokens)
+        }
+        var parts = [NSRange: [(NSRange, [Alternative])]]()
         var result = [NSRange: [Alternative]]()
         var end = 0
         for (span, rows) in Dictionary(grouping: values, by: \.base).sorted(by: { $0.key.location < $1.key.location }) {
             guard valid(span, in: text), let indices = Range(span, in: text),
                   rows.allSatisfy({ $0.confidence.isFinite && (0...1).contains($0.confidence) }) else { continue }
-            let stem = text[indices].prefix(while: isKanji)
-            guard (1...6).contains(stem.count), covers(stem, in: text, tokens: tokens) else { continue }
-            let trailing = String(text[stem.endIndex..<indices.upperBound])
-            guard let suffix = trailing.isEmpty ? "" : hiragana(trailing) else { continue }
-            let base = NSRange(stem.startIndex..<stem.endIndex, in: text)
+            guard let stem = Stem(text[indices]), stem.kanji.count <= 6 else { continue }
+            let base = NSRange(stem.kanji.startIndex..<stem.kanji.endIndex, in: text)
+            let compound = compounds.first { $0 != base && NSIntersectionRange($0, base) == base }
+            guard compound != nil || covers(stem.kanji, in: text, tokens: tokens) else { continue }
             guard base.location >= end else { return [:] }
             end = NSMaxRange(base)
             // Keep the mass of unknown/cross-boundary alternatives in the
             // margin. Dropping them could promote an unsupported runner-up.
             let alternatives = rows.sorted { $0.confidence > $1.confidence }.map { row in
                 let kana = hiragana(row.reading).flatMap { full -> String? in
-                    guard suffix.isEmpty || full.hasSuffix(suffix) else { return nil }
-                    let reading = String(full.dropLast(suffix.count))
-                    guard (1...min(16, 4 * stem.count)).contains(reading.count) else { return nil }
+                    guard let reading = stem.reading(in: full),
+                          (1...min(16, 4 * stem.kanji.count)).contains(reading.count) else { return nil }
                     return reading
                 }
                 return Alternative(kana: kana, confidence: row.confidence)
             }
-            if alternatives.first?.kana != nil { result[base] = alternatives }
+            if let compound { parts[compound, default: []].append((base, alternatives)) }
+            else if alternatives.first?.kana != nil { result[base] = alternatives }
+        }
+        for (base, pieces) in parts {
+            var next = base.location, reading = "", confidence = 1.0
+            for (part, alternatives) in pieces {
+                guard part.location == next, let best = trusted(alternatives) else { break }
+                next = NSMaxRange(part)
+                reading += best.kana
+                // Lower bound for the joint reading; the parts need not be independent.
+                confidence -= 1 - best.confidence
+            }
+            if next == NSMaxRange(base), confidence > 0 {
+                result[base] = [Alternative(kana: reading, confidence: confidence)]
+            }
         }
         return result
     }
 
     /// A compound may span adjacent Japanese tokens but cannot cross a gap or
-    /// cut a word except to leave its trailing kana in place.
+    /// cut a word except to leave its surrounding kana in place.
     private static func covers(_ stem: Substring, in text: String, tokens: [Range<String.Index>]) -> Bool {
-        var next = stem.startIndex
+        guard let first = tokens.first(where: { $0.contains(stem.startIndex) }),
+              text[first.lowerBound..<stem.startIndex].allSatisfy(LyricAnnotation.isKana) else { return false }
+        var next = first.lowerBound
         for token in tokens where token.lowerBound == next {
             next = token.upperBound
             if next >= stem.endIndex { return text[stem.endIndex..<next].allSatisfy(LyricAnnotation.isKana) }

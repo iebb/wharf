@@ -50,7 +50,7 @@ struct LyricActivityFrame: Equatable {
 final class LyricActivity: ObservableObject {
     typealias Live = Activity<WharfLyricsAttributes>
     typealias Content = ActivityContent<WharfLyricsAttributes.ContentState>
-    enum Issue: Equatable { case off, unavailable, unsupported, limit, startFailed, changed, untimed }
+    enum Issue: Equatable { case off, unavailable, unsupported, limit, startFailed, changed, ended, untimed }
     @Published private var activityID: String?
     var showing: Bool { activityID != nil }
     #if DEBUG && targetEnvironment(simulator)

@@ -366,7 +366,7 @@ struct WharfArtworkPlaceholder: View {
 /// Transfers and Share rows: the icon is tinted by state, the text stays
 /// primary (only a failure reason line uses the error colour).
 struct WharfStatusLabel: View {
-    enum Tone { case success, failure, active }
+    enum Tone { case success, failure, active, neutral }
     let title: Text
     let systemImage: String
     let tone: Tone
@@ -396,6 +396,7 @@ struct WharfStatusLabel: View {
         case .success: WharfColor.success
         case .failure: WharfColor.error
         case .active: WharfColor.accent
+        case .neutral: WharfColor.mutedForeground
         }
     }
 }

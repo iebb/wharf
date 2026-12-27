@@ -79,6 +79,10 @@ final class PlaylistMusicCache {
         jobs.contains { $0.intent.generation == model?.offlinePlayback.captureGeneration }
     }
 
+    var hasQueuedWork: Bool {
+        jobs.contains { $0.id != active && $0.intent.generation == model?.offlinePlayback.captureGeneration }
+    }
+
     func status(for track: LocalPlaylistTrack) -> Status? {
         guard let model, let key = track.cacheKey, track.isCurrent(in: model) else { return nil }
         let store = model.offlinePlayback
@@ -123,6 +127,7 @@ final class PlaylistMusicCache {
         }
         failures[intent.key] = nil
         let joinsManualSave = intent.manualScope == scope || (model.offlinePlayback.hasAdmittedWriter && model.telegramMusicStage?.scope == scope)
+        model.offlinePlayback.playlistQueue = self
         jobs.append(Job(intent: intent, scope: scope, joinsManualSave: joinsManualSave))
         startNext()
     }

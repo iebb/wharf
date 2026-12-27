@@ -12,7 +12,7 @@ struct LocationsView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .title2) private var emptySymbolSize: CGFloat = 24
-    /// Grid tiles: 16 + 40 icon + 12 + two title lines + 2 + one detail line + 16.
+    /// Grid tiles grow past this minimum if the title and detail both wrap.
     @ScaledMetric(relativeTo: .body) private var minTileHeight: CGFloat = 148
     /// Each tile's title-and-detail height, so a section's tiles can share
     /// the tallest one's height.
@@ -25,10 +25,7 @@ struct LocationsView: View {
     /// (spec §6.1).
     var sidebarBeside = false
     var sidebarHasMedia = false
-    @Binding var phonePath: NavigationPath
-    @Binding var padPath: [FolderRoute]
-    @Binding var selected: HomeDestination?
-    @Binding var compactLocation: LocationRef?
+    @Binding var browser: BrowserNavigation
 
     @State private var query = ""
     @State private var showAdd = false
@@ -116,13 +113,8 @@ struct LocationsView: View {
             } else {
                 open(location)
             }
-        case .media(let library):
-            viewer.chooseHome {
-                compactLocation = nil
-                padPath = []
-                phonePath = NavigationPath([library])
-                selected = place.id
-            }
+        case .media:
+            viewer.chooseHome { browser = BrowserNavigation(place.id) }
         case .offlinePlayback:
             if isSidebar || isPane {
                 viewer.chooseHome { showOfflinePlayback() }
@@ -140,20 +132,8 @@ struct LocationsView: View {
     }
 
     private func showOfflinePlayback() {
-        guard selected != .offlinePlayback else { return }
-        // Keep the app-only route selected through compact/wide transitions.
-        // Don't revive a provider's old compact stack when resizing this screen.
-        compactLocation = nil
-        phonePath = NavigationPath([OfflinePlaybackRoute()])
-        padPath = []
-        selected = .offlinePlayback
-    }
-
-    private func leaveAppDestination() {
-        if selected == .offlinePlayback || selected?.library != nil {
-            phonePath = NavigationPath()
-            compactLocation = nil
-        }
+        guard browser.selected != .offlinePlayback else { return }
+        browser = BrowserNavigation(.offlinePlayback)
     }
 
     @ViewBuilder
@@ -332,9 +312,6 @@ struct LocationsView: View {
         }
     }
 
-    /// Adaptive columns, at least 136 pt wide with 12 pt gaps: 2 at 320 pt (review 1).
-    private var gridColumnCount: Int { max(1, Int((gridWidth + 12) / (136 + 12))) }
-
     private var gridContent: some View {
         let media = mediaPlaces
         let locations = locationPlaces
@@ -374,7 +351,7 @@ struct LocationsView: View {
     /// All tiles in a section share the tallest tile's height (at least
     /// `minTileHeight`) and grow with their text.
     private func gridTiles(_ places: [Place], maxColumns: Int = .max) -> some View {
-        let count = min(maxColumns, gridColumnCount)
+        let count = min(maxColumns, HomeGridTile.columnCount(width: gridWidth, regularWidth: isPane))
         let tallestText = places.compactMap { tileTextHeights[$0.id] }.max() ?? 0
         let tileHeight = HomeGridTile.height(textHeight: tallestText, minimum: minTileHeight)
         let rows = stride(from: 0, to: places.count, by: count).map { Array(places[$0..<min($0 + count, places.count)]) }
@@ -510,11 +487,7 @@ struct LocationsView: View {
         List {
             Section {
                 Button {
-                    viewer.chooseHome {
-                        leaveAppDestination()
-                        selected = nil
-                        padPath = []
-                    }
+                    viewer.chooseHome { browser = BrowserNavigation() }
                 } label: {
                     HStack(spacing: 12) {
                         SymbolSquare(fill: WharfColor.accent, symbol: "house.fill", size: 28)
@@ -523,7 +496,7 @@ struct LocationsView: View {
                     }
                     .frame(minHeight: 52)
                 }
-                .listRowBackground(selected == nil ? WharfColor.accent.opacity(0.12) : Color.clear)
+                .listRowBackground(browser.selected == nil ? WharfColor.accent.opacity(0.12) : Color.clear)
                 .accessibilityIdentifier("sidebar-home")
             }
             if !mediaPlaces.isEmpty {
@@ -559,7 +532,7 @@ struct LocationsView: View {
     }
 
     private func sidebarRow(_ place: Place) -> some View {
-        let isSelected = selected == place.id
+        let isSelected = browser.selected == place.id
         // At accessibility sizes the icon stays by the first line of a
         // wrapped name instead of centring on the block (spec §6.14).
         return Button { activate(place) } label: {
@@ -707,16 +680,13 @@ struct LocationsView: View {
     private func open(_ location: LocationRef) {
         guard model.allowsFolderRoute(location) else { return }
         if !isSidebar && !isPane {
-            compactLocation = location
-            phonePath.append(FolderRoute(location: location, path: ""))
+            browser = BrowserNavigation(.location(location))
         } else {
             // The highlight moves only once an open viewer has closed, so
             // keeping an unsaved draft leaves it on the original location.
             viewer.chooseLocation(location) { stack in
                 guard model.allowsFolderRoute(location) else { return }
-                leaveAppDestination()
-                selected = .location(location)
-                padPath = stack
+                browser = BrowserNavigation(.location(location), children: stack)
             }
         }
     }
@@ -830,6 +800,13 @@ struct HomeGridTile: View {
     /// Padding, icon and gap around the title and detail.
     static let chrome: CGFloat = 16 + 40 + 12 + 16
 
+    /// Usable width excludes the outer margins. Keep two columns on a 320 pt
+    /// phone, but give server names more room in the regular-width Home pane.
+    static func columnCount(width: CGFloat, regularWidth: Bool) -> Int {
+        let minimum: CGFloat = regularWidth ? 200 : 136
+        return max(1, Int((width + 12) / (minimum + 12)))
+    }
+
     /// A section's tile height: room for its tallest text, never under `minimum`.
     static func height(textHeight: CGFloat, minimum: CGFloat) -> CGFloat {
         max(minimum, (chrome + textHeight).rounded(.up))
@@ -851,7 +828,7 @@ struct HomeGridTile: View {
                     Text(verbatim: detail)
                         .font(.footnote)
                         .foregroundStyle(detailIsError ? WharfColor.error : WharfColor.mutedForeground)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)
                 }

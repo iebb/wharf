@@ -26,7 +26,7 @@ struct BrowserDock<Actions: View>: View {
                 Button { searching = false; showTransfers = true } label: {
                     // The whole 48 pt circle takes taps, whatever surface the
                     // dock draws (an opaque fill isn't hit-testable on its own).
-                    Image(systemName: "arrow.up.arrow.down").font(.body).frame(width: 48, height: 48)
+                    Image(systemName: "arrow.left.arrow.right").font(.body).frame(width: 48, height: 48)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -74,7 +74,7 @@ private struct DockSearchField: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField(prompt, text: $query)
+            TextField(text: $query, prompt: Text(prompt).foregroundStyle(WharfColor.mutedForeground)) { Text(prompt) }
                 .font(.body)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()

@@ -22,6 +22,7 @@ struct LyricTimingChoice: View {
 struct LyricSyncRow: View {
     @ObservedObject var lyrics: LyricsCoordinator
     let value: TrackLyrics
+    var iconOnly = false
     @ObservedObject private var model = LyricModelController.shared
     @EnvironmentObject private var playback: PlaybackController
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -112,6 +113,7 @@ struct LyricSyncRow: View {
                     progress("Checking model…")
                 case .idle:
                     Button { start(target) } label: { title("Sync Lyrics", symbol: "waveform") }
+                        .accessibilityLabel("Sync Lyrics")
                         .accessibilityHint("Matches these words to the vocals on this device.")
                         .accessibilityIdentifier("lyric-sync")
                         .accessibilityFocused($focus, equals: .action)
@@ -130,7 +132,17 @@ struct LyricSyncRow: View {
         }
     }
 
-    private func title(_ text: LocalizedStringKey, symbol: String, menu: Bool = false) -> some View {
+    @ViewBuilder private func title(_ text: LocalizedStringKey, symbol: String, menu: Bool = false) -> some View {
+        if iconOnly {
+            Image(systemName: symbol).font(.body)
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+                .accessibilityLabel(Text(text))
+        } else {
+            fullTitle(text, symbol: symbol, menu: menu)
+        }
+    }
+
+    private func fullTitle(_ text: LocalizedStringKey, symbol: String, menu: Bool) -> some View {
         HStack(spacing: 7) {
             Image(systemName: symbol).font(.body).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
@@ -222,6 +234,7 @@ struct LyricSyncRow: View {
         case .save: String(localized: "Couldn’t Save Synced Lyrics\nYour original lyrics haven’t changed.")
         case .remove: String(localized: "Couldn’t Remove Saved Lyrics")
         case .change: String(localized: "Couldn’t Change Lyric Timing")
+        case .read: String(localized: "Couldn’t read saved timing. Showing the original lyrics.")
         }
     }
 
@@ -238,6 +251,7 @@ struct LyricSyncRow: View {
                     Button {
                         guard current(target), lyrics.syncIssue == issue else { return }
                         switch issue {
+                        case .read: lyrics.retry()
                         case .save: lyrics.retrySave()
                         case .remove: lyrics.removeSavedLyrics()
                         case .change:

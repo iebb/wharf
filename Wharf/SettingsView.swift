@@ -181,12 +181,7 @@ struct SettingsView: View {
                     .padding(.top, 4)
                     .padding(.bottom, 2)
             } else if !footerInside && !PlayedMusicPolicy.manualAvailable {
-                Text("Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files.")
-                    .font(.footnote)
-                    .foregroundStyle(WharfColor.mutedForeground)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
+                MediaStorageSection.footer
                     .padding(.top, 4)
             }
         }
@@ -447,11 +442,14 @@ struct LicencesView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    Text("Source code for the unmodified MPL libraries is available here under the terms in the notices below.")
-                    Link("go-cleanhttp 0.5.2 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-cleanhttp/@v/v0.5.2.zip")!)
-                    Link("go-retryablehttp 0.7.8 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-retryablehttp/@v/v0.7.8.zip")!)
-                    Link("go-uuid 1.0.3 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-uuid/@v/v1.0.3.zip")!)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Source code for the unmodified MPL libraries is available here under the terms in the notices below.")
+                        Link("go-cleanhttp 0.5.2 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-cleanhttp/@v/v0.5.2.zip")!)
+                        Link("go-retryablehttp 0.7.8 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-retryablehttp/@v/v0.7.8.zip")!)
+                        Link("go-uuid 1.0.3 source", destination: URL(string: "https://proxy.golang.org/github.com/hashicorp/go-uuid/@v/v1.0.3.zip")!)
+                    }
+                    .padding(.bottom, 12)
                     ForEach(Self.noticeSections.indices, id: \.self) { index in
                         Text(verbatim: Self.noticeSections[index])
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -474,17 +472,25 @@ struct LicencesView: View {
 
     // Lay out bounded portions as they become visible, rather than the entire
     // dependency notice in one Text view. Joining the portions preserves every character.
-    static let noticeSections: [String] = {
-        let text = notice
+    static let noticeSections = sections(of: notice)
+
+    static func sections(of text: String, limit: Int = 4096) -> [String] {
+        precondition(limit > 0)
         var result: [String] = []
-        var start = text.startIndex
-        while start < text.endIndex {
-            let end = text.index(start, offsetBy: 4096, limitedBy: text.endIndex) ?? text.endIndex
-            result.append(String(text[start..<end]))
-            start = end
+        var remaining = text[...]
+        while !remaining.isEmpty {
+            let window = remaining.prefix(limit)
+            var end = window.endIndex
+            // Keep the separator. Only a run with no whitespace needs a hard character break.
+            if end < text.endIndex,
+               let boundary = window.lastIndex(where: \.isNewline) ?? window.lastIndex(where: \.isWhitespace) {
+                end = text.index(after: boundary)
+            }
+            result.append(String(remaining[..<end]))
+            remaining = remaining[end...]
         }
         return result
-    }()
+    }
 
     static var notice: String {
         func load(_ resource: String) -> String? {

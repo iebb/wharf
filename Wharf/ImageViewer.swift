@@ -62,7 +62,7 @@ private struct ImagePage: View {
             if let image {
                 ZoomableImageView(image: image, name: file.name)
             } else if let failed {
-                WharfEmptyState(Text("Couldn't Read “\(file.name)”"), systemImage: "exclamationmark.triangle",
+                WharfEmptyState(Text("Couldn't Read Image"), systemImage: "exclamationmark.triangle",
                                 description: Text(failed)) {
                     Button("Try Again") { self.failed = nil; Task { await load() } }
                         .buttonStyle(.wharfPrimaryInline)
@@ -82,31 +82,56 @@ private struct ImagePage: View {
             let sample: Data? = nil
             #endif
             let data: Data
+            let response: URLResponse?
             if let sample {
                 data = sample
+                response = nil
             } else {
                 let spec = try model.spec(for: file.location, directory: file.directory)
                 if spec.kind == "local" {
                     let url = URL(fileURLWithPath: spec.root, isDirectory: true).appendingPathComponent(file.name)
                     data = try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
+                    response = nil
                 } else {
                     let stream = try await StreamSession.open(spec: spec, path: file.openPath)
                     defer { Task { await stream.close() } }
-                    data = try await URLSession.shared.data(from: stream.url).0
+                    let (bytes, streamResponse) = try await URLSession.shared.data(from: stream.url)
+                    data = bytes
+                    response = streamResponse
                 }
             }
-            guard let decoded = await Task.detached(operation: { ImageDecoding.downsample(data, maxPixel: 4096) }).value else {
-                failed = String(localized: "This image couldn't be decoded.")
-                return
-            }
-            image = decoded
+            image = try await Task.detached { try ImageDecoding.page(data, response: response) }.value
+            failed = nil
+        } catch let error as ImagePageFailure {
+            failed = error.message
         } catch {
             failed = PlaybackText.readMessage(code: (error as? EngineFailure)?.code ?? "other")
         }
     }
 }
 
+enum ImagePageFailure: Error, Equatable {
+    case read, decode
+
+    var message: String {
+        switch self {
+        case .read: PlaybackText.readMessage(code: "other")
+        case .decode: String(localized: "This image couldn't be decoded.")
+        }
+    }
+}
+
 enum ImageDecoding {
+    /// Only the local and in-memory branches have no response. A loopback
+    /// stream error can have a body, but it's never a photo or a user message.
+    static func page(_ data: Data, response: URLResponse?) throws(ImagePageFailure) -> UIImage {
+        if let response {
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw .read }
+        }
+        guard let image = downsample(data, maxPixel: 4096) else { throw .decode }
+        return image
+    }
+
     /// Decodes at most `maxPixel` on the long edge, so a huge photo can't exhaust memory.
     static func downsample(_ data: Data, maxPixel: Int) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
@@ -140,26 +165,25 @@ struct ZoomableImage: UIViewRepresentable {
 
     func makeUIView(context: Context) -> ZoomingScrollView {
         let view = ZoomingScrollView()
-        view.imageView.image = image
+        view.setImage(image)
         return view
     }
 
     func updateUIView(_ view: ZoomingScrollView, context: Context) {
-        if view.imageView.image !== image {
-            view.imageView.image = image
-            view.setZoomScale(1, animated: false)
-        }
+        view.setImage(image)
     }
 }
 
 final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate {
     let imageView = UIImageView()
+    private var fittedViewport = CGSize.zero
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         delegate = self
         minimumZoomScale = 1
         maximumZoomScale = 5
+        bounces = false
         showsHorizontalScrollIndicator = false
         showsVerticalScrollIndicator = false
         contentInsetAdjustmentBehavior = .never
@@ -173,12 +197,49 @@ final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    func setImage(_ image: UIImage) {
+        guard imageView.image !== image else { return }
+        imageView.image = image
+        fittedViewport = .zero
+        setZoomScale(1, animated: false)
+        setNeedsLayout()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        if zoomScale == 1 {
-            imageView.frame = bounds
-            contentSize = bounds.size
+        let viewport = bounds.size
+        guard let size = imageView.image?.size, size.width > 0, size.height > 0,
+              viewport.width > 0, viewport.height > 0 else { return }
+        if fittedViewport != viewport {
+            // Fit the zoom target itself, not a viewport full of letterboxing.
+            // Keep the same fractional center on rotation, clamped to the new edges.
+            func center(_ offset: CGFloat, _ length: CGFloat, _ extent: CGFloat) -> CGFloat {
+                length > 0 && extent > length ? (offset + length / 2) / extent : 0.5
+            }
+            let x = center(contentOffset.x, fittedViewport.width, contentSize.width)
+            let y = center(contentOffset.y, fittedViewport.height, contentSize.height)
+            fittedViewport = viewport
+            let scale = min(viewport.width / size.width, viewport.height / size.height)
+            let fit = CGSize(width: size.width * scale, height: size.height * scale)
+            imageView.bounds = CGRect(origin: .zero, size: fit)
+            contentSize = CGSize(width: fit.width * zoomScale, height: fit.height * zoomScale)
+            contentOffset = CGPoint(x: Self.origin(x * contentSize.width, viewport.width, contentSize.width),
+                                    y: Self.origin(y * contentSize.height, viewport.height, contentSize.height))
         }
+        centerImage()
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) { centerImage() }
+
+    // UIScrollView scales the target on pinch. Only center an axis that
+    // still fits; its empty space never becomes scrollable content.
+    private func centerImage() {
+        imageView.center = CGPoint(x: max(bounds.width, contentSize.width) / 2,
+                                   y: max(bounds.height, contentSize.height) / 2)
+    }
+
+    private static func origin(_ center: CGFloat, _ length: CGFloat, _ extent: CGFloat) -> CGFloat {
+        max(0, min(center - length / 2, extent - length))
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
@@ -187,13 +248,18 @@ final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate {
     nonisolated static func animatesZoom(reduceMotion: Bool) -> Bool { !reduceMotion }
 
     @objc private func toggleZoom(_ gesture: UITapGestureRecognizer) {
-        let animated = Self.animatesZoom(reduceMotion: UIAccessibility.isReduceMotionEnabled)
+        toggleZoom(at: gesture.location(in: imageView), reduceMotion: UIAccessibility.isReduceMotionEnabled)
+    }
+
+    func toggleZoom(at point: CGPoint, reduceMotion: Bool) {
+        let animated = Self.animatesZoom(reduceMotion: reduceMotion)
         if zoomScale > 1 {
             setZoomScale(1, animated: animated)
         } else {
-            let point = gesture.location(in: imageView)
             let size = CGSize(width: bounds.width / 2.5, height: bounds.height / 2.5)
-            zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), animated: animated)
+            let origin = CGPoint(x: Self.origin(point.x, size.width, imageView.bounds.width),
+                                 y: Self.origin(point.y, size.height, imageView.bounds.height))
+            zoom(to: CGRect(origin: origin, size: size), animated: animated)
         }
     }
 }

@@ -60,6 +60,118 @@ struct LyricsTests {
         #expect(parsed.lines.map(\.time) == [0, 3721.625])
     }
 
+    @Test func enhancedRangesKeepAuthoredSeparatorsAndRubyBases() throws {
+        let raw = "[00:01]  <00:01>🦊 <00:01.25>e\u{301}  <00:01.5>e\u{301}　<00:01.75>red 「<00:02>｜山《やま》」<00:02.25>  "
+        let track = TrackLyrics(contents: raw, source: "Lyrics file")
+        #expect(track.original.text.utf8.elementsEqual(raw.utf8))
+        #expect(track.lines == LRCParser.lines(from: raw).lines)
+        #expect(track.lines.first?.text == "🦊 e\u{301}  e\u{301}　red 「｜山《やま》」")
+        let timing = try #require(track.timing(at: 0))
+        #expect(timing.words.map(\.location) == [0, 3, 7, 10, 16])
+        #expect(timing.words.map(\.length) == [2, 2, 2, 3, 1])
+        #expect(timing.words.map(\.start) == [1, 1.25, 1.5, 1.75, 2])
+        #expect(timing.end == 2.25)
+        let joined = TrackLyrics(contents: "[00:01]red<00:02>box <00:03>待つ　<00:04>can't<00:05>", source: "Fixture")
+        #expect(joined.lines.first?.text == "redbox 待つ　can't")
+        #expect(joined.timing(at: 0)?.words.map(\.location) == [0, 3, 7, 10])
+        #expect(joined.timing(at: 0)?.words.map(\.length) == [3, 3, 2, 5])
+    }
+
+    @Test func enhancedGapsAndEndAreHalfOpenAfterOffsetAndSeeking() throws {
+        let track = TrackLyrics(contents: """
+        [offset:+250]
+        [00:01]<00:01.25>red<00:01.5> <00:02>red<00:02.5>
+        [00:04]blue
+        """, source: "Fixture")
+        let timing = try #require(track.timing(at: 0))
+        #expect(track.hasWordTiming && timing.start == 1.25 && timing.end == 2.75)
+        #expect(timing.words == [
+            .init(location: 0, length: 3, start: 1.5, end: 1.75),
+            .init(location: 4, length: 3, start: 2.25, end: 2.75)
+        ])
+        #expect(track.activeLine(at: 1.249) == nil)
+        #expect(track.activeLine(at: 1.25)?.id == 0)
+        #expect(track.activeLine(at: 2.75) == nil)
+        #expect(track.activeLine(at: 4.25)?.id == 1)
+        #expect(track.activeLine(at: 1.75)?.id == 0)
+        #expect(track.timing(at: -1) == nil && track.timing(at: 1) == nil && track.timing(at: 2) == nil)
+    }
+
+    @Test func enhancedRepeatsRebaseBeforeClampingAndUseEachNextBoundary() throws {
+        let track = TrackLyrics(contents: """
+        [offset:-1500]
+        [00:01][00:06]<00:01>ab <00:01.75>ab
+        [00:08]
+        [00:03]Q
+        """, source: "Fixture")
+        let first = try #require(track.timing(at: 0))
+        let repeatCue = try #require(track.timing(at: 2))
+        #expect(first.words.map(\.start) == [0, 0.25])
+        #expect(first.words.map(\.end) == [0.25, 1.5])
+        #expect(repeatCue.words.map(\.start) == [4.5, 5.25])
+        #expect(repeatCue.words.map(\.end) == [5.25, 6.5])
+        #expect(track.activeLine(at: 6.5)?.text == "")
+        let tie = TrackLyrics(contents: "[00:01]<00:01>A<00:02>\n[00:01]<00:01>B<00:03>", source: "Fixture")
+        #expect(tie.timing(at: 0) == nil && tie.timing(at: 1)?.end == 3)
+        #expect(tie.activeLine(at: 2.5)?.text == "B")
+        let decimal = TrackLyrics(contents: "[00:01.2][00:09.3]<00:01.2>X<00:02.3>\n[00:10.4]", source: "Fixture")
+        #expect(decimal.timing(at: 1)?.end == 10.4)
+        let shifted = TrackLyrics(contents: "[offset:200]\n[00:01]<00:01>a<00:02.1>", source: "Fixture")
+        #expect(shifted.timing(at: 0)?.end == 2.3 && shifted.activeLine(at: 2.3) == nil)
+    }
+
+    @Test func unsafeOrUnboundedEnhancedTimingLeavesWholeLinesIntact() {
+        for (body, expected) in [
+            ("<00:01>x<00:02>y", "xy"), ("<00:01>x<00:99>y<00:03>", "xy"),
+            ("<00:02>x<00:01.5>y<00:03>", "xy"), ("<00:00.5>x<00:02>", "x"),
+            ("<00:01>x<00:01>y<00:02>", "xy"), ("<00:01>x<00:03>\n[00:02]z", "x"),
+            ("<00:01>e<00:02>\u{301}x<00:03>", "e\u{301}x"),
+            ("<00:01>｜山《や<00:02>ま》<00:03>", "｜山《やま》"),
+            ("<00:01>x<bad><00:03>", "x<bad>"), ("plain", "plain")
+        ] {
+            let track = TrackLyrics(contents: "[00:01]" + body, source: "Fixture")
+            #expect(track.isSynced && !track.hasWordTiming && track.timing(at: 0) == nil)
+            #expect(track.activeLine(at: 1.5)?.text == expected)
+        }
+        let untimed = TrackLyrics(contents: "<00:01>x<00:02>y<00:03>", source: "Fixture")
+        #expect(!untimed.isSynced && !untimed.hasWordTiming && untimed.lines.first?.text == "xy")
+    }
+
+    @Test func enhancedOriginalReopensWithoutMixingInSavedTiming() throws {
+        typealias Store = SyncedLyricsStore
+        // Decode a synthetic snapshot in memory. No shelf, file or provider access.
+        struct Snapshot: Encodable {
+            let format = 1
+            let key = "fixture"
+            let version = Store.Version.complete(size: 1, sha256: Data(repeating: 0, count: 32))
+            let producer = Store.Producer(modelVersion: "fixture", algorithmVersion: 1)
+            let original: Store.Original
+            let alignment: Store.Alignment
+            let useSyncedTiming: Bool
+        }
+        let raw = "[00:01]<00:01>go<00:02>\r\n[00:04]<00:04>go<00:05>"
+        let track = TrackLyrics(contents: raw, source: "Lyrics file")
+        let companion = CachedMusicCompanion(cover: nil, lyrics: raw, source: .sidecar)
+        #expect(TrackLyrics(companion: companion) == track)
+        let saved = Store.LineTiming(start: 2, end: 3, words: [.init(location: 0, length: 2, start: 2.25, end: 3)])
+        func reopen(_ original: Store.Original, enabled: Bool) throws -> TrackLyrics {
+            let snapshot = Snapshot(original: original, alignment: .init(duration: 8, lines: [saved, nil]),
+                                    useSyncedTiming: enabled)
+            let data = try JSONEncoder().encode(snapshot)
+            return TrackLyrics(saved: try JSONDecoder().decode(Store.Saved.self, from: data))
+        }
+        let synced = try reopen(track.original, enabled: true)
+        #expect(synced.hasWordTiming && synced.timing(at: 0) == saved && synced.timing(at: 1) == nil)
+        #expect(synced.activeLine(at: 3) == nil && synced.activeLine(at: 5)?.id == 1)
+        #expect(synced.asOriginal == track)
+        let restored = try reopen(track.original, enabled: false)
+        #expect(restored.timing(at: 0) == track.timing(at: 0) && restored.timing(at: 1) == track.timing(at: 1))
+        #expect(restored.activeLine(at: 2) == nil && restored.activeLine(at: 5) == nil)
+        let different = Store.Original(source: .sidecar, text: raw.replacingOccurrences(of: "go", with: "Go"), lines: track.lines)
+        let stale = try reopen(different, enabled: false)
+        #expect(!stale.hasWordTiming && stale.lines == track.lines)
+    }
+
     @Test func metadataRequestHasOnlyFourAllowedValues() throws {
         let metadata = LyricsMetadata(title: "Song & artist_name=private", artist: "Artist / Guest", album: "Album + bonus", duration: 233.4)
         let request = try LRCLIBProvider.request(metadata: metadata, serverURL: URL(string: "https://lyrics.example/api/?ignored=secret#fragment")!)

@@ -82,6 +82,58 @@ struct MVPrintTests {
         let english = try prepare(input.frame(at: 7.5))
         #expect(!english.japanese)
         #expect(english.tokens.map { $0.word.text } == ["Turn", "Turn", "the wheel"])
+        #expect(english.tokens.map(\.separator) == ["", " ", " "])
+        #expect(english.tokens.compactMap(\.end) == [7, 8, 9.75])
+    }
+
+    @Test func quotedRubyKeepsItsSeparatorAndIndependentCue() throws {
+        let text = "red 「｜山《やま》」"
+        let lyric = LyricWordText(text, showsReadings: true)
+        let raw = text as NSString
+        let mountain = try #require(lyric.ruby.first)
+        let line = MVPrintedLine(lyric: lyric, theme: 5, cues: [
+            .init(range: raw.range(of: "red"), start: 1, end: 2),
+            .init(range: mountain.base, start: 2.5, end: 4)
+        ], readingSize: 12)
+        #expect(line.tokens.map { $0.word.text } == ["red", "「山」"])
+        #expect(line.tokens.map(\.separator) == ["", " "])
+        #expect(line.tokens.map(\.span) == [raw.range(of: "red "), raw.range(of: "「｜山《やま》」")])
+        #expect(line.tokens.map { $0.word.reading } == [nil, "やま"])
+        #expect(line.tokens.compactMap(\.end) == [2, 4])
+        #expect(line.tokens.map { $0.word.duration } == [1, 1.5])
+    }
+
+    @Test func aReadingDoesNotCollapseSpacesInATimedPhraseOrAbsorbTheNextHit() {
+        let text = "Go  空　don't,  stop!"
+        let raw = text as NSString
+        let sky = raw.range(of: "空")
+        let reading = LyricWordText.Ruby(source: sky, base: sky, reading: "そら")
+        let stop = raw.range(of: "  stop")
+        let cues = [LyricMVCue.Interval(range: raw.range(of: "Go  空　don't"), start: 1, end: 2),
+                    LyricMVCue.Interval(range: stop, start: 2.5, end: 3)]
+        for shown in [true, false] {
+            let lyric = LyricWordText(text, showsReadings: shown, suggestions: [reading])
+            let line = MVPrintedLine(lyric: lyric, theme: 2, cues: cues, readingSize: 12)
+            #expect(line.tokens.map { $0.word.text } == ["Go  空　don't,", "stop!"])
+            #expect(line.tokens.map(\.separator) == ["", "  "])
+            #expect(line.tokens.first?.word.reading == (shown ? "そら" : nil))
+            #expect(line.tokens.map(\.span) == [NSRange(location: 0, length: stop.location),
+                                              NSRange(location: stop.location, length: raw.length - stop.location)])
+            #expect(line.tokens.compactMap(\.end) == [2, 3])
+        }
+    }
+
+    @Test func authoredRubyRetainsSpacesBeforeUntimedPunctuation() throws {
+        let text = "｜空《そら》  ！  Go"
+        let lyric = LyricWordText(text, showsReadings: true)
+        let sky = try #require(lyric.ruby.first)
+        let go = (text as NSString).range(of: "Go")
+        let line = MVPrintedLine(lyric: lyric, theme: 15, cues: [
+            .init(range: sky.base, start: 1, end: 2), .init(range: go, start: 2, end: 3)
+        ], readingSize: 14)
+        #expect(line.tokens.map { $0.word.text } == ["空  ！", "Go"])
+        #expect(line.tokens.first?.word.reading == "そら")
+        #expect(line.tokens.last?.span == go)
     }
 
     private let wide = CGSize(width: 320, height: 128)

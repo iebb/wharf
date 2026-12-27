@@ -91,6 +91,7 @@ struct LyricActivityPresentation: ViewModifier {
                 case .limit: Text("Too many Live Activities are running. Try again later.")
                 case .startFailed: Text("Wharf couldn’t start the Live Activity.")
                 case .changed: Text("The song changed.")
+                case .ended: Text("The song ended. Replay it to show lyrics.")
                 case .untimed: Text("These lyrics aren’t timed. You can still read them in Wharf.")
                 }
             }

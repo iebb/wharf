@@ -7,6 +7,57 @@ final class SelectionSafetyTests: XCTestCase {
     override func setUp() { continueAfterFailure = false }
 
     @MainActor
+    func testUnavailableBatchMoveRequiresExplicitCopyAndUncertainRemovalNeverClaimsSuccess() {
+        app = XCUIApplication()
+        app.launchEnvironment["WHARF_MOVE_FIXTURE"] = "1"
+        app.launch()
+        XCTAssertTrue(button("One.txt").waitForExistence(timeout: 10))
+        tap(button("Folder Options"))
+        tap(button("Select Files"))
+        tap(button("Select All"))
+        checkCount(2)
+        tap(button("More"))
+        tap(button("Move To…"))
+        tap(button("Offline Files"))
+        let notice = app.descendants(matching: .any)["move-unavailable"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        XCTAssertEqual(notice.label, "Move Unavailable")
+        XCTAssertEqual(notice.value as? String, "Wharf can’t verify the copy here. Nothing was moved or copied. Use Copy To… to keep the original in place.")
+        let move = button("Move Here")
+        XCTAssertTrue(move.exists)
+        XCTAssertFalse(move.isEnabled)
+        XCTAssertFalse(button("New Folder").exists)
+        XCTAssertFalse(button("Copy Here").exists)
+        let copy = app.buttons["move-choose-copy"].firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        XCTAssertEqual(copy.label, "Copy To…")
+        tap(copy)
+        XCTAssertTrue(app.navigationBars["Copy To"].waitForExistence(timeout: 5))
+        let summary = app.descendants(matching: .any)["copy-source"].firstMatch
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        XCTAssertEqual(summary.label, "2 files")
+        XCTAssertFalse(button("Copy Here").exists, "A fresh destination is required")
+        tap(button("Cancel"))
+        checkCount(2)
+        XCTAssertEqual(button("Transfers").value as? String, "0 active")
+        tap(button("Transfers"))
+        let status = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Move Not Confirmed'")).firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        XCTAssertEqual(status.value as? String, "Check both folders to see whether the original was removed.")
+        XCTAssertFalse(app.staticTexts["Copied, Not Moved"].exists)
+        XCTAssertFalse(app.staticTexts["Completed"].exists)
+        XCTAssertFalse(button("Retry One.txt").exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Retry starts the transfer over.")).firstMatch.exists)
+        let show = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Show")).firstMatch
+        XCTAssertTrue(show.exists)
+        XCTAssertGreaterThan(show.frame.minY, status.frame.maxY)
+        // The medium sheet leaves both source rows in the window. Only
+        // transfer titles belong to history. No second job was created.
+        let titles = app.staticTexts.matching(identifier: "transfer-job-name")
+        XCTAssertEqual(titles.allElementsBoundByIndex.map(\.label), ["One.txt"])
+    }
+
+    @MainActor
     func testMovedFileDoesNotSelectReplacementFolder() {
         launch("WHARF_UI_FIXTURES", value: "1")
         tap(app.descendants(matching: .any)["on-my-device"].firstMatch)
@@ -88,9 +139,10 @@ final class SelectionSafetyTests: XCTestCase {
         XCTAssertTrue((file.value as? String)?.hasPrefix("Folder") == true, "Sample.txt is now a folder")
         XCTAssertFalse(file.isSelected, "The replacement directory is a different item")
         checkCount(0)
-        tap(more)
-        XCTAssertTrue(button("Delete").waitForExistence(timeout: 5))
-        XCTAssertFalse(button("Delete").isEnabled)
+        XCTAssertFalse(copy.isEnabled)
+        XCTAssertTrue(more.exists)
+        XCTAssertFalse(more.isEnabled, "No actions may target a namesake without a fresh selection")
+        XCTAssertFalse(button("Delete").exists)
     }
 
     @MainActor

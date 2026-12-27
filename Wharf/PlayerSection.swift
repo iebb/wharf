@@ -22,6 +22,18 @@ enum PlayerSection: String, Hashable, CaseIterable {
         }
     }
 
+    /// Derive the default, never write it back as a choice. A pending lookup
+    /// stays on Lyrics; a failed lookup still offers its normal retry action.
+    static func resolve(choice: Self?, available: [Self], sideways: Bool, lyrics: LyricsLoadState) -> Self {
+        if let choice, available.contains(choice) { return choice }
+        guard sideways, available.contains(.lyrics) else { return .cover }
+        switch lyrics {
+        case .unavailable, .instrumental: return .cover
+        case .loaded(let track): return track.hasKaraokeLyrics ? .lyrics : .cover
+        case .idle, .loading, .failed: return .lyrics
+        }
+    }
+
     static func available(lyrics: Bool, queue: Bool) -> [Self] {
         var sections: [Self] = [.cover]
         if lyrics { sections.append(.lyrics) }
@@ -51,7 +63,9 @@ enum NowPlayingStatus {
     }
 
     func sections(video: Bool, email: Bool, offline: Bool, hasOfflineLyrics: Bool) -> [PlayerSection] {
-        let lyrics = !video && !email && (offline ? hasOfflineLyrics : self != .inactive)
+        // The failure screen replaces every section, including Up Next.
+        guard self != .inactive else { return [.cover] }
+        let lyrics = !video && !email && (!offline || hasOfflineLyrics)
         return PlayerSection.available(lyrics: lyrics, queue: !offline && !email)
     }
 
@@ -66,12 +80,9 @@ enum NowPlayingStatus {
 
 struct PlayerSectionPicker: View {
     let sections: [PlayerSection]
+    let selection: PlayerSection
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.dynamicTypeSize) private var type
-
-    private var selection: PlayerSection {
-        sections.contains(viewer.playerSection) ? viewer.playerSection : .cover
-    }
 
     var body: some View {
         if sections.count > 1 {
@@ -123,7 +134,10 @@ private struct PlayerSegments: UIViewRepresentable {
         let control = UISegmentedControl(items: sections.map { String(localized: $0.label) })
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
         control.setContentHuggingPriority(.required, for: .vertical)
-        control.addTarget(context.coordinator, action: #selector(Coordinator.changed), for: .valueChanged)
+        // A deliberate tap on the automatic selection is also a choice,
+        // even though UISegmentedControl doesn't change its value.
+        control.addTarget(context.coordinator, action: #selector(Coordinator.changed),
+                          for: [.valueChanged, .touchUpInside, .primaryActionTriggered])
         if control.accessibilityElementCount() == sections.count {
             for (index, section) in sections.enumerated() {
                 let item = control.accessibilityElement(at: index) as? NSObject
@@ -180,18 +194,28 @@ extension PlaybackController {
         NowPlayingStatus(phase: phase, buffering: isBuffering)
     }
 
+    var playerSections: [PlayerSection] {
+        nowPlayingStatus.sections(video: hasVideo, email: isPlayingEmail, offline: isOfflinePlayback,
+                                  hasOfflineLyrics: offlineLyrics != nil)
+    }
+
     var playerStateLabel: String? {
         switch phase {
         case .loading: String(localized: "Loading…")
         case .ready where isBuffering: String(localized: "Buffering…")
         case .ready: isPlaying ? String(localized: "Playing") : String(localized: "Paused")
-        default: nil
+        case .failed: String(localized: "Can’t Play")
+        case .idle: nil
         }
     }
 
     var playActionLabel: Text {
         if title.isEmpty { return isPlaying ? Text("Pause") : Text("Play") }
         return isPlaying ? Text("Pause \(title)") : Text("Play \(title)")
+    }
+
+    var failureCloseNotice: Text? {
+        hasNext ? Text("Closing the player clears Up Next.") : nil
     }
 
     var closePlayerHint: Text {

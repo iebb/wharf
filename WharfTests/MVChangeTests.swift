@@ -5,8 +5,6 @@ import UIKit
 
 @Suite(.timeLimit(.minutes(1))) @MainActor
 struct MVChangeTests {
-    private let shortThemes = [6, 7, 13, 17, 22]
-
     private typealias Store = SyncedLyricsStore
 
     private func aligned(_ rows: [Store.Line], _ timings: [Store.LineTiming?]) async throws -> TrackLyrics {
@@ -31,7 +29,8 @@ struct MVChangeTests {
         let direction = LyricMVDirection(scene: .quiet, mirrored: false, entryMotion: false, theme: theme)
         let inks = LyricMVInks(palette: .fallback, theme: theme)
         let previous = LyricMVInks(palette: .fallback, highContrast: true, theme: theme)
-        let exit = projection.change.map { PosterExit(change: $0, direction: direction, inks: previous) }
+        // Match KaraokeView: the same quiet page, but no outgoing layer for Reduce Motion.
+        let exit = reduced ? nil : projection.change.map { PosterExit(change: $0, direction: direction, inks: previous) }
         let frame = PosterFrame.projected(track: track, live: live, at: time, direction: direction, picture: nil,
                                           inks: inks, exit: exit, quiet: projection.quiet, suggestions: [:], itemID: nil)
         return (live, frame)
@@ -107,8 +106,17 @@ struct MVChangeTests {
         ])
         let old = sample(track, at: 5.8.nextDown).frame
         #expect(old.exit == nil && old.cue.pop?.text.source == "jetty")
-        let event = try #require(sample(track, at: 5.8).frame.exit?.change)
-        #expect(event.start == 5.8 && abs(event.duration - 0.30) < 1e-10)
+        let start = 6.1 - 0.20
+        for time in [5.8, start.nextDown] {
+            let (live, held) = sample(track, at: time)
+            #expect(live.current == nil && live.highlight == nil && held.exit == nil)
+            #expect(held.cue.isQuiet && held.cue.pop == nil && held.cue.spans == old.cue.spans)
+            #expect(held.cue.current?.source == "Past the last jetty" && held.cue.spans.last?.end == 5.8)
+            let actions = held.stage(for: live)
+            #expect(actions.line?.id == 9 && actions.band?.id == 4 && !actions.selected)
+        }
+        let event = try #require(sample(track, at: start).frame.exit?.change)
+        #expect(event.start == start && abs(event.duration - 0.20) < 1e-10)
         let half = event.start + event.duration / 2
         let onset = sample(track, at: 6.1)
         for time in [event.start, half.nextDown, half, 6.1.nextDown, 5.93] {
@@ -124,10 +132,11 @@ struct MVChangeTests {
             #expect(!stage.selected && stage.line?.time == 6.1)
             #expect(frame.holdsBand == (time < half))
             #expect(frame.band == (time < half ? exit.inks : frame.inks))
-            #expect(stage.band?.time == (time < half ? 6.1 : 9.1))
+            #expect(stage.band == nil)
         }
         #expect(event.fraction(at: 6.1) == 1)
         #expect(onset.frame.exit == nil && onset.frame.stage(for: onset.live).selected)
+        #expect(onset.frame.stage(for: onset.live).band?.time == 9.1)
         let hit = try #require(onset.frame.cue.pop)
         #expect(hit.id.lineID == 4 && hit.text.source == "Flicker," && hit.elapsed == 0)
         #expect(hit.range == NSRange(location: 0, length: 8) && hit.start == 6.1 && hit.end == 6.56)
@@ -171,12 +180,7 @@ struct MVChangeTests {
                 for time in [0.99, 1, 1.5, 2, 4, 4.0625, 4.41, 4.51, 4.669.nextDown, 4.669, 4.769.nextDown, 4.769] {
                     #expect(change(time) == nil)
                 }
-                if theme == 1 || (theme == 15 && !reduced) {
-                    #expect(change(4.0.nextDown) == nil && change(4.41.nextDown) == nil)
-                    continue
-                }
-                let limit = reduced ? 0.20 : (shortThemes.contains(theme) ? 0.30 : 0.42)
-                for (start, end) in [(4 - limit, 4.0), (4.25, 4.41)] {
+                for (start, end) in [(4.0 - 0.20, 4.0), (4.25, 4.41)] {
                     let event = try #require(change(start), "Theme \(theme), reduced \(reduced)")
                     #expect(event.start == start && event.duration == end - start)
                     #expect(change(start.nextDown) == nil && event.fraction(at: start) == 0)
@@ -200,6 +204,83 @@ struct MVChangeTests {
             #expect(frame.exit == nil && frame.cue.pop?.range == NSRange(location: 0, length: 3))
         }
         #expect(PosterIntervals(track.asOriginal).change(at: 3.9, theme: 10, reduced: false) == nil)
+    }
+
+    @Test func projectedPairKeepsTheExactOccurrenceAcrossTheRestAndBackwardSeek() async throws {
+        let track = try await aligned([
+            .init(sequence: 19, text: "Blue Blue playing", time: 3.3),
+            .init(sequence: 5, text: "阿弥陀籤", time: 5.45),
+            .init(sequence: 7, text: "Wait for light", time: 6.64)
+        ], [
+            .init(start: 3.3, end: 4.3, words: [
+                .init(location: 0, length: 4, start: 3.3, end: 3.44),
+                .init(location: 5, length: 4, start: 3.49, end: 3.65),
+                .init(location: 10, length: 7, start: 3.7, end: 4.3)
+            ]),
+            .init(start: 5.45, end: 6.35, words: [.init(location: 0, length: 4, start: 5.45, end: 6.35)]),
+            .init(start: 6.64, end: 7.9, words: [
+                .init(location: 0, length: 4, start: 6.64, end: 7.03),
+                .init(location: 5, length: 3, start: 7.12, end: 7.31),
+                .init(location: 9, length: 5, start: 7.33, end: 7.9)
+            ])
+        ])
+        for theme in 1...24 {
+            let fast = sample(track, at: 3.55, theme: theme)
+            #expect(fast.frame.cue.pop?.range == NSRange(location: 5, length: 4))
+            #expect(sample(track, at: 3.47, theme: theme).frame.cue.pop == nil)
+            let before = sample(track, at: 5.24, theme: theme)
+            #expect(before.frame.cue.current?.source == "Blue Blue playing" && before.frame.cue.pop == nil)
+            #expect(before.frame.cue.next?.source == "阿弥陀籤" && before.frame.exit == nil)
+            for time in [5.25, 5.32, 5.35, 5.38, 5.44, 5.45, 5.35] {
+                let (live, frame) = sample(track, at: time, theme: theme)
+                let targets = frame.stage(for: live)
+                #expect(targets.line?.id == 5 && frame.cue.current?.source == "阿弥陀籤")
+                #expect(frame.cue.spans.count == 1 && frame.cue.spans.first?.start == 5.45)
+                if time < 5.45 {
+                    #expect(frame.exit?.change.start == 5.25 && frame.cue.pop == nil)
+                    #expect(targets.band == nil && !targets.selected && live.highlight == nil)
+                } else {
+                    #expect(frame.exit == nil && frame.cue.pop?.start == 5.45)
+                    #expect(targets.selected && targets.band?.id == 7)
+                }
+            }
+        }
+    }
+
+    @Test func everyPosterStyleSwitchesActionsWithTheVisibleWords() {
+        let track = TrackLyrics(contents: """
+        [00:01]<00:01>Echo<00:02.84>
+        [00:03]<00:03>Echo<00:04>
+        [00:05]<00:05>After<00:06>
+        """, source: "Fixture")
+        #expect(!PosterIntervals.usesNewStage(0))
+        #expect(!PosterIntervals.usesNewStage(25))
+        for theme in 1...24 {
+            #expect(PosterIntervals.usesNewStage(theme))
+            for reduced in [false, true] {
+                let before = sample(track, at: 2.84.nextDown, theme: theme, reduced: reduced)
+                #expect(before.frame.exit == nil && before.frame.cue.pop?.id.lineID == 0)
+                let onset = sample(track, at: 3, theme: theme, reduced: reduced)
+                #expect(onset.frame.exit == nil && onset.frame.cue.pop?.id.lineID == 1)
+                #expect(onset.frame.stage(for: onset.live).band?.id == 2)
+                // At the minimum gap, release and change coincide. The layout reserves
+                // the following line immediately, even while the wipe hides its action.
+                for time in [2.84, 2.92, 3.0.nextDown, 2.85] {
+                    let (live, frame) = sample(track, at: time, theme: theme, reduced: reduced)
+                    let actions = frame.stage(for: live)
+                    #expect(frame.cue.isQuiet && frame.cue.pop == nil && live.highlight == nil)
+                    #expect(frame.cue.spans == onset.frame.cue.spans && frame.cue.next?.source == "After")
+                    #expect(actions.line?.id == 1 && !actions.selected)
+                    if reduced {
+                        #expect(frame.exit == nil && !frame.holdsBand && frame.band == frame.inks)
+                        #expect(actions.band?.id == 2)
+                    } else {
+                        #expect(frame.exit?.change.start == 2.84 && frame.exit?.cue?.pop == nil)
+                        #expect(actions.band == nil)
+                    }
+                }
+            }
+        }
     }
 
     private typealias Pixel = SIMD4<UInt8>

@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Network
@@ -49,8 +50,24 @@ enum BrowserLayout: String {
     case list, grid
 }
 
+extension LocationRef {
+    /// Mirrors spec(for:directory:) without resolving a grant, opening a connection
+    /// or reading a secret. The private inbox still has its own send-only rules.
+    var usesLocalTransferEngine: Bool {
+        switch self {
+        case .local, .folder, .shareInbox: true
+        case .connection: false
+        }
+    }
+
+    func canVerifyMove(to destination: LocationRef) -> Bool {
+        usesLocalTransferEngine && destination.usesLocalTransferEngine
+    }
+}
+
 enum TransferIntent: String, Codable { case download }
 enum RetryRestriction: String, Codable { case staleLocation, send, superseded }
+enum TransferCancellation { case requesting, awaitingStatus, failed }
 
 struct TransferJob: Identifiable, Codable, Equatable {
     var id: String
@@ -91,6 +108,24 @@ struct TransferJob: Identifiable, Codable, Equatable {
     /// Only non-music Telegram downloads can retry. Never infer their owner
     /// from the connection currently occupying a historical UUID.
     var telegramDownloadOwner: String? = nil
+    /// Compare a Files binding without saving a second usable bookmark or opening the folder.
+    var destinationFolderDigest: Data? = nil
+    /// Captured in the foreground picker, never inferred at completion or from history.
+    var pickedDirectory: PickedDirectoryBinding? = nil
+
+    struct Attempt: Hashable {
+        let id: String
+        let started: Date
+    }
+    var attempt: Attempt { Attempt(id: id, started: started) }
+    var canCancel: Bool { state == "waiting" || state == "copying" }
+    var isActive: Bool { canCancel || state == "moving" }
+
+    /// A path lookup after Remove cannot establish which file, if any, survived.
+    /// An interrupted attempt can also have advanced beyond its last saved poll.
+    var moveNotConfirmed: Bool {
+        action == "move" && ["source-delete", "unconfirmed", "interrupted"].contains(code)
+    }
 
     func matchesRetrySource(_ current: LocalTransferVersion?) -> Bool {
         // Old and remote Moves cannot prove which file a retry would delete.
@@ -116,26 +151,10 @@ struct TransferJob: Identifiable, Codable, Equatable {
     }
 }
 
-/// A small, local filesystem signature. POSIX change time catches in-place
-/// replacement even when a copy preserves the original modification time.
-struct DownloadFileIdentity: Codable, Equatable {
-    let device: Int32
-    let inode: UInt64
-    let changedSeconds: Int64
-    let changedNanoseconds: Int64
-}
-
 struct TransferTarget: Hashable {
     let location: LocationRef
     let directory: String
     let name: String
-}
-
-struct LocalTransferVersion: Codable, Equatable {
-    let identity: DownloadFileIdentity
-    let size: Int64
-    let modifiedSeconds: Int64
-    let modifiedNanoseconds: Int64
 }
 
 /// Replace consent requires both the exact target and a verifiable version.
@@ -561,6 +580,11 @@ final class AppModel: ObservableObject {
     private var lyricReplacements: [String: (started: Date, target: TransferTarget, action: String,
                                              change: SyncedLyricsStore.LocalChange)] = [:]
     var transferStart: @MainActor (EngineRequest) async throws -> EngineResponse = { try await EngineClient.call($0) }
+    var transferCancel: @MainActor (String) async throws -> EngineResponse = { id in
+        try await EngineClient.call(EngineRequest(op: "transferCancel", id: id))
+    }
+    /// Cancel is a request, not an engine state. Never persist it as a result.
+    @Published private(set) var transferCancellations: [TransferJob.Attempt: TransferCancellation] = [:]
     /// One job's status from the engine. Tests replace it.
     var transferStatus: @MainActor (String) async -> EngineData? = { id in
         try? await EngineClient.call(EngineRequest(op: "transferStatus", id: id)).data
@@ -615,6 +639,8 @@ final class AppModel: ObservableObject {
     let localRoot: URL
     let shareInbox: URL?
     private let support: URL
+    /// Only isolated installations may provide a temporary test grant.
+    private let isolatedPickedFolder: ((PickedFolder) -> URL?)?
     #if DEBUG
     // Only sandboxed libraries may inject a synthetic, offline session.
     var isolatedPlaylistOwner: ((Connection) -> Int64?)?
@@ -638,7 +664,8 @@ final class AppModel: ObservableObject {
     var iconFetches: Set<UUID> = []
 
     init(isolatedRoot: URL? = nil, dropboxSample: DropboxSample = DropboxSample(), oneDriveSample: OneDriveSample = OneDriveSample(),
-         googleDriveSample: GoogleDriveSample = GoogleDriveSample()) {
+         googleDriveSample: GoogleDriveSample = GoogleDriveSample(), isolatedPickedFolder: ((PickedFolder) -> URL?)? = nil) {
+        self.isolatedPickedFolder = isolatedRoot == nil ? nil : isolatedPickedFolder
         self.googleDriveSample = googleDriveSample
         self.oneDriveSample = oneDriveSample
         self.dropboxSample = dropboxSample
@@ -699,7 +726,7 @@ final class AppModel: ObservableObject {
     }
 
     var activeTransferCount: Int {
-        visibleTransfers.filter { ["waiting", "copying", "moving"].contains($0.state) }.count + (offlineCacheJob?.active == true ? 1 : 0)
+        visibleTransfers.filter(\.isActive).count + (offlineCacheJob?.active == true ? 1 : 0)
     }
 
     func title(for location: LocationRef) -> String {
@@ -724,7 +751,7 @@ final class AppModel: ObservableObject {
         transfers = savedTransfers ?? []
         for i in transfers.indices where ["waiting", "copying", "moving"].contains(transfers[i].state) {
             transfers[i].state = "failed"
-            if isTelegramSend(transfers[i]) {
+            if transfers[i].action != "move", isTelegramSend(transfers[i]) {
                 transfers[i].code = "send-unconfirmed"
                 transfers[i].message = TelegramProblem(kind: .unconfirmed).message()
             } else {
@@ -746,6 +773,7 @@ final class AppModel: ObservableObject {
 
     /// Off while DEBUG samples fill the model, so they never reach the share sheet.
     var publishesSharedPlaces = true
+    private lazy var restoredShareRevisions = SharedPlaces.load().revisions ?? [:]
 
     /// Refreshes what Save to Wharf may offer: saved places with secrets moved
     /// to the shared keychain group, and the Telegram chats listed so far.
@@ -762,6 +790,9 @@ final class AppModel: ObservableObject {
             return SharedPlaces.Entry(connection: connection, needsApp: needsApp)
         }
         places.folders = pickedFolders
+        let locations = Set(places.connections.map { LocationRef.connection($0.connection.id) } + pickedFolders.map { LocationRef.folder($0.id) })
+        let revisions = restoredShareRevisions.merging(placeRevisions) { _, current in current }
+        places.revisions = revisions.filter { locations.contains($0.key) }
         places.telegram = telegramCache.shareDestinations
         places.save()
     }
@@ -1012,12 +1043,24 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func mutate(op: String, location: LocationRef, path: String, newPath: String? = nil, isDir: Bool = false) async throws {
+    func mutate(op: String, location: LocationRef, path: String, newPath: String? = nil, isDir: Bool = false,
+                renaming: FolderRenameApproval? = nil, expectedLocalDelete: DownloadFileIdentity? = nil) async throws {
         guard !isTelegram(location), !isSampleFixture(location) else { throw EngineFailure(code: "denied", message: "Read Only", data: nil) }
         let directory = (path as NSString).deletingLastPathComponent
-        let spec = try spec(for: location, directory: directory == "." ? "" : directory)
         let name = (path as NSString).lastPathComponent
         let folder = directory == "." ? "" : directory
+        // A name alone cannot authorize Rename. Bind the checked row to the
+        // actual dispatch path and reject retired provider or picked-folder grants.
+        let changed = EngineFailure(code: "source-changed", message: "", data: nil)
+        if op == "rename" {
+            try Task.checkCancellation()
+            guard let renaming, let newPath, NameRules.problem(for: newPath) == nil,
+                  renaming.route.location == location, renaming.route.path.utf8.elementsEqual(folder.utf8),
+                  renaming.revision == placeRevisions[location], renaming.item.isDir == isDir,
+                  renaming.item.name.utf8.elementsEqual(name.utf8), allowsFolderRoute(location),
+                  acceptsMusicScope(renaming.item.musicScope, at: location) else { throw changed }
+        }
+        let spec = try spec(for: location, directory: folder)
         // Only a successful mutation of this exact app-owned track can affect
         // its saved lyrics. Keep remote, linked and folder operations separate.
         var lyricChange: SyncedLyricsStore.LocalChange?
@@ -1025,8 +1068,14 @@ final class AppModel: ObservableObject {
             lyricChange = LyricSyncSource.prepareChange(location: location, path: path, root: localRoot, spec: spec,
                 renamedTo: op == "rename" ? newPath : nil, in: LyricsCoordinator.shelf)
         }
+        if op == "rename", let renaming {
+            try Task.checkCancellation()
+            let local = spec.kind == "local" ? URL(fileURLWithPath: spec.root, isDirectory: true) : nil
+            guard renaming.snapshot.isCurrent(renaming.item, directory: local) else { throw changed }
+        }
         do {
-            _ = try await EngineClient.call(EngineRequest(op: op, spec: spec, path: name, newPath: newPath, isDir: isDir))
+            _ = try await EngineClient.call(EngineRequest(op: op, spec: spec, path: name, newPath: newPath, isDir: isDir,
+                                                        expectedLocalDelete: expectedLocalDelete))
             if let lyricChange { await LyricsCoordinator.shelf.finishLocalChange(lyricChange) }
             noteWrite(location, path: folder, refused: false)
             if location == .local, op == "delete" || op == "rename" { refreshMediaHistoryIfLoaded() }
@@ -1205,21 +1254,50 @@ final class AppModel: ObservableObject {
         replacement(for: TransferTarget(location: .local, directory: directory, name: name)) != nil
     }
 
+    func destinationFolderDigest(_ location: LocationRef) -> Data? {
+        guard case .folder(let id) = location, let folder = pickedFolders.first(where: { $0.id == id }),
+              !folder.bookmark.isEmpty else { return nil }
+        return Data(SHA256.hash(data: folder.bookmark))
+    }
+
+    /// Use only while browsing or acting on this destination. History rows
+    /// and status polling must not open Files locations to discover evidence.
+    func pickedDirectoryBinding(_ location: LocationRef, directory: String) -> PickedDirectoryBinding? {
+        guard let scope = pickedDirectoryScope(location) else { return nil }
+        return PickedDirectoryBinding.capture(root: scope.root, directory: directory, grant: scope.grant)
+    }
+
+    private func pickedDirectoryScope(_ location: LocationRef) -> (root: URL, grant: Data)? {
+        guard case .folder(let id) = location, let folder = pickedFolders.first(where: { $0.id == id }),
+              let root = try? spec(for: location, directory: "").root else { return nil }
+        let url = URL(fileURLWithPath: root, isDirectory: true)
+        let revision = placeRevisions[location] ?? (publishesSharedPlaces ? restoredShareRevisions[location] : nil)
+        let places = SharedPlaces(revisions: revision.map { [location: $0] })
+        guard let grant = places.destination(for: folder).rootBinding else { return nil }
+        return (url, grant)
+    }
+
+    private static let moveUnavailable = EngineFailure(code: "move-unavailable", message: TransferText.moveUnavailable.detail, data: nil)
+
     func startTransfer(action: String, name: String, source: LocationRef, sourceDirectory: String,
                        destination: LocationRef, destinationDirectory: String, replace: Bool,
                        destinationName: String? = nil, sourcePath: String? = nil, destinationChat: String? = nil,
                        intent: TransferIntent? = nil, googleDrivePDF: Bool = false, retrying prior: TransferJob? = nil,
-                       approval: TransferReplacement? = nil, expectedTelegramAccountID: Int64? = nil,
-                       telegramDownloadSession: TelegramBrowseSession? = nil, telegramMusic: TelegramMusicDownload.Source? = nil) async throws {
+                       approval: TransferReplacement? = nil, expectedMoveSource: DownloadFileIdentity? = nil,
+                       expectedTelegramAccountID: Int64? = nil,
+                       telegramDownloadSession: TelegramBrowseSession? = nil, telegramMusic: TelegramMusicDownload.Source? = nil,
+                       pickedDirectory: PickedDirectoryBinding? = nil) async throws {
         try Task.checkCancellation()
         if let prior {
-            guard canRetry(prior), prior.source == source, prior.sourcePath == sourcePath, prior.name == name,
+            guard canStartRetry(prior), prior.source == source, prior.sourcePath == sourcePath, prior.name == name,
                   prior.intent == intent, prior.action == action, startingRetries.insert(prior.id).inserted else {
                 throw EngineFailure(code: "notfound", message: String(localized: "Open this file from its folder again."), data: nil)
             }
         }
         defer { if let prior { startingRetries.remove(prior.id) } }
         let sourceRevision = placeRevisions[source], destinationRevision = placeRevisions[destination]
+        let folderDigest = destinationFolderDigest(destination)
+        let destinationLabel = title(for: destination)
         let sending = isTelegram(destination)
         let sendSession = telegramBrowseSession(destination)
         if sending || expectedTelegramAccountID != nil || destinationChat != nil || source == .shareInbox {
@@ -1234,6 +1312,9 @@ final class AppModel: ObservableObject {
               !(action == "move" && (isTelegram(source) || isTelegram(destination))), !(replace && isTelegram(destination)) else {
             throw EngineFailure(code: "denied", message: "Read Only", data: nil)
         }
+        // Reject before reserving a name, resolving either endpoint or preparing
+        // a replacement. A retry may have chosen a different destination.
+        if action == "move", !source.canVerifyMove(to: destination) { throw Self.moveUnavailable }
         if sending && telegramCanSendMedia(destination, path: destinationDirectory) == false {
             throw EngineFailure(code: "denied", message: String(localized: "You can’t send files to this chat."), data: nil)
         }
@@ -1316,7 +1397,7 @@ final class AppModel: ObservableObject {
         } else {
             let actualDirectory = emailSource ? "" : (sourcePath.map { ($0 as NSString).deletingLastPathComponent } ?? sourceDirectory)
             let src = try spec(for: source, directory: actualDirectory == "." ? "" : actualDirectory)
-            let destinationSpec = try downloadDestination ?? spec(for: destination, directory: destinationDirectory)
+            var destinationSpec = try downloadDestination ?? spec(for: destination, directory: destinationDirectory)
             if replace {
                 // All conflict sheets have now closed. Never let an earlier
                 // decision authorize a different file at this path.
@@ -1325,12 +1406,25 @@ final class AppModel: ObservableObject {
             // The source can change while the destination picker is open.
             // Compare again after resolving both places, before dispatch.
             sourceVersion = localSourceVersion(source, path: originalPath)
+            if action == "move" {
+                guard src.kind == "local", destinationSpec.kind == "local", !src.root.isEmpty, !destinationSpec.root.isEmpty,
+                      let identity = sourceVersion?.identity, expectedMoveSource == nil || expectedMoveSource == identity else {
+                    throw Self.moveUnavailable
+                }
+            }
             if let prior, !prior.matchesRetrySource(sourceVersion) {
                 throw EngineFailure(code: "notfound", message: String(localized: "Choose the file again from its original location."), data: nil)
             }
             try Task.checkCancellation()
             let musicDownload = try telegramMusic.map {
                 try TelegramMusicDownload(source: $0, root: localRoot, path: destinationDirectory, name: actualName)
+            }
+            if case .folder = destination {
+                guard let pickedDirectory, folderDigest != nil, let scope = pickedDirectoryScope(destination) else { throw changed }
+                let proof = PickedDirectoryProof(root: scope.root, directory: destinationDirectory, grant: scope.grant,
+                                                 selected: pickedDirectory, failure: changed)
+                try proof.verify(destinationSpec)
+                destinationSpec.pickedDestination = proof
             }
             let request = EngineRequest(
                 op: "transferStart",
@@ -1343,7 +1437,9 @@ final class AppModel: ObservableObject {
                 replace: replace,
                 expectedTelegramAccountID: expectedTelegramAccountID,
                 telegramBrowseSession: telegramDownloadSession,
-                telegramMusicDownload: musicDownload
+                telegramMusicDownload: musicDownload,
+                expectedMoveFile: action == "move" ? sourceVersion : nil,
+                expectedReplacementFile: replace ? approval?.localFile : nil
             )
             // Count even starts suspended without an engine ID against the cap.
             if replace, destination == .local, let approval, lyricReplacements.count + startingTargets.count <= 8 {
@@ -1351,6 +1447,7 @@ final class AppModel: ObservableObject {
                                                                  root: localRoot, in: LyricsCoordinator.shelf)
             }
             let response = try await transferStart(request)
+            if action == "move", response.code == "move-unavailable" { throw Self.moveUnavailable }
             if !response.ok || response.code?.isEmpty == false || response.error?.isEmpty == false { lyricChange = nil }
             guard let startedID = response.data?.id else {
                 throw EngineFailure(code: "other", message: "", data: nil)
@@ -1371,7 +1468,7 @@ final class AppModel: ObservableObject {
             destination: destination,
             destinationDirectory: destinationDirectory,
             destinationName: actualName,
-            destinationLabel: title(for: destination),
+            destinationLabel: destinationLabel,
             state: sampleBytes == nil ? "waiting" : "completed",
             bytes: sampleBytes ?? 0,
             total: sampleBytes,
@@ -1383,7 +1480,9 @@ final class AppModel: ObservableObject {
             replace: replace,
             destinationChat: destinationChat,
             intent: intent,
-            sourceVersion: sourceVersion
+            sourceVersion: sourceVersion,
+            destinationFolderDigest: folderDigest,
+            pickedDirectory: folderDigest == nil ? nil : pickedDirectory
         )
         if sampleBytes != nil {
             let localPath = [job.destinationLabel, destinationDirectory, actualName].filter { !$0.isEmpty }.joined(separator: " / ")
@@ -1439,25 +1538,33 @@ final class AppModel: ObservableObject {
         for id in transfers.map(\.id) {
             guard let beforeIndex = transfers.firstIndex(where: { $0.id == id }),
                   !isSampleHistory(transfers[beforeIndex]) else { continue }
-            let state = transfers[beforeIndex].state
-            guard state == "waiting" || state == "copying" || state == "moving" else { continue }
-            guard let data = await transferStatus(id),
-                let index = transfers.firstIndex(where: { $0.id == id }) else {
+            let polled = transfers[beforeIndex]
+            guard polled.isActive else { continue }
+            let confirmingCancel = transferCancellations[polled.attempt] == .awaitingStatus
+            let status = await transferStatus(id)
+            // Another poll (notably Cancel's) may have already settled the job.
+            guard let index = transfers.firstIndex(where: { $0.attempt == polled.attempt }),
+                  transfers[index].state == polled.state else { continue }
+            guard let data = status, data.id == nil || data.id == id, let state = data.state else {
                 lyricReplacements[id] = nil
+                if confirmingCancel, transferCancellations[polled.attempt] == .awaitingStatus {
+                    transferCancellations[polled.attempt] = .failed
+                }
                 continue
             }
-            // Another poll (notably Cancel's) may have already settled the job.
-            guard transfers[index].state == state else { continue }
             // Build the updated job, then publish it once (not field by field).
             let before = transfers[index]
             var job = before
             let previous = job.bytes
             let previousDate = job.sampleDate
-            job.state = data.state ?? state
+            job.state = state
             job.bytes = data.bytes ?? job.bytes
             job.total = (data.hasTotal == true) ? data.total : nil
             job.message = data.error ?? ""
             job.code = data.code ?? ""
+            if job.moveNotConfirmed || (job.action == "move" && job.code == "move-unavailable") {
+                job.state = "failed"
+            }
             if job.code == "send-account-unverified" {
                 job.destinationChat = nil
                 job.destinationLabel = String(localized: "Telegram")
@@ -1504,6 +1611,9 @@ final class AppModel: ObservableObject {
                 job.sampleDate = now
             }
             if job != before { transfers[index] = job }
+            if !job.canCancel, transferCancellations[job.attempt] != nil {
+                transferCancellations[job.attempt] = nil
+            }
             if let receipt = lyricReplacements[id] {
                 guard !Task.isCancelled, data.id == id, job.started == receipt.started,
                       job.replace, job.destination == .local, job.action == receipt.action, job.retryRestriction == nil,
@@ -1593,10 +1703,24 @@ final class AppModel: ObservableObject {
     }
 
     func cancel(_ job: TransferJob) async {
-        guard !isSampleHistory(job), transfers.contains(where: { $0.id == job.id && ["waiting", "copying"].contains($0.state) }) else { return }
+        let attempt = job.attempt
+        guard !isSampleHistory(job), transfers.contains(where: { $0.attempt == attempt && $0.canCancel }),
+              transferCancellations[attempt] == nil || transferCancellations[attempt] == .failed else { return }
+        transferCancellations[attempt] = .requesting
         lyricReplacements[job.id] = nil
-        _ = try? await EngineClient.call(EngineRequest(op: "transferCancel", id: job.id))
+        let reply = try? await transferCancel(job.id)
+        // The poll may have confirmed completion while Cancel was in flight.
+        guard transferCancellations[attempt] == .requesting else { return }
+        guard transfers.contains(where: { $0.attempt == attempt && $0.canCancel }) else {
+            transferCancellations[attempt] = nil
+            return
+        }
+        if let reply, reply.ok, reply.data?.id == job.id {
+            transferCancellations[attempt] = .awaitingStatus
+        }
         await refreshTransfers()
+        // A rejected request is recoverable only if the job still needs cancellation.
+        if transferCancellations[attempt] == .requesting { transferCancellations[attempt] = .failed }
     }
 
     /// A saved peer route does not authorize showing or opening the same
@@ -1641,8 +1765,12 @@ final class AppModel: ObservableObject {
     }
 
     func canRetry(_ job: TransferJob) -> Bool {
+        // An ordinary retry opens a new destination picker. The source must
+        // support Move; the new target is gated again before admission.
         guard job.retryRestriction == nil, ["failed", "canceled"].contains(job.state),
-              !["source-delete", "source-changed", "destination-changed", "verification-failed", "send-unconfirmed", "unconfirmed"].contains(job.code), !isTelegramSend(job),
+              !job.moveNotConfirmed, job.action != "move" || job.source.usesLocalTransferEngine,
+              !["source-delete", "source-changed", "destination-changed", "verification-failed", "move-copy-unverified", "move-unavailable",
+                "send-unconfirmed", "unconfirmed"].contains(job.code), !isTelegramSend(job),
               allowsFolderRoute(job.source), allowsFolderRoute(job.destination), !isSampleHistory(job),
               transfers.contains(job) else { return false }
         if case .folder(let id) = job.source, !pickedFolders.contains(where: { $0.id == id }) { return false }
@@ -1661,9 +1789,19 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// A legacy Copy may pass the history checks but have no version for its
+    /// local source. A same-named file must not become that attempt's source.
+    func canStartRetry(_ job: TransferJob) -> Bool {
+        switch job.source {
+        case .local, .folder: guard job.sourceVersion != nil else { return false }
+        case .connection, .shareInbox: break
+        }
+        return canRetry(job)
+    }
+
     /// Retry never dispatches a job directly or reuses an old Replace choice.
     func retry(_ job: TransferJob) -> TransferPlan? {
-        guard canRetry(job) else { return nil }
+        guard canStartRetry(job) else { return nil }
         var plan = TransferPlan.retrying(job)
         if job.intent == .download { plan.telegramDownloadSession = telegramBrowseSession(job.source) }
         return plan
@@ -1671,11 +1809,15 @@ final class AppModel: ObservableObject {
 
     func saveTransfers() { write(transfers, name: "transfers.json") }
 
+    var hasFinishedTransfers: Bool {
+        offlineCacheJob?.active == false || visibleTransfers.contains { !$0.isActive }
+    }
+
     func clearFinished() {
         if offlineCacheJob?.active != true { offlineCacheJob = nil }
         let canClearInbox = ShareInbox.settleBeforeClear(self)
         transfers.removeAll {
-            showsSampleHistory($0) && !["waiting", "copying", "moving"].contains($0.state)
+            showsSampleHistory($0) && !$0.isActive
                 && ($0.source != .shareInbox || canClearInbox)
         }
         let kept = Set(transfers.map(\.id))
@@ -1779,7 +1921,13 @@ final class AppModel: ObservableObject {
         case .local:
             return EngineSpec(kind: "local", root: appending(localRoot, directory).path)
         case .folder(let id):
-            guard let folder = pickedFolders.first(where: { $0.id == id }), let url = resolvedFolder(folder) else {
+            if let isolatedPickedFolder {
+                guard let folder = pickedFolders.first(where: { $0.id == id }), let url = isolatedPickedFolder(folder), url.isFileURL else {
+                    throw EngineFailure(code: "denied", message: FileText.accessNeeded, data: nil)
+                }
+                return EngineSpec(kind: "local", root: appending(url, directory).path)
+            }
+            guard let folder = pickedFolders.first(where: { $0.id == id }), let url = resolvedFolder(folder), url.isFileURL else {
                 throw EngineFailure(code: "denied", message: FileText.accessNeeded, data: nil)
             }
             if grantedFolders[id] == nil {

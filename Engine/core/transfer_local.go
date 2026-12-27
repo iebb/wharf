@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,8 +10,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sync"
 
+	"github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/encoder"
 	"golang.org/x/sys/unix"
@@ -21,6 +25,8 @@ var (
 	errSourceChanged      = errors.New("The source changed. Check the original before trying again.")
 	errDestinationChanged = errors.New("The destination changed. Check the folder before trying again.")
 	errVerifyTransfer     = errors.New("Wharf couldn't verify the copy. Check both folders before trying again.")
+	errMoveCopyUnverified = errors.New("Wharf couldn't verify the uploaded copy. The original was kept.")
+	errMoveUnavailable    = errors.New("Move isn't available between these locations. Use Copy instead.")
 )
 
 // Capture identity, mtime and kernel change time before acknowledging a job.
@@ -51,19 +57,157 @@ func inspectLocal(name string) (localFile, error) {
 	return localVersion(name, &st), nil
 }
 
+// Match the local backend's standard-to-native name conversion. Never
+// verify one path and ask rclone to remove a differently encoded one.
+func localTargetName(sp spec, remote string) (string, error) {
+	native := filepath.FromSlash(encoder.OS.FromStandardPath(remote))
+	if sp.Root == "" || !filepath.IsLocal(native) || filepath.Clean(native) != native || native == "." {
+		return "", errVerifyTransfer
+	}
+	root := encoder.OS.FromStandardPath(filepath.ToSlash(filepath.Clean(sp.Root)))
+	return filepath.Join(root, native), nil
+}
+
+// Same fields as FolderSelection's DownloadFileIdentity. A missing proof is
+// valid only for a provider, never for a local file or directory.
+type localDeleteIdentity struct {
+	Device             int64  `json:"device"`
+	Inode              uint64 `json:"inode"`
+	ChangedSeconds     int64  `json:"changedSeconds"`
+	ChangedNanoseconds int64  `json:"changedNanoseconds"`
+	DirectoryStamp     string `json:"directoryStamp,omitempty"`
+}
+
+// Same wire shape as LocalTransferVersion. The path can be rebound while
+// the Swift bridge waits on its queue. Check the very snapshot we retain;
+// never take a second snapshot between validating and admitting the job.
+type approvedLocalFile struct {
+	Identity            localDeleteIdentity `json:"identity"`
+	Size                int64               `json:"size"`
+	ModifiedSeconds     int64               `json:"modifiedSeconds"`
+	ModifiedNanoseconds int64               `json:"modifiedNanoseconds"`
+}
+
+func (v approvedLocalFile) matches(f localFile) bool {
+	return f.name != "" && f.size >= 0 && f.size == v.Size &&
+		f.device == uint64(v.Identity.Device) && f.ino == v.Identity.Inode &&
+		int64(f.ctime.Sec) == v.Identity.ChangedSeconds && int64(f.ctime.Nsec) == v.Identity.ChangedNanoseconds &&
+		int64(f.mtime.Sec) == v.ModifiedSeconds && int64(f.mtime.Nsec) == v.ModifiedNanoseconds
+}
+
+type directoryKey struct {
+	device int64
+	inode  uint64
+}
+
+// One process-local generation per selected physical directory, shared by
+// simultaneous selections. Store neither paths nor file contents. Selection
+// must not queue behind mutationMu and inherit the result of a pending Move.
+var directoryStamps sync.Map // directoryKey -> random generation string
+
+func (id *localDeleteIdentity) directoryStamp() string {
+	key := directoryKey{id.Device, id.Inode}
+	stamp, ok := directoryStamps.Load(key)
+	if !ok {
+		stamp, _ = directoryStamps.LoadOrStore(key, rand.Text())
+	}
+	return stamp.(string)
+}
+
+// Resolve before writing, while holding mutationMu. The destination root can
+// itself be nested or aliased. Let the kernel traverse physical parents rather
+// than matching prefixes. No listing or descendant reads. If the chain can't
+// be established, refuse the change instead of retiring unrelated approvals.
+type changedDirectories []directoryKey
+
+func localAncestors(names ...string) (changedDirectories, error) {
+	var dirs changedDirectories
+	for _, name := range names {
+		if name == "" { // non-local endpoint
+			continue
+		}
+		var last directoryKey
+		for dir := filepath.Dir(name); ; {
+			var st unix.Stat_t
+			if err := unix.Stat(dir, &st); err != nil {
+				// Mkdir can create several missing parents. Only existing
+				// ancestors could already have a pending confirmation.
+				if last == (directoryKey{}) && errors.Is(err, os.ErrNotExist) && filepath.Dir(dir) != dir {
+					dir = filepath.Dir(dir)
+					continue
+				}
+				if last != (directoryKey{}) && errors.Is(err, os.ErrPermission) {
+					break // above the accessible grant
+				}
+				return nil, err
+			}
+			if st.Ino == 0 {
+				return nil, errVerifyTransfer
+			}
+			key := directoryKey{int64(st.Dev), uint64(st.Ino)}
+			if key == last {
+				break // filesystem root
+			}
+			dirs = append(dirs, key)
+			last = key
+			dir += "/.." // filepath.Join would discard a symlinked component
+		}
+	}
+	return dirs, nil
+}
+
+func mutationAncestors(sp spec, remotes ...string) (changedDirectories, error) {
+	if sp.Kind != "local" {
+		return nil, nil
+	}
+	for i, remote := range remotes {
+		name, err := localTargetName(sp, remote)
+		if err != nil {
+			return nil, err
+		}
+		remotes[i] = name
+	}
+	return localAncestors(remotes...)
+}
+
+func (dirs changedDirectories) retire() {
+	for _, key := range dirs {
+		directoryStamps.Delete(key)
+	}
+}
+
+func (id *localDeleteIdentity) matches(sp spec, remote string, dir bool) bool {
+	if sp.Kind != "local" {
+		return id == nil
+	}
+	name, err := localTargetName(sp, remote)
+	var st unix.Stat_t
+	if id == nil || err != nil || unix.Lstat(name, &st) != nil {
+		return false
+	}
+	kind := uint32(unix.S_IFREG)
+	if dir {
+		// Only compare; never issue or refresh consent in deletePath.
+		stamp, ok := directoryStamps.Load(directoryKey{id.Device, id.Inode})
+		if !ok || id.DirectoryStamp == "" || id.DirectoryStamp != stamp {
+			return false
+		}
+		kind = unix.S_IFDIR
+	}
+	return uint32(st.Mode)&unix.S_IFMT == kind && id.Device == int64(st.Dev) && id.Inode == uint64(st.Ino) &&
+		id.ChangedSeconds == st.Ctim.Sec && id.ChangedNanoseconds == st.Ctim.Nsec
+}
+
 func localEndpoint(sp spec, remote string) (localFile, error) {
 	if sp.Kind != "local" {
 		return localFile{}, nil
 	}
-	// Match the local backend's standard-to-native name conversion. Never
-	// verify one path and ask rclone to remove a differently encoded one.
-	native := filepath.FromSlash(encoder.OS.FromStandardPath(remote))
-	if sp.Root == "" || !filepath.IsLocal(native) || filepath.Clean(native) != native || native == "." {
-		return localFile{}, errVerifyTransfer
+	name, err := localTargetName(sp, remote)
+	if err != nil {
+		return localFile{}, err
 	}
-	root := encoder.OS.FromStandardPath(filepath.ToSlash(filepath.Clean(sp.Root)))
-	file, err := inspectLocal(filepath.Join(root, native))
-	if errors.Is(err, unix.ENAMETOOLONG) && len(filepath.Base(native)) > 255 {
+	file, err := inspectLocal(name)
+	if errors.Is(err, unix.ENAMETOOLONG) && len(filepath.Base(name)) > 255 {
 		return localFile{}, errLongComponent
 	}
 	return file, err
@@ -131,10 +275,11 @@ func (f localFile) digest(ctx context.Context, changed error) (string, error) {
 }
 
 type localTransfer struct {
-	src, dst localFile
-	parent   os.FileInfo
-	err      error
-	copied   string // SHA-256 of the verified stage, or the local upload source
+	src, dst  localFile
+	parent    os.FileInfo
+	err       error
+	copied    string // SHA-256 of the verified stage, or the local upload source
+	published changedDirectories
 }
 
 func admitLocal(src, dst spec, srcPath, dstPath string) *localTransfer {
@@ -178,6 +323,10 @@ func (l *localTransfer) stage(ctx context.Context, dst fs.Fs, remote string, src
 		if err := unix.Access(l.dst.name, unix.W_OK); err != nil {
 			return err
 		}
+	}
+	ancestors, err := localAncestors(l.dst.name)
+	if err != nil {
+		return err
 	}
 	dir, err := os.MkdirTemp(filepath.Dir(l.dst.name), ".wharf-*")
 	if err != nil {
@@ -244,6 +393,9 @@ func (l *localTransfer) stage(ctx context.Context, dst fs.Fs, remote string, src
 	} else if err := os.Rename(name, l.dst.name); err != nil {
 		return err
 	}
+	// Even a later verification or removal failure leaves this publication.
+	l.published = ancestors
+	ancestors.retire()
 	// Linking/renaming may change ctime. Pin the published version, but
 	// only if it is the inode we just checked, not another writer's file.
 	published, err := inspectLocal(l.dst.name)
@@ -254,10 +406,32 @@ func (l *localTransfer) stage(ctx context.Context, dst fs.Fs, remote string, src
 	return nil
 }
 
-// Check every local side against the bytes copied, then re-stat both names
-// immediately before the move's removal step. A remote side retains its
-// existing backend checks; there is no cross-filesystem atomic transaction.
+// Verify the final lookup, not a cached digest on the object returned by Copy.
+// Provider Hash can itself issue requests or run remote commands. Only the
+// local backend can compute a fresh digest here without another provider read.
+// Only this post-publication, pre-removal stop gets the non-retryable
+// move-copy-unverified result. Staging and source removal have separate codes.
+func (l *localTransfer) verifyUpload(ctx context.Context, uploaded, current fs.Object) error {
+	if uploaded == nil || current == nil || uploaded.Remote() != current.Remote() || l.copied == "" || current.Size() != l.src.size {
+		return errMoveCopyUnverified
+	}
+	file, ok := current.(*local.Object)
+	if !ok {
+		return errMoveCopyUnverified
+	}
+	sum, err := file.Hash(ctx, hash.SHA256)
+	if err != nil || sum != l.copied {
+		return errMoveCopyUnverified
+	}
+	return nil
+}
+
+// A destination matching its own stage says nothing about which source
+// would be removed. Always require a fresh digest of the admitted source.
 func (l *localTransfer) verifyMove(ctx context.Context) error {
+	if l.src.name == "" {
+		return errMoveUnavailable
+	}
 	if l.dst.name != "" {
 		sum, err := l.dst.digest(ctx, errDestinationChanged)
 		if err != nil {
@@ -267,14 +441,12 @@ func (l *localTransfer) verifyMove(ctx context.Context) error {
 			return errDestinationChanged
 		}
 	}
-	if l.src.name != "" {
-		sum, err := l.src.digest(ctx, errSourceChanged)
-		if err != nil {
-			return err
-		}
-		if sum != l.copied {
-			return errSourceChanged
-		}
+	sum, err := l.src.digest(ctx, errSourceChanged)
+	if err != nil {
+		return err
+	}
+	if sum != l.copied {
+		return errSourceChanged
 	}
 	return nil
 }

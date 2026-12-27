@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import SwiftUI
 import Testing
 @testable import Wharf
 
@@ -45,6 +46,61 @@ struct ViewerRouterTests {
     @Test func readFailuresUseMappedCauses() {
         #expect(PlaybackText.readMessage(code: "timeout").contains("didn't respond"))
         #expect(!PlaybackText.readMessage(code: "other").localizedCaseInsensitiveContains("corrupt"))
+    }
+
+    @Test(arguments: [false, true]) @MainActor
+    func playlistEditorRetainsItsPlayerHostUntilDismissal(inColumn: Bool) {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let viewer = ViewerCenter(model: model, playback: PlaybackController(model: model))
+        viewer.regularWidth = inColumn
+        viewer.present(.nowPlaying)
+        let host = viewer.frontHost
+        let request = UUID()
+        viewer.beginPlayerPlaylist(request)
+        viewer.regularWidth = !inColumn
+        viewer.endPlayerPlaylist(UUID())
+        #expect(viewer.columnMode == inColumn && viewer.frontHost == host)
+        viewer.endPlayerPlaylist(request)
+        #expect(viewer.columnMode != inColumn && viewer.surface == .nowPlaying)
+
+        viewer.beginPlayerPlaylist(UUID())
+        viewer.regularWidth = inColumn
+        viewer.closeSurface()
+        #expect(viewer.columnMode == inColumn)
+    }
+
+    @Test @MainActor func folderPushesAndSidebarChoiceKeepTheSameBackHistory() {
+        let root = FolderRoute(location: .local, path: "")
+        let parent = FolderRoute(location: .local, path: "Local Shelf")
+        let child = FolderRoute(location: .local, path: "Local Shelf/Quiet Pier")
+        var browser = BrowserNavigation(.location(.local))
+        browser.path.append(parent)
+        browser.path.append(child)
+        let sidebar = BrowserNavigation(.location(.local), children: [parent, child])
+        #expect(browser.path == sidebar.path)
+        browser.path.removeLast()
+        #expect(browser.selected == .location(.local))
+        #expect(browser.path == NavigationPath([root, parent]))
+        browser.path.removeLast(2)
+        #expect(browser.selected == nil && browser.location == nil)
+    }
+
+    @Test @MainActor func rebindingDropsOldChildrenButKeepsTheCorrectRoot() {
+        let place = LocationRef.connection(UUID())
+        let folder = FolderRoute(location: place, path: "opaque-id")
+        var browser = BrowserNavigation(.location(place), children: [folder])
+        browser.invalidate(place, removed: false)
+        #expect(browser.path == NavigationPath([FolderRoute(location: place, path: "")]))
+        browser.invalidate(place, removed: true)
+        #expect(browser.path.isEmpty && browser.selected == nil)
+
+        browser = BrowserNavigation(.media(.music))
+        browser.browse(folder, in: .music)
+        browser.invalidate(place, removed: true)
+        #expect(browser.path == NavigationPath([MediaLibrary.music]))
+        #expect(browser.location == nil && browser.selected == .media(.music))
     }
 
     @Test func backgroundAudioIsDeclared() throws {

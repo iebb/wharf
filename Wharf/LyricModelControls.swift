@@ -389,6 +389,7 @@ struct LyricModelControls: View {
 struct LyricModelConsent: View {
     let forSong: Bool
     let confirm: () -> Void
+    @EnvironmentObject private var app: AppModel
     @ObservedObject private var model = LyricModelController.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -401,6 +402,10 @@ struct LyricModelConsent: View {
         self.confirm = confirm
     }
 
+    static func settingsGuidance(device: String) -> LocalizedStringResource {
+        "Open a supported song up to 4 minutes long from \(device). In Now Playing → Lyrics, choose Sync Lyrics."
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -411,7 +416,8 @@ struct LyricModelConsent: View {
                             if forSong {
                                 Text("HyperSync matches the words to the vocals on this device. Wharf saves the words and timing in the app. Syncing doesn’t upload your song or lyrics.")
                             } else {
-                                Text("HyperSync matches lyrics to vocals on this device. To sync a track, choose Sync Lyrics in Now Playing.")
+                                Text("HyperSync matches lyrics to vocals on this device.")
+                                Text(Self.settingsGuidance(device: app.deviceName))
                             }
                         }
                         VStack(spacing: 0) {

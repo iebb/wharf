@@ -102,7 +102,7 @@ final class FolderMediaState {
         if mediaKind == .music { store.reconcileMusic(items, active: true) }
     }
 
-    /// The view on screen; until it's decided, the hand-picked or default layout.
+    /// The requested view before adapting to text size; until it's decided, the hand-picked or default layout.
     func current(fallback: BrowserLayout) -> FolderPresentation { presentation ?? FolderPresentation(choice, fallback: fallback) }
 }
 
@@ -151,20 +151,28 @@ struct ViewOptionsMenu<ListSort: View>: View {
     private var folderBody: some View {
         @Bindable var state = state
         let kind = state.mediaKind
+        let large = dynamicTypeSize.isAccessibilitySize
+        let current = state.current(fallback: fallback)
+        let selected: FolderViewChoice = state.choice == .automatic ? .automatic : current.effective(accessibilitySize: large).choice
+        let automatic = state.choice == .automatic ? current : state.automatic
         // Toggles, not an inline Picker: a menu Picker row drops the second
         // Text, so Automatic would lose its "Showing …" subtitle.
         Section {
             ForEach(allowedChoices) { choice in
-                Toggle(isOn: Binding(get: { state.choice == choice }, set: { if $0 { state.choose(choice, items: items, fallback: fallback) } })) {
+                Toggle(isOn: Binding(get: { selected == choice }, set: { if $0 { state.choose(choice, items: items, fallback: fallback) } })) {
                     if choice == .automatic {
                         Text(choice.label)
-                        Text(showing(state.automatic))
+                        Text(showing(automatic.effective(accessibilitySize: large)))
                         Image(systemName: choice.symbol)
                     } else {
                         Label(choice.label, systemImage: choice.symbol)
                     }
                 }
             }
+        }
+
+        if let note = current.forcedListNote(accessibilitySize: large) {
+            Section { Text(note) }
         }
 
         Menu {
@@ -213,8 +221,9 @@ struct ViewOptionsButton<ListSort: View>: View {
 
     var body: some View {
         let large = dynamicTypeSize.isAccessibilitySize
-        let shown = state.isDirectory ? DirectoryView.effective(saved: state.choice, accessibilitySize: large) : state.current(fallback: fallback).choice
-        let note = state.isDirectory ? DirectoryView.forcedListNote(saved: state.choice, accessibilitySize: large) : nil
+        let current = state.current(fallback: fallback)
+        let shown = current.effective(accessibilitySize: large).choice
+        let note = current.forcedListNote(accessibilitySize: large)
         Menu {
             ViewOptionsMenu(state: state, items: items, fallback: fallback, listSort: listSort, ownsSort: ownsSort, allowedChoices: allowedChoices)
         } label: {

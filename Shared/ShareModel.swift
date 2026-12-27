@@ -40,6 +40,15 @@ struct ShareDestination: Codable, Hashable, Identifiable {
     /// The location's name: "On My iPhone", a picked folder, a connection.
     var placeName: String
     var kind: PlaceKind
+    /// Absent on legacy recents. Never infer a binding from a reused place ID.
+    var rootBinding: Data?
+    /// Files choices require evidence captured while browsing the grant.
+    var pickedDirectory: PickedDirectoryBinding?
+    /// Display only, rebuilt from the bound connection rather than copied to recents.
+    var startFolder: String?
+    enum CodingKeys: String, CodingKey {
+        case location, path, placeName, kind, rootBinding, pickedDirectory, folders, chat, chatTitle
+    }
     /// Folder names from the location's top level to the destination.
     var folders: [String] = []
     var chat: Chat?
@@ -231,14 +240,13 @@ enum ShareText {
             : String(localized: "Saved to “\(destination.folderName)”")
     }
 
-    /// "3 items in Home NAS"; only the count at a location's top level or in Telegram.
+    /// Keep the configured starting folder visible even at a connection's top level.
     static func savedDetail(count: Int, destination: ShareDestination) -> String {
-        if destination.isTelegram || destination.isTopLevel {
+        if destination.isTelegram || (destination.isTopLevel && destination.startFolder == nil) {
             return count == 1 ? String(localized: "1 item") : String(localized: "\(count) items")
         }
-        return count == 1
-            ? String(localized: "1 item in \(destination.placeName)")
-            : String(localized: "\(count) items in \(destination.placeName)")
+        let place = destination.startFolder == nil ? destination.placeName : breadcrumb(destination)
+        return count == 1 ? String(localized: "1 item in \(place)") : String(localized: "\(count) items in \(place)")
     }
 
     static func intakeNotice(unreadable: Int, total: Int) -> String {
@@ -261,8 +269,10 @@ enum ShareText {
     }
 
     static func savedRow(_ receipt: ShareSession.Receipt, original: String) -> String {
-        receipt.name == original ? savedTitle(receipt.destination)
-            : String(localized: "Saved as “\(receipt.name)” in “\(receipt.destination.folderName)”")
+        let target = receipt.destination
+        let folder = target.startFolder == nil ? target.folderName : breadcrumb(target)
+        if receipt.name != original { return String(localized: "Saved as “\(receipt.name)” in “\(folder)”") }
+        return target.startFolder == nil ? savedTitle(target) : String(localized: "Saved to “\(folder)”")
     }
 
     /// The note under the items once some couldn't be saved or sent.
@@ -301,11 +311,11 @@ enum ShareText {
             if chat.canSend == false { parts.append(String(localized: "Read Only")) }
             return parts.joined(separator: " · ")
         }
-        return ([destination.placeName] + destination.folders).joined(separator: " › ")
+        return ([destination.placeName, destination.startFolder].compactMap { $0 } + destination.folders).joined(separator: " › ")
     }
 
     static func destinationDetail(_ destination: ShareDestination) -> String? {
-        destination.isTopLevel ? nil : breadcrumb(destination)
+        destination.isTopLevel ? destination.startFolder : breadcrumb(destination)
     }
 
     static func destinationLabel(_ destination: ShareDestination) -> String {

@@ -292,6 +292,8 @@ final class EditorSession {
 
     var readOnly: Bool { permissionReadOnly || sizeReadOnly }
     var canSave: Bool { phase == .ready && !readOnly }
+    /// A refused overwrite can leave edits to rescue, unlike opening a read-only file.
+    var needsSaveCopy: Bool { phase == .ready && isDirty && permissionReadOnly && !sizeReadOnly }
 
     init(id: EditorDocumentID, io: TextFileIO) {
         self.id = id

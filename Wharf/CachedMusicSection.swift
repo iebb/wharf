@@ -490,7 +490,7 @@ private struct CachedMusicSleeve: View {
     }
 }
 
-private struct CachedMusicRow: View {
+struct CachedMusicRow: View {
     let track: CachedMusicTrack
     let width: CGFloat
     let play: ((UUID) -> Void)?
@@ -553,7 +553,7 @@ private struct CachedMusicRow: View {
         return layout {
             CachedMusicSleeve(track: track)
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: track.title).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                Text(verbatim: track.title).font(.body.weight(.semibold)).foregroundStyle(Color.primary)
                     .lineLimit(large ? nil : 2).truncationMode(.middle)
                 if let artist = track.artist { Text(verbatim: artist) }
                 if stackedDuration { duration }
@@ -613,8 +613,9 @@ struct CachedMusicRemoval: View {
                         .accessibilityAddTraits(.isHeader)
                         Text("This removes the temporary copy. The original and any downloaded copy stay where they are.")
                             .foregroundStyle(WharfColor.mutedForeground)
-                        if model.offlinePlayback.hasAdmittedWriter {
-                            Text("This also stops the current cache transfer.").foregroundStyle(WharfColor.mutedForeground)
+                        if let warning = CachedMusicConfirmation.transferWarning(current: model.offlinePlayback.hasAdmittedWriter,
+                                                                                 queued: model.offlinePlayback.hasQueuedTransfers) {
+                            Text(verbatim: warning).foregroundStyle(WharfColor.mutedForeground)
                         }
                         if viewer.playback.offlineEntryID == track.id && viewer.playback.isPlaying {
                             Text("The current track will keep playing.").foregroundStyle(WharfColor.mutedForeground)

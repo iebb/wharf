@@ -113,3 +113,29 @@ import UIKit
         return UIFont(descriptor: descriptor, size: 100)
     }
 }
+
+extension MVPrintFonts {
+    /// The same regular cut shapes both rows and every state. The live mark
+    /// adds a fine stroke in place, never a different advance or tracking.
+    static func singing(theme: Int, text: String) -> UIFont {
+        let regular = UIFont.systemFont(ofSize: 100, weight: .regular)
+        guard theme > 0 else { return regular }
+        let serif = [5, 8, 11, 13, 19, 22].contains(theme)
+        let japanese = text.contains { $0.unicodeScalars.contains { $0.properties.isIdeographic } || LyricAnnotation.isKana($0) }
+        if japanese {
+            let name = serif ? "HiraMinProN-W3" : ([1, 9, 18, 23].contains(theme) ? "HiraginoSans-W4" : "HiraginoSans-W3")
+            return UIFont(name: name, size: 100) ?? regular
+        }
+        let face: UIFont? = switch theme {
+        case 1, 2, 18, 23: bundled("Inter-Regular", weight: 490)
+        case 3, 6, 9, 20: bundled("Archivo-SemiBold", weight: 465, width: 102)
+        case 4, 12, 17: UIFont.monospacedSystemFont(ofSize: 100, weight: .regular)
+        case 5, 11, 19: UIFont(name: "Georgia", size: 100)
+        case 7, 14, 16, 21: bundled("Baloo2-Regular", weight: 480)
+        case 8, 13, 22: UIFont(name: "Baskerville", size: 100)
+        case 10, 15, 24: bundled("Inter-Regular", weight: 430)
+        default: regular
+        }
+        return face.flatMap { LyricMVDisplayFace.supports(text, in: $0) ? $0 : nil } ?? regular
+    }
+}

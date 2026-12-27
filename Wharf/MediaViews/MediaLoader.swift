@@ -505,6 +505,7 @@ final class MediaFolderStore {
     @ObservationIgnored private var path = ""
     @ObservationIgnored private var fillTask: Task<Void, Never>?
     @ObservationIgnored private var fillingMusic = false
+    @ObservationIgnored private var pendingLocalMusic: [EngineItem] = []
     @ObservationIgnored private var placeRevision: UUID?
     @ObservationIgnored private var musicScope: MusicScope?
     @ObservationIgnored private var listing = 0
@@ -513,6 +514,9 @@ final class MediaFolderStore {
     private static let musicStores = NSHashTable<MediaFolderStore>.weakObjects()
     /// Bumped when a background read of the whole folder has finished.
     private(set) var revision = 0
+    /// Search also needs arrivals outside a fill. Coalesce bulk arrivals at
+    /// the normal end-of-fill redraw rather than refiltering per track.
+    private(set) var musicRevision = 0
 
     func begin(model: AppModel, location: LocationRef, path: String) {
         let binding = model.placeRevisions[location]
@@ -578,7 +582,7 @@ final class MediaFolderStore {
         slot?.musicRead?.retire()
         slot?.thumbnail = nil
         slot?.details = nil
-        known[path] = nil
+        if known.removeValue(forKey: path) != nil { musicRevision += 1 }
     }
 
     static func retireMusicScope(_ scope: MusicScope) {
@@ -602,6 +606,7 @@ final class MediaFolderStore {
         let generation = MediaDetailsCache.shared.musicGeneration
         guard let musicItems, musicGeneration != generation else { return }
         musicGeneration = generation
+        pendingLocalMusic = []
         if fillingMusic { cancelFill() }
         for path in musicItems.keys { retireMusic(path) }
         revision += 1
@@ -642,6 +647,7 @@ final class MediaFolderStore {
         // reprobe it. Never open an asset from the folder's cache-only pass.
         for (path, old) in stale where known[path] == old { retireMusic(path) }
         known.merge(found) { current, _ in current }
+        if kind == .music, !found.isEmpty { musicRevision += 1 }
     }
 
     func slot(for item: EngineItem) -> MediaSlot {
@@ -730,12 +736,23 @@ final class MediaFolderStore {
         if let read {
             guard read.isCurrent(in: .shared), slots[item.path] === slot,
                   model.placeRevisions[location] == placeRevision else { return }
-            known[item.path] = result.record.details
+            if known[item.path] != result.record.details {
+                known[item.path] = result.record.details
+                if !fillingMusic { musicRevision += 1 }
+            }
         }
         slot.details = result.record.details
         slot.thumbnail = image
         // A photo waiting for Wi-Fi tries again when its cell next appears.
         slot.finished = result.record.details.previewPending != true
+    }
+
+    /// Keep just the latest eligible local rows while a fill runs. Recheck
+    /// missing tags once it drains; never retry in response to a revision.
+    func fillLocalMusic(_ items: [EngineItem]) {
+        guard location == .local else { return }
+        if fillTask != nil { pendingLocalMusic = items }
+        else if !items.isEmpty { fill(items, kind: .music) }
     }
 
     /// Reads the rest of the folder when a sort or grouping needs every
@@ -763,11 +780,17 @@ final class MediaFolderStore {
             guard let self, !Task.isCancelled else { return }
             fillTask = nil
             fillingMusic = false
+            let pending = pendingLocalMusic
+            pendingLocalMusic = []
+            if !pending.isEmpty, musicGeneration != nil, musicGeneration == MediaDetailsCache.shared.musicGeneration {
+                fillLocalMusic(pending)
+            }
             // A refresh may have retired some reads; keep unaffected tracks
             // and redraw once, never for an entirely superseded fill.
             if kind == .music {
                 guard generation != nil, generation == MediaDetailsCache.shared.musicGeneration,
                       missing.contains(where: { $0.matchesMusic(self.musicItems?[$0.path]) }) else { return }
+                musicRevision += 1
             }
             revision += 1
         }
@@ -801,5 +824,6 @@ final class MediaFolderStore {
         fillTask?.cancel()
         fillTask = nil
         fillingMusic = false
+        pendingLocalMusic = []
     }
 }

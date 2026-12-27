@@ -4,6 +4,8 @@ import WharfTelegram
 /// A foreground command belongs to a single accepted file listing. Its transient
 /// title and progress never go into transfer history, notifications or defaults.
 @MainActor @Observable final class TelegramCacheAction {
+    static let foregroundWarning = String(localized: "Leaving this chat, switching apps, refreshing or searching cancels caching.")
+
     private var request: TelegramMusicSave?
     private var bytes: (written: Int64, total: Int64)?
     private var job: Task<Void, Never>?
@@ -51,7 +53,7 @@ import WharfTelegram
                       (error as? OfflinePlaybackStoreError) != .cancelled,
                       model.telegramBrowseSession(song.file.location) == song.session else { return }
                 if (error as? TelegramError) == .protectedContent { protected() }
-                self.fail(error, in: model)
+                self.fail(error, in: model, bytes: song.file.size)
             }
         }
     }
@@ -73,19 +75,22 @@ import WharfTelegram
         AccessibilityNotification.Announcement(String(localized: "Canceled")).post()
     }
 
-    private func fail(_ error: Error, in model: AppModel) {
-        let limit = model.offlinePlayback.limitBytes
+    private func fail(_ error: Error, in model: AppModel, bytes: Int64? = nil) {
+        let store = model.offlinePlayback
+        let limit = store.limitBytes
         switch error as? OfflinePlaybackStoreError {
         case .disabled:
             off = true
             offerStorage = true
             problem = String(localized: "Choose a limit in Storage before you cache a track.")
         case .exceedsLimit:
-            offerStorage = PlaybackCacheLimit.choices.contains { $0 > limit }
+            offerStorage = PlaybackCacheLimit.choices.contains { $0 > limit && $0 >= (bytes ?? 0) }
             problem = String(localized: "This track is larger than your \(PlaybackCacheLimit.formattedBytes(limit)) music cache limit.")
                 + (offerStorage ? " " + String(localized: "Choose a larger limit in Storage.") : "")
-        case .insufficientRoom, .insufficientSpace:
-            problem = String(localized: "Free up space on this device, then try again.")
+        case let .some(reason) where reason == .insufficientRoom || reason == .insufficientSpace:
+            let recovery = Self.spaceRecovery(reason, store: store, bytes: bytes)
+            problem = recovery.message
+            offerStorage = recovery.offerStorage
         case .invalidPayload:
             problem = String(localized: "Wharf couldn’t verify the saved audio. Try again from the original chat.")
         default:
@@ -97,6 +102,20 @@ import WharfTelegram
             case nil: problem = String(localized: "Choose the track again in the original chat.")
             }
         }
+    }
+
+    static func spaceRecovery(_ error: OfflinePlaybackStoreError, store: OfflinePlaybackStore, bytes: Int64?) -> (message: String, offerStorage: Bool) {
+        if error == .insufficientSpace {
+            return (String(localized: "Free up space on this device, then try again."), false)
+        }
+        let canGrow = PlaybackCacheLimit.choices.contains { store.canFit(bytes ?? 0, raisingLimitTo: $0) }
+        let message = switch (store.hasPinnedPlayback, canGrow) {
+        case (true, true): String(localized: "Not enough room in Music Cache. Close the player or increase the cache limit in Settings, then try again.")
+        case (true, false): String(localized: "Not enough room in Music Cache. Close the player, then try again.")
+        case (false, true): String(localized: "Not enough room in Music Cache. Increase the cache limit in Settings, then try again.")
+        case (false, false): String(localized: "Not enough room in Music Cache. Try again later.")
+        }
+        return (message, canGrow)
     }
 
     var stage: LocalizedStringKey {
@@ -132,6 +151,11 @@ struct TelegramCacheStatus: View {
                         .foregroundStyle(WharfColor.mutedForeground)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityValue(Text(verbatim: action.progress?.formatted(.percent) ?? ""))
+                    if action.busy {
+                        Text(verbatim: TelegramCacheAction.foregroundWarning)
+                            .foregroundStyle(WharfColor.mutedForeground)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 0)
                 if action.busy {

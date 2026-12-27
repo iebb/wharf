@@ -1,6 +1,7 @@
+import Combine
 import SwiftUI
 
-/// Shared by Settings and the song action. No recording or lyric data enters this controller.
+/// Shared by Settings, Lyrics and Karaoke. No recording or lyric data enters this controller.
 @MainActor
 final class JapaneseReaderModel: ObservableObject {
     static let shared = JapaneseReaderModel(manifest: JapaneseReaderPin.current)
@@ -30,6 +31,7 @@ final class JapaneseReaderModel: ObservableObject {
     }
 
     let manifest: LyricModelStore.Manifest?
+    let readerUnavailable = PassthroughSubject<Void, Never>()
     private let store: LyricModelStore
     private var operation: Task<URL?, Error>?
     private var operationID = UUID()
@@ -54,6 +56,10 @@ final class JapaneseReaderModel: ObservableObject {
     var installed: Bool { localModel.verifiedFolder != nil }
     var busy: Bool { operation != nil || phase != .idle || inUse }
     fileprivate var canReclaim: Bool { localModel == .otherVersion || localModel == .corrupt }
+    var cancelLabel: LocalizedStringKey {
+        if case .installing = phase { return "Cancel Japanese Readings Installation" }
+        return "Cancel Japanese Readings Download"
+    }
 
     func refresh() async {
         guard !busy else { return }
@@ -96,7 +102,12 @@ final class JapaneseReaderModel: ObservableObject {
             }
             if localModel == .corrupt { failure = .verification }
             else if failure == .check { failure = nil }
-            guard confirmed else { return nil }
+            guard confirmed else {
+                // Only a conclusive local result revokes an existing opt-in;
+                // transient I/O errors and an install in progress do not.
+                readerUnavailable.send()
+                return nil
+            }
             failure = nil
             checking = false
             phase = .downloading(0)
@@ -108,7 +119,7 @@ final class JapaneseReaderModel: ObservableObject {
                     self.phase = received == total ? .installing : .downloading(received)
                 }
             }
-            // Cancellation after the atomic swap stops the song action, not publication.
+            // Cancellation after the atomic swap stops opt-in, not publication.
             localModel = .verified(folder)
             try Task.checkCancellation()
             return folder
@@ -171,6 +182,7 @@ final class JapaneseReaderModel: ObservableObject {
             if let local = try? await store.localModel(manifest) { localModel = local }
             failure = localModel == .missing ? nil : .removal
         }
+        if !installed { readerUnavailable.send() }
     }
 }
 
@@ -179,7 +191,8 @@ final class JapaneseReaderModel: ObservableObject {
 struct JapaneseReaderControls: View {
     let offline: Bool
     @ObservedObject private var model = JapaneseReaderModel.shared
-    @State private var showConsent = false
+    private let preference = JapaneseReadingPreference.shared
+    @State private var consent: JapaneseReadingPreference.Download?
     @State private var showRemoval = false
 
     init(offline: Bool) { self.offline = offline }
@@ -200,6 +213,18 @@ struct JapaneseReaderControls: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("japanese-reader-status")
                 Divider()
+                JapaneseReadingToggle(preference: preference) { consent = .turnOn }
+                    .font(.body)
+                    .toggleStyle(SettingsSwitchStyle())
+                    .frame(minHeight: 44)
+                    .opacity(preference.pendingDownload == nil ? 1 : 0.45)
+                Text("Applies to all songs. Readings marked in the lyrics stay visible.")
+                    .font(.footnote)
+                    .foregroundStyle(WharfColor.mutedForeground)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
+                Divider()
                 actions
                 ReaderCreditsLink(version: pin.version)
             }
@@ -208,20 +233,24 @@ struct JapaneseReaderControls: View {
             .padding(.bottom, 6)
             .wharfCard()
             .task { await model.refresh() }
-            .sheet(isPresented: $showConsent) {
-                JapaneseReaderConsent(forSong: false) {
-                    Task { _ = try? await model.requireModel(allowDownload: true) }
-                }
+            .sheet(item: $consent) { action in
+                JapaneseReaderConsent(action: action, preference: preference)
             }
             .confirmationDialog("Remove Japanese Readings Model?", isPresented: $showRemoval, titleVisibility: .visible) {
                 Button("Remove Model", role: .destructive) { Task { await model.remove() } }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This removes the model, not your saved lyrics or the readings included in them.")
+                if preference.enabled {
+                    Text("This turns off suggestions for all songs. Your saved lyrics and marked readings won’t change.")
+                } else {
+                    Text("This removes the model, not your saved lyrics or the readings included in them.")
+                }
             }
             .onChange(of: model.busy) { _, busy in if busy { showRemoval = false } }
             .onChange(of: model.failure) { _, _ in
-                if let issue { AccessibilityNotification.Announcement(issue.message).post() }
+                if let issue, issue == .removal || preference.pendingDownload != nil || preference.setupIssue != nil {
+                    AccessibilityNotification.Announcement(issue.message).post()
+                }
             }
         }
     }
@@ -240,7 +269,7 @@ struct JapaneseReaderControls: View {
             if model.installed {
                 Text("Installed · \(total, format: .byteCount(style: .file))")
             } else if issue == nil {
-                Text("Not Installed · \(total, format: .byteCount(style: .file))")
+                Text("Not Installed")
             }
             if let issue { Text(issue.message).foregroundStyle(WharfColor.error) }
         }
@@ -249,14 +278,18 @@ struct JapaneseReaderControls: View {
     @ViewBuilder private var actions: some View {
         switch model.phase {
         case .downloading, .installing:
-            row("Cancel") { model.cancel() }
-                .accessibilityLabel("Cancel Japanese Readings Installation")
+            row("Cancel", label: model.cancelLabel) {
+                if preference.pendingDownload != nil { preference.turnOff() } else { model.cancel() }
+            }
         case .idle where !model.busy && !model.checking:
             if model.failure == .check {
                 row("Try Again") { Task { await model.refresh() } }
             } else {
                 if !model.installed {
-                    row(downloadTitle) { showConsent = true }
+                    if preference.setupIssue != nil, issue != nil {
+                        row("Try Again", identifier: "japanese-reader-retry") { consent = .turnOn }
+                    }
+                    row("Download Model") { consent = .modelOnly }
                 }
                 if model.installed || model.canReclaim {
                     row(model.failure == .removal ? "Try Again" : "Remove Model", role: .destructive) { showRemoval = true }
@@ -266,21 +299,16 @@ struct JapaneseReaderControls: View {
         }
     }
 
-    private var downloadTitle: LocalizedStringKey {
-        switch model.failure {
-        case .verification: "Download Again"
-        case .offline, .download, .installation, .space: "Try Again"
-        default: "Download Model"
-        }
-    }
-
-    private func row(_ title: LocalizedStringKey, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
+    private func row(_ title: LocalizedStringKey, role: ButtonRole? = nil,
+                     label: LocalizedStringKey? = nil, identifier: String = "japanese-reader-action",
+                     action: @escaping () -> Void) -> some View {
         VStack(spacing: 0) {
             Button(role: role, action: action) {
                 Text(title).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }
             .buttonStyle(.wharfRowAction)
-            .accessibilityIdentifier(role == .destructive ? "japanese-reader-remove" : "japanese-reader-action")
+            .accessibilityLabel(label ?? title)
+            .accessibilityIdentifier(role == .destructive ? "japanese-reader-remove" : identifier)
             Divider()
         }
     }
@@ -289,8 +317,8 @@ struct JapaneseReaderControls: View {
 // MARK: - Consent and bundled attribution
 
 struct JapaneseReaderConsent: View {
-    let forSong: Bool
-    let onConfirm: () -> Void
+    let action: JapaneseReadingPreference.Download
+    let preference: JapaneseReadingPreference
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var scheme
@@ -298,9 +326,9 @@ struct JapaneseReaderConsent: View {
     @State private var ready = false
     private let model = JapaneseReaderModel.shared
 
-    init(forSong: Bool, onConfirm: @escaping () -> Void) {
-        self.forSong = forSong
-        self.onConfirm = onConfirm
+    init(action: JapaneseReadingPreference.Download, preference: JapaneseReadingPreference) {
+        self.action = action
+        self.preference = preference
     }
 
     var body: some View {
@@ -332,11 +360,11 @@ struct JapaneseReaderConsent: View {
                         Task { await checkSpace() }
                     } else {
                         dismiss()
-                        onConfirm()
+                        preference.confirmDownload(action)
                     }
                 } label: {
                     if shortfall != nil { Text("Try Again") }
-                    else if forSong { Text("Download and Suggest") }
+                    else if action == .turnOn { Text("Download and Turn On") }
                     else { Text("Download Model") }
                 }
                 .buttonStyle(.wharfPrimary)

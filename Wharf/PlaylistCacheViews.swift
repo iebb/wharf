@@ -29,7 +29,9 @@ struct PlaylistCacheNote: View {
         switch model.localPlaylists.musicCache.status(for: track) {
         case .ready:
             Text("Ready to Play Offline")
-        case .waiting, .caching:
+        case .waiting:
+            Text("Queued")
+        case .caching:
             Text("Caching…")
         case .off:
             Text("Music Cache is off. You can still add this track to the playlist.")
@@ -75,7 +77,7 @@ struct PlaylistSongStatus {
         case .ready:
             title = String(localized: "Ready to Play Offline")
         case .waiting:
-            title = String(localized: "Caching…")
+            title = String(localized: "Queued")
             action = .cancel
         case .caching(let fraction):
             if let fraction {
@@ -101,16 +103,23 @@ struct PlaylistSongStatus {
                 detail = String(localized: "The track is still in your playlist.")
             } else { title = String(localized: "Not Cached") }
             let canRetry = cache.canRetry(track)
-            guard failed || canRetry else { return }
+            // Saved rows don't retain a live export request. Never reconstruct
+            // one, or suggest a transfer for a masked or unsupported source.
+            let file = track.resolve(in: model)?.file
+            let suggestSource = !failed && !canRetry && playable == true && !model.offline
+                && file?.telegramSource != nil && file.map { TelegramMusicSave.supportsName($0.name) } == true
+            guard failed || canRetry || suggestSource else { return }
             let limit = model.offlinePlayback.limitBytes
             if model.offlinePlayback.loadFailed {
                 reason = String(localized: "Couldn’t Load Cached Music")
                 action = .storage
-            } else if let bytes = track.resolve(in: model)?.file.size, bytes > limit {
+            } else if let bytes = file?.size, bytes > limit {
                 reason = String(localized: "This track is larger than your \(PlaybackCacheLimit.formattedBytes(limit)) music cache limit.")
                 if PlaybackCacheLimit.choices.contains(where: { $0 >= bytes }) { action = .storage }
             } else if canRetry {
                 action = failed ? .retry : .cache
+            } else if suggestSource {
+                detail = String(localized: "In the original chat, open the track’s menu and choose Cache for Offline Playback if available.")
             }
         }
     }

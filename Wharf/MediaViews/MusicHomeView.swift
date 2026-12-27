@@ -314,7 +314,7 @@ private extension MusicHomeView {
 
     func transferAction(count: Int) -> some View {
         Button { editing = false; showTransfers = true } label: {
-            Label("Transfers", systemImage: "arrow.up.arrow.down").frame(minWidth: 44, minHeight: 44)
+            Label("Transfers", systemImage: "arrow.left.arrow.right").frame(minWidth: 44, minHeight: 44)
         }
         .accessibilityLabel(count > 0 ? Text("Transfers, \(count) active") : Text("Transfers"))
         .accessibilityIdentifier("music-transfers")

@@ -202,6 +202,42 @@ extension ConnectionFormFields {
     }
 }
 
+/// New forms are pushed, whereas Edit is the root of its own sheet. Keep
+/// native Back (and the pop gesture) until there's a draft to protect.
+struct ConnectionDraftGuard: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmDiscard = false
+    private let isNew: Bool
+    let dirty: Bool
+    var guardsBack: Bool { isNew && dirty }
+
+    init<Fields: Equatable>(isNew: Bool, original: Fields?, current: Fields) {
+        self.isNew = isNew
+        dirty = original.map { $0 != current } ?? false
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .navigationBarBackButtonHidden(guardsBack)
+            .interactiveDismissDisabled(dirty)
+            .toolbar {
+                if guardsBack {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Back", systemImage: "chevron.backward") { confirmDiscard = true }
+                    }
+                } else if !isNew {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { if dirty { confirmDiscard = true } else { dismiss() } }
+                    }
+                }
+            }
+            .confirmationDialog("Discard Changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("Discard Changes", role: .destructive) { dismiss() }
+                Button("Keep Editing", role: .cancel) {}
+            }
+    }
+}
+
 struct ConnectionFormView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -223,15 +259,12 @@ struct ConnectionFormView: View {
     @State private var keyReplaced = false
     @State private var hostKey = ""
     @State private var fingerprint = ""
-    @State private var testing = false
-    @State private var testMessage = ""
-    @State private var testOK = false
+    @State private var testStatus = ConnectionTestStatus()
     @State private var validation = ""
     @State private var showTrust = false
     @State private var trustChanged = false
     @State private var offeredFingerprint = ""
     @State private var offeredHostKey = ""
-    @State private var confirmDiscard = false
     @State private var chooseKey = false
     @State private var original: ConnectionFormFields?
 
@@ -241,8 +274,7 @@ struct ConnectionFormView: View {
                              password: password, passphrase: passphrase, keyReplaced: keyReplaced)
     }
 
-    /// Changed only after someone edits the form, not when load() fills it in.
-    private var dirty: Bool { original.map { $0 != fields } ?? false }
+    private var testing: Bool { testStatus.attempt != nil }
 
     var body: some View {
         Form {
@@ -333,11 +365,7 @@ struct ConnectionFormView: View {
                 }
                 .disabled(testing)
                 .accessibilityIdentifier("test-connection")
-                if !testMessage.isEmpty {
-                    Text(testMessage)
-                        .font(.footnote)
-                        .foregroundStyle(testOK ? WharfColor.mutedForeground : WharfColor.error)
-                }
+                if let result = testStatus.result { ConnectionTestFeedback(result: result) }
                 if !validation.isEmpty {
                     Text(validation)
                         .font(.footnote)
@@ -349,11 +377,6 @@ struct ConnectionFormView: View {
         .navigationTitle(existing == nil ? service.title : "Edit Connection")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if existing != nil {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { requestDismiss() }
-                }
-            }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") { save() }
                     .disabled(testing)
@@ -363,22 +386,13 @@ struct ConnectionFormView: View {
         .alert("Check Connection Details", isPresented: Binding(get: { !validation.isEmpty }, set: { if !$0 { validation = "" } })) {
             Button("OK", role: .cancel) { validation = "" }
         } message: { Text(validation) }
-        .onAppear(perform: load)
-        .onChange(of: address) { _, _ in invalidateTest() }
-        .onChange(of: password) { _, _ in invalidateTest() }
-        .onChange(of: user) { _, _ in invalidateTest() }
-        .onChange(of: portText) { _, _ in invalidateTest() }
-        .onChange(of: share) { _, _ in invalidateTest() }
-        .onChange(of: startFolder) { _, _ in invalidateTest() }
-        .onChange(of: guest) { _, _ in invalidateTest() }
-        .onChange(of: usesPrivateKey) { _, _ in invalidateTest() }
-        .onChange(of: passphrase) { _, _ in invalidateTest() }
-        .onChange(of: testMessage) { _, message in ConnectionTestAnnouncement.post(message) }
-        .interactiveDismissDisabled(dirty)
-        .confirmationDialog("Discard Changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
-            Button("Discard Changes", role: .destructive) { dismiss() }
-            Button("Keep Editing", role: .cancel) {}
+        .onAppear { if original == nil { load() } }
+        .onDisappear { testStatus.invalidate() }
+        .onChange(of: fields) { _, _ in testStatus.invalidate() }
+        .onChange(of: testStatus.result) { _, result in
+            if let result { ConnectionTestAnnouncement.post(result.announcement) }
         }
+        .modifier(ConnectionDraftGuard(isNew: existing == nil, original: original, current: fields))
         .fileImporter(isPresented: $chooseKey, allowedContentTypes: [.data, .item]) { result in
             guard let url = try? result.get() else { return }
             let accessing = url.startAccessingSecurityScopedResource()
@@ -388,7 +402,8 @@ struct ConnectionFormView: View {
                 keyChosen = true
                 keyReplaced = true
                 usesPrivateKey = true
-                testOK = false
+                // A second import doesn't change the keyReplaced flag.
+                testStatus.invalidate()
             }
         }
         .sheet(isPresented: $showTrust) {
@@ -432,15 +447,6 @@ struct ConnectionFormView: View {
         hostKey = existing.hostKey
         fingerprint = existing.fingerprint
         keyChosen = existing.usesPrivateKey
-    }
-
-    private func invalidateTest() {
-        testOK = false
-        if testMessage == "Connection Successful" { testMessage = "" }
-    }
-
-    private func requestDismiss() {
-        if dirty { confirmDiscard = true } else { dismiss() }
     }
 
     private func validatedPort() -> Int? {
@@ -514,23 +520,20 @@ struct ConnectionFormView: View {
 
     private func test() async {
         guard validate() else { return }
-        testing = true
-        testMessage = "Testing…"
-        testOK = false
-        defer { testing = false }
+        let attempt = testStatus.begin()
         if service == .sftp {
-            let probe = await probe()
+            let probe = await probe(attempt)
             if probe == .needsTrust || probe == .changed {
                 return
             }
             if probe == .failed { return }
         }
-        await listTest()
+        await listTest(attempt)
     }
 
     private enum ProbeResult { case ready, needsTrust, changed, failed }
 
-    private func probe() async -> ProbeResult {
+    private func probe(_ attempt: UUID) async -> ProbeResult {
         do {
             let response = try await EngineClient.call(EngineRequest(
                 op: "probe",
@@ -538,34 +541,34 @@ struct ConnectionFormView: View {
                 port: String(validatedPort() ?? 22),
                 trustedHostKey: hostKey.isEmpty ? nil : hostKey
             ))
+            guard testStatus.attempt == attempt else { return .failed }
             if let key = response.data?.hostKey { hostKey = key }
             if let value = response.data?.fingerprint { fingerprint = value }
             return .ready
         } catch let error as EngineFailure {
+            guard testStatus.attempt == attempt else { return .failed }
             offeredFingerprint = error.data?.fingerprint ?? ""
             offeredHostKey = error.data?.hostKey ?? ""
             if error.code == "fingerprint" || error.code == "fingerprint-changed" {
                 trustChanged = error.code == "fingerprint-changed"
                 showTrust = true
-                testMessage = ""
+                testStatus.invalidate()
                 return error.code == "fingerprint" ? .needsTrust : .changed
             }
-            testMessage = FileText.listing(error, name: name, isConnection: true).title
+            testStatus.fail(attempt, error: error, service: service)
             return .failed
         } catch {
-            testMessage = "Couldn't Load Files"
+            testStatus.fail(attempt, error: error, service: service)
             return .failed
         }
     }
 
     private func testAfterTrust() async {
-        testing = true
-        testMessage = "Testing…"
-        defer { testing = false }
-        await listTest()
+        let attempt = testStatus.begin()
+        await listTest(attempt)
     }
 
-    private func listTest() async {
+    private func listTest(_ attempt: UUID) async {
         let connection = draft()
         let savedPassword = existing.flatMap { KeychainStore.get(account: KeychainStore.passwordAccount($0.id)) } ?? ""
         let savedKey = existing.flatMap { KeychainStore.get(account: KeychainStore.keyAccount($0.id)) } ?? ""
@@ -597,18 +600,74 @@ struct ConnectionFormView: View {
         }
         do {
             _ = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: ""))
-            testOK = true
-            testMessage = "Connection Successful"
+            testStatus.succeed(attempt)
         } catch {
-            testOK = false
-            testMessage = FileText.listing(error, name: connection.name, isConnection: true).title
+            testStatus.fail(attempt, error: error, service: service)
         }
     }
 }
 
-/// Speaks a Test Connection result when it appears (spec §4.6). The result
-/// line stays on screen as before; progress ("Testing…") and a cleared
-/// result are not announced.
+/// Tie feedback to one test, not to a snapshot of the draft. An edit,
+/// dismissal or retest retires the previous attempt, including late replies.
+struct ConnectionTestStatus {
+    struct Result: Equatable {
+        // A retest can legitimately produce the same announcement again.
+        let attempt: UUID
+        let title: String
+        let recovery: String?
+        var announcement: String { [title, recovery].compactMap { $0 }.joined(separator: "\n") }
+    }
+
+    private(set) var attempt: UUID?
+    private(set) var result: Result?
+
+    mutating func begin() -> UUID {
+        let id = UUID()
+        attempt = id
+        result = nil
+        return id
+    }
+
+    mutating func invalidate() {
+        attempt = nil
+        result = nil
+    }
+
+    mutating func succeed(_ id: UUID) {
+        guard attempt == id else { return }
+        attempt = nil
+        result = Result(attempt: id, title: String(localized: "Connection Successful"), recovery: nil)
+    }
+
+    mutating func fail(_ id: UUID, error: Error, service: Service) {
+        guard attempt == id else { return }
+        attempt = nil
+        // Use only the curated title and message. `detail` can contain raw
+        // engine output; the service label keeps draft values out of speech.
+        let issue = FileText.listing(error, name: service.title, isConnection: true)
+        result = Result(attempt: id, title: issue.title, recovery: issue.message)
+    }
+}
+
+struct ConnectionTestFeedback: View {
+    let result: ConnectionTestStatus.Result
+
+    var body: some View {
+        if let recovery = result.recovery {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(result.title).font(.subheadline.weight(.semibold))
+                Text(recovery).font(.footnote)
+            }
+            .foregroundStyle(WharfColor.error)
+            .accessibilityElement(children: .combine)
+        } else {
+            Text(result.title).font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+        }
+    }
+}
+
+/// Speaks a Test Connection result when it appears (spec §4.6). Progress
+/// ("Testing…") and a cleared result are not announced.
 enum ConnectionTestAnnouncement {
     static func shouldAnnounce(_ message: String) -> Bool {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)

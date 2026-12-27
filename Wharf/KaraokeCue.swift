@@ -46,7 +46,13 @@ struct KaraokeCue {
         current = active
         next = upcoming
         anchor = active ?? upcoming ?? track.lines.last { !$0.text.isEmpty }
-        highlight = track.savedSync?.highlight(at: position).flatMap { $0.sequence == active?.id ? $0 : nil }
+        // Only the selected source and the winning line can light a word.
+        // Repeated text, and even duplicate timestamps, are different occurrences.
+        if let active, let index = track.lines.firstIndex(where: { $0.id == active.id }),
+           let timing = track.timing(at: index), timing.start <= position, position < timing.end,
+           let word = timing.words.first(where: { $0.start <= position && position < $0.end }) {
+            highlight = .init(sequence: active.id, word: word)
+        } else { highlight = nil }
     }
 
     private static func upcoming(in track: TrackLyrics, after position: Double) -> LyricLine? {

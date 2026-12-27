@@ -5,7 +5,7 @@ import Foundation
 /// One writer per app. The caller owns local access; this store never resolves a
 /// provider, requests a download, opens a security scope or writes to the source.
 actor SyncedLyricsStore {
-    enum Failure: Error, Equatable { case invalidSource, invalidLyrics, invalidAlignment, stale, corrupt, capacity }
+    enum Failure: Error, Equatable { case invalidSource, invalidLyrics, invalidAlignment, stale, corrupt, unsupportedFormat, capacity }
 
     /// Map HistoryFile.version exactly. Alternatively use the digest of *all*
     /// authorized local bytes under a retained lease, never sampled audio.
@@ -180,7 +180,7 @@ actor SyncedLyricsStore {
         guard bytes.prefix(32).elementsEqual(SHA256.hash(data: payload)),
               let saved = try? JSONDecoder().decode(Saved.self, from: payload),
               saved.key == key, saved.version.valid, saved.producer.valid else { throw Failure.corrupt }
-        guard saved.format == Self.format else { return nil }
+        guard saved.format == Self.format else { throw Failure.unsupportedFormat }
         do {
             try validate(saved.original)
             try validate(saved.alignment, for: saved.original)
@@ -470,19 +470,23 @@ actor SyncedLyricsStore {
 
     private func hasDirectory() throws -> Bool {
         guard directory.isFileURL, (directory.host ?? "").isEmpty else { throw Failure.invalidSource }
-        let manager = FileManager.default
-        guard manager.fileExists(atPath: directory.path) else { return false }
-        guard try manager.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory
-        else { throw Failure.corrupt }
-        return true
+        return try exists(directory, type: .typeDirectory)
     }
 
     private func exists(_ url: URL) throws -> Bool {
-        let manager = FileManager.default
-        guard try hasDirectory(), manager.fileExists(atPath: url.path) else { return false }
-        guard try manager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular
-        else { throw Failure.corrupt }
-        return true
+        try hasDirectory() && exists(url, type: .typeRegular)
+    }
+
+    // fileExists can also return false for an inaccessible entry. Only a
+    // confirmed absence permits the ordinary no-save lookup path.
+    private func exists(_ url: URL, type: FileAttributeType) throws -> Bool {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == type else { throw Failure.corrupt }
+            return true
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return false
+        }
     }
 
     private func encode(_ saved: Saved) throws -> Data {

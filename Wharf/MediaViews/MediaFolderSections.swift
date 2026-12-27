@@ -11,6 +11,11 @@ struct MediaSortState: Equatable {
 
     /// Tag-based music order needs every track's details.
     var needsAllTags: Bool { groupByAlbum || [.title, .artist, .album].contains(musicKey) }
+
+    /// Only app-local music may extend an existing tag fill as search changes.
+    func localTagFill(_ media: [EngineItem], kind: MediaKind, location: LocationRef, keepsIncomingOrder: Bool) -> [EngineItem] {
+        location == .local && kind == .music && !keepsIncomingOrder && needsAllTags ? media : []
+    }
 }
 
 enum MediaColor {
@@ -76,8 +81,35 @@ enum MediaOrdering {
         FolderGrid.chunks(section.items, columns: columns, section: "photos:" + section.id)
     }
 
+    static func photoRowID(for path: String, in sections: [PhotoSection], columns: Int) -> String? {
+        for section in sections {
+            for line in lines(section, columns: columns) where line.items.contains(where: { $0.path.utf8.elementsEqual(path.utf8) }) {
+                return line.id
+            }
+        }
+        return nil
+    }
+
+    /// Recompute the line from the current, filtered listing. The previous
+    /// width, month, and neighbors may all have changed while viewing.
+    static func photoReturnRow(_ file: FileRef, visible: [EngineItem], sort: MediaSortState,
+                               known: [String: MediaDetails], width: CGFloat) -> String? {
+        let media = visible.filter { MediaKind.of($0) == .photos }
+        guard file.handle == nil, file.musicScope?.isCurrent != false, media.contains(where: {
+            $0.path.utf8.elementsEqual(file.name.utf8) && $0.name.utf8.elementsEqual(file.name.utf8)
+                && ($0.hasSize ? $0.size : nil) == file.size && $0.modTime == file.modTime && $0.musicScope === file.musicScope
+        }) else { return nil }
+        return photoRowID(for: file.name, in: photos(media, sort: sort, known: known),
+                          columns: PhotoDensity.columns(width: width, level: sort.photoLevel))
+    }
+
+    struct AlbumKey: Hashable {
+        let name: String?
+        let albumArtist: String?
+    }
+
     struct AlbumGroup: Identifiable {
-        var id: String
+        var id: AlbumKey
         var album: String?
         var artist: String?
         var year: Int?
@@ -127,26 +159,45 @@ enum MediaOrdering {
     }
 
     static func albums(_ items: [EngineItem], sort: MediaSortState, known: [String: MediaDetails]) -> [AlbumGroup] {
-        var groups: [String: AlbumGroup] = [:]
+        var groups: [AlbumKey: AlbumGroup] = [:]
         for item in items {
-            let album = known[item.path]?.album
-            let id = album.map { "a:" + $0.lowercased() } ?? "unknown"
-            groups[id, default: AlbumGroup(id: id, album: album, tracks: [])].tracks.append(item)
+            let details = known[item.path]
+            let album = AudioTags.cleaned(details?.album)
+            // Track artists can vary across a compilation. An untitled album
+            // belongs to the catch-all even if an album artist is known.
+            let artist = album == nil ? nil : AudioTags.cleaned(details?.albumArtist)
+            let id = AlbumKey(name: album?.lowercased(), albumArtist: artist?.lowercased())
+            groups[id, default: AlbumGroup(id: id, album: album, artist: artist, tracks: [])].tracks.append(item)
         }
         let ascending = sort.musicKey != .album || sort.musicDirection == .ascending
         var result = groups.values.sorted { a, b in
-            compareOptional(a.album, b.album, ascending: ascending) ?? (a.id < b.id)
+            compareOptional(a.album, b.album, ascending: ascending)
+                ?? ((a.id.name ?? "", a.id.albumArtist ?? "") < (b.id.name ?? "", b.id.albumArtist ?? ""))
         }
         for index in result.indices {
             let tracks = result[index].tracks.sorted { a, b in
                 trackOrder(known[a.path], known[b.path]) ?? (a.name.localizedStandardCompare(b.name) == .orderedAscending)
             }
             result[index].tracks = tracks
-            let artists = Set(tracks.map { known[$0.path]?.albumArtist ?? known[$0.path]?.artist })
-            if artists.count == 1, let only = artists.first { result[index].artist = only }
+            guard result[index].album != nil else { continue }
+            if result[index].artist == nil {
+                let artists = Set(tracks.map { AudioTags.cleaned(known[$0.path]?.artist) })
+                if artists.count == 1, let only = artists.first { result[index].artist = only }
+            }
             result[index].year = tracks.lazy.compactMap { known[$0.path]?.year }.first
         }
         return result
+    }
+
+    /// The header and every row use the same filtered, displayed sequence.
+    static func music(_ media: [EngineItem], sort: MediaSortState, known: [String: MediaDetails],
+                      keepsIncomingOrder: Bool) -> (groups: [AlbumGroup]?, tracks: [EngineItem]) {
+        if keepsIncomingOrder { return (nil, media) }
+        if sort.groupByAlbum {
+            let groups = albums(media, sort: sort, known: known)
+            return (groups, groups.flatMap(\.tracks))
+        }
+        return (nil, tracks(media, sort: sort, known: known))
     }
 }
 
@@ -186,6 +237,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     let width: CGFloat
     @Binding var sort: MediaSortState
     var proxy: ScrollViewProxy?
+    var photoFocus: AccessibilityFocusState<String?>.Binding? = nil
     let selecting: Bool
     let isSelected: (EngineItem) -> Bool
     let toggle: (EngineItem) -> Void
@@ -198,7 +250,6 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
 
     @State private var pinchBase: CGFloat = 1
     @State private var visible = VisiblePhotos()
-    @State private var lastViewed: String?
 
     private var media: [EngineItem] { items.filter { MediaKind.of($0) == kind } }
     private var others: [EngineItem] { items.filter { MediaKind.of($0) != kind } }
@@ -206,6 +257,8 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     var body: some View {
         let media = media
         let _ = store.revision
+        // A visible row can finish after the folder fill skips its busy slot.
+        let _ = kind == .music && sort.needsAllTags && !keepsIncomingOrder ? store.musicRevision : nil
         Group {
             if media.isEmpty {
                 if handPicked && !others.isEmpty { noMatches }
@@ -221,33 +274,26 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
             otherItems
         }
         .onChange(of: sort.needsAllTags, initial: true) { _, needs in
-            // Tag order needs every track's details; read them in the background.
-            if needs && kind == .music && !keepsIncomingOrder { store.fill(media, kind: kind) }
+            // Don't expand provider work in response to search or arriving tags.
+            if needs && kind == .music && !keepsIncomingOrder && location != .local { store.fill(media, kind: kind) }
+        }
+        .onChange(of: sort.localTagFill(media, kind: kind, location: location, keepsIncomingOrder: keepsIncomingOrder), initial: true) { _, eligible in
+            if location == .local { store.fillLocalMusic(eligible) }
         }
         .onChange(of: sort.photoKey, initial: true) { _, key in
             // Month headers need every photo's capture date, not only the ones
             // scrolled into view, or a photo's month depends on what was read.
             if key == .date && kind == .photos && !keepsIncomingOrder { store.fill(media, kind: kind) }
         }
-        .onChange(of: galleryName) { _, name in
-            if let name { lastViewed = name }
-        }
-        .onChange(of: viewer.surface) { old, new in
-            viewerChanged(from: old, to: new, media: media)
-        }
     }
 
-    private var galleryName: String? {
-        guard let gallery = viewer.gallery, gallery.files.indices.contains(gallery.index) else { return nil }
-        return gallery.files[gallery.index].name
-    }
-
-    /// Closing the viewer shows the photo it ended on.
-    private func viewerChanged(from old: ViewerCenter.Surface?, to new: ViewerCenter.Surface?, media: [EngineItem]) {
-        guard kind == .photos, old == .images, new == nil, let lastViewed else { return }
-        guard let item = media.first(where: { $0.name == lastViewed }) else { return }
-        let id = photoRowID(for: item, in: media)
-        proxy?.scrollTo(id, anchor: .center)
+    /// Ordinary media rows own Open so the menu uses the same siblings as
+    /// the tap. Telegram supplies its own message actions, including Open.
+    @ViewBuilder private func rowActions(_ item: EngineItem, present: @escaping () -> Void) -> some View {
+        if !keepsIncomingOrder {
+            Button("Open", action: present)
+        }
+        actions(item)
     }
 
     // MARK: Photos
@@ -263,15 +309,6 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     /// Photos moving between months (as capture dates arrive) never reuse a line.
     private func photoLines(_ section: MediaOrdering.PhotoSection, columns: Int) -> [FolderGrid.Line<EngineItem>] {
         MediaOrdering.lines(section, columns: columns)
-    }
-
-    private func photoRowID(for item: EngineItem, in media: [EngineItem]) -> String {
-        for section in photoSections(media) {
-            for line in photoLines(section, columns: columns) where line.items.contains(where: { $0.path == item.path }) {
-                return line.id
-            }
-        }
-        return ""
     }
 
     @ViewBuilder
@@ -310,21 +347,25 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
         .sensoryFeedback(.selection, trigger: sort.photoLevel)
     }
 
+    @ViewBuilder
     private func photoCell(_ item: EngineItem, side: CGFloat, ordered: [EngineItem]) -> some View {
-        Button {
-            if selecting { toggle(item) } else { open(item, ordered) }
+        let present = { open(item, ordered) }
+        let cell = Button {
+            if selecting { toggle(item) } else { present() }
         } label: {
             PhotoCell(item: item, slot: store.slot(for: item), side: side, level: sort.photoLevel,
                       selecting: selecting, selected: isSelected(item))
         }
         .buttonStyle(.plain)
-        .contextMenu { actions(item) }
+        .contextMenu { rowActions(item, present: present) }
         .accessibilityAddTraits(isSelected(item) ? [.isSelected] : [])
         .accessibilityAction(named: Text("Larger Thumbnails")) { setLevel(sort.photoLevel - 1, anchor: nil, ordered: ordered) }
         .accessibilityAction(named: Text("Smaller Thumbnails")) { setLevel(sort.photoLevel + 1, anchor: nil, ordered: ordered) }
         .onAppear { visible.paths.insert(item.path) }
         .onDisappear { visible.paths.remove(item.path) }
         .task(id: item.path) { await store.load(item, kind: .photos) }
+        if let photoFocus { cell.accessibilityFocused(photoFocus, equals: item.path) }
+        else { cell }
     }
 
     private func pinch(_ ordered: [EngineItem]) -> some Gesture {
@@ -351,8 +392,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
         let clamped = PhotoDensity.clamp(level)
         guard clamped != sort.photoLevel else { return }
         withAnimation(reduceMotion ? nil : .spring(duration: 0.25)) { sort.photoLevel = clamped }
-        if let anchor {
-            let id = photoRowID(for: anchor, in: ordered)
+        if let anchor, let id = MediaOrdering.photoRowID(for: anchor.path, in: photoSections(ordered), columns: columns) {
             DispatchQueue.main.async { proxy?.scrollTo(id, anchor: .center) }
         }
     }
@@ -373,13 +413,14 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
         ForEach(FolderGrid.chunks(media, columns: columns, section: "videos")) { line in
             HStack(alignment: .top, spacing: gap) {
                 ForEach(line.items) { item in
+                    let present = { open(item, media) }
                     Button {
-                        if selecting { toggle(item) } else { open(item, media) }
+                        if selecting { toggle(item) } else { present() }
                     } label: {
                         VideoCell(item: item, slot: store.slot(for: item), width: cell, selecting: selecting, selected: isSelected(item))
                     }
                     .buttonStyle(.plain)
-                    .contextMenu { actions(item) }
+                    .contextMenu { rowActions(item, present: present) }
                     .accessibilityAddTraits(isSelected(item) ? [.isSelected] : [])
                     .task(id: item.path) { await store.load(item, kind: .videos) }
                 }
@@ -395,19 +436,16 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
 
     @ViewBuilder
     private func music(_ media: [EngineItem]) -> some View {
-        let known = keepsIncomingOrder ? [:] : store.known
-        let tracks = keepsIncomingOrder ? media : MediaOrdering.tracks(media, sort: sort, known: known)
+        let order = MediaOrdering.music(media, sort: sort, known: store.known, keepsIncomingOrder: keepsIncomingOrder)
+        let tracks = order.tracks
         let columns = width >= 700 && !dynamicTypeSize.isAccessibilitySize
-        MusicHeader(count: media.count, countKnown: countKnown,
-                    playAll: { play(tracks) }, shuffle: { play(tracks.shuffled()) })
+        MusicHeader(tracks: tracks, countKnown: countKnown, selecting: selecting, play: play)
             .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 20, trailing: 20))
             .listRowSeparator(.hidden)
-        if sort.groupByAlbum && !keepsIncomingOrder {
-            let groups = MediaOrdering.albums(media, sort: sort, known: known)
-            let order = groups.flatMap(\.tracks)
+        if let groups = order.groups {
             ForEach(groups) { group in
                 Section {
-                    ForEach(group.tracks) { item in trackRow(item, queue: order, albumArtist: group.artist, grouped: true, columns: false) }
+                    ForEach(group.tracks) { item in trackRow(item, queue: tracks, albumArtist: group.artist, grouped: true, columns: false) }
                 } header: {
                     // Unknown Album is a catch-all, not a shared recording.
                     let artwork = group.album == nil ? nil : group.tracks.lazy.compactMap { store.slot(for: $0).thumbnail }.first
@@ -423,9 +461,10 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
     private func trackRow(_ item: EngineItem, queue: [EngineItem], albumArtist: String?, grouped: Bool, columns: Bool) -> some View {
         let source = TrackRowSource(file: FileRef(item, location: location, directory: directory), telegram: keepsIncomingOrder)
         let selected = selecting && isSelected(item)
+        let present = { open(item, queue) }
         return VStack(alignment: .leading, spacing: 0) {
             Button {
-                if selecting { toggle(item) } else { open(item, queue) }
+                if selecting { toggle(item) } else { present() }
             } label: {
                 PlaybackTrackRow(item: item, source: source, store: store,
                                  slot: keepsIncomingOrder ? nil : store.slot(for: item), grouped: grouped,
@@ -435,7 +474,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
             .buttonStyle(.plain)
             .contextMenu {
                 playlistActions(item, file: source.file)
-                actions(item)
+                rowActions(item, present: present)
             }
             .accessibilityActions {
                 playlistActions(item, file: source.file)
@@ -443,7 +482,7 @@ struct MediaFolderSections<OtherRow: View, Actions: View, Options: View>: View {
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 if !selecting {
-                    Button("Play", systemImage: "play.fill") { open(item, queue) }
+                    Button("Play", systemImage: "play.fill", action: present)
                         .tint(WharfColor.primaryAction)
                 }
             }
@@ -723,22 +762,27 @@ struct VideoCell: View {
 struct MusicHeader: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    let count: Int
+    let tracks: [EngineItem]
     let countKnown: Bool
-    let playAll: () -> Void
-    let shuffle: () -> Void
+    let selecting: Bool
+    let play: ([EngineItem]) -> Void
+
+    func playAll(shuffled: Bool = false) {
+        guard !selecting else { return }
+        play(shuffled ? tracks.shuffled() : tracks)
+    }
 
     var body: some View {
         let accent = MediaColor.accent(colorScheme)
         let buttons = Group {
-            Button(action: playAll) {
+            Button { playAll() } label: {
                 Label("Play All", systemImage: "play.fill").font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .foregroundStyle(.white)
                     // The same fill in Dark Mode: the lighter accent fails contrast under white.
                     .background(WharfColor.primaryAction, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            Button(action: shuffle) {
+            Button { playAll(shuffled: true) } label: {
                 Label("Shuffle", systemImage: "shuffle").font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .foregroundStyle(accent)
@@ -746,9 +790,11 @@ struct MusicHeader: View {
             }
         }
         .buttonStyle(.plain)
+        .disabled(selecting)
+        .opacity(selecting ? 0.5 : 1)
         VStack(alignment: .leading, spacing: 16) {
             if countKnown {
-                Text(count == 1 ? LocalizedStringKey("1 track") : "\(count) tracks").font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
+                Text(tracks.count == 1 ? LocalizedStringKey("1 track") : "\(tracks.count) tracks").font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
             }
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(spacing: 12) { buttons }
@@ -831,7 +877,7 @@ struct TrackRow: View {
             Group {
                 if buffering { ProgressView().controlSize(.small) }
                 else {
-                    Image(systemName: playing ? "waveform" : "speaker.wave.2.fill")
+                    Image(systemName: PlaybackIndicator.symbol(playing: playing))
                 }
             }
             .foregroundStyle(MediaColor.accent(colorScheme))

@@ -77,6 +77,16 @@ def main():
         raise TimeoutError("transfer")
 
     original = src.read_bytes()
+    # Route checks must not need a host, credentials, or even a job ID.
+    remote_source, remote_target = {"kind": "sftp"}, {"kind": "smb"}
+    for source, target in ((local, remote_target), (remote_source, local),
+                           (remote_source, remote_target), (remote_source, remote_source)):
+        result = call({"op": "transferStart", "action": "move", "src": source, "dst": target,
+                       "srcPath": "payload.bin", "dstPath": "blocked.bin", "replace": False})
+        check(f"{source['kind']} to {target['kind']} move refused before dispatch",
+              result.get("ok") is False and result.get("code") == "move-unavailable" and
+              not (result.get("data") or {}).get("id") and src.read_bytes() == original and
+              not (root / "blocked.bin").exists())
     same_file = wait_job(call({"op":"transferStart", "action":"move", "src":local, "dst":local, "srcPath":"payload.bin", "dstPath":"payload.bin", "replace":True}))
     check("self move refused without deleting source", same_file.get("state") == "failed" and src.read_bytes() == original)
     alias = dict(local, root=str(root / "Folder"))
@@ -98,7 +108,11 @@ def main():
     check("rename collision refused", rename_conflict.get("code") == "exists" and (root / "Folder/renamed.bin").exists())
     spaced = call({"op":"mkdir", "spec":local, "path":" spaced "})
     check("filename whitespace preserved", spaced.get("ok") and (root / " spaced ").is_dir())
-    deleted = call({"op":"delete", "spec":local, "path":"Folder/renamed.bin", "isDir":False})
+    selected = (root / "Folder/renamed.bin").lstat()
+    seconds, nanos = divmod(selected.st_ctime_ns, 1_000_000_000)
+    deleted = call({"op":"delete", "spec":local, "path":"Folder/renamed.bin", "isDir":False,
+                    "expectedLocalDelete":{"device":selected.st_dev, "inode":selected.st_ino,
+                                           "changedSeconds":seconds, "changedNanoseconds":nanos}})
     check("delete affects only selected item", deleted.get("ok") and not (root / "Folder/renamed.bin").exists() and conflict_file.read_bytes() == original)
 
     # Move keeps the source until destination success and source deletion.

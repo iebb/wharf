@@ -6,6 +6,7 @@ import UIKit
 @MainActor struct MVPrintedLine {
     struct Token {
         let span: NSRange
+        let separator: String
         let end: Double?
         let word: MVPrintWord
     }
@@ -13,9 +14,8 @@ import UIKit
     let tokens: [Token]
 
     init(lyric: LyricWordText, theme: Int, cues: [LyricMVCue.Interval], readingSize: CGFloat) {
-        let source = lyric.source as NSString
         let units = LyricMVPages.words(lyric, groups: cues.map(\.range))
-        let visible = units.map(\.text).joined()
+        let visible = units.map { $0.separator + $0.text }.joined()
         let japanese = visible.contains(where: LyricMVPages.upright)
         self.japanese = japanese
         let font = MVPrintFonts.face(theme: theme, text: visible, japanese: japanese)
@@ -30,19 +30,12 @@ import UIKit
             let timing = cues.first { NSIntersectionRange(span, $0.range).length > 0 }
             let readings = lyric.ruby.filter { NSIntersectionRange(span, $0.base).length > 0 }
             let reading = readings.map(\.reading).joined(separator: " ")
-            // Preserve inner spaces in a single saved phrase; don't drop a
-            // letter if a valid saved group crosses a lexical word boundary.
-            var text = unit.text
-            if readings.isEmpty {
-                text = source.substring(with: span).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            guard !text.isEmpty else { continue }
             let start = timing.map { ($0.start - base) / length } ?? Double(i) / Double(units.count)
             let end = timing.map { ($0.end - base) / length } ?? Double(i+1) / Double(units.count)
-            let word = MVPrintWord(text: text, reading: reading.isEmpty ? nil : reading, font: font, heavy: heavy,
+            let word = MVPrintWord(text: unit.text, reading: reading.isEmpty ? nil : reading, font: font, heavy: heavy,
                                    duration: CGFloat(timing.map { $0.end - $0.start } ?? 1),
                                    start: CGFloat(start), end: CGFloat(end), past: false, minReading: readingSize, theme: theme)
-            tokens.append(Token(span: span, end: timing?.end, word: word))
+            tokens.append(Token(span: span, separator: unit.separator, end: timing?.end, word: word))
         }
         self.tokens = tokens
     }

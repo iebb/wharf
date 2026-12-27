@@ -60,8 +60,7 @@ enum ShareInbox {
         // current account for a previously attempted file.
         for record in ShareHandoff.records(in: inbox) where accepts(record.destination, model: model) {
             for entry in record.entries where entry.started && entry.stopCleared != true {
-                let path = record.id.uuidString + "/" + entry.file
-                if !model.transfers.contains(where: { $0.source == .shareInbox && $0.sourcePath.utf8.elementsEqual(path.utf8) }) {
+                if receipt(for: entry, in: record, model: model) == nil {
                     model.noteShareFailure(name: entry.file, record: record, error: recoveryFailure(entry.stopCode))
                 }
             }
@@ -101,6 +100,18 @@ enum ShareInbox {
         !destination.kind.isSampleFixture && !model.isSampleFixture(destination.location)
     }
 
+    /// Both recovery and cleanup need the exact send. A completed transfer
+    /// from the same staged file to another chat is not its receipt.
+    private static func receipt(for entry: ShareHandoff.Entry, in record: ShareHandoff, model: AppModel) -> TransferJob? {
+        let path = record.id.uuidString + "/" + entry.file
+        return model.transfers.first {
+            $0.action == "copy" && $0.source == .shareInbox && $0.sourcePath.utf8.elementsEqual(path.utf8)
+                && $0.destination == record.destination.location
+                && $0.destinationDirectory.utf8.elementsEqual(record.destination.path.utf8)
+                && $0.destinationName.utf8.elementsEqual(entry.file.utf8)
+        }
+    }
+
     /// An in-progress loop owns a mutable copy of its record across awaits.
     /// Don't prune it underneath that loop or discard the only confirmation.
     static func settleBeforeClear(_ model: AppModel) -> Bool {
@@ -126,11 +137,7 @@ enum ShareInbox {
             for index in record.entries.indices {
                 let entry = record.entries[index]
                 guard entry.started, DownloadDestination.isComponent(entry.file) else { continue }
-                let path = record.id.uuidString + "/" + entry.file
-                guard let job = model.transfers.first(where: {
-                    $0.source == .shareInbox && $0.sourcePath.utf8.elementsEqual(path.utf8)
-                    && $0.destination == record.destination.location && $0.destinationDirectory == record.destination.path
-                }) else { continue }
+                guard let job = receipt(for: entry, in: record, model: model) else { continue }
                 if job.state == "completed" {
                     finished.append(entry)
                 } else if job.state == "failed" {

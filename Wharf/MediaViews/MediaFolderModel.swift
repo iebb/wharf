@@ -135,6 +135,15 @@ enum FolderPresentation: Equatable, Sendable {
     }
 
     var mediaKind: MediaKind? { if case .media(let kind) = self { kind } else { nil } }
+
+    /// Only the file grid falls back to List. Never rewrite the saved choice.
+    func effective(accessibilitySize: Bool) -> Self {
+        accessibilitySize && self == .grid ? .list : self
+    }
+
+    func forcedListNote(accessibilitySize: Bool) -> String? {
+        effective(accessibilitySize: accessibilitySize) != self ? String(localized: "Using List at this text size.") : nil
+    }
 }
 
 enum MediaClassifier {
@@ -234,12 +243,12 @@ enum DirectoryView {
 
     /// List at accessibility text sizes; the saved choice is kept.
     static func effective(saved: FolderViewChoice, accessibilitySize: Bool) -> FolderViewChoice {
-        accessibilitySize ? .list : allowed(saved)
+        FolderPresentation(allowed(saved), fallback: .list).effective(accessibilitySize: accessibilitySize).choice
     }
 
     /// "Using List at this text size." only when the view shown isn't the one saved.
     static func forcedListNote(saved: FolderViewChoice, accessibilitySize: Bool) -> String? {
-        effective(saved: saved, accessibilitySize: accessibilitySize) != allowed(saved) ? String(localized: "Using List at this text size.") : nil
+        FolderPresentation(allowed(saved), fallback: .list).forcedListNote(accessibilitySize: accessibilitySize)
     }
 }
 

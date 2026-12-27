@@ -1,13 +1,53 @@
 import SwiftUI
 
+/// The clear belongs to the cache, not the current Settings layout or sheet lifetime.
+@MainActor @Observable
+final class MediaStorageState {
+    static let shared = MediaStorageState(cache: .shared)
+
+    private let cache: MediaDetailsCache
+    private let readSize: @MainActor (MediaDetailsCache) async -> Int64
+    private var measurement: UUID?
+    private(set) var size: Int64?
+    private(set) var isClearing = false
+
+    init(cache: MediaDetailsCache, readSize: @escaping @MainActor (MediaDetailsCache) async -> Int64 = { cache in
+        await Task.detached(priority: .utility) { cache.totalBytes }.value
+    }) {
+        self.cache = cache
+        self.readSize = readSize
+    }
+
+    func refresh() async {
+        guard !isClearing else { return }
+        let request = UUID()
+        measurement = request
+        let bytes = await readSize(cache)
+        guard !Task.isCancelled, measurement == request else { return }
+        size = bytes
+    }
+
+    @discardableResult
+    func clear(clearImages: () -> Void) -> Task<Void, Never>? {
+        guard !isClearing else { return nil }
+        isClearing = true
+        measurement = nil // An earlier size read must not overwrite the post-clear result.
+        clearImages()
+        return Task { [cache] in
+            await Task.detached(priority: .userInitiated) { cache.clear() }.value
+            size = await readSize(cache)
+            isClearing = false
+        }
+    }
+}
+
 /// Settings → Storage: the on-device thumbnails and track details.
 struct MediaStorageSection: View {
     @EnvironmentObject private var model: AppModel
-    var cache: MediaDetailsCache = .shared
+    var storage: MediaStorageState = .shared
     /// Beside the label in the one-column sheet; under it when the card is narrow.
     var sizeBeside = true
     var footerInside = false
-    @State private var size: Int64?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -15,39 +55,48 @@ struct MediaStorageSection: View {
             sizeRow
             settingsSeparator()
             Button {
-                model.telegramCache.clearImages()
-                let cache = cache
-                Task {
-                    await Task.detached(priority: .userInitiated) { cache.clear() }.value
-                    await measure()
-                }
+                storage.clear { model.telegramCache.clearImages() }
             } label: {
-                Text("Clear Thumbnails")
-                    .font(.body)
-                    .foregroundStyle(WharfColor.accent)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                HStack {
+                    if storage.isClearing {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text("Clearing Thumbnails…")
+                    } else {
+                        Text("Clear Thumbnails")
+                    }
+                }
+                .font(.body)
+                .foregroundStyle(storage.isClearing ? WharfColor.mutedForeground : WharfColor.accent)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(storage.isClearing)
             .accessibilityIdentifier("clear-thumbnails")
             if footerInside {
-                Text("Wharf keeps thumbnails, artwork and track details from your files on this device so it doesn't have to read them again. Clearing them doesn't change your files.")
-                    .font(.footnote)
-                    .foregroundStyle(WharfColor.mutedForeground)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
+                Self.footer
                     .padding(.top, 12)
                     .padding(.bottom, 16)
             }
         }
-        .task { await measure() }
+        .task { await storage.refresh() }
+    }
+
+    static var footer: some View {
+        Text("This clears cached thumbnails, artwork and track details on this device, including Telegram thumbnails and covers. Your files and offline copies aren’t affected.")
+            .font(.footnote)
+            .foregroundStyle(WharfColor.mutedForeground)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
     }
 
     @ViewBuilder
     private var sizeRow: some View {
-        let value = size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
+        let value = storage.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
         if sizeBeside {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text("Thumbnails and Track Details").font(.body).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
@@ -67,11 +116,6 @@ struct MediaStorageSection: View {
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .accessibilityElement(children: .combine)
         }
-    }
-
-    private func measure() async {
-        let cache = cache
-        size = await Task.detached(priority: .utility) { cache.totalBytes }.value
     }
 }
 

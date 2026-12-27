@@ -101,6 +101,11 @@ type request struct {
 	Host           string `json:"host"`
 	Port           string `json:"port"`
 	TrustedHostKey string `json:"trustedHostKey"`
+
+	ExpectedLocalDelete     *localDeleteIdentity `json:"expectedLocalDelete"`
+	ExpectedMoveFile        *approvedLocalFile   `json:"expectedMoveFile"`
+	ExpectedReplacementFile *approvedLocalFile   `json:"expectedReplacementFile"`
+
 	// Text editor reads and writes. Data is base64.
 	Data       string       `json:"data"`
 	MaxBytes   int64        `json:"maxBytes"`
@@ -189,6 +194,11 @@ func Call(raw string) string {
 		return mkdir(req)
 	case "rename":
 		return rename(req)
+	case "localDirectoryStamp":
+		if req.Spec == nil || req.Spec.Kind != "local" || !req.IsDir || req.ExpectedLocalDelete == nil || req.ExpectedLocalDelete.Inode == 0 {
+			return fail("changed", "", nil)
+		}
+		return okData(map[string]any{"id": req.ExpectedLocalDelete.directoryStamp()})
 	case "delete":
 		return deletePath(req)
 	case "stat":
@@ -364,6 +374,12 @@ func rename(req request) string {
 	if exists {
 		return fail("exists", "An item with that name already exists here.", nil)
 	}
+	changed, err := mutationAncestors(*req.Spec, from, to)
+	if err != nil {
+		code, msg := classify(err, secrets)
+		return fail(code, msg, nil)
+	}
+	defer changed.retire() // a partial rename can also change the subtree
 	if req.IsDir {
 		err = operations.DirMove(ctx, f, from, to)
 	} else {
@@ -398,15 +414,33 @@ func deletePath(req request) string {
 	if err != nil {
 		return fail("other", "Enter a name this location allows.", nil)
 	}
+	var obj fs.Object
+	if !req.IsDir {
+		obj, err = f.NewObject(ctx, remote)
+		if err != nil {
+			code, msg := classify(err, secrets)
+			return fail(code, msg, nil)
+		}
+	}
+	changed, err := mutationAncestors(*req.Spec, remote)
+	if err != nil {
+		code, msg := classify(err, secrets)
+		return fail(code, msg, nil)
+	}
+	// A Move holding mutationMu can publish a new occupant after Swift's
+	// confirmation check. Never refresh that consent from the queued path.
+	if !req.ExpectedLocalDelete.matches(*req.Spec, remote, req.IsDir) {
+		return fail("changed", "", nil)
+	}
+	if req.IsDir && req.ExpectedLocalDelete != nil {
+		id := req.ExpectedLocalDelete
+		changed = append(changed, directoryKey{id.Device, id.Inode})
+	}
+	defer changed.retire() // includes a partial purge
 	if req.IsDir {
 		err = operations.Purge(ctx, f, remote)
 	} else {
-		obj, objErr := f.NewObject(ctx, remote)
-		if objErr != nil {
-			err = objErr
-		} else {
-			err = obj.Remove(ctx)
-		}
+		err = obj.Remove(ctx)
 	}
 	if err != nil {
 		code, msg := classify(err, secrets)
@@ -521,7 +555,13 @@ func writeText(req request) string {
 		if req.Spec.Root == "" {
 			return fail("other", "local folder is missing", nil)
 		}
-		result, err := saveLocal(filepath.Join(req.Spec.Root, filepath.FromSlash(remote)), save)
+		target := filepath.Join(req.Spec.Root, filepath.FromSlash(remote))
+		changed, err := localAncestors(target)
+		if err != nil {
+			return saveFailure(err, nil)
+		}
+		defer changed.retire() // the post-commit stat can fail after publication
+		result, err := saveLocal(target, save)
 		if err != nil {
 			return saveFailure(err, nil)
 		}
@@ -593,14 +633,30 @@ func simple(req request, fn func(context.Context, fs.Fs, string) error) string {
 	if err != nil {
 		return fail("other", "Enter a name this location allows.", nil)
 	}
+	changed, err := mutationAncestors(*req.Spec, remote)
+	if err != nil {
+		code, msg := classify(err, secrets)
+		return fail(code, msg, nil)
+	}
 	if err = fn(ctx, f, remote); err != nil {
 		code, msg := classify(err, secrets)
 		return fail(code, msg, nil)
 	}
+	changed.retire()
 	return okData(map[string]any{})
 }
 
+// A remote path identifies neither the object to remove nor the bytes at
+// the destination. This applies even within one account or share. Decide
+// before admission, without opening either backend or starting a job.
+func moveAvailable(src, dst *spec) bool {
+	return src != nil && dst != nil && src.Kind == "local" && dst.Kind == "local" && src.Root != "" && dst.Root != ""
+}
+
 func transferStart(req request) string {
+	if req.Action == "move" && !moveAvailable(req.Src, req.Dst) {
+		return fail("move-unavailable", errMoveUnavailable.Error(), nil)
+	}
 	if req.Src == nil || req.Dst == nil {
 		return fail("other", "missing location", nil)
 	}
@@ -614,6 +670,11 @@ func transferStart(req request) string {
 	dstPath, err := cleanRemote(req.DstPath)
 	if err != nil {
 		return fail("other", "Enter a name this location allows.", nil)
+	}
+	files := admitLocal(*req.Src, *req.Dst, srcPath, dstPath)
+	if (req.ExpectedMoveFile != nil && (req.Action != "move" || !req.ExpectedMoveFile.matches(files.src))) ||
+		(req.ExpectedReplacementFile != nil && (!req.Replace || !req.ExpectedReplacementFile.matches(files.dst))) {
+		return fail("changed", "", nil)
 	}
 	idBytes := make([]byte, 8)
 	if _, err = rand.Read(idBytes); err != nil {
@@ -629,7 +690,7 @@ func transferStart(req request) string {
 		state:      "waiting",
 		resumes:    false,
 		background: false,
-		admission:  admitLocal(*req.Src, *req.Dst, srcPath, dstPath),
+		admission:  files,
 	}
 	transfersMu.Lock()
 	transfers[id] = tr
@@ -647,11 +708,23 @@ var checkAfterCopy func()
 // checkStagedCopy lets tests simulate changes before a local copy is published.
 var checkStagedCopy func(string)
 
+// Tests substitute disposable local filesystems and inject removal outcomes.
+var openTransferFs = openFs
+var removeMoveSource = func(ctx context.Context, obj fs.Object) error { return obj.Remove(ctx) }
+
 func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, replace bool) {
 	files := tr.admission
 	tr.admission = nil // completed status entries need not retain local paths
+	if tr.action == "move" && !moveAvailable(&srcSpec, &dstSpec) {
+		finishErr(tr, nil, errMoveUnavailable)
+		return
+	}
 	if files == nil {
 		files = admitLocal(srcSpec, dstSpec, srcPath, dstPath)
+	}
+	if tr.action == "move" && files.err == nil && files.src.name == "" {
+		finishErr(tr, nil, errMoveUnavailable)
+		return
 	}
 	mutationMu.Lock()
 	defer mutationMu.Unlock()
@@ -668,7 +741,9 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 			tr.mu.Lock()
 			tr.sampleBytesLocked()
 			tr.stats = nil
-			if tr.state == "waiting" || tr.state == "copying" || tr.state == "moving" {
+			if tr.state == "moving" {
+				tr.failRemovalLocked()
+			} else if tr.state == "waiting" || tr.state == "copying" {
 				tr.state = "failed"
 				tr.code = "other"
 				tr.errText = "couldn't finish the transfer"
@@ -698,12 +773,12 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	ci.CheckSum = false
 	ctx = accounting.WithStatsGroup(ctx, "wharf-"+tr.id)
 
-	srcFs, secrets, err := openFs(ctx, srcSpec)
+	srcFs, secrets, err := openTransferFs(ctx, srcSpec)
 	if err != nil {
 		finishWithoutWrite(secrets, err)
 		return
 	}
-	dstFs, dstSecrets, err := openFs(ctx, dstSpec)
+	dstFs, dstSecrets, err := openTransferFs(ctx, dstSpec)
 	secrets = append(secrets, dstSecrets...)
 	if err != nil {
 		finishWithoutWrite(secrets, err)
@@ -774,7 +849,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	if files.dst.name != "" {
 		err = files.stage(ctx, dstFs, dstPath, srcObj, tr.action == "move")
 	} else {
-		_, err = operations.Copy(ctx, dstFs, dstObj, dstPath, srcObj)
+		dstObj, err = operations.Copy(ctx, dstFs, dstObj, dstPath, srcObj)
 	}
 	if err == nil && checkAfterCopy != nil {
 		checkAfterCopy()
@@ -799,23 +874,25 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		return
 	}
 	if tr.action == "move" {
-		// Finish any full-file local reads before confirming the remote.
-		// Otherwise a slow source re-read can leave a stale remote result
-		// authorizing removal of the only remaining copy.
+		// Finish full-file reads before the final identity checks.
 		if err := files.verifyMove(ctx); err != nil {
 			finishWithoutWrite(secrets, err)
 			return
 		}
 		if files.dst.name == "" {
 			destination, verifyErr := dstFs.NewObject(ctx, dstPath)
+			if verifyErr == nil {
+				verifyErr = files.verifyUpload(ctx, dstObj, destination)
+			}
 			if verifyErr != nil {
 				finishWithoutWrite(secrets, verifyErr)
 				return
 			}
-			if total >= 0 && destination.Size() != total {
-				finishErr(tr, secrets, errors.New("The destination size could not be confirmed. The original was kept."))
-				return
-			}
+		}
+		removed, err := localAncestors(files.src.name)
+		if err != nil {
+			finishWithoutWrite(secrets, err)
+			return
 		}
 		tr.mu.Lock()
 		if tr.ctx.Err() != nil {
@@ -833,20 +910,24 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 			finishWithoutWrite(secrets, err)
 			return
 		}
+		// No poll after dispatch may report the pre-removal observation.
 		tr.state = "moving"
+		tr.sourceKnown, tr.sourceOK = false, false
 		tr.mu.Unlock()
 		delCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		delErr := srcObj.Remove(delCtx)
-		cancel()
-		recordOutcome(tr, srcFs, dstFs, srcPath, dstPath, before)
-		if delErr != nil {
+		// A Delete can also be approved while the published copy is being
+		// checked. Retire both chains before mutationMu unlocks, even when
+		// removal fails or an adapter panics and the result is unknown.
+		defer removed.retire()
+		defer files.published.retire()
+		defer cancel()
+		if err := removeMoveSource(delCtx, srcObj); err != nil {
 			tr.mu.Lock()
-			tr.state = "failed"
-			tr.code = "source-delete"
-			tr.errText = scrub(delErr.Error(), secrets)
+			tr.failRemovalLocked()
 			tr.mu.Unlock()
 			return
 		}
+		recordOutcome(tr, srcFs, dstFs, srcPath, dstPath, before)
 	}
 	tr.mu.Lock()
 	tr.state = "completed"
@@ -855,6 +936,15 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		tr.bytes = tr.total
 	}
 	tr.mu.Unlock()
+}
+
+// An error after dispatch cannot establish whether the original survived.
+// source-delete with sourcePresent: null maps to Move Not Confirmed.
+func (tr *transfer) failRemovalLocked() {
+	tr.state = "failed"
+	tr.code = "source-delete"
+	tr.errText = "Check both folders to see whether the original was removed."
+	tr.sourceKnown, tr.sourceOK = false, false
 }
 
 func recordOutcome(tr *transfer, srcFs, dstFs fs.Fs, srcPath, dstPath string, before map[string]bool) {
@@ -877,9 +967,10 @@ func recordOutcome(tr *transfer, srcFs, dstFs fs.Fs, srcPath, dstPath string, be
 		sort.Strings(created)
 	}
 	tr.mu.Lock()
-	tr.sourceKnown = sourceErr == nil
+	// Even after a successful Remove a new occupant can have the same name.
+	tr.sourceKnown = sourceErr == nil && (tr.state != "moving" || !sourceOK)
 	tr.destKnown = destErr == nil
-	tr.sourceOK = sourceOK
+	tr.sourceOK = tr.sourceKnown && sourceOK
 	tr.destExists = destExists
 	tr.destBytes = destBytes
 	tr.newNames = created
@@ -1249,6 +1340,10 @@ func classify(err error, secrets []string) (code, message string) {
 		return "name-too-long", err.Error()
 	case errVerifyTransfer:
 		return "verification-failed", err.Error()
+	case errMoveCopyUnverified:
+		return "move-copy-unverified", err.Error()
+	case errMoveUnavailable:
+		return "move-unavailable", err.Error()
 	}
 	if errors.Is(err, errFingerprintRequired) {
 		return "fingerprint", ""

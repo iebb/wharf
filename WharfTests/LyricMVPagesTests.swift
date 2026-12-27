@@ -23,6 +23,60 @@ import Testing
         #expect(LyricMVPanes(width: 550, division: seam) == nil)
     }
 
+    @Test func aCueStartingInTheGapKeepsItsOwnPageAndUTF16Range() throws {
+        let text = "🌙 Wait  wait!"
+        let line = LyricWordText(text, showsReadings: true)
+        let raw = text as NSString
+        let groups = [raw.range(of: "🌙 Wait"), raw.range(of: "  wait")]
+        let spread = try pages(line, groups: groups, scene: .quiet)
+        let left = try #require(spread.left.first)
+        #expect(left.lyric.source == "🌙 Wait")
+        #expect(spread.right.lyric.source == "  wait!")
+        #expect(left.localRange(groups[1]) == nil)
+        #expect(spread.right.localRange(groups[1]) == NSRange(location: 0, length: 6))
+        #expect(left.lyric.source + spread.right.lyric.source == text)
+    }
+
+    @Test func separatorsFollowTheSourceRatherThanTheTimingOrScript() {
+        let examples = [
+            (["red", " box", " 山"], ["", " ", " "]),
+            (["red", "box", " 山"], ["", "", " "]),
+            (["待", "つ", "　Blue", " Bay"], ["", "", "　", " "]),
+            (["e\u{301}cho ", " e\u{301}cho", "不", "停"], ["", "  ", "", ""]),
+            (["can", "'t", "  sil", "ver", "!"], ["", "", "  ", "", ""])
+        ]
+        for (parts, gaps) in examples {
+            let source = parts.joined()
+            let line = LyricWordText(source, showsReadings: true)
+            var offset = 0
+            let groups = parts.map { part in
+                defer { offset += part.utf16.count }
+                return NSRange(location: offset, length: part.utf16.count)
+            }
+            let units = LyricMVPages.words(line, groups: groups)
+            #expect(units.map(\.separator) == gaps)
+            #expect(units.map(\.end) == groups.map { NSMaxRange($0) })
+            let printed = units.map { $0.separator + $0.text }.joined()
+            #expect(printed.utf8.elementsEqual(source.utf8))
+        }
+    }
+
+    @Test func untimedOpenersTravelWithTheFollowingWordWithoutJoiningCues() {
+        let text = "Call,  (reply!)"
+        let raw = text as NSString
+        let line = LyricWordText(text, showsReadings: true)
+        let hits = [raw.range(of: "Call"), raw.range(of: "reply")]
+        for groups in [[], hits] {
+            let units = LyricMVPages.words(line, groups: groups)
+            #expect(units.map(\.text) == ["Call,", "(reply!)"])
+            #expect(units.map(\.end) == [raw.range(of: "(").location, raw.length])
+        }
+        // An authored range can own the mark. Never move the cut inside it.
+        let assigned = LyricMVPages.words(line, groups: [raw.range(of: "Call,  ("), hits[1]])
+        #expect(assigned.map(\.text) == ["Call,  (", "reply!)"])
+        #expect(assigned.first?.end == hits[1].location)
+    }
+
     @Test func longCallsIncludePunctuationAndKeepEachOccurrence() throws {
         let line = LyricWordText("Flicker, flicker, shine!", showsReadings: true)
         let groups = [NSRange(location: 0, length: 8), NSRange(location: 9, length: 8), NSRange(location: 18, length: 6)]

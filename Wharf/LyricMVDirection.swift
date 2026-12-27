@@ -229,7 +229,6 @@ struct LyricMVScore: Sendable {
     }
 
     private static func phrases(in track: TrackLyrics) -> [Phrase] {
-        let alignment = track.savedSync.flatMap { $0.useSyncedTiming ? $0.alignment : nil }
         let events = track.lines.indices.compactMap { index -> (index: Int, start: Double)? in
             guard let start = track.lines[index].time, start.isFinite else { return nil }
             return (index, start)
@@ -242,7 +241,7 @@ struct LyricMVScore: Sendable {
             // Match activeLine: last source row wins ties, even a blank. Blank
             // markers close the previous window but never count as phrases.
             guard event.start < next, !line.text.isEmpty else { continue }
-            let timing = alignment?.lines[event.index]
+            let timing = track.timing(at: event.index)
             let end = min(next, timing?.end ?? .infinity)
             let groups = timing?.words.prefix { $0.start < end }
             var burst = 0.0

@@ -339,12 +339,17 @@ struct PlaylistQueueEntry: Sendable {
         self.login = login
     }
 
-    @MainActor func available(in model: AppModel) -> Bool {
-        if file.location == .local { return track.localIssue(root: model.localRoot) == nil }
-        guard let login, login == model.telegramBrowseSession(file.location), track.isCurrent(in: model) else { return false }
-        if track.cachedEntry(in: model) != nil { return true }
-        return !model.offline && file.telegramSource != nil
+    enum Availability { case available, offline, unavailable }
+
+    @MainActor func availability(in model: AppModel) -> Availability {
+        if file.location == .local { return track.localIssue(root: model.localRoot) == nil ? .available : .unavailable }
+        guard let login, login == model.telegramBrowseSession(file.location), track.isCurrent(in: model) else { return .unavailable }
+        if track.cachedEntry(in: model) != nil { return .available }
+        guard file.telegramSource != nil else { return .unavailable }
+        return model.offline ? .offline : .available
     }
+
+    @MainActor func available(in model: AppModel) -> Bool { availability(in: model) == .available }
 
     /// The normal Telegram opener re-fetches this exact message, attachment
     /// and owner. Verify the fresh rendition before AVFoundation reads a byte.

@@ -119,7 +119,12 @@ struct MusicHomeWelcome: View {
     let layout: MusicHomeLayout
     let height: CGFloat
     let browse: () -> Void
+    @EnvironmentObject private var model: AppModel
     @ScaledMetric(relativeTo: .body) private var messageSize: CGFloat = 18
+
+    static func historyGuidance(device: String) -> LocalizedStringResource {
+        "Play a song from \(device) to see it here."
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -139,7 +144,7 @@ struct MusicHomeWelcome: View {
                     .accessibilityHidden(true)
                     .allowsHitTesting(false)
             }
-            Text("Songs you play will appear here.")
+            Text(Self.historyGuidance(device: model.deviceName))
                 .font(.system(size: messageSize, weight: .medium))
                 .foregroundStyle(MusicHomeColor.text)
                 .padding(.horizontal, 20)

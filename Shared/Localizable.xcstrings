@@ -659,6 +659,9 @@
     "This file's format isn't supported." : {
       "comment" : "Playback failure explanation, used only when AVFoundation identifies an unsupported format."
     },
+    "The previous destination changed or is unavailable. Choose where to save." : {
+      "comment" : "Save to Wharf: the last or chosen location no longer matches. Save waits for an explicit choice."
+    },
     "This image couldn't be decoded." : {
       "comment" : "Image viewer error when the downloaded bytes cannot be decoded as an image."
     },

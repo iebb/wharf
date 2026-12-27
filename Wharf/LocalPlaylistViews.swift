@@ -108,6 +108,8 @@ private struct PlaylistTrackSheet: ViewModifier {
     @Binding var receipt: PlaylistReceipt?
     let onSaved: ((PlaylistReceipt?) -> Void)?
     let onDismiss: () -> Void
+    @EnvironmentObject private var viewer: ViewerCenter
+    @State private var playerRequest: UUID?
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var phase
     // Completion must survive a scene transition during dismissal. The
@@ -144,6 +146,10 @@ private struct PlaylistTrackSheet: ViewModifier {
                     notice = saved
                     failed = expired
                 }
+                if let playerRequest {
+                    viewer.endPlayerPlaylist(playerRequest, receipt: phase == .active ? saved : nil)
+                    self.playerRequest = nil
+                }
                 committed = false
                 saved = nil
                 expired = false
@@ -169,7 +175,7 @@ private struct PlaylistTrackSheet: ViewModifier {
             } message: {
                 Text("Wharf can’t verify the original track. Choose another track.")
             }
-            .onChange(of: receipt?.id) { _, _ in
+            .onChange(of: receipt?.id, initial: inPlayer) { _, _ in
                 guard let receipt else { return }
                 self.receipt = nil
                 if phase == .active, request == nil { notice = receipt }
@@ -184,7 +190,12 @@ private struct PlaylistTrackSheet: ViewModifier {
                 if phase != .active { saved = nil; notice = nil; expired = false }
             }
             .onChange(of: request?.id) { _, id in
-                if id != nil { notice = nil }
+                guard let id else { return }
+                notice = nil
+                if inPlayer {
+                    playerRequest = id
+                    viewer.beginPlayerPlaylist(id)
+                }
             }
             .onDisappear { notice = nil }
             .onReceive(NotificationCenter.default.publisher(for: .wharfTelegramSignedOut)) { event in
@@ -282,7 +293,7 @@ private struct PlaylistTrackForm: View {
     @State private var issue: PlaylistIssue?
 
     var body: some View {
-        if creating || destination == .create || model.localPlaylists.playlists.isEmpty {
+        if destination == .create || model.localPlaylists.playlists.isEmpty {
             PlaylistNameEditor(track: track, saved: saved)
         } else {
             List {
@@ -316,6 +327,12 @@ private struct PlaylistTrackForm: View {
             }
             .interactiveDismissDisabled(adding != nil)
             .playlistIssue($issue)
+            .navigationDestination(isPresented: $creating) {
+                // Cancel pops back to the chooser. A successful save still
+                // finishes the original Add request, just as a first list does.
+                PlaylistNameEditor(track: track, saved: saved)
+                    .navigationBarBackButtonHidden()
+            }
         }
     }
 
@@ -366,6 +383,8 @@ private struct PlaylistNameEditor: View {
     let saved: (UUID) -> Void
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.dynamicTypeSize) private var textSize
     @FocusState private var focused: Bool
     @State private var name: String
     @State private var selection: TextSelection?
@@ -389,11 +408,18 @@ private struct PlaylistNameEditor: View {
     }
 
     var body: some View {
+        let title: LocalizedStringKey = renaming == nil ? "Create a Local Playlist" : "Rename Playlist"
+        // Keep the title above the keyboard-driven scroll and the same focused field across turns.
+        let compactDraft = track != nil && heightClass == .compact && !textSize.isAccessibilitySize
+        let layout = compactDraft ? AnyLayout(HStackLayout(spacing: 20))
+                                  : AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text(renaming == nil ? LocalizedStringKey("Create a Local Playlist") : "Rename Playlist")
-                    .font(.largeTitle.bold()).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
+            layout {
+                if !compactDraft {
+                    Text(title)
+                        .font(.largeTitle.bold()).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                }
                 if let track {
                     PlaylistDraftPreview(track: track, first: true)
                 }
@@ -416,12 +442,13 @@ private struct PlaylistNameEditor: View {
                     }
                 }
             }
-            .frame(maxWidth: 520, alignment: .leading)
+            .frame(maxWidth: compactDraft ? .infinity : 520, alignment: .leading)
             .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
         }
         .frame(maxWidth: .infinity)
         .background(PlaylistStyle.page)
         .scrollBounceBehavior(.basedOnSize)
+        .navigationTitle(compactDraft ? title : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -708,6 +735,23 @@ private struct PlaylistIndex: View {
 
 // MARK: - Playlist detail
 
+/// A playable stream belongs in the queue even if it isn't ready offline.
+/// Keep the first eligible ID so Play never has to guess a replacement.
+struct PlaylistPlaybackSummary {
+    let firstID: UUID?
+    let playable: Int
+    let readyOffline: Int
+    let isPartial: Bool
+
+    @MainActor init(_ playlist: LocalPlaylist, available: Set<UUID>, model: AppModel) {
+        let tracks = playlist.tracks.filter { available.contains($0.id) && $0.isCurrent(in: model) }
+        firstID = tracks.first?.id
+        playable = tracks.count
+        readyOffline = tracks.count { !$0.isTelegram || $0.cachedEntry(in: model) != nil }
+        isPartial = playable < playlist.tracks.count
+    }
+}
+
 private struct PlaylistDetail: View {
     let id: UUID
     let goBack: () -> Void
@@ -722,7 +766,7 @@ private struct PlaylistDetail: View {
     @State private var deleting = false
     @State private var writing = false
     @State private var issue: PlaylistIssue?
-    @State private var available: Set<UUID>?
+    @State private var availability: (check: Check, ids: Set<UUID>)?
     @State private var permissionRevision: UInt = 0
     @AccessibilityFocusState(for: .voiceOver) private var focused: UUID?
     @AccessibilityFocusState(for: .voiceOver) private var goFocused: Bool
@@ -755,13 +799,15 @@ private struct PlaylistDetail: View {
     var body: some View {
         if let playlist {
             let check = availabilityCheck(playlist)
+            // Don't reuse the previous count while connectivity or cache changes are rechecked.
+            let available = availability?.check == check ? availability?.ids : nil
             List {
-                header(playlist)
+                header(playlist, available: available)
                     .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 14, trailing: 20))
                     .environment(\.editMode, .constant(.inactive))
                     .listRowSeparator(.hidden)
                 ForEach(playlist.tracks) { track in
-                    trackRow(track, in: playlist)
+                    trackRow(track, in: playlist, playable: available?.contains(track.id))
                         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                         .moveDisabled(!editing || playlist.tracks.count < 2)
                 }
@@ -797,15 +843,14 @@ private struct PlaylistDetail: View {
             .onReceive(model.telegramCache.permissionsChanged) { _ in
                 // A browse can finish in a different pane while this detail stays visible.
                 guard playlist.tracks.contains(where: { $0.isTelegram }) else { return }
-                available = nil
                 permissionRevision &+= 1
             }
             .task(id: check) {
                 // Recheck on each return, even if browsing changed only the in-memory peer cache.
-                available = nil
+                availability = nil
                 guard let check else { return }
                 let result = await model.localPlaylists.availability(in: check.playlist)
-                if !Task.isCancelled { available = result }
+                if !Task.isCancelled { availability = (check, result) }
             }
         } else {
             Color.clear.onAppear(perform: goBack)
@@ -852,17 +897,15 @@ private struct PlaylistDetail: View {
         }
     }
 
-    private func header(_ list: LocalPlaylist) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
+    private func header(_ list: LocalPlaylist, available: Set<UUID>?) -> some View {
+        let summary = editing ? nil : available.map { PlaylistPlaybackSummary(list, available: $0, model: model) }
+        return VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: list.name).font(.largeTitle.bold()).foregroundStyle(Color.primary)
                     .accessibilityAddTraits(.isHeader).accessibilityIdentifier("playlist-title")
-                if let available, !list.tracks.isEmpty, !editing {
-                    let ready = list.tracks.count { track in
-                        available.contains(track.id) && (!track.isTelegram || track.cachedEntry(in: model) != nil)
-                    }
-                    Text("\(list.trackCount) · \(ready) ready offline")
-                        .accessibilityHint(ready < list.tracks.count && list.tracks.contains(where: \.isTelegram)
+                if let summary, !list.tracks.isEmpty {
+                    Text("\(list.trackCount) · \(summary.readyOffline) ready offline")
+                        .accessibilityHint(summary.readyOffline < list.tracks.count && list.tracks.contains(where: \.isTelegram)
                             ? Text("Some tracks may need an internet connection.") : Text(""))
                 } else {
                     Text(verbatim: list.trackCount)
@@ -892,7 +935,7 @@ private struct PlaylistDetail: View {
                     ? AnyLayout(VStackLayout(spacing: 12))
                     : AnyLayout(HStackLayout(spacing: 12))
                 layout {
-                    playButton(list)
+                    playButton(list, summary: summary)
                     musicButton.buttonStyle(PlaylistActionStyle(primary: false))
                 }
             }
@@ -908,18 +951,21 @@ private struct PlaylistDetail: View {
             .accessibilityFocused($goFocused)
     }
 
-    private func playButton(_ list: LocalPlaylist) -> some View {
-        let first = list.tracks.first
-        return Button("Play All", systemImage: "play.fill") { play(list, nil) }
-            .labelStyle(.titleAndIcon)
-            .buttonStyle(PlaylistActionStyle(primary: true))
-            .disabled(first.map { available?.contains($0.id) != true || !$0.isCurrent(in: model) } ?? true)
-            .accessibilityHint("Plays this playlist in order.")
-            .accessibilityIdentifier("playlist-play-all")
+    private func playButton(_ list: LocalPlaylist, summary: PlaylistPlaybackSummary?) -> some View {
+        let partial = summary?.isPartial == true
+        return Button(partial ? LocalizedStringKey("Play Available Tracks") : "Play All", systemImage: "play.fill") {
+            guard let first = summary?.firstID else { return }
+            play(list, partial ? first : nil)
+        }
+        .labelStyle(.titleAndIcon)
+        .buttonStyle(PlaylistActionStyle(primary: true))
+        .disabled(summary?.firstID == nil)
+        .accessibilityValue(Text("\(summary?.playable ?? 0) of \(list.tracks.count) tracks"), isEnabled: partial)
+        .accessibilityHint(partial ? Text("Skips unavailable tracks.") : Text("Plays this playlist in order."))
+        .accessibilityIdentifier("playlist-play-all")
     }
 
-    private func trackRow(_ track: LocalPlaylistTrack, in list: LocalPlaylist) -> some View {
-        let playable = available?.contains(track.id)
+    private func trackRow(_ track: LocalPlaylistTrack, in list: LocalPlaylist, playable: Bool?) -> some View {
         let current = track.isCurrent(in: model) && (track.isTelegram || playable == true)
         let label = current ? Text("Remove \(track.title) from Playlist") : Text("Remove from Playlist")
         let remove = { removeTrack(track.id, from: list) }
@@ -1067,7 +1113,7 @@ struct PlaylistSong: View {
                 .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                 if let status, status.action == nil, !large {
                     if let playing {
-                        Image(systemName: playing ? "waveform" : "speaker.wave.2.fill")
+                        Image(systemName: PlaybackIndicator.symbol(playing: playing))
                             .foregroundStyle(PlaylistStyle.accent)
                     } else if let time = MediaText.duration(track.duration) {
                         Text(verbatim: time).font(.footnote.monospacedDigit())

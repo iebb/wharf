@@ -8,13 +8,7 @@ struct ShareReplacement: Equatable {
 
     let directory: URL
     let name: String
-    private let device: Int32
-    private let inode: UInt64
-    private let size: Int64
-    private let changeSeconds: Int64
-    private let changeNanoseconds: Int64
-    private let modifiedSeconds: Int64
-    private let modifiedNanoseconds: Int64
+    let localFile: LocalTransferVersion
 
     enum Collision {
         case file(ShareReplacement)
@@ -51,11 +45,13 @@ struct ShareReplacement: Equatable {
         let type = info.st_mode & mode_t(S_IFMT)
         if type == mode_t(S_IFDIR) { return .folder }
         guard type == mode_t(S_IFREG) else { return .unverified }
-        return .file(ShareReplacement(directory: directory, name: name, device: info.st_dev, inode: info.st_ino,
-                                      size: info.st_size, changeSeconds: Int64(info.st_ctimespec.tv_sec),
-                                      changeNanoseconds: Int64(info.st_ctimespec.tv_nsec),
-                                      modifiedSeconds: Int64(info.st_mtimespec.tv_sec),
-                                      modifiedNanoseconds: Int64(info.st_mtimespec.tv_nsec)))
+        let identity = DownloadFileIdentity(device: info.st_dev, inode: info.st_ino,
+                                            changedSeconds: Int64(info.st_ctimespec.tv_sec),
+                                            changedNanoseconds: Int64(info.st_ctimespec.tv_nsec))
+        let version = LocalTransferVersion(identity: identity, size: info.st_size,
+                                           modifiedSeconds: Int64(info.st_mtimespec.tv_sec),
+                                           modifiedNanoseconds: Int64(info.st_mtimespec.tv_nsec))
+        return .file(ShareReplacement(directory: directory, name: name, localFile: version))
     }
 
     func verify(_ name: String, in directory: URL?) throws {

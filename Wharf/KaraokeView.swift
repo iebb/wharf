@@ -8,6 +8,91 @@ enum KaraokePalette {
     static let accent = Color(WharfColor.hex(0xA3D7FF))
 }
 
+/// Keep interaction state local to this presentation. The Lyrics pane may still
+/// be mounted underneath, and has its own scrubber and reading position.
+@MainActor @Observable final class KaraokeActivity {
+    var reading = false
+    var menuOpen = false
+    var tracking: UUID?
+
+    func allowsRest(for item: UUID) -> Bool {
+        !reading && !menuOpen && tracking != item
+    }
+}
+
+struct KaraokeReaderActive: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = nextValue() || value
+    }
+}
+
+/// A failed switch leaves the saved selection untouched. Retry only the
+/// opposite selection, and only on the item and document that failed.
+struct KaraokeTimingRetry {
+    let item: UUID
+    let words: TrackLyrics
+    let enabled: Bool
+
+    init?(item: UUID, content: KaraokeContent, offline: Bool, issue: LyricsCoordinator.SyncIssue?) {
+        guard !offline, issue == .change, case .ready(let words) = content, let saved = words.savedSync else { return nil }
+        self.item = item
+        self.words = words
+        enabled = !saved.useSyncedTiming
+    }
+
+    func matches(item: UUID, state: LyricsLoadState) -> Bool {
+        self.item == item && state == .loaded(words)
+    }
+}
+
+enum KaraokeHeaderIcon: String, View {
+    case style = "paintpalette"
+    case options = "ellipsis"
+    case close = "xmark"
+
+    var body: some View {
+        Image(systemName: rawValue)
+            .symbolRenderingMode(.monochrome)
+            .font(.system(size: self == .style ? 19 : 15, weight: .medium))
+            .frame(width: 44, height: 44)
+            .background(.foreground.opacity(0.13), in: Circle())
+            .contentShape(Rectangle())
+    }
+}
+
+/// The trailing controls always take their intrinsic width. Only the leading
+/// metadata adapts, losing the optional cover before shortening either line.
+struct KaraokeHeaderTitle: View {
+    let title: String
+    let artist: String?
+    let artwork: UIImage?
+    let compact: Bool
+    let muted: Color
+    @ScaledMetric(relativeTo: .subheadline) var artistSize: CGFloat = 14
+
+    var body: some View {
+        let metadata = VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title).font(.callout.weight(.semibold))
+            if let artist, !artist.isEmpty {
+                Text(verbatim: artist).font(.system(size: artistSize)).foregroundStyle(muted)
+            }
+        }
+        .lineLimit(1)
+        .truncationMode(.tail)
+        ViewThatFits(in: .horizontal) {
+            if let artwork {
+                HStack(spacing: 10) {
+                    MusicSleeve(image: artwork, side: compact ? 44 : 46, radius: 8)
+                    metadata.fixedSize()
+                }
+            }
+            metadata
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44, alignment: .leading)
+    }
+}
+
 /// A second presentation of Now Playing, not a new player or lyric session.
 struct KaraokeView: View {
     @ObservedObject var lyrics: LyricsCoordinator
@@ -17,8 +102,6 @@ struct KaraokeView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @ScaledMetric(relativeTo: .subheadline) private var artistSize: CGFloat = 14
-
     @Binding var poster: Bool
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
@@ -30,7 +113,9 @@ struct KaraokeView: View {
 
     @State private var cover: PosterCover?
     @State private var pending: PosterCover?
+    @State private var activity = KaraokeActivity()
     @State private var resting = false
+    @State private var hoveringStyle = false
     @State private var lastContact = 0
     @GestureState private var touching = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -47,8 +132,8 @@ struct KaraokeView: View {
 
     private struct ScoreKey: Equatable {
         let item: UUID
-        let lines: [LyricLine]
-        let alignment: SyncedLyricsStore.Alignment?
+        // Equal line text and line starts can still have new inline word times.
+        let track: TrackLyrics
     }
     @State private var compiled: ScoreKey?
     @State private var score: LyricMVScore?
@@ -57,10 +142,18 @@ struct KaraokeView: View {
 
     private func sample(at _: Int) -> Double { playback.posterTime }
 
+    private func boundary(at time: Double) -> Int {
+        let theme = playback.posterTheme
+        if poster && PosterIntervals.usesNewStage(theme) {
+            return intervals.marker(at: time, theme: theme, reduced: reducedMotion)
+        }
+        return intervals.slot(at: time)
+    }
+
     @ViewBuilder private var boundaries: some View {
-        if poster && score != nil && scenePhase == .active && playback.posterRunning {
+        if score != nil && scenePhase == .active && playback.posterRunning {
             TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
-                let slot = intervals.marker(at: playback.posterTime, theme: playback.posterTheme, reduced: reducedMotion)
+                let slot = boundary(at: playback.posterTime)
                 Color.clear.onChange(of: slot, initial: true) { _, value in
                     if marker != value { marker = value }
                 }
@@ -75,7 +168,7 @@ struct KaraokeView: View {
     }
 
     private var synced: TrackLyrics? {
-        guard case .ready(let track) = content, poster else { return nil }
+        guard case .ready(let track) = content else { return nil }
         return track.isSynced ? track : nil
     }
 
@@ -97,37 +190,39 @@ struct KaraokeView: View {
 
     var body: some View {
         let state = content
+        let retry = KaraokeTimingRetry(item: playback.itemID, content: state, offline: playback.isOfflinePlayback,
+                                      issue: lyrics.syncIssue)
+        let idle = activity.allowsRest(for: playback.itemID) && lyrics.syncPhase != .changing && retry == nil
         let key = coverKey
         let track = synced
-        let time = poster ? sample(at: marker) : playback.lyricPosition
+        let time = track != nil ? sample(at: marker) : playback.lyricPosition
         let theme = playback.posterTheme
         // The first render of a replacement document precedes onChange. Never
         // project a held page from the previous item or timing into that render.
         let source = track.map { value in
-            ScoreKey(item: playback.itemID, lines: value.lines,
-                     alignment: value.savedSync.flatMap { $0.useSyncedTiming ? $0.alignment : nil })
+            ScoreKey(item: playback.itemID, track: value)
         }
         let score = source == compiled ? self.score : nil
-        let projection = score != nil
+        // Only the picture anticipates the next sung line. Derive the whole
+        // page from media time on every boundary, including a paused seek.
+        let projected = poster && score != nil && PosterIntervals.usesNewStage(theme)
             ? intervals.projection(at: time, theme: theme, reduced: reducedMotion, ended: playback.lyricsAtEnd)
             : PosterIntervals.Projection()
-        // Look up the page's art direction, never a future playhead.
-        let pageStart = projection.quiet?.current.time ?? time
+        let pageStart = projected.quiet?.current.time ?? time
         let direction = (score?.direction(at: pageStart) ?? LyricMVDirection(scene: .quiet, mirrored: false, entryMotion: false))
             .themed(theme, beat: score?.beat(at: pageStart))
         let page = LyricMVInks(palette: palette, highContrast: contrast == .increased, scene: direction.scene,
                                beat: direction.beat, distinguish: differentiate, theme: direction.theme)
-        let outgoing: PosterExit? = {
-            guard let score, let change = projection.change else { return nil }
-            let t = change.previousTime
-            let old = score.direction(at: t).themed(direction.theme, beat: score.beat(at: t))
-            let inks = LyricMVInks(palette: palette, highContrast: contrast == .increased, scene: old.scene,
-                                   beat: old.beat, distinguish: differentiate, theme: old.theme)
-            return PosterExit(change: change, direction: old, inks: inks)
-        }()
-        let held = outgoing.flatMap { $0.change.holdsBand(at: time) ? $0 : nil }
-        let inks = held?.inks ?? page
-        let phrase = held?.change.previous.current.id ?? projection.quiet?.current.id ?? track?.activeLine(at: time)?.id
+        let outgoing: PosterExit? = projected.change.flatMap { change in
+            guard !reducedMotion, let score else { return nil }
+            let t = change.previous.current.time ?? change.previousTime
+            let prior = score.direction(at: t).themed(theme, beat: score.beat(at: t))
+            let old = LyricMVInks(palette: palette, highContrast: contrast == .increased, scene: prior.scene,
+                                  beat: prior.beat, distinguish: differentiate, theme: theme)
+            return PosterExit(change: change, direction: prior, inks: old)
+        }
+        let inks = outgoing.flatMap { $0.change.holdsBand(at: time) ? $0.inks : nil } ?? page
+        let phrase = projected.quiet?.current.id ?? track?.activeLine(at: time)?.id
         return GeometryReader { bounds in
             let compact = bounds.size.height < 480
             let split = bounds.lyricDivision
@@ -135,9 +230,11 @@ struct KaraokeView: View {
             let tabletop = split != nil && !vertical
             let wide = poster && bounds.size.width > bounds.size.height * 1.2
             let inline = (compact || wide) && bounds.size.width >= 520 && !vertical && !tabletop
-            let showArt = !compact && (!typeSize.isAccessibilitySize || bounds.size.width >= 520)
+            // Keep the existing upright lyric and transport positions. The
+            // space beneath the transport is now just an inset, not a control.
+            let upright = split == nil && bounds.size.width < 520 && bounds.size.width <= bounds.size.height
             let mayRest = poster && compact && inline && split == nil && playback.posterRunning &&
-                !voiceOver && !UIAccessibility.isSwitchControlRunning && scenePhase == .active && !touching
+                !voiceOver && !UIAccessibility.isSwitchControlRunning && scenePhase == .active && !touching && idle
             let hidden = mayRest && resting
             let controls = inline ? AnyLayout(HStackLayout(spacing: 24)) : AnyLayout(VStackLayout(spacing: 12))
             let margin: CGFloat = bounds.size.width < 350 ? 16 : 24
@@ -148,7 +245,7 @@ struct KaraokeView: View {
                     Color.clear.frame(height: 0).accessibilityHidden(true).allowsHitTesting(false)
                 } else {
                     VStack(spacing: 0) {
-                        header(state, showArt: showArt, compact: compact, inks: inks)
+                        header(state, compact: compact, inks: inks)
                         if case .ready = state, !compact, !tabletop, !typeSize.isAccessibilitySize {
                             TrackReadingStatus(readings: playback.readings)
                         }
@@ -161,7 +258,11 @@ struct KaraokeView: View {
                     case .ready(let value):
                         KaraokeWords(track: value, poster: poster, inks: page, time: time, direction: direction,
                                      picture: contrast != .increased && cover?.key == key && palette.field.saturationSpan >= 0.11 ? playback.artwork : nil,
-                                     exit: outgoing, quiet: projection.quiet)
+                                     quiet: projected.quiet, outgoing: outgoing)
+                            .environment(\.posterPairViewport, CGSize(
+                                width: bounds.size.width + bounds.safeAreaInsets.leading + bounds.safeAreaInsets.trailing,
+                                height: (tabletop ? split?.minY : nil).map { $0 + bounds.safeAreaInsets.top }
+                                    ?? (bounds.size.height + bounds.safeAreaInsets.top + bounds.safeAreaInsets.bottom)))
                             .environment(\.posterSideBleed, poster && (!vertical || (split.map {
                                 min($0.minX, bounds.size.width - $0.maxX) - margin * 1.5 >= 235
                             } ?? false)) ? sides : 0)
@@ -174,7 +275,6 @@ struct KaraokeView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(!hidden)
                 if hidden {
                     Color.clear.frame(height: 0).accessibilityHidden(true).allowsHitTesting(false)
                 } else {
@@ -182,6 +282,7 @@ struct KaraokeView: View {
                         PlaybackScrubber(karaoke: true)
                         PlaybackTransport(tracksOnly: true)
                     }
+                    .padding(.bottom, upright && track != nil ? 58 : 0)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, poster ? 12 : 0)
                     .padding(.vertical, poster ? 4 : 0)
@@ -199,41 +300,59 @@ struct KaraokeView: View {
             .simultaneousGesture(DragGesture(minimumDistance: 6).updating($touching) { _, active, _ in
                 active = true
             }.onEnded { _ in if poster { reveal() } })
-            .overlay(alignment: .topTrailing) {
+            // The resting stage, including its activity gestures, must not own the wake tap.
+            .allowsHitTesting(!hidden)
+            .overlay {
                 if hidden {
-                    Button(action: reveal) {
-                        Color.clear
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("Show Playback Controls")
+                    KaraokeRevealButton(action: reveal)
                 }
             }
             .task(id: mayRest ? lastContact : nil) {
                 resting = false
                 guard mayRest else { return }
                 do { try await Task.sleep(for: .seconds(3.5)) } catch { return }
-                if !Task.isCancelled { resting = true }
+                if !Task.isCancelled, activity.allowsRest(for: playback.itemID) { resting = true }
             }
         }
         .background {
             if poster { inks.ground.color.ignoresSafeArea() }
             else { backdrop.ignoresSafeArea() }
         }
+        .environment(activity)
+        .onPreferenceChange(KaraokeReaderActive.self) { [reading = Bindable(activity).reading] in
+            reading.wrappedValue = $0
+        }
+        .alert("Couldn’t Change Lyric Timing", isPresented: Binding(get: { retry != nil }, set: { showing in
+            if !showing, lyrics.syncIssue == .change, retry?.matches(item: playback.itemID, state: lyrics.state) == true {
+                lyrics.syncIssue = nil
+            }
+        }), presenting: retry) { request in
+            Button("Try Again") {
+                guard !playback.isOfflinePlayback, request.matches(item: playback.itemID, state: lyrics.state) else { return }
+                lyrics.setSynced(request.enabled)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Your previous lyric timing is still in use.")
+        }
         .background { boundaries }
-        .onChange(of: scenePhase != .active || track == nil || playback.phase != .ready ? nil : playback.posterListenID, initial: true) { _, listen in
+        .onChange(of: !poster || scenePhase != .active || track == nil || playback.phase != .ready ? nil : playback.posterListenID, initial: true) { _, listen in
             if let listen { playback.presentPoster(listen: listen) }
         }
         .onChange(of: source, initial: true) { _, value in
             compiled = value
             self.score = track.map { LyricMVScore(track: $0) }
             intervals = PosterIntervals(track)
-            marker = intervals.marker(at: playback.posterTime, theme: playback.posterTheme, reduced: reducedMotion)
+            marker = boundary(at: playback.posterTime)
         }
         .task(id: key) { await sampleCover(key: key) }
         .onChange(of: phrase) { _, _ in
             if let pending, pending.key == coverKey { cover = pending; self.pending = nil }
         }
-        .onChange(of: playback.itemID) { reveal() }
+        .onChange(of: playback.itemID) {
+            activity.menuOpen = false
+            reveal()
+        }
         .onChange(of: state, initial: true) { _, newState in
             if case .ready(let track) = newState, !track.isSynced { poster = false }
         }
@@ -271,38 +390,76 @@ struct KaraokeView: View {
         .accessibilityHidden(true)
     }
 
-    private func header(_ state: KaraokeContent, showArt: Bool, compact: Bool, inks: LyricMVInks) -> some View {
-        HStack(spacing: 10) {
-            if showArt { MusicSleeve(image: playback.artwork, side: 46, radius: 8) }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: playback.title).font(.callout.weight(.semibold))
-                if !compact, let artist = playback.artist, !artist.isEmpty {
-                    Text(verbatim: artist).font(.system(size: artistSize)).foregroundStyle(poster ? inks.muted.color : KaraokePalette.next)
-                }
+    private func header(_ state: KaraokeContent, compact: Bool, inks: LyricMVInks) -> some View {
+        let title = KaraokeHeaderTitle(title: playback.title,
+                                       artist: compact && typeSize > .large ? nil : playback.artist,
+                                       artwork: playback.artwork, compact: compact,
+                                       muted: poster ? inks.muted.color : KaraokePalette.next)
+        // iPad pointer hover doesn't reliably show a system help tooltip.
+        // Keep the callout inside the title slot, clear of the words and buttons.
+        .overlay(alignment: .trailing) {
+            if hoveringStyle {
+                Text("Change Style")
+                    .font(.system(size: 14, weight: .medium))
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: [playback.title, playback.artist].compactMap { $0 }.joined(separator: ", ")))
-            .accessibilityValue(Text(verbatim: playback.nowPlayingStatus.wait ?? playback.playerStateLabel ?? ""))
-            .accessibilityAddTraits(.isHeader)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: [playback.title, playback.artist].compactMap { $0 }.joined(separator: ", ")))
+        .accessibilityValue(Text(verbatim: playback.nowPlayingStatus.wait ?? playback.playerStateLabel ?? ""))
+        .accessibilityAddTraits(.isHeader)
+        let actions = HStack(spacing: 10) {
+            changeStyle(for: state)
             if case .ready(let value) = state {
                 options(for: value).id(playback.itemID)
             }
             Button { dismiss() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 23, weight: .medium))
-                    .frame(width: 44, height: 44)
-                    .background(poster ? Color.clear : (reduceTransparency || contrast == .increased ? Color(WharfColor.hex(0x31394D)) : .white.opacity(0.12)), in: Circle())
-                    .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
-                    .contentShape(Rectangle())
+                KaraokeHeaderIcon.close
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Close Karaoke")
             .accessibilityHint("Returns to Lyrics without pausing.")
             .accessibilityIdentifier("nowPlaying.karaoke.close")
         }
-        .fixedSize(horizontal: false, vertical: true)
+        return HStack(spacing: 10) {
+            title
+            actions.fixedSize().layoutPriority(1)
+        }
+    }
+
+    @ViewBuilder private func changeStyle(for state: KaraokeContent) -> some View {
+        if case .ready(let value) = state, value.isSynced {
+            let item = playback.itemID
+            let listen = playback.posterListenID
+            Button {
+                guard item == playback.itemID, listen == playback.posterListenID, content == .ready(value) else { return }
+                if poster {
+                    playback.changePosterTheme(listen: listen)
+                } else {
+                    // Presentation reuses this listen's last card, if any.
+                    poster = true
+                }
+            } label: {
+                KaraokeHeaderIcon.style
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringStyle = $0 }
+            .onDisappear { hoveringStyle = false }
+            .accessibilityShowsLargeContentViewer {
+                Label("Change Style", systemImage: KaraokeHeaderIcon.style.rawValue)
+            }
+            .accessibilityLabel("Change Style")
+            .accessibilityHint(poster ? Text("Tries another Poster Pop theme without changing playback.")
+                                      : Text("Switches to Poster Pop without changing playback."))
+            .accessibilityIdentifier("nowPlaying.karaoke.changeStyle")
+            .id(item)
+        }
     }
 
     private func options(for value: TrackLyrics) -> some View {
@@ -316,15 +473,18 @@ struct KaraokeView: View {
                 }
                 .disabled(lyrics.syncPhase == .changing)
             }
+            // Observe a stable menu entry, not the always-mounted trigger.
             Button("Copy Original Lyrics", systemImage: "doc.on.doc") {
                 guard playback.itemID == item, content == .ready(value) else { return }
                 UIPasteboard.general.string = value.original.text
             }
+            .onAppear { activity.menuOpen = true }
+            .onDisappear { activity.menuOpen = false }
             TrackReadingMenuItems(readings: playback.readings)
         } label: {
-            Image(systemName: "ellipsis").font(.system(size: 19, weight: .semibold))
-                .frame(width: 44, height: 44).contentShape(Rectangle())
+            KaraokeHeaderIcon.options
         }
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .accessibilityLabel("Lyrics Options")
         .accessibilityIdentifier("nowPlaying.karaoke.options")
@@ -334,8 +494,7 @@ struct KaraokeView: View {
     private func posterHint(_ value: TrackLyrics) -> Text {
         if !value.isSynced { return Text("Poster Pop needs timed lyrics.") }
         if reducedMotion { return Text("Highlights the current word or line without animation.") }
-        if let sync = value.savedSync, sync.useSyncedTiming,
-           sync.alignment.lines.contains(where: { $0?.words.isEmpty == false }) {
+        if value.hasWordTiming {
             return Text("Varies the lettering and highlights the current word or line.")
         }
         return Text("Varies the lettering and highlights the current line.")
@@ -359,14 +518,6 @@ struct KaraokeView: View {
             .pickerStyle(.inline)
             .accessibilityLabel("Karaoke Style")
             .accessibilityValue(choice.wrappedValue ? Text("Poster Pop") : Text("Classic"))
-            if value.isSynced && poster {
-                Button("Try Another Theme", systemImage: "paintpalette") {
-                    guard item == playback.itemID, poster, content == .ready(value) else { return }
-                    playback.changePosterTheme(listen: listen)
-                }
-                .accessibilityHint("Gives the lyrics a new look without changing playback.")
-                .accessibilityIdentifier("nowPlaying.karaoke.anotherTheme")
-            }
             if !value.isSynced {
                 // Inline menu pickers can ignore disabled on individual tags.
                 // Keep Classic checked, and expose no alternate selection.
@@ -378,13 +529,51 @@ struct KaraokeView: View {
     }
 }
 
+/// Keep one native hit target above the changing lyric rows through touch-up.
+private struct KaraokeRevealButton: UIViewRepresentable {
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .custom)
+        button.accessibilityLabel = String(localized: "Show Playback Controls")
+        button.addTarget(context.coordinator, action: #selector(Coordinator.activate), for: .primaryActionTriggered)
+        return button
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.action = action
+        if button.isEnabled != context.environment.isEnabled {
+            button.isEnabled = context.environment.isEnabled
+        }
+    }
+
+    @MainActor final class Coordinator: NSObject {
+        var action: (() -> Void)?
+        @objc func activate() { action?() }
+    }
+}
+
 /// Style only. Tracking, accessibility adjustments, seek commits and transport
 /// intent all remain with the same native controls as ordinary Now Playing.
 @MainActor enum KaraokeControls {
-    static func style(_ slider: UISlider) {
-        let thumb = UIGraphicsImageRenderer(size: CGSize(width: 14, height: 14)).image { context in
+    static func style(_ slider: UISlider, poster: Bool = false) {
+        // The Classic rim separates the white thumb from the white elapsed track.
+        let rim: CGFloat = poster ? 0 : 2
+        let size = CGSize(width: 14 + 2 * rim, height: 14 + 2 * rim)
+        let thumb = UIGraphicsImageRenderer(size: size).image { context in
+            let bounds = CGRect(origin: .zero, size: size)
+            if !poster {
+                UIColor(KaraokePalette.base).setFill()
+                context.cgContext.fillEllipse(in: bounds)
+            }
             UIColor.white.setFill()
-            context.cgContext.fillEllipse(in: CGRect(x: 0, y: 0, width: 14, height: 14))
+            context.cgContext.fillEllipse(in: bounds.insetBy(dx: rim, dy: rim))
         }
         func track(alpha: CGFloat) -> UIImage {
             UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in
@@ -394,7 +583,9 @@ struct KaraokeView: View {
         }
         slider.setThumbImage(thumb, for: .normal)
         slider.setMinimumTrackImage(track(alpha: 1), for: .normal)
-        slider.setMaximumTrackImage(track(alpha: 0.25), for: .normal)
+        // 42% white over the Increase Contrast base (#10182A) gives ~4:1
+        // against the base and ~4.4:1 against the elapsed track.
+        slider.setMaximumTrackImage(track(alpha: poster ? 0.25 : 0.42), for: .normal)
     }
 
     @ViewBuilder static func icon(_ symbol: String) -> some View {

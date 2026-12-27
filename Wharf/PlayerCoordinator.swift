@@ -107,7 +107,7 @@ final class LyricsCoordinator: ObservableObject {
         case idle, preparing, aligning, saving, saved(partial: Bool), changing
     }
     enum SyncIssue: Equatable {
-        case model(LyricModelController.Failure), noMatch, analysis, save, remove, change
+        case model(LyricModelController.Failure), noMatch, analysis, save, remove, change, read
     }
     @Published private(set) var canSync = false
     @Published private(set) var syncPhase: SyncPhase = .idle
@@ -117,6 +117,7 @@ final class LyricsCoordinator: ObservableObject {
     private var pressure: AnyCancellable?
     private var pendingSave: SyncedLyricsStore.Alignment?
     static let shelf = SyncedLyricsStore()
+    private let store: SyncedLyricsStore
 
     private func invalidateSync() {
         operation = UUID()
@@ -217,7 +218,7 @@ final class LyricsCoordinator: ObservableObject {
         guard operation == ticket, !Task.isCancelled else { return }
         syncPhase = .saving
         do {
-            let saved = try await Self.shelf.synchronize(source.recording,original:original,
+            let saved = try await store.synchronize(source.recording,original:original,
                 producer:.init(modelVersion:version,algorithmVersion:1),currentOriginal:{ [weak self] in
                     await self?.currentOriginal(original,ticket:ticket)
                 }) { result }
@@ -268,15 +269,15 @@ final class LyricsCoordinator: ObservableObject {
             guard let self, self.operation == ticket, !Task.isCancelled else { return }
             do {
                 if let selected {
-                    let next = try await Self.shelf.setUseSyncedTiming(selected, for:source.recording, matching:saved.original)
+                    let next = try await store.setUseSyncedTiming(selected, for:source.recording, matching:saved.original)
                     guard ticket == operation else { return }
                     state = .loaded(TrackLyrics(saved:next))
                     syncPhase = .idle
                 } else {
-                    try await Self.shelf.remove(source.recording)
+                    try await store.remove(source.recording)
                     guard ticket == operation else { return }
                     // Don't start a lookup just because the user removed a save.
-                    reload(allowOnline:false)
+                    reload(.localOnly)
                 }
             } catch {
                 guard ticket == operation else { return }
@@ -300,9 +301,11 @@ final class LyricsCoordinator: ObservableObject {
         let cached: (@MainActor () async -> TrackLyrics?)?
     }
 
-    init(preferences: LyricsPreferences = .shared, provider: LRCLIBProvider = LRCLIBProvider()) {
+    init(preferences: LyricsPreferences = .shared, provider: LRCLIBProvider = LRCLIBProvider(),
+         store: SyncedLyricsStore = LyricsCoordinator.shelf) {
         self.preferences = preferences
         self.provider = provider
+        self.store = store
         pressure = NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -342,36 +345,49 @@ final class LyricsCoordinator: ObservableObject {
         reload()
     }
 
-    func retry() { reload() }
+    func retry() {
+        if syncIssue == .read { reload(.savedOnly) }
+        else if state == .failed { reload() }
+    }
 
-    private func reload(allowOnline: Bool = true) {
+    private enum Lookup { case normal, localOnly, savedOnly }
+
+    private func reload(_ lookup: Lookup = .normal) {
         invalidateSync()
         canSync = false
         generation = UUID()
         let id = generation
         task?.cancel()
         guard let context else { state = .idle; return }
-        state = .loading
-        let online = allowOnline && preferences.lookUpOnline && !context.offline ? preferences.snapshot : nil
+        // Retrying a private save only reopens that record. Keep any current
+        // original visible and never start another source or provider request.
+        let existing: TrackLyrics?
+        if lookup == .savedOnly, case .loaded(let words) = state {
+            existing = words
+        } else {
+            existing = nil
+            state = .loading
+        }
+        let online = lookup == .normal && preferences.lookUpOnline && !context.offline ? preferences.snapshot : nil
         task = Task { [weak self] in
-            let embedded = await EmbeddedLyricsReader.read(from: context.asset)
+            let local = lookup == .savedOnly ? existing : await Self.localLyrics(context)
             guard let self, !Task.isCancelled, generation == id else { return }
-            let local: TrackLyrics?
-            if let embedded {
-                local = TrackLyrics(contents: embedded, source: "Song file")
-            } else if context.spec.kind == "telegram", let saved = await context.cached?() {
-                guard !Task.isCancelled, generation == id else { return }
-                local = saved
-            } else {
-                guard !Task.isCancelled, generation == id else { return }
-                let text = await Self.sidecar(spec:context.spec, name:context.name, offline:context.offline)
-                guard !Task.isCancelled, generation == id else {return}
-                local = text.map { TrackLyrics(contents:$0, source:"Lyrics file") }
-            }
             if let source = context.sync {
-                let saved = try? await Self.shelf.load(source.recording, matching:local?.original)
-                guard !Task.isCancelled, generation == id else {return}
-                if let saved { state = .loaded(TrackLyrics(saved:saved)); return }
+                do {
+                    let saved = try await store.load(source.recording, matching: local?.original)
+                    guard !Task.isCancelled, generation == id else { return }
+                    if let saved { state = .loaded(TrackLyrics(saved: saved)); return }
+                } catch {
+                    guard !Task.isCancelled, generation == id else { return }
+                    // A read failure is not a miss. Don't offer to overwrite the
+                    // save, trust its contents, or fall through to online lookup.
+                    syncIssue = .read
+                    if existing == nil {
+                        if let local, !local.lines.isEmpty { state = .loaded(local.asOriginal) }
+                        else { state = .failed }
+                    }
+                    return
+                }
             }
             if let local { await display(local,for:id); return }
             guard let online, preferences.allowsLookup(online) else { state = .unavailable; return }
@@ -392,6 +408,16 @@ final class LyricsCoordinator: ObservableObject {
                 state = .failed
             }
         }
+    }
+
+    private static func localLyrics(_ context: Context) async -> TrackLyrics? {
+        let embedded = await EmbeddedLyricsReader.read(from: context.asset)
+        guard !Task.isCancelled else { return nil }
+        if let embedded { return TrackLyrics(contents: embedded, source: "Song file") }
+        if context.spec.kind == "telegram", let saved = await context.cached?() { return saved }
+        let text = await sidecar(spec: context.spec, name: context.name, offline: context.offline)
+        guard !Task.isCancelled else { return nil }
+        return text.map { TrackLyrics(contents: $0, source: "Lyrics file") }
     }
 
     private static func sidecar(spec: EngineSpec, name: String, offline: Bool) async -> String? {

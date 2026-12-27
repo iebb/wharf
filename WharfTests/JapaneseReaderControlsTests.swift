@@ -128,6 +128,38 @@ struct JapaneseReaderControlsTests {
         #expect(!FileManager.default.fileExists(atPath: readerRoot.path))
     }
 
+    @MainActor @Test func removingAReaderClearsOptInAndReinstallationAloneDoesNotRestoreIt() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: support)
+        }
+        let pin = fixture(names)
+        try write(pin, to: readerRoot)
+        let model = JapaneseReaderModel(manifest: pin, applicationSupport: support)
+        let preference = JapaneseReadingPreference(model: model, defaults: defaults)
+        await model.refresh()
+        #expect(model.installed && !preference.enabled)
+        #expect(preference.enableIfInstalled())
+        #expect(model.beginUse())
+        await model.remove()
+        #expect(preference.enabled && model.installed)
+        model.endUse()
+        await model.remove()
+        #expect(!preference.enabled && !model.installed)
+        try write(pin, to: readerRoot)
+        await model.refresh()
+        #expect(model.installed && !preference.enabled)
+        let reopened = JapaneseReadingPreference(model: model, defaults: defaults)
+        #expect(!reopened.enabled)
+        #expect(reopened.enableIfInstalled())
+        try FileManager.default.removeItem(at: readerRoot)
+        await model.refresh()
+        #expect(!model.installed && !reopened.enabled)
+        #expect(!FileManager.default.fileExists(atPath: readerRoot.path))
+    }
+
     @MainActor @Test func cancellationDoesNotLatchAndUseExcludesRemoval() async throws {
         defer { try? FileManager.default.removeItem(at: support) }
         let pin = fixture(names)

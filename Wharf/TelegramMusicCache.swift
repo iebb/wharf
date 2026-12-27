@@ -50,10 +50,13 @@ struct TelegramMusicSave {
 
     mutating func clearPresentation() { presentation = nil }
 
+    static func supportsName(_ name: String) -> Bool {
+        PlayedMusicPolicy.manualAvailable && ["mp3", "m4a", "flac"].contains((name as NSString).pathExtension.lowercased())
+            && DownloadDestination.isComponent(name) && !name.contains("tg1-")
+    }
+
     init?(file: FileRef, in model: AppModel) {
-        let suffix = (file.name as NSString).pathExtension.lowercased()
-        guard PlayedMusicPolicy.manualAvailable, ["mp3", "m4a", "flac"].contains(suffix),
-              DownloadDestination.isComponent(file.name), !file.name.contains("tg1-"),
+        guard Self.supportsName(file.name),
               file.handle != nil, file.musicScope == nil, let size = file.size, size > 0,
               let session = model.telegramBrowseSession(file.location), let account = session.ownerID,
               let audio = file.audio, audio.allowsPlaylist, let binding = audio.binding,
@@ -71,7 +74,7 @@ struct TelegramMusicSave {
         self.media = media
         self.binding = binding
         self.size = size
-        self.suffix = suffix
+        self.suffix = (file.name as NSString).pathExtension.lowercased()
         placeRevision = model.placeRevisions[file.location]
         generation = model.offlinePlayback.captureGeneration
     }

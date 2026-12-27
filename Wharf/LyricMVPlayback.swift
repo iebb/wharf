@@ -12,7 +12,13 @@ struct PosterChange: Equatable {
     func holdsBand(at time: Double) -> Bool { time < start + duration / 2 }
 }
 
+extension EnvironmentValues {
+    @Entry var posterPairViewport: CGSize = .zero
+}
+
 struct PosterIntervals {
+    static func usesNewStage(_ theme: Int) -> Bool { (1...24).contains(theme) }
+
     private struct Line {
         let lyric: LyricLine
         let start, release: Double
@@ -25,10 +31,10 @@ struct PosterIntervals {
         var times = track?.lines.compactMap(\.time) ?? []
         let starts = Set(times.filter(\.isFinite)).sorted()
         var releases = [Int: Double]()
-        if let saved = track?.savedSync, saved.useSyncedTiming {
-            for (original, event) in zip(saved.original.lines, saved.alignment.lines) {
-                guard let line = event else { continue }
-                releases[original.sequence] = line.words.last?.end
+        if let track {
+            for index in track.lines.indices {
+                guard let line = track.timing(at: index) else { continue }
+                releases[track.lines[index].id] = line.words.last?.end
                 times.append(line.end)
                 for word in line.words {
                     times.append(word.start)
@@ -73,11 +79,12 @@ struct PosterIntervals {
         let resting = Projection(quiet: time >= line.release ? page(i) : nil)
         // No guesswork for line-only songs or withheld rows: cut on the beat.
         // A blank marker can end selection but cannot shorten a saved word.
-        guard theme != 1, theme != 15 || reduced, lower < lines.count,
-              let end = line.lastWordEnd, lines[lower].lastWordEnd != nil else { return resting }
+        guard lower < lines.count, let end = line.lastWordEnd, lines[lower].lastWordEnd != nil else { return resting }
         let onset = lines[lower].start
         guard onset >= (end + 0.16).nextDown else { return resting }
-        let limit = reduced ? 0.20 : ([6, 7, 13, 17, 22].contains(theme) ? 0.30 : 0.42)
+        // Reduce Motion switches to the same quiet page at the same boundary;
+        // KaraokeView omits the outgoing picture so the cut takes one step.
+        let limit = reduced || Self.usesNewStage(theme) ? 0.20 : 0.42
         let start = max(end, onset - limit)
         guard time >= start else { return resting }
         return Projection(quiet: page(lower), change: PosterChange(start: start, duration: onset - start, previous: page(i)))
@@ -148,7 +155,9 @@ struct PosterFrame {
     func stage(for live: KaraokeCue) -> (line: LyricLine?, band: LyricLine?, selected: Bool) {
         let line = cue.quietPage?.current ?? live.current
         let next = cue.isQuiet ? cue.quietPage?.next : live.next
-        return (line, holdsBand ? line : next, !cue.isQuiet && live.current != nil)
+        // Keep the preview in the layout, but not in the actions until it is visible.
+        let hideFollowing = exit != nil && PosterIntervals.usesNewStage(direction.theme)
+        return (line, hideFollowing ? nil : (holdsBand ? line : next), !cue.isQuiet && live.current != nil)
     }
 }
 
@@ -163,101 +172,19 @@ struct KaraokeWords: View {
     let time: Double
     let direction: LyricMVDirection
     let picture: UIImage?
-    var exit: PosterExit? = nil
-    var quiet: LyricMVCue.QuietPage? = nil
+    let quiet: LyricMVCue.QuietPage?
+    let outgoing: PosterExit?
 
     private func posterFrame(_ cue: KaraokeCue) -> PosterFrame {
         let suggested = playback.readings.suggestions(itemID: playback.itemID, lyrics: track)
         return .projected(track: track, live: cue, at: time, direction: direction, picture: picture, inks: inks,
-                          exit: exit, quiet: quiet, suggestions: suggested, itemID: playback.itemID)
+                          exit: outgoing, quiet: quiet, suggestions: suggested, itemID: playback.itemID)
     }
 
     var body: some View {
-        let enabled = poster && track.isSynced
+        let enabled = track.isSynced
         let cue = KaraokeCue(track, at: time, ended: playback.lyricsAtEnd)
         let frame = enabled ? posterFrame(cue) : nil
-        LoadedLyricsPanel(value: track, sharesPlayerScroll: false, topInset: 0, karaoke: cue, poster: frame)
-    }
-}
-
-/// The active row is the only animated content. Keep a fixed layout through
-/// the pulse. A reappearing view always samples the current occurrence rather
-/// than starting at its first frame. A seek can go back inside that same hit.
-struct LyricPosterLine: View {
-    let lyric: LyricWordText
-    let frame: PosterFrame
-    let stage: CGSize
-    var pages: LyricMVPages? = nil
-    var printPanes: LyricMVPanes? = nil
-    @Environment(\.posterSideBleed) private var bleed
-    @EnvironmentObject private var playback: PlaybackController
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @Environment(\.scenePhase) private var phase
-    @ScaledMetric(relativeTo: .title) private var size: CGFloat = 39
-    @ScaledMetric(relativeTo: .body) private var readingFloor: CGFloat = 12
-    @State private var settled = false
-
-    private struct Window: Equatable {
-        let id: LyricMVCue.Pop.ID?
-        let change: PosterChange?
-        let theme: Int
-        let active: Bool
-    }
-
-    var body: some View {
-        let pop = frame.cue.pop
-        let print = frame.direction.theme != 1
-        let duration: Double = {
-            guard let pop else { return 0 }
-            guard print else { return pop.motionDuration }
-            guard pop.range != nil, let span = pop.duration else { return 0 }
-            return frame.direction.theme == 17 ? span : min(0.34, span)
-        }()
-        let first = pop?.range == nil || pop?.range == frame.cue.groups.first
-        // A paused print samples its actual playhead. Only Reduce Motion
-        // selects the static artwork; the timeline below separately stops ticks.
-        let still = reduced || (!print && (phase != .active || !playback.posterRunning || !frame.direction.entryMotion || !first))
-        let change = frame.exit?.change
-        let animating = !still && pop.map { $0.elapsed < duration } == true
-        let window = Window(id: pop?.id, change: change, theme: frame.direction.theme, active: change != nil || animating)
-        let pause = !window.active || settled || phase != .active || !playback.posterRunning
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: pause)) { _ in
-            let now = playback.posterTime
-            let completed = (still || (pop.map { now >= $0.start + duration } ?? true)) && (change?.fraction(at: now) ?? 1) >= 1
-            let factor = pop?.scale(at: now, reduceMotion: still, rate: Double(playback.rate)) ?? 1
-            Group {
-                if print {
-                    let room = CGSize(width: printPanes?.width ?? stage.width, height: stage.height)
-                    let canvas = CGSize(width: room.width + bleed * 2, height: room.height)
-                    MVPrintView(lyric: lyric, frame: frame, size: canvas, panes: printPanes, bleed: bleed,
-                                readingSize: max([12, 15].contains(frame.direction.theme) ? 14 : 12, min(18, readingFloor), min(22, size * 0.31)),
-                                time: now, still: still, reduced: reduced, fraction: change?.fraction(at: now) ?? 1)
-                        .frame(width: canvas.width, height: canvas.height)
-                        .frame(width: room.width, height: room.height)
-                } else if let pages {
-                    LyricMVPageInk(pages: pages, frame: frame, stage: stage, scale: factor,
-                                   fontSize: size, reduceMotion: reduced)
-                } else if frame.direction.beat == .call,
-                          let call = LyricMVCall(lyric: lyric, frame: frame, stage: stage, scale: factor,
-                                                 fontSize: size, reduceMotion: reduced) {
-                    call
-                } else if frame.direction.beat == .far,
-                          let art = LyricMVCutout(lyric: lyric, frame: frame, stage: stage, scale: factor,
-                                                  fontSize: size, reduceMotion: reduced, picture: frame.picture) {
-                    art
-                } else {
-                    LyricMVText(lyric: lyric, range: pop?.range, wholeLine: pop != nil && pop?.range == nil,
-                                scale: factor, fontSize: size, reduceMotion: reduced,
-                                groups: frame.cue.groups, stage: stage, direction: frame.direction, inks: frame.inks)
-                }
-            }
-            .onChange(of: completed) { _, done in settled = done }
-        }
-        .onChange(of: window, initial: true) { _, value in settled = !value.active }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .transaction { $0.animation = nil }
+        LoadedLyricsPanel(value: track, sharesPlayerScroll: false, topInset: 0, karaoke: cue, poster: frame, classicStage: !poster)
     }
 }

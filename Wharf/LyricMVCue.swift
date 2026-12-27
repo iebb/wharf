@@ -125,9 +125,8 @@ struct LyricMVCue: Sendable {
         lineIndex = max(0, line.id)
         let phrase = annotated(line)
         current = phrase
-        if let saved = track.savedSync, saved.useSyncedTiming,
-           let index = saved.original.lines.firstIndex(where: { $0.sequence == line.id }),
-           let timing = saved.alignment.lines[index] {
+        if let index = track.lines.firstIndex(where: { $0.id == line.id }),
+           let timing = track.timing(at: index) {
             // Resolve the whole phrase once for composition. A new suggested
             // reading can make a previously valid subdivision indivisible.
             let valid = timing.words.compactMap { word -> Interval? in

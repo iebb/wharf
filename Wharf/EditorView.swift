@@ -46,7 +46,7 @@ struct EditorView: View {
     @State private var closeAfterNotice = false
     @State private var showReadOnly = false
     @State private var showGoToLine = false
-    @State private var goToLineText = ""
+    @State private var pendingShare: EditorDocumentID?
     @State private var showSaveCopy = false
     @State private var copyName = ""
     @State private var copyProblem: String?
@@ -103,12 +103,32 @@ struct EditorView: View {
             savedLocation = nil
         }
         .interactiveDismissDisabled(dirty || session?.saving == true)
+        .sheet(isPresented: $showGoToLine) { GoToLineSheet(controller: controller) }
+        .alert("Share Saved Version?", isPresented: confirmingShare, presenting: pendingShare) { target in
+            Button("Cancel", role: .cancel) { }
+            Button("Share Saved Version") { requestShare(confirming: target) }
+                .disabled(session?.saving == true)
+        } message: { _ in
+            Text("Unsaved edits won’t be included.")
+        }
+    }
+
+    private var confirmingShare: Binding<Bool> {
+        Binding(get: { pendingShare != nil }, set: { if !$0 { pendingShare = nil } })
+    }
+
+    private var closeTitle: Text {
+        session?.needsSaveCopy == true ? Text("Save a Copy of “\(name)”?") : Text("Save Changes to “\(name)”?")
     }
 
     var body: some View {
         editorSurface
-        .confirmationDialog("Save Changes to “\(name)”?", isPresented: $confirmClose, titleVisibility: .visible) {
-            Button("Save") { closeAfterSave = true; Task { await save() } }
+        .confirmationDialog(closeTitle, isPresented: $confirmClose, titleVisibility: .visible) {
+            if session?.needsSaveCopy == true {
+                Button("Save a Copy…") { closeAfterSave = true; beginSaveCopy() }
+            } else {
+                Button("Save") { closeAfterSave = true; Task { await save() } }
+            }
             Button("Don't Save", role: .destructive) { viewer.closeSurface() }
             Button("Cancel", role: .cancel) { cancelClose() }
         }
@@ -166,11 +186,6 @@ struct EditorView: View {
             Button("Cancel", role: .cancel) { cancelClose() }
         } message: {
             Text("You don't have permission to change this file.")
-        }
-        .alert("Go to Line", isPresented: $showGoToLine) {
-            TextField("Line", text: $goToLineText).keyboardType(.numberPad)
-            Button("Go") { if let line = Int(goToLineText) { controller.goToLine(line) } }
-            Button("Cancel", role: .cancel) { }
         }
         .alert("Save a Copy", isPresented: $showSaveCopy) {
             TextField("Name", text: $copyName)
@@ -282,6 +297,11 @@ struct EditorView: View {
             Button("Save") { Task { await save() } }
                 .disabled(!dirty || session?.saving == true)
                 .keyboardShortcut("s", modifiers: .command)
+        } else if session?.needsSaveCopy == true {
+            Button("Save a Copy…", systemImage: "doc.badge.plus") { beginSaveCopy() }
+                .labelStyle(.iconOnly)
+                .disabled(session?.saving == true)
+                .keyboardShortcut("s", modifiers: .command)
         }
         if session?.phase == .ready { moreMenu }
     }
@@ -311,16 +331,25 @@ struct EditorView: View {
             if session?.readOnly == false {
                 Button("Replace", systemImage: "arrow.left.arrow.right") { controller.find(replace: true) }
             }
-            Button("Go to Line", systemImage: "arrow.right.to.line") { goToLineText = ""; showGoToLine = true }
+            Button("Go to Line", systemImage: "arrow.right.to.line") { showGoToLine = true }
             Toggle("Line Numbers", systemImage: "list.number", isOn: $showLineNumbers)
             Toggle("Wrap Lines", systemImage: "text.justify.left", isOn: $wrapLines)
             Divider()
-            // Shares the file as last saved, not the unsaved draft.
-            Button("Share", systemImage: "square.and.arrow.up") {
-                viewer.share(documentID.file)
+            Button(dirty ? "Share Saved Version…" : "Share", systemImage: "square.and.arrow.up") {
+                requestShare()
             }
+            .disabled(session?.saving == true)
         } label: {
             Label("More", systemImage: "ellipsis.circle")
+        }
+    }
+
+    private func requestShare(confirming target: EditorDocumentID? = nil) {
+        guard let session, viewer.editorSession === session else { return }
+        switch EditorShareAction.next(for: session, confirming: target) {
+        case .unavailable: break
+        case .confirmSaved(let id): pendingShare = id
+        case .share(let id): viewer.share(id.file)
         }
     }
 
@@ -452,6 +481,22 @@ struct EditorView: View {
     }
 }
 
+enum EditorShareAction: Equatable {
+    case unavailable, confirmSaved(EditorDocumentID), share(EditorDocumentID)
+
+    /// Check again on confirmation: a save can finish on a different file.
+    @MainActor
+    static func next(for session: EditorSession, confirming target: EditorDocumentID? = nil) -> Self {
+        guard session.phase == .ready, !session.saving else { return .unavailable }
+        if let target {
+            guard session.isDirty, session.id == target else { return .unavailable }
+        } else if session.isDirty {
+            return .confirmSaved(session.id)
+        }
+        return .share(session.id)
+    }
+}
+
 enum EditorCloseAction {
     case waitForSave, afterNotice, afterSave, confirm, close
 
@@ -536,17 +581,61 @@ enum EditorFindCount: Equatable {
     }
 }
 
+/// Unlike an alert action, an unsuccessful jump leaves the input available to correct.
+private struct GoToLineSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let controller: EditorController
+    @State private var input = ""
+    @State private var problem: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Line", text: $input)
+                        .keyboardType(.numberPad)
+                        .focused($focused)
+                        .onSubmit(go)
+                        .onChange(of: input) { problem = nil }
+                } footer: {
+                    if let problem { Text(problem) }
+                }
+            }
+            .navigationTitle("Go to Line")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Go", action: go) }
+            }
+            .onAppear { focused = true }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func go() {
+        if let message = controller.goToLine(input) {
+            problem = message
+            AccessibilityNotification.Announcement(message).post()
+        } else {
+            dismiss()
+        }
+    }
+}
+
 /// Lets SwiftUI commands reach the UIKit text view.
 @MainActor
 final class EditorController {
     weak var textView: TextView?
 
     /// Until Runestone has installed the document, an empty buffer isn't a deletion.
-    var text: String? {
+    private var readyTextView: TextView? {
         guard let textView, let coordinator = textView.editorDelegate as? CodeEditor.Coordinator,
               coordinator.stateReady else { return nil }
-        return textView.text
+        return textView
     }
+
+    var text: String? { readyTextView?.text }
 
     /// The open find bar's result count. `inFindBar` sets whether the find
     /// bar shows the count itself; when it doesn't, the editor shows it.
@@ -565,9 +654,17 @@ final class EditorController {
         textView.findInteraction?.presentFindNavigator(showingReplace: replace)
     }
 
-    @discardableResult
-    func goToLine(_ line: Int) -> Bool {
-        guard let textView, textView.goToLine(max(line, 1) - 1) else { return false }
+    /// Returns a problem to show, or nil if Runestone accepted the jump.
+    func goToLine(_ input: String) -> String? {
+        guard let line = Int(input.trimmingCharacters(in: .whitespacesAndNewlines)), line > 0 else {
+            return String(localized: "Enter a whole number starting at 1.")
+        }
+        guard let textView = readyTextView else {
+            return String(localized: "The editor isn’t ready yet. Try again in a moment.")
+        }
+        guard textView.goToLine(line - 1) else {
+            return String(localized: "That line wasn’t found. Check the line number and try again.")
+        }
         // The jump raises the keyboard, which then covers the line. Scroll again
         // once the editor has been resized for it.
         Task { [weak textView] in
@@ -575,7 +672,7 @@ final class EditorController {
             guard let textView else { return }
             textView.scrollRangeToVisible(textView.selectedRange)
         }
-        return true
+        return nil
     }
 }
 
@@ -766,12 +863,28 @@ final class WharfEditorTheme: Runestone.Theme {
     static let type = UIColor(light: 0x005AC1, dark: 0x88BAFF)
     static let string = UIColor(light: 0xA13024, dark: 0xFFB299)
     static let comment = UIColor(light: 0x626267, dark: 0xAEB0B8)
+    // Keep the Find fill bright behind black text even when Increase Contrast darkens system yellow.
+    private static let findYellow = UIColor(light: 0xFFCC00, dark: 0xFFD600)
 
     init(contentSize: UIContentSizeCategory) {
         let traits = UITraitCollection(preferredContentSizeCategory: contentSize)
         let metrics = UIFontMetrics(forTextStyle: .body)
         font = metrics.scaledFont(for: .monospacedSystemFont(ofSize: 14, weight: .regular), compatibleWith: traits)
         lineNumberFont = metrics.scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .regular), compatibleWith: traits)
+    }
+
+    func highlightedRange(forFoundTextRange foundTextRange: NSRange, ofStyle style: UITextSearchFoundTextStyle) -> HighlightedRange? {
+        // Override syntax colors only inside matches. Other results sit on a tint of the editor background.
+        switch style {
+        case .highlighted:
+            return HighlightedRange(range: foundTextRange, color: Self.findYellow, foregroundColor: .black,
+                                    cornerRadius: 5, presentationRole: .selectedSearchResult)
+        case .found:
+            return HighlightedRange(range: foundTextRange, color: Self.findYellow.withAlphaComponent(0.2), foregroundColor: textColor,
+                                    cornerRadius: 3, presentationRole: .foundSearchResult)
+        case .normal: return nil
+        @unknown default: return nil
+        }
     }
 
     func textColor(for highlightName: String) -> UIColor? {

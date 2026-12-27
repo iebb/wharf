@@ -78,6 +78,7 @@ struct TelegramFolderView: View {
     private var scope: TelegramScope { (try? TelegramScope(path: path)) ?? .root }
     private var title: String { model.telegramTitle(location: location, path: path) }
     private var isChat: Bool { scope.isChat }
+    private var selectInMenu: Bool { dynamicTypeSize.isAccessibilitySize && !selecting }
     private var isSaved: Bool { model.telegramCachedChat(location, path: path)?.kind == .savedMessages }
     private var grid: Bool { isChat && media.current(fallback: layout) == .grid && !dynamicTypeSize.isAccessibilitySize }
     /// A chat's Grid, Photos and Videos: tiles side by side in lines (List
@@ -262,7 +263,7 @@ struct TelegramFolderView: View {
             listedMusic.removeAll { $0.item.audio?.binding?.isCurrent() == false }
         }
         .toolbar {
-            // View Options, then Select (folders only), then More.
+            // At AX sizes leave space for the chat name. Done stays in the bar.
             if problem == nil {
                 ToolbarItem(placement: .topBarTrailing) {
                     if isChat {
@@ -272,7 +273,7 @@ struct TelegramFolderView: View {
                     }
                 }
             }
-            if isChat && problem == nil {
+            if isChat && problem == nil && !selectInMenu {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(selecting ? "Done" : "Select") {
                         if selecting { selecting = false; selection = [] } else { selecting = true }
@@ -289,6 +290,7 @@ struct TelegramFolderView: View {
                 if selecting && isChat && problem == nil {
                     let selectable = TelegramFileSelection.ids(in: rows)
                     let allSelected = !selectable.isEmpty && selection == selectable
+                    let command = TelegramFileSelection.command(allSelected: allSelected, morePages: next != nil)
                     FileSelectionActions {
                         Button {
                             guard canDownloadSelection else { return }
@@ -308,8 +310,9 @@ struct TelegramFolderView: View {
                         Button {
                             selection = allSelected ? [] : selectable
                         } label: {
-                            Text(allSelected ? "Deselect All" : "Select All").frame(minHeight: 44)
+                            Text(verbatim: command.label).frame(minHeight: 44)
                         }
+                        .accessibilityHint(Text(verbatim: command.hint))
                         .disabled(!hasCurrentFileListing || selectable.isEmpty)
                     }
                 }
@@ -325,7 +328,10 @@ struct TelegramFolderView: View {
         .copyDestinationSheet($transferPlan, receipt: $playlistReceipt)
         .playlistTrackSheet($playlistRequest, receipt: $playlistReceipt)
         .onChange(of: transferPlan?.id) { _, id in if id != nil { downloadCheck?.cancel() } }
-        .sheet(item: $info) { row in TelegramInfoView(row: row, chat: title, connectionName: model.title(for: location)) }
+        .sheet(item: $info) { row in
+            TelegramInfoView(row: row, chat: title, connectionName: model.title(for: location),
+                             copyRestricted: row.copyRestricted(downloadProtected: downloadProtected))
+        }
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $reconnect, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
@@ -712,6 +718,9 @@ struct TelegramFolderView: View {
     private var options: some View {
         Menu {
             if isChat {
+                if problem == nil && selectInMenu {
+                    Button("Select Files", systemImage: "checkmark.circle") { selecting = true }
+                }
                 if !readOnly { Button("Send File from Files…", systemImage: "square.and.arrow.up") { beginImport() } }
                 if media.mediaKind != .music, items.contains(where: { ViewerRouter.isPlayable($0.name) }) {
                     Button("Play Folder", systemImage: "play.fill") { viewer.playFolder(items, location: location, directory: path) }
@@ -803,7 +812,7 @@ struct TelegramFolderView: View {
 
     @ViewBuilder
     private func rowActions(_ row: TelegramRow, includePlaylist: Bool = true) -> some View {
-        let protected = row.protected || downloadProtected.contains(row.id) || row.item.audio?.allowsPlaylist == false
+        let protected = row.copyRestricted(downloadProtected: downloadProtected)
         Button("Open") { viewer.open(row.item, location: location, directory: path, siblings: items) }
         if includePlaylist { playlistActions(row) }
         saveActions(row)
@@ -811,7 +820,7 @@ struct TelegramFolderView: View {
         Button("Share") { viewer.share(FileRef(row.item, location: location, directory: path)) }.disabled(protected)
         Button("Get Info") { info = row }
         if protected {
-            Text("Telegram doesn’t allow this file to be copied from this chat.")
+            Button("Can't Copy or Share", systemImage: "lock") { info = row }
         }
     }
 
@@ -862,7 +871,7 @@ struct TelegramFolderView: View {
                         }
                         .accessibilityIdentifier("telegram-music-cache")
                         .accessibilityLabel("Cache for Offline Playback")
-                        .accessibilityHint("Saves a temporary copy you can play offline from Music.")
+                        .accessibilityHint("Saves a temporary copy you can play offline from Music. \(TelegramCacheAction.foregroundWarning)")
                         .disabled(musicSave.busy || model.offlinePlayback.hasAdmittedWriter)
                     }
                     Button { beginDownload([row]) } label: {
@@ -1213,6 +1222,14 @@ struct TelegramFolderView: View {
 }
 
 enum TelegramFileSelection {
+    static func command(allSelected: Bool, morePages: Bool) -> (label: String, hint: String) {
+        if allSelected { return (String(localized: "Deselect All"), "") }
+        if morePages {
+            return (String(localized: "Select All Loaded Files"), String(localized: "Scroll to load more files, then select again."))
+        }
+        return (String(localized: "Select All"), "")
+    }
+
     static func ids(in rows: [TelegramRow]) -> Set<String> {
         Set(rows.lazy.filter { $0.kind == .file && !$0.item.isDir }.map(\.id))
     }
@@ -1450,11 +1467,19 @@ private struct TelegramMediaLabel: View {
     }
 }
 
+extension TelegramRow {
+    // The menu and Get Info must agree even if protection was discovered after listing.
+    func copyRestricted(downloadProtected: Set<String>) -> Bool {
+        protected || downloadProtected.contains(id) || item.audio?.allowsPlaylist == false
+    }
+}
+
 struct TelegramInfoView: View {
     @Environment(\.dismiss) private var dismiss
     let row: TelegramRow
     let chat: String
     let connectionName: String
+    let copyRestricted: Bool
 
     var body: some View {
         NavigationStack {
@@ -1468,7 +1493,7 @@ struct TelegramInfoView: View {
                     LabeledContent("Date Sent", value: date.formatted(date: .abbreviated, time: .shortened))
                 }
                 if row.readOnly { Label("Read Only", systemImage: "lock") }
-                if row.protected { Text("Telegram doesn't allow this file to be copied from this chat.") }
+                if copyRestricted { Text("Telegram doesn't allow this file to be copied from this chat.") }
             }
             .navigationTitle("Get Info")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }

@@ -29,6 +29,59 @@ final class LyricWordTextTests: XCTestCase {
         }
     }
 
+    @MainActor func testWholeWordRubyKeepsOneCueAndSpeaksTheFullReading() throws {
+        let source = "🌙 e\u{301}  ｜待つ《まつ》　Blue Bay ｜食べる《タベル》よ ｜烏鵲《うじゃく》"
+        let raw = source as NSString
+        let line = LyricWordText(source, showsReadings: true)
+        XCTAssertTrue(line.source.utf8.elementsEqual(source.utf8))
+        XCTAssertEqual(line.spoken, "🌙 e\u{301}  まつ　Blue Bay タベルよ うじゃく")
+        XCTAssertEqual(line.ruby.map(\.base), ["待つ", "食べる", "烏鵲"].map { raw.range(of: $0) })
+        XCTAssertEqual(line.ruby.map(\.placement.base), ["待", "食", "烏鵲"].map { raw.range(of: $0) })
+        XCTAssertEqual(line.ruby.map(\.placement.reading), ["ま", "タ", "うじゃく"])
+        let word = raw.range(of: "待つ")
+        XCTAssertEqual(line.validatedRange(word), word)
+        XCTAssertNil(line.validatedRange(raw.range(of: "待")))
+        XCTAssertNil(line.validatedRange(raw.range(of: "まつ")))
+        let shown = try XCTUnwrap(line.displayRange(word))
+        XCTAssertEqual(line.originalSelection(shown), "｜待つ《まつ》")
+        let display = "🌙 e\u{301}  \u{fffc}　Blue Bay \u{fffc}よ \u{fffc}"
+        XCTAssertEqual(line.displayRange(raw.range(of: "Blue Bay")), (display as NSString).range(of: "Blue Bay"))
+        let copied = try XCTUnwrap(line.originalSelection(NSRange(location: 0, length: display.utf16.count)))
+        XCTAssertTrue(copied.utf8.elementsEqual(source.utf8))
+    }
+
+    @MainActor func testUnmarkedSuggestionTargetsOnlyKanjiAtTheChosenOccurrence() throws {
+        let source = "待つ　Blue Bay  待つよ"
+        let raw = source as NSString
+        let word = raw.range(of: "待つ", options: .backwards)
+        let stem = raw.range(of: "待", options: .backwards)
+        let line = LyricWordText(source, showsReadings: true, suggestions: [
+            .init(source: word, base: word, reading: "まつ")
+        ])
+        XCTAssertEqual(line.ruby, [.init(source: stem, base: stem, reading: "ま")])
+        XCTAssertEqual(line.spoken, "待つ　Blue Bay  まつよ")
+        XCTAssertEqual(line.validatedRange(word), word)
+        let shown = try XCTUnwrap(line.displayRange(word))
+        XCTAssertEqual(shown.length, 2)
+        XCTAssertEqual(line.originalSelection(shown), "待つ")
+    }
+
+    @MainActor func testOnlyUnambiguousKanaEdgesCanNarrowAnAuthoredReading() {
+        let source = "｜お帰り《おかえり》 ｜待つ《ラブ》 ｜待つ《matsu》 ｜かな《カナ》 ｜Aつ《えつ》 ｜取り戻す《とりもどす》"
+        let line = LyricWordText(source, showsReadings: true)
+        XCTAssertEqual(line.spoken, "おかえり ラブ matsu カナ えつ とりもどす")
+        XCTAssertEqual(line.ruby.first?.placement.base, (source as NSString).range(of: "帰"))
+        XCTAssertEqual(line.ruby.map(\.placement.reading), ["かえ", "ラブ", "matsu", "カナ", "えつ", "とりもどす"])
+        for span in line.ruby.dropFirst() { XCTAssertEqual(span.placement.base, span.base) }
+        for text in ["かな", "Blue", "待つ", "取り戻す"] {
+            let range = NSRange(location: 0, length: text.utf16.count)
+            let suggestion = LyricWordText.Ruby(source: range, base: range, reading: "かな")
+            let plain = LyricWordText(text, showsReadings: true, suggestions: [suggestion])
+            XCTAssertTrue(plain.ruby.isEmpty)
+            XCTAssertEqual(plain.spoken, text)
+        }
+    }
+
     @MainActor func testUnlabelledOrMalformedParenthesesAreLiteral() {
         for source in ["（ええと）", "夜（ああ）", "夜(ああ)", "青空（あおぞら）", "山(ルビ：)", "山(ルビ：やま）",
                        "山（ルビ: やま", "山(ルビやま)", "山 (ルビ：やま)", "山（読み：やま）", "やま(ルビ：やま)",

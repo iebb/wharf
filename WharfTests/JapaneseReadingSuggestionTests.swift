@@ -208,6 +208,27 @@ final class JapaneseReadingSuggestionTests: XCTestCase {
         XCTAssertEqual(LyricWordText(lines[3], showsReadings: true, suggestions: results[3]).spoken, "この道はながいです。")
     }
 
+    @MainActor func testStemAndInflectedPredictionsKeepTheSameWholeWordTiming() async throws {
+        let source = "🌙 これは｜駅《えき》で待つ。お帰り。"
+        let raw = source as NSString
+        let timing = [raw.range(of: "待つ"), raw.range(of: "お帰り")]
+        for full in [false, true] {
+            let result = await Reader.suggestions([source], timedWords: [timing]) { control in
+                let clean = control as NSString
+                return [.init(base: clean.range(of: full ? "待つ" : "待"), reading: full ? "マツ" : "ま", confidence: 1),
+                        .init(base: clean.range(of: full ? "お帰り" : "帰"), reading: full ? "おかえり" : "かえ", confidence: 1)]
+            }
+            XCTAssertEqual(result[0].map(\.base), [raw.range(of: "待"), raw.range(of: "帰")])
+            XCTAssertEqual(result[0].map(\.reading), ["ま", "かえ"])
+            let line = LyricWordText(source, showsReadings: true, suggestions: result[0])
+            XCTAssertEqual(line.spoken, "🌙 これはえきでまつ。おかえり。")
+            for word in timing {
+                let shown = try XCTUnwrap(line.displayRange(word))
+                XCTAssertEqual(line.originalSelection(shown), raw.substring(with: word))
+            }
+        }
+    }
+
     @MainActor func testWeakLeaderNarrowMarginAndMismatchedEndingAbstain() async {
         let source = "この道は長いです。"
         let token = (source as NSString).range(of: "長い")

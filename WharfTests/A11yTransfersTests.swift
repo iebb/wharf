@@ -53,7 +53,7 @@ struct A11yTransfersTests {
             #expect(kind.status("failed") == "Failed")
         }
         #expect(TransferKind.copy.statusSymbol("failed").tone == .failure)
-        #expect(TransferKind.copy.statusSymbol("canceled").tone == .failure)
+        #expect(TransferKind.copy.statusSymbol("canceled").tone == .neutral)
         #expect(TransferKind.copy.statusSymbol("completed").tone == .success)
         #expect(TransferKind.download.statusSymbol("copying").name == "arrow.down.circle")
     }

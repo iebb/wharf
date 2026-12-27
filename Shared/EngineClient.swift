@@ -19,6 +19,33 @@ struct EngineSpec: Codable, Sendable {
     var accessKey: String = ""
     var secretKey: String = ""
     var provider: String = ""
+
+    // Staged Email and Telegram copies build a new request but forward dst.
+    // Keep the proof on that spec so it survives until the actual Go start.
+    var pickedDestination: PickedDirectoryProof? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case kind, root, host, port, user, pass, keyPEM, keyPass, hostKey, share, guest
+        case url, endpoint, region, accessKey, secretKey, provider
+    }
+}
+
+/// A small, local filesystem signature. POSIX change time catches in-place
+/// replacement even when a copy preserves the original modification time.
+struct DownloadFileIdentity: Codable, Equatable, Sendable {
+    let device: Int32
+    let inode: UInt64
+    let changedSeconds: Int64
+    let changedNanoseconds: Int64
+    /// Only a selected directory has this in-process proof. Never set on downloads.
+    var directoryStamp: String? = nil
+}
+
+struct LocalTransferVersion: Codable, Equatable, Sendable {
+    let identity: DownloadFileIdentity
+    let size: Int64
+    let modifiedSeconds: Int64
+    let modifiedNanoseconds: Int64
 }
 
 struct EngineRequest: Codable, Sendable {
@@ -57,12 +84,21 @@ struct EngineRequest: Codable, Sendable {
     var expectedAudio: EngineAudioMetadata? = nil
     #if !WHARF_SHARE_EXTENSION
     var telegramMusicDownload: TelegramMusicDownload? = nil
+    /// The local item confirmed for Delete, not a fresh lookup at dispatch.
+    var expectedLocalDelete: DownloadFileIdentity? = nil
+    // Carry the exact selection across the asynchronous engine queue.
+    var expectedMoveFile: LocalTransferVersion? = nil
     #endif
+    var expectedReplacementFile: LocalTransferVersion? = nil
 
     enum CodingKeys: String, CodingKey {
         case op, spec, path, newPath, isDir, action, src, dst, srcPath, dstPath, replace, id
         case host, port, trustedHostKey, data, maxBytes, expected, createOnly, cursor, search, filter, limit
         case offset, expectedSize
+        #if !WHARF_SHARE_EXTENSION
+        case expectedLocalDelete, expectedMoveFile
+        #endif
+        case expectedReplacementFile
     }
 }
 
@@ -414,16 +450,29 @@ enum EngineClient {
     }
     #endif
 
-    private static func callSync(_ request: some Encodable) throws -> EngineResponse {
-        try dispatch(encode(request))
+    #if !WHARF_SHARE_EXTENSION
+    /// Only an in-memory lookup by device/inode. Do not enqueue behind the
+    /// mutation we're trying to snapshot, or wait for its removal lock.
+    static func localDirectoryStamp(_ identity: DownloadFileIdentity) -> String? {
+        let request = EngineRequest(op: "localDirectoryStamp", spec: EngineSpec(kind: "local"),
+                                    isDir: true, expectedLocalDelete: identity)
+        guard let stamp = try? callSync(request).data?.id, !stamp.isEmpty else { return nil }
+        return stamp
+    }
+    #endif
+
+    private static func callSync(_ request: EngineRequest) throws -> EngineResponse {
+        try dispatch(encode(request), destination: request.op == "transferStart" ? request.dst : nil)
     }
 
     private static func encode(_ request: some Encodable) throws -> String {
         String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
     }
 
-    private static func dispatch(_ text: String, permitToken: UInt64? = nil) throws -> EngineResponse {
-        let response = text.withCString { pointer -> String in
+    private static func dispatch(_ text: String, permitToken: UInt64? = nil, destination: EngineSpec? = nil) throws -> EngineResponse {
+        let response = try text.withCString { pointer -> String in
+            // After the queue hop and encoding, with no suspension before WharfCall.
+            if let destination { try destination.pickedDestination?.verify(destination) }
             #if DEBUG && targetEnvironment(simulator) && !WHARF_SHARE_EXTENSION
             let result: UnsafeMutablePointer<CChar>?
             if let permitToken { result = WharfCacheStart(pointer, permitToken, cachePermit) }

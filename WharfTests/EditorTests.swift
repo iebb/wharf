@@ -645,7 +645,11 @@ struct EditorEngineTests {
             let listing = try await EngineClient.call(EngineRequest(op: "list", spec: spec, path: "")).data?.items ?? []
             #expect(!listing.contains(where: { $0.name.contains(".wharf-") }), "\(kind): temporary file left behind")
 
-            _ = try await EngineClient.call(EngineRequest(op: "delete", spec: spec, path: name, isDir: false))
+            var deletion = EngineRequest(op: "delete", spec: spec, path: name, isDir: false)
+            if kind == "local" {
+                deletion.expectedLocalDelete = try #require(DownloadDestination.version(at: root.appendingPathComponent(name))?.identity)
+            }
+            _ = try await EngineClient.call(deletion)
             #expect(await failureCode { _ = try await write(spec, name, "y", expected: opened) } == "changed", "\(kind): deleted file")
             #expect(await failureCode { _ = try await read(spec, name) } == "notfound", "\(kind)")
         }

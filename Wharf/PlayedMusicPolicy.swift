@@ -241,6 +241,10 @@ extension AppModel {
     }
 
     func reconcileCachedMusic() {
+        reconcileCachedMusic(afterLoginRevocation: false)
+    }
+
+    private func reconcileCachedMusic(afterLoginRevocation: Bool) {
         guard PlayedMusicPolicy.manualAvailable else { return }
         refreshPlaybackStoreIfLoaded()
         let owners = Set(connections.compactMap { musicOwner($0.id, refresh: true) })
@@ -252,7 +256,7 @@ extension AppModel {
         let retired = offlinePlayback.entries.filter { entry in
             entry.scope.hasPrefix(PlayedMusicPolicy.scopePrefix) && !owners.contains(where: { entry.scope.hasPrefix($0) })
         }
-        offlinePlayback.removeEntries(Set(retired.map(\.id)))
+        offlinePlayback.removeEntries(Set(retired.map(\.id)), afterLoginRevocation: afterLoginRevocation)
     }
 
     func revokeTelegramMusic(_ id: UUID, peer: TelegramPeer) {
@@ -282,7 +286,7 @@ extension AppModel {
         if musicCapture?.connection == id { musicCapture?.stop() }
         musicViewer?.revokeMusicOwner(id)
         let hadToken = musicOwners.generation(id, refresh: true) != nil
-        defer { if hadToken { reconcileCachedMusic() } }
+        defer { if hadToken { reconcileCachedMusic(afterLoginRevocation: telegramCache.closing.contains(id)) } }
         try musicOwners.revoke(id)
     }
 }

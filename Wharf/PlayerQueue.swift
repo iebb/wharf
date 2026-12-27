@@ -1,5 +1,10 @@
 import SwiftUI
 
+/// Current-track status in the queue, folders and playlists, not a transport action.
+enum PlaybackIndicator {
+    static func symbol(playing: Bool) -> String { playing ? "waveform" : "pause.fill" }
+}
+
 /// In short windows the controls travel with the queue. Otherwise the caller
 /// keeps them pinned above this same list and supplies an EmptyView.
 struct PlayerQueue<Header: View>: View {
@@ -17,11 +22,12 @@ struct PlayerQueue<Header: View>: View {
             VStack(spacing: 12) {
                 header
                 HStack(spacing: 12) {
-                    if playback.nowPlayingStatus == .ready, let state = playback.playerStateLabel {
-                        Label(state, systemImage: playback.isPlaying ? "waveform" : "speaker.wave.2.fill")
-                            .font(.subheadline).foregroundStyle(WharfColor.mutedForeground)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    // This list contains only future occurrences; the playing
+                    // state belongs to the player above, not the first row.
+                    Text("Next")
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
                     if !rows.isEmpty {
                         Button {
@@ -138,6 +144,15 @@ final class PlayerQueueOrder {
     }
 }
 
+/// Display only: never attach saved words to FileRef as listing metadata.
+struct PlaylistQueueLabel: Equatable {
+    let title: String
+    let artist: String?
+    let duration: Double?
+
+    static var unavailable: Self { Self(title: String(localized: "Unavailable"), artist: nil, duration: nil) }
+}
+
 private struct PlayerQueueRow: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var playback: PlaybackController
@@ -153,16 +168,18 @@ private struct PlayerQueueRow: View {
     @State private var loaded: PlayerQueueLookup.Result?
 
     var body: some View {
-        let current = PlayerQueueLookup(file: file, model: model)
+        let saved = playback.playlistQueueLabel(for: file)
+        let current = saved == nil ? PlayerQueueLookup(file: file, model: model) : nil
         // A reconnect doesn't reauthorize the old queue entry. Telegram's
         // listing tags stay available across a thumbnail clear, never its art.
         let lookup = originalSource == nil || originalSource == current?.source ? current : nil
         let disk = cleared || lookup?.source.session != nil ? nil : lookup
         let match = lookup?.telegramPeek(in: model, includeImage: !cleared, playback: playback) ?? (loaded?.lookup == disk ? loaded : nil)
-        let title = MusicTitle.display(metadata: match?.title, filename: file.name)
-        let tag = match?.artist?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = saved?.title ?? MusicTitle.display(metadata: match?.title, filename: file.name)
+        let tag = (saved?.artist ?? match?.artist)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let artist = tag?.isEmpty == false ? tag : nil
-        let spoken = [title, artist, MediaText.spokenDuration(match?.duration)].compactMap { $0 }.joined(separator: ", ")
+        let seconds = saved?.duration ?? match?.duration
+        let spoken = [title, artist, MediaText.spokenDuration(seconds)].compactMap { $0 }.joined(separator: ", ")
         let label = Text(verbatim: spoken)
         let track = HStack(alignment: typeSize.isAccessibilitySize ? .top : .center, spacing: 12) {
             if ViewerRouter.route(for: file.name) == .video {
@@ -181,7 +198,7 @@ private struct PlayerQueueRow: View {
             .truncationMode(.middle)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let duration = MediaText.duration(match?.duration), !typeSize.isAccessibilitySize, !editing {
+            if let duration = MediaText.duration(seconds), !typeSize.isAccessibilitySize, !editing {
                 Text(verbatim: duration).font(.footnote.monospacedDigit()).foregroundStyle(WharfColor.mutedForeground)
             }
         }
@@ -227,7 +244,7 @@ private struct PlayerQueueRow: View {
     }
 }
 
-/// A queue row can only consult a current listing's memory image or a
+/// Non-playlist rows can consult a current listing's memory image or a
 /// versioned Music record. Neither route is a request to open the song.
 struct PlayerQueueLookup: Equatable {
     struct Source: Equatable {

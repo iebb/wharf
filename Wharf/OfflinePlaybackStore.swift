@@ -161,6 +161,18 @@ final class OfflinePlaybackStore {
     }
     var pendingRemoval: Bool { clearRequested || !deleting.isEmpty || active?.admitted == false }
     var hasAdmittedWriter: Bool { active?.admitted == true }
+    // Only an enqueued playlist registers here. Reading storage controls
+    // must not restore playlists or start any account checks.
+    weak var playlistQueue: PlaylistMusicCache?
+    var hasQueuedTransfers: Bool { playlistQueue?.hasQueuedWork == true }
+    var hasPinnedPlayback: Bool { !pins.isEmpty }
+
+    /// Evaluate an alternative limit without evicting anything or reserving disk space.
+    func canFit(_ bytes: Int64, raisingLimitTo limit: Int64) -> Bool {
+        guard limit > limitBytes, bytes > 0, bytes <= limit, let used = completedBytes, used <= limit else { return false }
+        return (try? evictionPlan(used: used, incoming: bytes, allowEviction: true, limit: limit)) != nil
+    }
+
     // Pending cleanup alone cannot be cleared again, but a live writer can still be fenced.
     var canClear: Bool { loadFailed || hasAdmittedWriter || !entries.isEmpty }
 
@@ -258,9 +270,11 @@ final class OfflinePlaybackStore {
 
     /// One ownership change may retire a whole library. Fence before the
     /// single reconciliation, not once per snapshot.
-    func removeEntries(_ ids: Set<UUID>) {
+    func removeEntries(_ ids: Set<UUID>, afterLoginRevocation: Bool = false) {
         guard !ids.isEmpty else { return }
-        captureGeneration = UUID()
+        // Closing a Telegram login already revoked its own waiting and active
+        // requests. Don't discard other logins' jobs and retry handles too.
+        if !afterLoginRevocation { captureGeneration = UUID() }
         let retired = entries.filter { ids.contains($0.id) }
         guard !retired.isEmpty || !ids.isDisjoint(with: deleting) else { return }
         if let writer = active, writer.isCapture, retired.contains(where: { $0.scope == writer.scope }) { fenceWriter() }
@@ -688,8 +702,8 @@ final class OfflinePlaybackStore {
     /// Retire prior captures first, even below the cap. A pin may lose its index
     /// but not its payload, so neither it nor pending removals can fund a fill.
     private func evictionPlan(used: Int64, incoming: Int64, allowEviction: Bool,
-                              replacing prior: [OfflinePlaybackEntry] = []) throws -> [OfflinePlaybackEntry] {
-        let availableForOld = limitBytes - incoming
+                              replacing prior: [OfflinePlaybackEntry] = [], limit: Int64? = nil) throws -> [OfflinePlaybackEntry] {
+        let availableForOld = (limit ?? limitBytes) - incoming
         var remaining = used
         var victims = prior
         for entry in prior where !isPinned(entry.id) { remaining -= retainedSize(of: entry) }

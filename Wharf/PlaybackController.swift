@@ -159,6 +159,8 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var rate: Float = 1
 
     @Published private(set) var backgroundAudioEnabled = false
+    // Failure copy only, never permission. Cleared on retry, replacement or close.
+    private(set) var backgroundAudioResetForRetry = false
     @Published private(set) var offlineLyrics: TrackLyrics?
 
     private enum Source {
@@ -191,6 +193,16 @@ final class PlaybackController: ObservableObject {
 
     func isPlaylistEntry(_ file: FileRef) -> Bool { playlistQueue[file.id] != nil }
 
+    /// Only the saved occurrence owns these labels. A revoked or changed
+    /// occurrence must not fall through to the generic filename or artwork.
+    func playlistQueueLabel(for file: FileRef) -> PlaylistQueueLabel? {
+        guard let entry = playlistQueue[file.id] else { return nil }
+        guard entry.file == file, entry.file.matchesMusicItem(file), entry.available(in: model) else {
+            return .unavailable
+        }
+        return PlaylistQueueLabel(title: entry.track.title, artist: entry.track.artist, duration: entry.track.duration)
+    }
+
     /// Playlist authorization covers playback, not another read by path.
     var fileForActions: FileRef? { current.flatMap { isPlaylistEntry($0) ? nil : $0 } }
 
@@ -219,6 +231,7 @@ final class PlaybackController: ObservableObject {
     private var originalLyrics: TrackLyrics?
     private var cueBoundary: (time: Double, token: Any)?
     private var filteredCue: (boundary: Double?, words: LyricActivityFrame.Words)?
+    private(set) var lyricSeekEpoch: UInt64 = 0
     private var lyricSeek: (id: UUID, previous: Double)?
     private(set) var lyricsAtEnd = false
     private var lyricProtectionCheck: Task<Void, Never>?
@@ -258,7 +271,11 @@ final class PlaybackController: ObservableObject {
     // a natural boundary; an end-of-item continuation is not a manual skip.
     private var transportIntent = TrackChangeIntent()
     private var playAfterManualChange: Bool {
-        transportIntent.continueAfterSkip(ready: phase == .ready, paused: player.timeControlStatus == .paused)
+        let status = player.timeControlStatus
+        // Native AVKit Play can resume the shared player after an interruption
+        // without calling play(). Only a manual skip may use that live signal.
+        if phase == .ready, hasVideo, videoPresentation != nil, status == .playing, player.rate > 0 { return true }
+        return transportIntent.continueAfterSkip(ready: phase == .ready, paused: status == .paused)
     }
     private(set) var videoPresentation: VideoPlaybackPresentation?
     private var scenePhase: ScenePhase = .active
@@ -307,6 +324,8 @@ final class PlaybackController: ObservableObject {
         self.telegramOpen = telegramOpen
         lyrics.stateChanged = { [weak self] in self?.lyricsChanged() }
         telegramPermissions = model.telegramCache.permissionsChanged.sink { [weak self] in
+            // Up Next can contain Telegram tracks even while a local song is paused.
+            if let self, !self.playlistQueue.isEmpty { self.objectWillChange.send() }
             guard let self, self.telegramLogin != nil else { return }
             if let music = self.cachedMusic, let file = self.current, let song = self.playlistQueue[file.id],
                !music.permits(song, in: self.model) { self.close(); return }
@@ -682,8 +701,12 @@ final class PlaybackController: ObservableObject {
         } else if let index {
             // A queued retry must reacquire and hash this exact copy. Clear,
             // eviction or revocation must never silently retry via Telegram.
-            if phase == .failed(.cacheMissing), let current, let song = playlistQueue[current.id],
-               song.track.cachedEntry(in: model) == nil { return }
+            if let current, let song = playlistQueue[current.id] {
+                if phase == .failed(.cacheMissing), song.track.cachedEntry(in: model) == nil { return }
+                // Retry while still disconnected must not discard the current
+                // occurrence (and, with it, the entire queue).
+                if cachedMusic == nil, canQueue(current), song.availability(in: model) == .offline { return }
+            }
             if let music = cachedMusic {
                 guard let current, let song = playlistQueue[current.id], music.permits(song, in: model),
                       music.matches(song.track.cachedEntry(in: model)) else { close(); return }
@@ -710,7 +733,7 @@ final class PlaybackController: ObservableObject {
         if let music = cachedMusic {
             guard !music.retired || (!lyricsAtEnd && !isAtEnd) else { close(); return }
             guard (try? music.lease.validatedURL()) != nil else { close(); return }
-            if lyricsAtEnd, let index, let current, let entry = playlistQueue[current.id] {
+            if isAtEnd, let index, let current, let entry = playlistQueue[current.id] {
                 // Play after EOF is a fresh listen, not a resume of the pin.
                 guard music.permits(entry, in: model), music.matches(entry.track.cachedEntry(in: model)) else {
                     close(); return
@@ -720,7 +743,22 @@ final class PlaybackController: ObservableObject {
             }
         }
         if let current, let entry = playlistQueue[current.id] {
-            guard cachedMusic?.permits(entry, in: model) ?? entry.available(in: model) else { close(); return }
+            if let music = cachedMusic {
+                guard music.permits(entry, in: model) else { close(); return }
+            } else {
+                guard canQueue(current) else { close(); return }
+                switch entry.availability(in: model) {
+                case .available: break
+                case .offline:
+                    // Keep the authorized occurrence for Try Again or Next.
+                    // No attempt to reopen or read the provider while offline.
+                    transportIntent.setPlaying(true)
+                    let id = itemID
+                    Task { await fail(EngineFailure(code: "offline", message: "", data: nil), id: id) }
+                    return
+                case .unavailable: close(); return
+                }
+            }
         }
         transportIntent.setPlaying(true)
         activateSession()
@@ -731,8 +769,7 @@ final class PlaybackController: ObservableObject {
             continuingThroughBuffering = true
             player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         }
-        // The item may be reused after EOF. The transport's fuzzy end test
-        // is not evidence of a completed listen.
+        // Only a natural completion starts a new poster listen.
         if let replay = posterDeck.replayIfCompleted() { posterListenID = replay }
         if isAtEnd { seek(to: 0) }
         player.playImmediately(atRate: rate)
@@ -747,8 +784,13 @@ final class PlaybackController: ObservableObject {
     }
 
     private var isAtEnd: Bool {
+        // A pending seek owns the next position, even if AVPlayer still reports
+        // the old EOF. A paused playhead just short of EOF is not a replay.
+        guard lyricSeek == nil else { return false }
+        if lyricsAtEnd && !isRoutedVideo { return true }
         guard let item = player.currentItem, item.duration.isNumeric, item.duration.seconds > 0 else { return false }
-        return player.currentTime().seconds >= item.duration.seconds - 0.25
+        let position = player.currentTime()
+        return position.isNumeric && position >= item.duration
     }
 
     func togglePlayPause() {
@@ -760,6 +802,7 @@ final class PlaybackController: ObservableObject {
         capture?.interruptRefill()
         let target = max(0, min(seconds, duration ?? seconds))
         let request = UUID()
+        lyricSeekEpoch &+= 1
         lyricSeek = (request, lyricPosition)
         // A slow seek (including an interruption during a remote seek) must
         // not keep the outgoing lyric on the Lock Screen.
@@ -960,7 +1003,14 @@ final class PlaybackController: ObservableObject {
                     options = [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)]
                     folderSource = (file, EngineSpec(kind: "email"))
                 } else if case .file(let file) = source {
-                    guard canQueue(file), playlist?.available(in: model) != false else { close(); return }
+                    guard canQueue(file) else { close(); return }
+                    if let playlist {
+                        switch playlist.availability(in: model) {
+                        case .available: break
+                        case .offline: throw EngineFailure(code: "offline", message: "", data: nil)
+                        case .unavailable: close(); return
+                        }
+                    }
                     if playlist?.login != nil, model.offline || file.telegramSource == nil {
                         throw OfflinePlaybackStoreError.notCached
                     }
@@ -1251,12 +1301,13 @@ final class PlaybackController: ObservableObject {
                         self.publishNowPlaying()
                     }
                 }
-                // Audio only and from the open asset, never from a listed file.
-                if !hasVideo && email == nil {
+                // A movie container can have only an audio track. Its video
+                // viewer has no Lyrics pane and must not trigger a lookup.
+                if !isRoutedVideo && !hasVideo && email == nil {
                     // Inspect only a verified local song, after starting playback.
                     // Playback-only playlist entries cannot grant a new path read.
                     var sync: LyricSyncSource?
-                    if let localVersion, let assetDuration, unprotected, visual?.isEmpty == true, !isRoutedVideo,
+                    if let localVersion, let assetDuration, unprotected, visual?.isEmpty == true,
                        session == nil, telegramLogin == nil, fileForActions?.id == file.id {
                         sync = await LyricSyncSource.local(file, root: model.localRoot, spec: spec, version: localVersion,
                                                            asset: asset, duration: assetDuration)
@@ -1491,13 +1542,13 @@ final class PlaybackController: ObservableObject {
         }
         lyrics.cancel()
         clearEnrichment()
-        let wasInPiP = isContinuingInPiP
+        let closeForPiP = videoPresentation?.shouldCloseOnPlaybackFailure == true
+        if backgroundAudioEnabled, case .read = failure { backgroundAudioResetForRetry = true }
         releaseVideoPresentation()
         player.pause()
         phase = .failed(failure)
         updateVideoBackgroundPolicy()
-        // There is no viewer to show a failure when the video is floating.
-        if wasInPiP || cachedMusic?.retired == true { close() } else { publishNowPlaying() }
+        if closeForPiP || cachedMusic?.retired == true { close() } else { publishNowPlaying() }
     }
 
     private func observe(_ item: AVPlayerItem, id: UUID) {
@@ -1567,6 +1618,7 @@ final class PlaybackController: ObservableObject {
         loadTask?.cancel()
         loadTask = nil
         removeCommands()
+        backgroundAudioResetForRetry = false
         releaseVideoPresentation()
         clearEnrichment()
         player.pause()
@@ -1755,6 +1807,7 @@ extension PlaybackController {
     func startLiveLyrics(for id: UUID) {
         guard itemID == id else { liveLyrics.issue = .changed; return }
         guard sourceAllowsLiveLyrics else { liveLyrics.stop(); liveLyrics.issue = .unavailable; return }
+        guard !lyricsAtEnd else { liveLyrics.issue = .ended; return }
         guard scenePhase == .active, UIApplication.shared.applicationState == .active,
               lyricSeek == nil else { liveLyrics.issue = .unavailable; return }
         let time = player.currentTime().seconds

@@ -182,7 +182,9 @@ struct TransferRetryTests {
     @Test func historyDistinguishesUnconfirmedDeleteAndTheActualKeepBothName() {
         var move = job(action: "move")
         move.code = "source-delete"
-        #expect(TransferKind.move.outcome(move)?.title == "Copied, Not Moved")
+        #expect(move.sourcePresent == true)
+        #expect(TransferKind.move.outcome(move)?.title == "Move Not Confirmed")
+        #expect(TransferKind.move.outcome(move)?.detail == "Check both folders to see whether the original was removed.")
         move.sourcePresent = nil
         #expect(TransferKind.move.outcome(move)?.title == "Move Not Confirmed")
         #expect(TransferKind.move.outcome(move)?.detail == "Check both folders to see whether the original was removed.")

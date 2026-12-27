@@ -197,15 +197,28 @@ final class ViewerCenter: ObservableObject {
                 playback.close()
             }
             if oldValue == .nowPlaying, surface != .nowPlaying {
-                playerSection = .cover
+                playerPlaylistHost = nil
+                karaokeInColumn = nil
+                posterKaraoke = false
                 if playback.isPlayingEmail { playback.close() }
             }
             if oldValue == .images, surface != .images { emailImage = nil }
+            if surface != nil { photoReturn = nil }
         }
     }
     /// A full Now Playing presentation can move between its sheet and iPad column.
-    @Published var playerSection = PlayerSection.cover
+    /// Nil chooses the current pane default until the user makes a choice.
+    @Published var playerSection: PlayerSection?
+    // A sideways turn can replace the whole player host, not just its layout.
+    let lyricReadingPosition = LyricReadingPosition()
+    @Published var posterKaraoke = false
+    /// Keep the presenting sheet (false) or detail column (true) mounted until
+    /// Karaoke finishes dismissing. Rotation still updates the window width.
+    @Published var karaokeInColumn: Bool?
+    @Published private var playerPlaylistHost: (request: UUID, inColumn: Bool)?
     @Published var gallery: ImageGallery?
+    // One visit only. A wide viewer replaces (and destroys) the folder view.
+    private var photoReturn: FileRef?
     @Published var quickLookURL: URL?
     @Published var emailDocument: EmailDocumentPreview?
     @Published private(set) var emailImage: (file: FileRef, preview: EmailPreviewFile, image: UIImage)?
@@ -254,6 +267,7 @@ final class ViewerCenter: ObservableObject {
     }
 
     private func followQueue() {
+        if !playback.isActive, playerSection != nil { playerSection = nil }
         guard surface == .video || surface == .nowPlaying else { return }
         guard playback.isActive else { surface = nil; return }
         let wanted: Surface = playback.isRoutedVideo ? .video : .nowPlaying
@@ -262,7 +276,21 @@ final class ViewerCenter: ObservableObject {
 
     // The inspector cannot keep the folder bar over its own column after a
     // folder push. On iPad use the design fallback: replace the file list.
-    var columnMode: Bool { regularWidth }
+    var columnMode: Bool { karaokeInColumn ?? playerPlaylistHost?.inColumn ?? regularWidth }
+
+    // Keep the actual presenting player (and its nested editor) mounted until
+    // dismissal completes. A late dismissal must not release a newer request.
+    func beginPlayerPlaylist(_ request: UUID) {
+        guard surface == .nowPlaying else { return }
+        playerPlaylistHost = (request, columnMode)
+    }
+
+    func endPlayerPlaylist(_ request: UUID, receipt: PlaylistReceipt? = nil) {
+        guard let host = playerPlaylistHost, host.request == request else { return }
+        playerPlaylistHost = nil
+        // If the player is changing hosts, deliver the confirmation there.
+        if host.inColumn != columnMode, let receipt { playerPlaylistReceipt = receipt }
+    }
 
     var frontHost: ViewerHost {
         guard !columnMode, let surface else { return .root }
@@ -285,6 +313,13 @@ final class ViewerCenter: ObservableObject {
     var canRestorePictureInPicture: Bool {
         (surface == nil || surface == .video) && quickLookURL == nil && emailDocument == nil && problem == nil &&
             copyPlan == nil && shareFile == nil && infoFile == nil && fetching == nil && fetchError == nil
+    }
+
+    /// Only a successful new Play request resets the choice. Ordinary presentation
+    /// (including reopening the mini-player) and advancing this queue do not.
+    private func presentNewPlayback(_ surface: Surface) {
+        playerSection = nil
+        self.surface = surface
     }
 
     /// Shows a surface. Beside the folder, the list stays usable while the
@@ -333,6 +368,7 @@ final class ViewerCenter: ObservableObject {
     /// sidebar and the pane agree; an unsaved draft asks before it goes, and
     /// `show` runs only once it has gone.
     func chooseLocation(_ location: LocationRef, show: @escaping ([FolderRoute]) -> Void) {
+        defer { photoReturn = nil }
         cancelFetch()
         emailDocument = nil
         let stack = Self.folderStack(choosing: location, openFolder: openFolder)
@@ -348,6 +384,7 @@ final class ViewerCenter: ObservableObject {
 
     /// Home closes the viewer with the same unsaved-editor protection.
     func chooseHome(show: @escaping () -> Void) {
+        defer { photoReturn = nil }
         cancelFetch()
         emailDocument = nil
         guard surface != nil else { show(); return }
@@ -413,7 +450,7 @@ final class ViewerCenter: ObservableObject {
         emailDocument = nil
         model.musicViewer = self
         playback.startCachedMusic(music)
-        surface = .nowPlaying
+        presentNewPlayback(.nowPlaying)
     }
 
     /// Only an explicit Play request can replace the queue. A newer media
@@ -449,7 +486,7 @@ final class ViewerCenter: ObservableObject {
         model.musicViewer = self
         cancelFetch()
         emailDocument = nil
-        surface = .nowPlaying
+        presentNewPlayback(.nowPlaying)
     }
 
     /// Resolve the row against the current store and file before displacing a
@@ -470,7 +507,7 @@ final class ViewerCenter: ObservableObject {
             self.cancelFetch()
             self.emailDocument = nil
             guard self.playback.startHistory(selection.entries, at: selection.index, startOver: startOver) else { return }
-            self.surface = self.playback.isRoutedVideo ? .video : .nowPlaying
+            self.presentNewPlayback(self.playback.isRoutedVideo ? .video : .nowPlaying)
         }
     }
 
@@ -485,7 +522,7 @@ final class ViewerCenter: ObservableObject {
             self.cancelFetch()
             self.emailDocument = nil
             self.playback.startOffline(lease)
-            self.surface = self.playback.isRoutedVideo ? .video : .nowPlaying
+            self.presentNewPlayback(self.playback.isRoutedVideo ? .video : .nowPlaying)
         }
     }
 
@@ -507,7 +544,7 @@ final class ViewerCenter: ObservableObject {
             } else {
                 guard playback.start([file], at: 0) else { return }
             }
-            surface = ViewerRouter.route(for: item.name) == .video ? .video : .nowPlaying
+            presentNewPlayback(kind == .video ? .video : .nowPlaying)
         case .image:
             let images = siblings.filter { !$0.isDir && ViewerRouter.route(for: $0.name) == .image }
             if let index = images.firstIndex(where: { $0.id == item.id }) {
@@ -586,7 +623,7 @@ final class ViewerCenter: ObservableObject {
                     guard self.openingEmail?.id == id, !Task.isCancelled else { return }
                     guard safe else { self.problem = ViewerProblem(file: file); return }
                     self.playback.startEmail(file, preview: preview)
-                    self.surface = route == .video ? .video : .nowPlaying
+                    self.presentNewPlayback(route == .video ? .video : .nowPlaying)
                 default: break
                 }
             } catch {
@@ -670,7 +707,7 @@ final class ViewerCenter: ObservableObject {
         whenEditorReleased {
             guard self.playback.start(files, at: 0) else { return }
             self.cancelFetch()
-            self.surface = ViewerRouter.route(for: first.name) == .video ? .video : .nowPlaying
+            self.presentNewPlayback(ViewerRouter.route(for: first.name) == .video ? .video : .nowPlaying)
         }
     }
 
@@ -764,10 +801,28 @@ final class ViewerCenter: ObservableObject {
         if surface == .video { surface = nil }
     }
 
+    /// Only a matching folder can claim the closed gallery's focus. A parent
+    /// on the same navigation stack may finish its listing before the child.
+    func takePhotoReturn(in folder: FolderRoute) -> FileRef? {
+        guard surface == nil, let file = photoReturn, file.location == folder.location,
+              file.directory.utf8.elementsEqual(folder.path.utf8) else { return nil }
+        photoReturn = nil
+        guard file.musicScope?.isCurrent != false, model.allowsFolderRoute(folder.location) else { return nil }
+        return file
+    }
+
     func closeSurface() {
         cancelFetch()
         if surface == .video { closeVideo(for: playback.itemID); return }
-        if surface == .images { gallery = nil }
+        if surface == .images {
+            if emailImage == nil, let gallery, gallery.files.indices.contains(gallery.index) {
+                let file = gallery.files[gallery.index]
+                // Only ordinary folders have this return path. Don't retain a
+                // provider's opaque message handle or staged attachment.
+                if file.handle == nil, !model.isTelegram(file.location) { photoReturn = file }
+            }
+            gallery = nil
+        }
         if surface == .editor {
             editor = nil
             editorSession = nil
@@ -786,6 +841,7 @@ final class ViewerCenter: ObservableObject {
 
     /// The location is going away: drop viewer state that refers to it.
     func forget(_ location: LocationRef) {
+        if photoReturn?.location == location { photoReturn = nil }
         if openingEmail?.file.location == location || openingCopy?.location == location { cancelFetch() }
         if shareFile?.emailSource == location { shareFile = nil }
         if emailDocument?.file.location == location { emailDocument = nil }

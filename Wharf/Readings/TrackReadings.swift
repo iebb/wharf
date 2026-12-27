@@ -1,8 +1,11 @@
+import Combine
 import Foundation
 import Observation
 
 /// The shared installer never receives a song, its text, or its annotations.
 @MainActor protocol TrackReadingModel: AnyObject {
+    var installed: Bool { get }
+    var readerUnavailable: PassthroughSubject<Void, Never> { get }
     func requireModel(allowDownload: Bool) async throws -> URL
     func beginUse() -> Bool
     func endUse()
@@ -11,10 +14,99 @@ import Observation
 
 extension JapaneseReaderModel: TrackReadingModel {}
 
+/// Only this switch survives a relaunch. A confirmed installation belongs to
+/// the switch, not to whichever recording happened to be playing at the time.
+@MainActor @Observable final class JapaneseReadingPreference {
+    enum Download: Hashable, Identifiable {
+        case modelOnly, turnOn
+        var id: Self { self }
+    }
+
+    static let shared = JapaneseReadingPreference(model: JapaneseReaderModel.shared)
+    private static let key = "lyrics.suggestJapaneseReadings"
+    fileprivate let model: any TrackReadingModel
+    private let defaults: UserDefaults
+    fileprivate let changes = PassthroughSubject<Void, Never>()
+    @ObservationIgnored private var invalidation: AnyCancellable?
+    @ObservationIgnored private var setup: Task<Void, Never>?
+    private(set) var enabled: Bool
+    private(set) var pendingDownload: Download?
+    var enabling: Bool { pendingDownload == .turnOn }
+    private(set) var setupIssue: JapaneseReaderModel.Failure?
+
+    init(model: any TrackReadingModel, defaults: UserDefaults = .standard) {
+        self.model = model
+        self.defaults = defaults
+        enabled = defaults.bool(forKey: Self.key)
+        invalidation = model.readerUnavailable.sink { [weak self] in
+            if self?.enabled == true { self?.turnOff() }
+        }
+    }
+
+    deinit { setup?.cancel() }
+
+    /// False means the caller must ask for consent. Dismissing that sheet
+    /// requires no rollback: neither the switch nor the installer was touched.
+    func enableIfInstalled() -> Bool {
+        guard !enabled else { return true }
+        guard model.installed, pendingDownload == nil else { return false }
+        setupIssue = nil
+        setEnabled(true)
+        return true
+    }
+
+    /// Capture the confirmed action. The secondary Download Model flow must
+    /// never inherit the intent of a previous failed or cancelled opt-in.
+    func confirmDownload(_ action: Download) {
+        guard !enabled, pendingDownload == nil else { return }
+        setupIssue = nil
+        if model.installed {
+            if action == .turnOn { setEnabled(true) }
+            return
+        }
+        pendingDownload = action
+        setup = Task { [weak self, model] in
+            guard !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled {
+                    self?.pendingDownload = nil
+                    self?.setup = nil
+                }
+            }
+            do {
+                _ = try await model.requireModel(allowDownload: true)
+                guard !Task.isCancelled, action == .turnOn, model.installed else { return }
+                self?.setEnabled(true)
+            } catch {
+                guard !Task.isCancelled, action == .turnOn, !(error is CancellationError) else { return }
+                self?.setupIssue = (error as? JapaneseReaderModel.Failure) ?? .installation
+            }
+        }
+    }
+
+    func turnOff() {
+        if pendingDownload != nil {
+            setup?.cancel()
+            setup = nil
+            pendingDownload = nil
+            model.cancel()
+        }
+        setupIssue = nil
+        setEnabled(false)
+    }
+
+    private func setEnabled(_ value: Bool) {
+        guard enabled != value else { return }
+        defaults.set(value, forKey: Self.key)
+        enabled = value
+        changes.send()
+    }
+}
+
 /// One per playback owner, shared across all presentations of this recording.
 @MainActor @Observable final class TrackReadings {
     enum Phase: Equatable {
-        case idle, preparing, suggesting, shown, hidden, empty, failed(String?)
+        case idle, preparing, suggesting, shown, empty, failed(String?)
     }
 
     /// Original compares the *bytes* of the source and each occurrence, not
@@ -31,24 +123,28 @@ extension JapaneseReaderModel: TrackReadingModel {}
         }
     }
 
-    private let model: any TrackReadingModel
+    let preference: JapaneseReadingPreference
+    @ObservationIgnored private var subscription: AnyCancellable?
     private let open: TrackReadingPass.Open
     @ObservationIgnored private var job: Task<Void, Never>?
     private var source: Source?
     private var results = TrackReadingPass.Results()
     private(set) var phase = Phase.idle
-    /// Opaque, short-lived identity for menu handlers and pending consent.
+    /// Opaque, short-lived identity for this authorized document only.
     private(set) var selection: UUID?
     /// A changed layout can rewrap lines above a stationary playback cue.
     var visibleSelection: UUID? { phase == .shown ? selection : nil }
 
-    init(model: any TrackReadingModel = JapaneseReaderModel.shared,
+    init(preference: JapaneseReadingPreference = .shared,
          open: @escaping TrackReadingPass.Open = { folder in
              let reader = try JapaneseContextReader(directory: folder)
              return reader.predict
          }) {
-        self.model = model
+        self.preference = preference
         self.open = open
+        subscription = preference.changes.sink { [weak self] in
+            self?.updateDisplay()
+        }
     }
 
     deinit { job?.cancel() }
@@ -62,13 +158,18 @@ extension JapaneseReaderModel: TrackReadingModel {}
         guard TrackReadingPass.supports(next.original) else { return }
         source = next
         selection = UUID()
+        updateDisplay()
     }
 
     func reset() {
-        // Dropping this song's waiter must not cancel a shared model install.
-        job?.cancel()
         selection = nil
         source = nil
+        clearDisplay()
+    }
+
+    private func clearDisplay() {
+        // The waiter can be dropped without aborting a shared check or install.
+        job?.cancel()
         results = [:]
         phase = .idle
     }
@@ -78,32 +179,10 @@ extension JapaneseReaderModel: TrackReadingModel {}
         return results
     }
 
-    func setVisible(_ visible: Bool, for id: UUID) {
-        guard selection == id, phase == .shown || phase == .hidden else { return }
-        phase = visible ? .shown : .hidden
-    }
-
-    func dismissNotice(for id: UUID) {
-        guard selection == id else { return }
-        switch phase {
-        case .empty, .failed: phase = .idle
-        default: break
-        }
-    }
-
-    func cancel() {
-        guard phase == .preparing || phase == .suggesting else { return }
-        job?.cancel()
-        if phase == .preparing { model.cancel() }
-        phase = .idle
-    }
-
-    func suggest(for id: UUID, allowDownload: Bool = false) {
-        guard id == selection else { return }
-        switch phase {
-        case .idle, .failed: break
-        default: return
-        }
+    private func updateDisplay() {
+        guard preference.enabled else { clearDisplay(); return }
+        guard let id = selection, phase == .idle else { return }
+        let model = preference.model
         phase = .preparing
         // A cancelled predecessor may still be leaving native code. Wait for
         // it to relinquish its lease before requesting another one.
@@ -113,7 +192,7 @@ extension JapaneseReaderModel: TrackReadingModel {}
             guard !Task.isCancelled, self?.selection == id else { return }
             defer { if !Task.isCancelled, self?.selection == id { self?.job = nil } }
             do {
-                let folder = try await model.requireModel(allowDownload: allowDownload)
+                let folder = try await model.requireModel(allowDownload: false)
                 try Task.checkCancellation()
                 guard self?.selection == id, let source = self?.source else { return }
                 guard model.beginUse() else { throw JapaneseReaderModel.Failure.busy }

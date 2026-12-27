@@ -23,6 +23,35 @@ struct TransferPlan: Identifiable {
     var playlistTrack: LocalPlaylistTrack? = nil
     var pendingPlaylistSource: FilePlaylistSource.Selection? = nil
     var names: [String] { [name] + additionalNames }
+    /// Local identities selected in FolderView, not transferable to a later picker.
+    var moveSelection: [String: DownloadFileIdentity]?
+    private var hasCompleteSelection: Bool { moveSelection.map { $0.count == 1 + additionalNames.count } ?? true }
+
+    /// Every file in a plan shares both endpoints. A remote source therefore
+    /// needs no destination lookup at all, even for a mixed selection.
+    func moveUnavailable(at destination: LocationRef?) -> Bool {
+        guard action == "move" else { return false }
+        return !source.canVerifyMove(to: destination ?? .local) || !hasCompleteSelection
+    }
+
+    /// Validate every pending source before dispatching even the first choice.
+    /// Retry has a separate, persisted version checked by canStartRetry.
+    @MainActor func moveSelectionIsCurrent(_ pending: [File], in model: AppModel) -> Bool {
+        guard action == "move", let moveSelection else { return true }
+        guard let folder = model.localTransferFolder(source, directory: sourceDirectory) else { return false }
+        return pending.allSatisfy { file in
+            guard let expected = moveSelection[file.name] else { return false }
+            return DownloadDestination.version(at: folder.appending(path: file.name, directoryHint: .notDirectory))?.identity == expected
+        }
+    }
+
+    /// Only an explicit tap may start a fresh Copy picker. No old destination,
+    /// conflict approval or retry authorization is carried over.
+    func explicitCopyPlan() -> TransferPlan? {
+        guard action == "move", retryJob == nil, source != .shareInbox, hasCompleteSelection else { return nil }
+        return TransferPlan(action: "copy", name: name, source: source, sourceDirectory: sourceDirectory,
+                            additionalNames: additionalNames, sourcePaths: sourcePaths)
+    }
 
     struct File: Equatable {
         let name: String
@@ -41,6 +70,12 @@ struct TransferPlan: Identifiable {
     static func googleDriveFile(_ item: EngineItem, source: LocationRef, directory: String, pdf: Bool) -> Self {
         TransferPlan(action: "copy", name: item.name, source: source, sourceDirectory: directory,
                      sourcePaths: [item.name: item.path], intent: .download, googleDrivePDF: pdf)
+    }
+
+    @MainActor func hasCurrentSource(in model: AppModel) -> Bool {
+        (telegramDownloadSession.map { $0 == model.telegramBrowseSession(source) } ?? true) &&
+            (retryJob.map { model.canStartRetry($0) } ?? true) && model.allowsFolderRoute(source) &&
+            (!model.isSampleFixture(source) || (intent == .download && action == "copy"))
     }
 
     /// A byte budget is useful when making a new name, not proof that an
@@ -77,6 +112,53 @@ struct TransferPlan: Identifiable {
     }
 }
 
+/// The remaining selection survives a failed start and navigation to another
+/// folder. Never carry Replace approval forward or remove duplicates by name.
+struct TransferBatch {
+    struct Choice {
+        var file: TransferPlan.File
+        var destinationName: String
+        var approval: TransferReplacement?
+    }
+
+    var choices: [Choice] = []
+    private(set) var remaining: [TransferPlan.File]?
+    private(set) var hasStarted = false
+    var startError: String?
+
+    var moveRefusal: (title: String, detail: String) {
+        // Never promise nothing happened after a previous admission, even
+        // when the remaining files have been taken to a different folder.
+        if hasStarted { return (TransferText.moveStopped, String(localized: "Check Transfers for the other files.")) }
+        return TransferText.moveUnavailable
+    }
+
+    mutating func resetDecisions() {
+        choices = []
+        startError = nil
+    }
+
+    mutating func begin() {
+        startError = nil
+        remaining = choices.map {
+            TransferPlan.File(name: $0.file.name, path: $0.file.path, suggestedName: $0.destinationName)
+        }
+    }
+
+    mutating func admitted() {
+        hasStarted = true
+        remaining?.removeFirst()
+    }
+
+    mutating func failedToStart(_ name: String) {
+        if let remaining, remaining.count < choices.count {
+            startError = String(localized: "Wharf couldn’t start “\(name)”. Check Transfers for the other files.")
+        } else {
+            startError = String(localized: "Wharf couldn’t start “\(name)”.")
+        }
+    }
+}
+
 /// Whether a destination folder accepts new files, as far as Wharf knows.
 enum DestinationWritability: Equatable { case writable, unwritable, unknown }
 
@@ -99,6 +181,10 @@ struct DestinationPrimaryState: Equatable {
 /// (never "Root"); folders follow it, joined with ` › `. `spoken` joins them
 /// with commas instead, for VoiceOver, which reads the ` › ` sign aloud.
 enum TransferText {
+    static func clearFinishedTitle(for size: DynamicTypeSize) -> LocalizedStringKey {
+        size.isAccessibilitySize ? "Clear" : "Clear Finished"
+    }
+
     static func breadcrumb(label: String, directory: String, name: String? = nil, spoken: Bool = false) -> String {
         let folders = directory.split(separator: "/").map(String.init)
         return ([label] + folders + [name].compactMap { $0 }).joined(separator: spoken ? ", " : " › ")
@@ -128,6 +214,13 @@ enum TransferText {
         return String(localized: "To: \(breadcrumb(label: label, directory: directory, name: name, spoken: spoken))")
     }
 
+    static let reselectFile = String(localized: "Choose the file again from its original location.")
+    static let moveUnavailable = (
+        title: String(localized: "Move Unavailable"),
+        detail: String(localized: "Wharf can’t verify the copy here. Nothing was moved or copied. Use Copy To… to keep the original in place.")
+    )
+    static let moveStopped = String(localized: "Move Stopped")
+
     static func showInFolder(_ job: TransferJob) -> String {
         String(localized: "Show \(job.destinationName) in Folder")
     }
@@ -152,10 +245,11 @@ enum TransferKind: Equatable {
     case copy, move, download, send, exportPDF
 
     static func of(action: String, download: Bool, pdfExport: Bool, toTelegram: Bool) -> Self {
+        // A later connection edit must not turn an old Move into a Send.
+        if action == "move" { return .move }
         if pdfExport { return .exportPDF }
         if download { return .download }
-        if toTelegram { return .send }
-        return action == "move" ? .move : .copy
+        return toTelegram ? .send : .copy
     }
 
     var verb: String {
@@ -199,44 +293,68 @@ enum TransferKind: Equatable {
             }
             return (problem.title, problem.message())
         }
-        if self == .move {
-            let stopped = String(localized: "Move Stopped")
+        if self == .move, job.action == "move" {
+            if job.moveNotConfirmed {
+                return (String(localized: "Move Not Confirmed"), String(localized: "Check both folders to see whether the original was removed."))
+            }
+            let stopped = TransferText.moveStopped
             switch job.code {
+            case "move-unavailable": return TransferText.moveUnavailable
             case "source-changed":
                 return (stopped, String(localized: "The original changed during the move. Wharf didn’t delete it. Check both folders before trying again."))
             case "destination-changed":
                 return (stopped, String(localized: "The file in the destination folder changed. Wharf didn’t delete the original. Check both folders before trying again."))
+            case "move-copy-unverified":
+                // The upload finished, but verification stopped the move before removal.
+                return (stopped, String(localized: "Wharf couldn’t verify the copy, so it kept the original. Check the destination folder for a copy before trying again."))
             case "verification-failed":
                 return (stopped, String(localized: "Wharf couldn’t verify the copy, so it didn’t delete the original. Check both folders before trying again."))
             default: break
             }
         }
-        if self == .move, job.code == "source-delete" {
-            if job.sourcePresent == true {
-                return (String(localized: "Copied, Not Moved"), String(localized: "The original is still in its folder."))
-            }
-            return (String(localized: "Move Not Confirmed"), String(localized: "Check both folders to see whether the original was removed."))
-        }
         return nil
     }
+
+    static let canceledSymbol: (name: String, tone: WharfStatusLabel.Tone) = ("xmark.circle.fill", .neutral)
 
     /// §3.9: the status icon and its tint.
     func statusSymbol(_ state: String) -> (name: String, tone: WharfStatusLabel.Tone) {
         switch state {
         case "completed": ("checkmark.circle.fill", .success)
-        case "failed", "canceled": ("exclamationmark.circle.fill", .failure)
+        case "failed": ("exclamationmark.circle.fill", .failure)
+        case "canceled": Self.canceledSymbol
         default: (self == .download || self == .exportPDF ? "arrow.down.circle" : "doc.on.doc", .active)
         }
     }
 }
 
 struct DestinationPicker: View {
+    let plan: TransferPlan
+    let playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)?
+    @State private var explicitCopy: TransferPlan?
+
+    init(plan: TransferPlan, playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil) {
+        self.plan = plan
+        self.playlistSaved = playlistSaved
+    }
+
+    var body: some View {
+        let current = explicitCopy ?? plan
+        // Starting an explicit Copy starts a new picker, not a renamed Move Here.
+        DestinationBrowser(plan: current, playlistSaved: playlistSaved) { explicitCopy = $0 }
+            .id(current.id)
+    }
+}
+
+private struct DestinationBrowser: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let plan: TransferPlan
-    var playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil
+    let playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)?
+    let chooseCopy: (TransferPlan) -> Void
+    @State private var moveRefused = false
     @State private var playlistRequest: PlaylistTrackRequest?
     @State private var verifiedSelection: LocalPlaylistTrack?
     @State private var location: LocationRef?
@@ -255,12 +373,13 @@ struct DestinationPicker: View {
     @State private var starting = false
     @State private var batchID: UUID?
     @State private var showingPicker = false
-    @State private var remainingFiles: [TransferPlan.File]?
-    @State private var choices: [TransferChoice] = []
+    @State private var batch = TransferBatch()
+    @State private var retryExpired = false
     @State private var decisionIndex = 0
     @State private var reservedNames: Set<String> = []
     @State private var selectedNames: Set<String> = []
     @State private var nameRules = TransferNameRules(caseSensitive: true)
+    @State private var pickedDirectory: PickedDirectoryBinding?
     @State private var showNewFolder = false
     @State private var newFolderName = ""
     @State private var creationError: String?
@@ -278,9 +397,10 @@ struct DestinationPicker: View {
     @State private var viewportHeight: CGFloat = 0
     @State private var copyHeaderHeight: CGFloat = 0
 
-    init(plan: TransferPlan, playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)? = nil) {
+    init(plan: TransferPlan, playlistSaved: ((LocalPlaylistTrack, UUID) -> Void)?, chooseCopy: @escaping (TransferPlan) -> Void) {
         self.plan = plan
         self.playlistSaved = playlistSaved
+        self.chooseCopy = chooseCopy
         _location = State(initialValue: plan.intent == .download ? .local : nil)
         _directory = State(initialValue: plan.intent == .download ? plan.retryDirectory ?? "" : "")
     }
@@ -294,9 +414,14 @@ struct DestinationPicker: View {
             && plan.sourcePaths[plan.name].map(EmailCopyAdapter.isExactHandle) == true
     }
     private var sampleSource: Bool { model.isSampleFixture(plan.source) }
-    private var validSource: Bool {
-        (plan.telegramDownloadSession.map { $0 == model.telegramBrowseSession(plan.source) } ?? true) &&
-            (plan.retryJob.map { model.canRetry($0) } ?? true) && model.allowsFolderRoute(plan.source) && (!sampleSource || (downloading && plan.action == "copy"))
+    private var validSource: Bool { !retryExpired && plan.hasCurrentSource(in: model) }
+
+    /// A file can change on disk without an observable model update. If an
+    /// action detects that, redraw the picker with the same recovery as a relink.
+    private func checkSource() -> Bool {
+        if validSource { return true }
+        if plan.retryJob != nil { retryExpired = true }
+        return false
     }
     private func accepts(_ target: LocationRef) -> Bool {
         (!downloading || target == .local) && model.isWritableDestination(target)
@@ -328,7 +453,18 @@ struct DestinationPicker: View {
         }
         return model.isKnownUnwritable(location, path: directory) ? .unwritable : .unknown
     }
+    private var moveUnavailable: Bool { moveRefused || plan.moveUnavailable(at: location) }
+
+    private func checkMoveSelection(_ files: [TransferPlan.File]) -> Bool {
+        guard plan.moveSelectionIsCurrent(files, in: model) else {
+            moveRefused = true
+            return false
+        }
+        return true
+    }
+
     private var primary: DestinationPrimaryState {
+        if moveUnavailable { return .resolve(valid: false, writability: .unknown) }
         // Send Here only inside a chat or topic.
         let valid = location.map(accepts) == true && validEmailPlan && validSource && loaded && !loading && !starting
             && terminalDownloadIssue == nil && terminalPDFProblem == nil && conflict == nil && playlistRequest == nil
@@ -347,12 +483,7 @@ struct DestinationPicker: View {
         let index: Int
     }
 
-    private struct TransferChoice {
-        var file: TransferPlan.File
-        var destinationName: String
-        var approval: TransferReplacement?
-    }
-    private var pendingFiles: [TransferPlan.File] { remainingFiles ?? plan.files }
+    private var pendingFiles: [TransferPlan.File] { batch.remaining ?? plan.files }
     private var pickerTitle: String {
         if copyDestination { return String(localized: "Copy To") }
         if plan.googleDrivePDF { return String(localized: "Export PDF To") }
@@ -419,10 +550,17 @@ struct DestinationPicker: View {
                 }
         } else {
             NavigationStack {
-                ContentUnavailableView("Connection Unavailable", systemImage: "folder")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                Group {
+                    if plan.retryJob != nil {
+                        ContentUnavailableView("Retry Unavailable", systemImage: "doc",
+                                               description: Text(verbatim: TransferText.reselectFile))
+                    } else {
+                        ContentUnavailableView("Connection Unavailable", systemImage: "folder")
                     }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                }
             }
         }
     }
@@ -472,7 +610,7 @@ struct DestinationPicker: View {
             .confirmationDialog(sendTitle, isPresented: $confirmSend, titleVisibility: .visible) {
                 Button(pendingFiles.count == 1 ? "Send File" : "Send \(pendingFiles.count) Files") {
                     guard primary.enabled, telegram, telegramScope.isChat, targetIsCurrent else { return }
-                    choices = pendingFiles.map { TransferChoice(file: $0, destinationName: $0.name) }
+                    batch.choices = pendingFiles.map { .init(file: $0, destinationName: $0.name) }
                     scheduleBatch()
                 }
                 Button("Cancel", role: .cancel) { }
@@ -500,7 +638,7 @@ struct DestinationPicker: View {
                     case .replace: decide(decision, name: decision.name, replace: true)
                     case .keepBoth: decide(decision, name: decision.proposedName, replace: false)
                     case .skip: skip(decision)
-                    case .cancel: choices = []; cancelBatch = true; conflict = nil
+                    case .cancel: batch.choices = []; cancelBatch = true; conflict = nil
                     }
                 }
             }
@@ -631,7 +769,7 @@ struct DestinationPicker: View {
     }
 
     private var playlistShortcut: LocalPlaylistTrack? {
-        guard remainingFiles == nil, !sampleSource, !emailSource else { return nil }
+        guard batch.remaining == nil, !sampleSource, !emailSource else { return nil }
         var selected = plan
         if selected.playlistTrack == nil { selected.playlistTrack = verifiedSelection }
         return selected.copyPlaylistTrack(in: model, sending: telegram)
@@ -670,11 +808,15 @@ struct DestinationPicker: View {
 
     @ViewBuilder
     private func copyFolderRows(availableHeight: CGFloat) -> some View {
+        if let startError = batch.startError {
+            WharfInlineErrorRow(title: Text(verbatim: startError), message: nil) { EmptyView() }
+                .padding(.top, 10)
+        }
         if loading {
             ProgressView("Loading Files…").frame(maxWidth: .infinity).padding(.vertical)
         } else if let message {
             WharfInlineErrorRow(title: Text(verbatim: message), message: nil) {
-                Button("Reload Folder") { Task { await load() } }.buttonStyle(.wharfRowAction)
+                Button("Reload Folder") { reloadFolder() }.buttonStyle(.wharfRowAction)
             }
             .padding(.top, 10)
         } else if loaded {
@@ -702,9 +844,38 @@ struct DestinationPicker: View {
         }
     }
 
+    private var unavailableMoveRows: some View {
+        let notice = batch.moveRefusal
+        return Section {
+            WharfInlineErrorRow(title: Text(verbatim: notice.title), message: Text(verbatim: notice.detail)) { EmptyView() }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: notice.title))
+                .accessibilityValue(Text(verbatim: notice.detail))
+                .accessibilityIdentifier("move-unavailable")
+                .accessibilityFocused($destinationFocused)
+                .onAppear { destinationFocused = true }
+            if !moveRefused, !plan.moveUnavailable(at: nil) {
+                Button("Choose Another Location") { location = nil; loaded = false; message = nil }
+                    .buttonStyle(.wharfRowAction)
+            }
+            if !moveRefused, batch.remaining == nil, !emailSource, !sampleSource, !model.isTelegram(plan.source),
+               let copy = plan.explicitCopyPlan() {
+                Button("Copy To…") {
+                    guard checkSource(), checkMoveSelection(pendingFiles) else { return }
+                    chooseCopy(copy)
+                }
+                .buttonStyle(.wharfRowAction)
+                .accessibilityHint("Opens the destination picker.")
+                .accessibilityIdentifier("move-choose-copy")
+            }
+        }
+    }
+
     @ViewBuilder
     private var pickerRows: some View {
-        if let location {
+        if moveUnavailable {
+            unavailableMoveRows
+        } else if let location {
             Section {
                 if downloading {
                     downloadSummary
@@ -726,16 +897,17 @@ struct DestinationPicker: View {
                         }
                     } else if !directory.isEmpty {
                         Text(directory).font(.footnote).foregroundStyle(WharfColor.mutedForeground)
-                        Button("Go Up") { directory = parent(directory); Task { await load() } }.buttonStyle(.wharfRowAction)
+                        Button("Go Up") { openFolder(parent(directory)) }.buttonStyle(.wharfRowAction)
                     }
                 }
             }
             if loading { ProgressView("Loading Files…") }
+            if let startError = batch.startError { Text(verbatim: startError).foregroundStyle(WharfColor.error) }
             if let message {
                 Text(message).foregroundStyle(WharfColor.error)
                 if sampleContentFailed && loaded {
                     Button("Try Again") { prepareDecisions() }.buttonStyle(.wharfRowAction).disabled(!primary.enabled)
-                } else if !downloading || !loaded { Button("Reload Folder") { Task { await load() } }.buttonStyle(.wharfRowAction) }
+                } else if !downloading || !loaded { Button("Reload Folder") { reloadFolder() }.buttonStyle(.wharfRowAction) }
             }
             if telegram {
                 if let issue = directoryIssue {
@@ -754,7 +926,7 @@ struct DestinationPicker: View {
                 ForEach(folders) { item in
                     Button {
                         let path = joined(directory, item.name)
-                        if downloading { openFolder(path) } else { directory = path; Task { await load() } }
+                        openFolder(path)
                     } label: {
                         WharfDestinationRow(title: item.name) { WharfFolderGlyph() }.destinationRowLabel()
                     }
@@ -838,8 +1010,32 @@ struct DestinationPicker: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private func reloadFolder() {
+        // A deliberate reload can select a new occupant. Never rebind on an
+        // automatic conflict refresh, after a prompt, or between files.
+        if let location, case .folder = location { openFolder(directory) }
+        else { Task { await load() } }
+    }
+
+    private func checkPickedDirectory() -> Bool {
+        guard let location, case .folder = location else { return true }
+        guard let pickedDirectory, model.pickedDirectoryBinding(location, directory: directory) == pickedDirectory else {
+            loaded = false
+            items = []
+            message = String(localized: "The destination changed. Check this folder and try again.")
+            return false
+        }
+        return true
+    }
+
     private func openFolder(_ path: String) {
         directory = path
+        if let location, case .folder = location {
+            pickedDirectory = model.pickedDirectoryBinding(location, directory: path)
+        } else if !downloading && !copyDestination {
+            Task { await load() }
+            return
+        }
         items = []; loaded = false; loading = true; message = nil
         Task {
             await load()
@@ -853,7 +1049,13 @@ struct DestinationPicker: View {
         location = target; directory = ""; telegramStack = []
         // Do not list messages in any chat until the person selects it.
         telegramRows = []; telegramNext = nil; items = []
-        if copyDestination { openFolder("") } else { Task { await load() } }
+        pickedDirectory = nil
+        if plan.moveUnavailable(at: target) {
+            // No listing, mkdir, conflict decision or provider requests on this route.
+            loadID = UUID(); loaded = false; loading = false
+            return
+        }
+        openFolder("")
     }
 
     @ViewBuilder
@@ -933,11 +1135,11 @@ struct DestinationPicker: View {
     }
 
     private func load(retry: Bool = false) async {
-        guard let location, accepts(location) else { return }
+        guard let location, accepts(location), !moveUnavailable else { return }
         let requestID = UUID()
         loadID = requestID
         let requestedDirectory = directory
-        loading = true; loaded = false; message = nil; sampleContentFailed = false
+        loading = true; loaded = false; message = nil; batch.resetDecisions(); sampleContentFailed = false
         morePending = false; directoryIssue = nil
         defer { if loadID == requestID { loading = false } }
         do {
@@ -966,9 +1168,10 @@ struct DestinationPicker: View {
             if downloading && (location != .local || model.localTransferFolder(location, directory: requestedDirectory) == nil) {
                 throw EngineFailure(code: "notfound", message: "", data: nil)
             }
+            guard checkPickedDirectory() else { return }
             nameRules = model.nameRules(for: location, directory: requestedDirectory)
             let result = try await model.list(location: location, path: requestedDirectory)
-            guard loadID == requestID else { return }
+            guard loadID == requestID, checkPickedDirectory() else { return }
             items = FileSort.apply(result, key: .name, direction: .ascending)
             loaded = true
         } catch {
@@ -983,7 +1186,11 @@ struct DestinationPicker: View {
     }
 
     private func prepareDecisions() {
-        guard primary.enabled, let location else { return }
+        guard primary.enabled, let location else {
+            if plan.retryJob != nil { _ = checkSource() }
+            return
+        }
+        guard checkPickedDirectory(), checkMoveSelection(pendingFiles) else { return }
         sampleContentFailed = false
         if downloading {
             // Validate the complete planned selection before deciding conflicts;
@@ -994,7 +1201,7 @@ struct DestinationPicker: View {
             }
         }
         message = nil
-        choices = []; decisionIndex = 0
+        batch.resetDecisions(); decisionIndex = 0
         continueDecisions = false; cancelBatch = false
         reservedNames = model.reservedNames(at: location, directory: directory, rules: nameRules)
         reservedNames.formUnion(items.map { nameRules.key($0.name) })
@@ -1007,7 +1214,7 @@ struct DestinationPicker: View {
     }
 
     private func advanceDecisions() {
-        guard showingPicker, !starting, !cancelBatch, validSource, let location else { return }
+        guard showingPicker, !starting, !cancelBatch, !moveUnavailable, checkSource(), let location, checkPickedDirectory() else { return }
         while decisionIndex < pendingFiles.count {
             let file = pendingFiles[decisionIndex]
             let name = file.suggestedName
@@ -1022,7 +1229,7 @@ struct DestinationPicker: View {
                                             approval: eligible ? model.replacement(for: target, from: plan.source) : nil, index: decisionIndex)
                 return
             }
-            choices.append(TransferChoice(file: file, destinationName: name))
+            batch.choices.append(.init(file: file, destinationName: name))
             reservedNames.insert(key)
             selectedNames.insert(key)
             decisionIndex += 1
@@ -1031,7 +1238,7 @@ struct DestinationPicker: View {
     }
 
     private func scheduleBatch() {
-        guard showingPicker, !starting, validSource else { return }
+        guard showingPicker, !starting, !moveUnavailable, checkSource() else { return }
         let id = UUID()
         batchID = id
         starting = true
@@ -1039,16 +1246,17 @@ struct DestinationPicker: View {
     }
 
     private func decide(_ decision: ConflictDecision, name: String, replace: Bool) {
-        guard conflict?.id == decision.id, decisionIndex == decision.index, validSource,
+        guard conflict?.id == decision.id, decisionIndex == decision.index, checkSource(),
               pendingFiles.indices.contains(decision.index), !replace || (!sampleSource && decision.approval != nil) else { return }
+        guard checkPickedDirectory() else { conflict = nil; return }
         if replace, let approval = decision.approval, model.replacement(for: approval.target, from: plan.source) != approval {
-            choices = []
+            batch.choices = []
             conflict = nil
-            message = TransferText.changed(name)
+            batch.startError = TransferText.changed(name)
             return
         }
-        choices.append(TransferChoice(file: pendingFiles[decision.index], destinationName: name,
-                                      approval: replace ? decision.approval : nil))
+        batch.choices.append(.init(file: pendingFiles[decision.index], destinationName: name,
+                                   approval: replace ? decision.approval : nil))
         let key = nameRules.key(name)
         reservedNames.insert(key)
         selectedNames.insert(key)
@@ -1070,18 +1278,17 @@ struct DestinationPicker: View {
         defer {
             if batchID == id { batchID = nil; starting = false }
         }
-        guard batchID == id, !Task.isCancelled, let location, accepts(location), validEmailPlan, validSource, targetIsCurrent else { return }
+        guard batchID == id, !Task.isCancelled, let location, accepts(location), validEmailPlan, checkSource(), targetIsCurrent,
+              !moveUnavailable, checkMoveSelection(batch.choices.map(\.file)) else { return }
         let sendOwner = targetSession?.ownerID
         guard !emailSource || directory.isEmpty || directory.split(separator: "/", omittingEmptySubsequences: false)
             .allSatisfy({ EmailCopyAdapter.isSafeLeaf(String($0)) }) else { return }
         let targetDirectory = directory
+        let selectedDirectory = pickedDirectory
         let sampleDownload = downloading && sampleSource
-        // Remove only the finished position, not all entries with the same name.
-        remainingFiles = choices.map {
-            TransferPlan.File(name: $0.file.name, path: $0.file.path, suggestedName: $0.destinationName)
-        }
-        for choice in choices {
-            guard batchID == id, !Task.isCancelled, validSource, targetIsCurrent else { return }
+        batch.begin()
+        for choice in batch.choices {
+            guard batchID == id, !Task.isCancelled, checkSource(), targetIsCurrent else { return }
             do {
                 if emailSource && !EmailCopyAdapter.isSafeLeaf(choice.destinationName) {
                     throw EngineFailure(code: "invalid-name", message: "", data: nil)
@@ -1090,11 +1297,13 @@ struct DestinationPicker: View {
                                               sourceDirectory: plan.sourceDirectory, destination: location, destinationDirectory: targetDirectory,
                                               replace: choice.approval != nil, destinationName: choice.destinationName, sourcePath: choice.file.path,
                                               destinationChat: telegram ? destinationTitle : nil, intent: plan.intent, googleDrivePDF: plan.googleDrivePDF,
-                                              retrying: plan.retryJob, approval: choice.approval, expectedTelegramAccountID: sendOwner,
+                                              retrying: plan.retryJob, approval: choice.approval,
+                                              expectedMoveSource: plan.moveSelection?[choice.file.name], expectedTelegramAccountID: sendOwner,
                                               telegramDownloadSession: plan.telegramDownloadSession,
-                                              telegramMusic: choice.file.path.flatMap { plan.telegramMusic[$0] })
+                                              telegramMusic: choice.file.path.flatMap { plan.telegramMusic[$0] },
+                                              pickedDirectory: selectedDirectory)
                 guard batchID == id else { return }
-                remainingFiles?.removeFirst()
+                batch.admitted()
             } catch is CancellationError {
                 return
             } catch let issue as DropboxSampleDownloadIssue {
@@ -1104,10 +1313,16 @@ struct DestinationPicker: View {
                 terminalDownloadIssue = issue
                 return
             } catch {
+                if plan.action == "move", (error as? EngineFailure)?.code == "move-unavailable" {
+                    moveRefused = true
+                    return
+                }
+                if plan.retryJob != nil, !checkSource() { return }
+                guard checkPickedDirectory() else { return }
                 // Refresh before a retry so newly created conflicts get a fresh decision.
                 if choice.approval != nil, (error as? EngineFailure)?.code == "exists" {
                     await load()
-                    message = TransferText.changed(choice.destinationName)
+                    batch.startError = TransferText.changed(choice.destinationName)
                 } else if downloading {
                     if sampleDownload {
                         guard showingPicker, batchID == id, !Task.isCancelled, validSource else { return }
@@ -1118,12 +1333,16 @@ struct DestinationPicker: View {
                     }
                     showDownloadStartFailure(choice.file.name, error: error)
                 } else {
-                    if pendingFiles.count < choices.count {
-                        message = String(localized: "Wharf couldn’t start “\(choice.file.name)”. Check Transfers for the other files.")
-                    } else {
-                        message = String(localized: "Wharf couldn’t start “\(choice.file.name)”.")
+                    batch.failedToStart(choice.file.name)
+                    do {
+                        let refreshed = try await model.list(location: location, path: targetDirectory)
+                        items = FileSort.apply(refreshed, key: .name, direction: .ascending)
+                    } catch {
+                        guard copyDestination else { return }
+                        loaded = false
+                        items = []
+                        message = FileText.listing(error, name: model.title(for: location), isConnection: true).message
                     }
-                    if let refreshed = try? await model.list(location: location, path: targetDirectory) { items = refreshed }
                 }
                 return
             }
@@ -1155,7 +1374,8 @@ struct DestinationPicker: View {
     }
 
     private func createFolder() async {
-        guard validSource, !sampleSource, let location else { return }
+        guard checkSource(), !sampleSource, let location, !moveUnavailable,
+              checkPickedDirectory(), checkMoveSelection(pendingFiles) else { return }
         let name = newFolderName
         let destinationDirectory = directory
         if let problem = NameRules.problem(for: name) { creationError = problem; return }
@@ -1166,7 +1386,9 @@ struct DestinationPicker: View {
         loading = true
         do {
             try await model.mutate(op: "mkdir", location: location, path: joined(destinationDirectory, name), isDir: true)
+            guard checkPickedDirectory() else { loading = false; return }
             directory = joined(destinationDirectory, name)
+            pickedDirectory = model.pickedDirectoryBinding(location, directory: directory)
             await load()
             if downloading || copyDestination { destinationFocused = true }
         } catch {
@@ -1183,20 +1405,20 @@ struct TransfersView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var retryPlan: TransferPlan?
+    @State private var retryUnavailable = false
     @State private var path = NavigationPath()
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var orderedJobs: [TransferJob] {
-        model.visibleTransfers.filter { isActive($0) } + model.visibleTransfers.filter { !isActive($0) }
+        model.visibleTransfers.filter(\.isActive) + model.visibleTransfers.filter { !$0.isActive }
     }
-    private func isActive(_ job: TransferJob) -> Bool { ["waiting", "copying", "moving"].contains(job.state) }
     private var isEmpty: Bool { model.visibleTransfers.isEmpty && model.offlineCacheJob == nil }
 
     var body: some View {
         NavigationStack(path: $path) {
             List {
                 Section {
-                    Text("Keep Wharf open during transfers. Retry starts the transfer over.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+                    Text("Keep Wharf open during transfers.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
                         .listRowBackground(WharfColor.card)
                 }
                 // At accessibility sizes the info card fills most of the
@@ -1225,39 +1447,41 @@ struct TransfersView: View {
             .navigationTitle("Transfers")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Clear Finished") { model.clearFinished() }
-                        .disabled(model.visibleTransfers.isEmpty && model.offlineCacheJob?.active != false)
+                    Button(TransferText.clearFinishedTitle(for: dynamicTypeSize)) { model.clearFinished() }
+                        .accessibilityLabel("Clear Finished")
+                        .disabled(!model.hasFinishedTransfers)
                 }
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .navigationDestination(for: CompletedFileRoute.self) { route in
-                if let id = route.sendJobID {
-                    // A link rendered for one login must not open that peer on a new one.
-                    if let job = model.visibleTransfers.first(where: { $0.id == id }),
-                       model.currentSendDestination(job), canShowInFolder(job),
-                       job.destination == route.folder.location, job.destinationDirectory == route.folder.path {
-                        FolderView(location: route.folder.location, path: route.folder.path, highlightedName: route.name)
-                    } else {
-                        ContentUnavailableView("Folder Unavailable", systemImage: "folder")
-                    }
-                } else if let id = route.downloadJobID {
-                    // Recheck on navigation as well; the file can change after the link was rendered.
-                    let reveal = model.visibleTransfers.first(where: { $0.id == id }).map { canShowInFolder($0) } ?? false
+                let current = route.isOffered(in: model)
+                if current || route.isDownload {
+                    // For Files, recheck the directory on navigation, not when rendering history.
                     FolderView(location: route.folder.location, path: route.folder.path,
-                               highlightedName: reveal ? route.name : nil, revealDownloadedFile: reveal)
+                               highlightedName: current ? route.highlightedName : nil, revealDownloadedFile: current && route.isDownload,
+                               pickedReveal: route.pickedDirectory == nil ? nil : route)
                 } else {
-                    FolderView(location: route.folder.location, path: route.folder.path, highlightedName: route.name)
+                    ContentUnavailableView("Folder Unavailable", systemImage: "folder",
+                                           description: Text(verbatim: TransferFolderLink.unlinkedMessage))
                 }
             }
             .navigationDestination(for: FolderRoute.self) { route in
                 FolderView(location: route.location, path: route.path)
             }
             .sheet(item: $retryPlan) { plan in DestinationPicker(plan: plan) }
+            .alert("Retry Unavailable", isPresented: $retryUnavailable) {
+                Button("OK") { }
+            } message: { Text(verbatim: TransferText.reselectFile) }
         }
         .environment(\.pushFolder, PushFolderAction(stack: "transfers") { path.append($0) })
         .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
         // Opaque at both detents: on glass the rows' grey text fell to 3.9:1.
         .presentationBackground(WharfColor.page)
+    }
+
+    private var retryTip: some View {
+        Text("Retry starts the transfer over.")
+            .font(.footnote).foregroundStyle(WharfColor.mutedForeground)
     }
 
     private func jobRow(_ job: TransferJob) -> some View {
@@ -1267,16 +1491,20 @@ struct TransfersView: View {
         let title = pdfExport ? job.destinationName : job.name
         let status = kind.statusSymbol(job.state)
         let outcome = kind.outcome(job)
+        let statusTitle = Text(verbatim: outcome?.title ?? kind.status(job.state))
         return VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: title).font(.headline)
+                .accessibilityIdentifier("transfer-job-name")
             Text(verbatim: kind.verb).font(.subheadline)
             Text(verbatim: sourceLine(job)).font(.footnote).foregroundStyle(WharfColor.mutedForeground).fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel(Text(verbatim: sourceLine(job, spoken: true)))
             Text(verbatim: destinationLine(job)).font(.footnote).foregroundStyle(WharfColor.mutedForeground).fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel(Text(verbatim: destinationLine(job, spoken: true)))
-            WharfStatusLabel(Text(verbatim: outcome?.title ?? kind.status(job.state)), systemImage: status.name, tone: status.tone)
+            WharfStatusLabel(statusTitle, systemImage: status.name, tone: status.tone)
                 .labelStyle(TransferLabelStyle())
-            if isActive(job) {
+                .accessibilityLabel(statusTitle, isEnabled: outcome != nil)
+                .accessibilityValue(Text(verbatim: outcome?.detail ?? ""), isEnabled: kind == .move && outcome != nil)
+            if job.isActive {
                 Group {
                     if let total = job.total, total > 0 {
                         ProgressView(value: min(Double(job.bytes), Double(total)), total: Double(total))
@@ -1293,16 +1521,19 @@ struct TransfersView: View {
                 .font(.caption).foregroundStyle(WharfColor.mutedForeground)
                 // Spoken as the progress bar's value.
                 .accessibilityHidden(true)
-                if job.state != "moving" {
-                    Button("Cancel Transfer", role: .destructive) { Task { await model.cancel(job) } }
-                        .buttonStyle(.wharfRowAction)
-                        .accessibilityLabel("Cancel Transfer for \(title)")
-                } else { Text("Copy confirmed. Removing the original…").font(.footnote) }
+                if job.canCancel { cancelAction(job, title: title) }
+                else { Text("Copy confirmed. Removing the original…").font(.footnote) }
             }
-            if canShowInFolder(job) {
-                NavigationLink(value: CompletedFileRoute(folder: FolderRoute(location: job.destination, path: job.destinationDirectory),
-                                                         name: job.destinationName, downloadJobID: job.intent == .download ? job.id : nil,
-                                                         sendJobID: model.isTelegramSend(job) ? job.id : nil)) {
+            if let reason = outcome?.detail ?? transferFailure(job) {
+                Text(verbatim: reason).font(.footnote).foregroundStyle(WharfColor.error)
+                    .accessibilityHidden(kind == .move && outcome != nil) // Spoken with the status.
+            }
+            switch TransferFolderLink.offer(job, in: model) {
+            case .hidden: EmptyView()
+            case .unlinked:
+                Text(verbatim: TransferFolderLink.unlinkedMessage).font(.footnote).foregroundStyle(WharfColor.mutedForeground)
+            case .available(let route):
+                NavigationLink(value: route) {
                     Label { Text("Show in Folder") } icon: {
                         Image(systemName: "folder").foregroundStyle(WharfColor.accent)
                     }
@@ -1314,24 +1545,25 @@ struct TransfersView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(Text(verbatim: TransferText.showInFolder(job)))
             }
-            if let reason = outcome?.detail ?? transferFailure(job) {
-                Text(reason).font(.footnote).foregroundStyle(WharfColor.error)
-            }
             if job.state == "canceled", kind != .send {
-                if job.sourcePresent == true { Text("The original is still in its source folder.").font(.footnote) }
+                if kind != .move, job.sourcePresent == true { Text("The original is still in its source folder.").font(.footnote) }
                 if job.destinationExists == true { Text("A file remains at the destination. Check it before retrying.").font(.footnote) }
             }
-            if model.canRetry(job) {
-                Button("Retry") { retryPlan = model.retry(job) }
-                    .buttonStyle(.wharfRowAction)
-                    .accessibilityLabel("Retry \(title)")
-                    .accessibilityHint("Opens the destination picker.")
+            if model.canStartRetry(job) {
+                retryTip
+                Button("Retry") {
+                    if let plan = model.retry(job) { retryPlan = plan }
+                    else { retryUnavailable = true }
+                }
+                .buttonStyle(.wharfRowAction)
+                .accessibilityLabel("Retry \(title)")
+                .accessibilityHint("Opens the destination picker.")
             } else if ["failed", "canceled"].contains(job.state), kind != .send, outcome == nil,
                       job.retryRestriction != .superseded, !model.isSampleHistory(job) {
                 if model.isTelegramDownload(job) || model.isTelegram(job.source) || job.id.hasPrefix("telegram-") {
                     Text("Choose the file again in the original chat.").font(.footnote)
                 } else {
-                    Text("Choose the file again from its original location.").font(.footnote)
+                    Text(verbatim: TransferText.reselectFile).font(.footnote)
                 }
             }
         }
@@ -1369,12 +1601,16 @@ struct TransfersView: View {
                     WharfStatusLabel("Ready to Play Offline", systemImage: "checkmark.circle.fill", tone: .success).labelStyle(TransferLabelStyle())
                 } else { WharfStatusLabel("Completed", systemImage: "checkmark.circle.fill", tone: .success).labelStyle(TransferLabelStyle()) }
             } else {
-                if job.state == .canceled { WharfStatusLabel("Canceled", systemImage: "exclamationmark.circle.fill", tone: .failure).labelStyle(TransferLabelStyle()) }
+                if job.state == .canceled {
+                    let status = TransferKind.canceledSymbol
+                    WharfStatusLabel("Canceled", systemImage: status.name, tone: status.tone).labelStyle(TransferLabelStyle())
+                }
                 if let failure = job.failure, job.state == .failed {
                     Text(verbatim: OfflineCacheIssue.make(failure, limit: model.offlinePlayback.limitBytes).message)
                         .font(.footnote).foregroundStyle(WharfColor.error)
                 }
                 if job.failure != "status-unknown", let file = job.file, model.canCacheForOffline(file) {
+                    retryTip
                     Button("Retry") { model.retryOfflineFill(job) }
                         .buttonStyle(.wharfRowAction)
                         .accessibilityLabel("Retry \(job.name)")
@@ -1386,11 +1622,20 @@ struct TransfersView: View {
         .listRowBackground(WharfColor.card)
     }
 
-    private func canShowInFolder(_ job: TransferJob) -> Bool {
-        guard model.allowsFolderRoute(job.destination) else { return false }
-        if model.isTelegramSend(job), !model.currentSendDestination(job) { return false }
-        if job.intent == .download { return DownloadDestination.completedFile(job, root: model.localRoot) != nil }
-        return job.state == "completed" || job.code == "source-delete"
+    @ViewBuilder
+    private func cancelAction(_ job: TransferJob, title: String) -> some View {
+        let cancellation = model.transferCancellations[job.attempt]
+        if cancellation == .requesting || cancellation == .awaitingStatus {
+            Text("Canceling…").font(.footnote)
+                .accessibilityLabel("Canceling transfer for \(title)")
+        } else {
+            if cancellation == .failed {
+                Text("Wharf couldn’t confirm cancellation. Try again.").font(.footnote).foregroundStyle(WharfColor.error)
+            }
+            Button("Cancel Transfer", role: .destructive) { Task { await model.cancel(job) } }
+                .buttonStyle(.wharfRowAction)
+                .accessibilityLabel("Cancel Transfer for \(title)")
+        }
     }
 
     private func transferFailure(_ job: TransferJob) -> String? {
@@ -1463,9 +1708,65 @@ private extension View {
     func destinationRowLabel() -> some View { foregroundStyle(Color.primary) }
 }
 
-private struct CompletedFileRoute: Hashable {
-    var folder: FolderRoute
-    var name: String
-    var downloadJobID: String?
-    var sendJobID: String?
+enum TransferFolderLink: Equatable {
+    case hidden, unlinked, available(CompletedFileRoute)
+
+    static let unlinkedMessage = String(localized: "The original destination is no longer linked.")
+
+    /// A visible/spoken offer is not permission to open a picked folder.
+    /// Rendering history must not resolve bookmarks or probe Files providers.
+    @MainActor static func offer(_ job: TransferJob, in model: AppModel) -> Self {
+        guard job.state == "completed" || job.code == "source-delete" else { return .hidden }
+        if model.isTelegramSend(job) {
+            guard model.allowsFolderRoute(job.destination), model.currentSendDestination(job) else { return .hidden }
+        } else if case .connection = job.destination {
+            guard model.allowsFolderRoute(job.destination), job.retryRestriction != .staleLocation else { return .unlinked }
+        }
+        if job.intent == .download, DownloadDestination.completedFile(job, root: model.localRoot) == nil { return .hidden }
+        let digest = model.destinationFolderDigest(job.destination)
+        if case .folder = job.destination {
+            guard let digest, job.destinationFolderDigest == digest, job.pickedDirectory != nil,
+                  job.retryRestriction != .staleLocation else { return .unlinked }
+        }
+        return .available(CompletedFileRoute(attempt: job.attempt,
+                                             folder: FolderRoute(location: job.destination, path: job.destinationDirectory),
+                                             name: job.destinationName, folderDigest: digest, isDownload: job.intent == .download,
+                                             pickedDirectory: job.pickedDirectory))
+    }
+
+    /// Only at user-initiated open. Legacy records never learn a new binding.
+    @MainActor static func resolve(_ job: TransferJob, in model: AppModel) -> Self {
+        let candidate = offer(job, in: model)
+        guard case .available(let route) = candidate, case .folder = route.folder.location else { return candidate }
+        guard let expected = route.pickedDirectory,
+              model.pickedDirectoryBinding(route.folder.location, directory: route.folder.path) == expected else { return .unlinked }
+        return candidate
+    }
+}
+
+struct CompletedFileRoute: Hashable {
+    let attempt: TransferJob.Attempt
+    let folder: FolderRoute
+    let name: String
+    let folderDigest: Data?
+    let isDownload: Bool
+    let pickedDirectory: PickedDirectoryBinding?
+
+    /// The engine doesn't return an installed leaf identity for Files. Even
+    /// in the original directory a namesake is not proof of the copied file.
+    var highlightedName: String? {
+        if case .folder = folder.location { return nil }
+        return name
+    }
+
+    @MainActor func isOffered(in model: AppModel) -> Bool {
+        guard let job = model.visibleTransfers.first(where: { $0.attempt == attempt }) else { return false }
+        return TransferFolderLink.offer(job, in: model) == .available(self)
+    }
+
+    /// Navigation can outlive both the row and the binding that produced it.
+    @MainActor func isCurrent(in model: AppModel) -> Bool {
+        guard let job = model.visibleTransfers.first(where: { $0.attempt == attempt }) else { return false }
+        return TransferFolderLink.resolve(job, in: model) == .available(self)
+    }
 }

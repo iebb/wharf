@@ -16,7 +16,7 @@ final class ShareSheetModel: ObservableObject {
     @Published private(set) var items: [ShareItem] = []
     @Published private(set) var loading = true
     @Published private(set) var session = ShareSession(itemIDs: [])
-    @Published var destination: ShareDestination
+    @Published private(set) var destination: ShareDestination?
     @Published var conflict: ShareConflict?
     @Published var confirmSend = false
     private var confirmation: (target: ShareDestination, items: [ShareItem])?
@@ -96,14 +96,14 @@ final class ShareSheetModel: ObservableObject {
     var primaryTitle: String {
         if noneReadable { return String(localized: "Close") }
         switch session.phase {
-        case .ready: return destination.isTelegram ? String(localized: "Send") : String(localized: "Save")
+        case .ready: return destination?.isTelegram == true ? String(localized: "Send") : String(localized: "Save")
         case .saving:
             let progress = session.progress ?? (1, max(1, items.count))
             return ShareText.saving(progress.index, of: progress.count)
         case .saved, .continuing: return String(localized: "Done")
         case .partlyFailed:
             guard session.showsTryAgain else { return String(localized: "Done") }
-            return destination.isTelegram ? String(localized: "Send") : String(localized: "Try Again")
+            return destination?.isTelegram == true ? String(localized: "Send") : String(localized: "Try Again")
         }
     }
 
@@ -115,6 +115,7 @@ final class ShareSheetModel: ObservableObject {
         case .saved, .continuing: return true
         case .partlyFailed where !session.showsTryAgain: return true
         case .ready, .partlyFailed:
+            guard let destination else { return false }
             return !session.pending.isEmpty && (destination.isTelegram ? destination.canSendFiles : destination.kind != .telegram)
         }
     }
@@ -128,6 +129,7 @@ final class ShareSheetModel: ObservableObject {
         case .partlyFailed where !session.showsTryAgain: finish(false)
         case .saving: break
         case .ready, .partlyFailed:
+            guard let destination else { return }
             if destination.isTelegram {
                 let ids = session.pending
                 let chosen = items.filter { ids.contains($0.id) }
@@ -135,16 +137,15 @@ final class ShareSheetModel: ObservableObject {
                 confirmation = (destination, chosen)
                 confirmSend = true
             } else {
-                save()
+                save(to: destination)
             }
         }
     }
 
     // MARK: Saving
 
-    private func save() {
-        guard work == nil, !destination.isTelegram else { return }
-        let target = destination
+    private func save(to target: ShareDestination) {
+        guard work == nil, !target.isTelegram else { return }
         busy = true
         work = Task { [weak self] in
             await self?.run(to: target)
@@ -161,7 +162,10 @@ final class ShareSheetModel: ObservableObject {
         // abandons this plan, not the receipts from an earlier attempt.
         var plan: [(item: ShareItem, name: String, approval: ShareReplacement?)] = []
         var skipped: [UUID] = []
-        var reserved = (try? await backend.existingNames(in: target)) ?? []
+        var reserved: Set<String>
+        do { reserved = try await backend.existingNames(in: target) }
+        catch is ShareDestinationChanged { destination = nil; return }
+        catch { reserved = [] }
         let existing = reserved
         for id in candidates {
             guard !Task.isCancelled, let item = items.first(where: { $0.id == id }), item.file != nil else { return }
@@ -195,10 +199,9 @@ final class ShareSheetModel: ObservableObject {
         }
         guard !Task.isCancelled else { return }
         for id in skipped { session.skipped(id) }
-        savedDestination = target
-        guard !plan.isEmpty else { session.complete(); return }
-        backend.remember(target)
+        guard !plan.isEmpty else { savedDestination = target; session.complete(); return }
         _ = session.begin(plan.map(\.item.id))
+        var remembered = false
         for step in plan {
             if Task.isCancelled { session.stop(); return }
             let item = step.item
@@ -208,6 +211,15 @@ final class ShareSheetModel: ObservableObject {
                     self?.session.progressed(item.id, done: done, total: total ?? item.size)
                 }
                 session.finished(item.id, receipt: .init(name: step.name, destination: target))
+                if !remembered {
+                    savedDestination = target
+                    backend.remember(target)
+                    remembered = true
+                }
+            } catch is ShareDestinationChanged {
+                destination = nil
+                session.stop()
+                return
             } catch is ShareReplacement.Changed {
                 session.failed(item.id, reason: String(localized: "“\(step.name)” Has Changed") + "\n"
                                + String(localized: "Check the file in the destination folder before replacing it."))
@@ -223,6 +235,7 @@ final class ShareSheetModel: ObservableObject {
                 }
             }
         }
+        savedDestination = target
         session.complete()
     }
 
@@ -242,7 +255,7 @@ final class ShareSheetModel: ObservableObject {
     func confirmTelegramSend() {
         let request = confirmation
         cancelTelegramSend()
-        guard let request, destination.canSendFiles, request.target == destination,
+        guard let request, let destination, destination.canSendFiles, request.target == destination,
               request.items.map(\.id) == session.pending, !request.items.isEmpty else { return }
         let ids = request.items.map(\.id)
         savedDestination = request.target
@@ -302,12 +315,16 @@ final class ShareSheetModel: ObservableObject {
         }
     }
 
-    var destinationNote: String? { ShareText.destinationNote(destination) }
+    var destinationNote: String? {
+        guard let destination else { return String(localized: "The previous destination changed or is unavailable. Choose where to save.") }
+        return ShareText.destinationNote(destination)
+    }
 
     func choose(_ destination: ShareDestination) {
         guard !busy, session.phase == .ready || session.phase == .partlyFailed else { return }
         cancelTelegramSend()
-        self.destination = destination
+        // The picker may still be showing a row from before an edit in Wharf.
+        self.destination = backend.currentChoice(destination)
     }
 }
 

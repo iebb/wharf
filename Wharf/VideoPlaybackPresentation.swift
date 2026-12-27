@@ -80,6 +80,14 @@ final class VideoPlaybackPresentation: NSObject {
         playback?.ownsVideoPresentation(self) == true
     }
 
+    /// Starting PiP hasn't handed off the viewer yet, and a restore can
+    /// already own the surface before AVKit finishes stopping PiP.
+    var shouldCloseOnPlaybackFailure: Bool {
+        guard pictureInPicture.isContinuing else { return false }
+        return pictureInPicture.phase == .floating || !ownsCurrentItem ||
+            viewer?.playback !== playback || viewer?.surface != .video
+    }
+
     func attach(to host: VideoPlayerHost) {
         guard ownsCurrentItem else { return }
         self.host = host

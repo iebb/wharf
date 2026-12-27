@@ -39,7 +39,16 @@ enum CachedMusicConfirmation: Equatable {
         }
     }
 
-    func message(playing: Bool, stopsTransfer: Bool) -> String {
+    static func transferWarning(current: Bool, queued: Bool) -> String? {
+        switch (current, queued) {
+        case (true, true): String(localized: "This also cancels current and queued cache transfers. The tracks will stay in your playlists.")
+        case (false, true): String(localized: "This also cancels queued cache transfers. The tracks will stay in your playlists.")
+        case (true, false): String(localized: "This also stops the current cache transfer.")
+        case (false, false): nil
+        }
+    }
+
+    func message(playing: Bool, stopsTransfer: Bool, queued: Bool = false) -> String {
         let message: String = switch self {
         case .turnOff:
             String(localized: "Wharf will clear cached music. Your downloads, original files, history and playlists won’t change.")
@@ -51,7 +60,7 @@ enum CachedMusicConfirmation: Equatable {
             String(localized: "This removes cached tracks, covers and lyrics. Your playlists, downloaded files and saved synced lyrics won’t change.")
         }
         var sentences = [message]
-        if stopsTransfer { sentences.append(String(localized: "This also stops the current cache transfer.")) }
+        if let warning = Self.transferWarning(current: stopsTransfer, queued: queued) { sentences.append(warning) }
         if playing { sentences.append(String(localized: "The current track will keep playing.")) }
         return sentences.joined(separator: " ")
     }
@@ -68,7 +77,7 @@ struct CachedMusicStorage: View {
     @State private var confirmation: CachedMusicConfirmation?
 
     private var store: OfflinePlaybackStore { model.offlinePlayback }
-    private var canClear: Bool { store.limitBytes > 0 && store.canClear }
+    private var canClear: Bool { store.limitBytes > 0 && (store.canClear || store.hasQueuedTransfers) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -138,7 +147,7 @@ struct CachedMusicStorage: View {
         } message: { request in
             let playback = viewer.playback
             let playing = playback.offlineEntryID != nil && !playback.isRoutedVideo && playback.player.timeControlStatus == .playing
-            Text(verbatim: request.message(playing: playing, stopsTransfer: store.hasAdmittedWriter))
+            Text(verbatim: request.message(playing: playing, stopsTransfer: store.hasAdmittedWriter, queued: store.hasQueuedTransfers))
         }
     }
 
@@ -241,7 +250,8 @@ struct CachedMusicStorage: View {
     private var limit: Binding<Int64> {
         Binding(get: { store.limitBytes }, set: { bytes in
             guard bytes != store.limitBytes else { return }
-            if let request = CachedMusicConfirmation.changingLimit(to: bytes, in: store, stopsTransfer: store.hasAdmittedWriter) {
+            if let request = CachedMusicConfirmation.changingLimit(to: bytes, in: store,
+                                                                  stopsTransfer: store.hasAdmittedWriter || store.hasQueuedTransfers) {
                 confirmation = request
             } else {
                 store.setLimit(bytes)

@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 struct FolderView: View {
     /// A route can survive editing a connection or replacing a picked folder.
     /// Rows and pending confirmations belong to the binding that listed them.
-    private struct Source: Equatable {
+    struct Source: Equatable {
         let route: FolderRoute
         var connection: Connection?
         var folder: PickedFolder?
@@ -25,10 +25,48 @@ struct FolderView: View {
         }
     }
 
-    private struct Listing {
+    struct Listing {
+        let request: UUID?
         let source: Source
         let items: [EngineItem]
         let lyricsLinks: MusicLyricsLinks
+
+        func isCurrent(request: UUID?, loading: Bool, failed: Bool) -> Bool {
+            request != nil && self.request == request && !loading && !failed
+        }
+    }
+
+    /// A rename refers to the original row, not whoever occupies its name
+    /// when the alert closes. A missing local directory is never a remote proof.
+    struct Rename {
+        let item: EngineItem
+        let source: Source
+        let originalRequest: UUID
+        var snapshot = FolderSelection()
+
+        init?(_ item: EngineItem, in listing: Listing, directory: URL?) {
+            guard let request = listing.request, DownloadDestination.isComponent(item.name) else { return nil }
+            if directory == nil {
+                guard case .connection = listing.source.route.location else { return nil }
+            }
+            self.item = item
+            self.source = listing.source
+            self.originalRequest = request
+            snapshot.toggle([item], directory: directory)
+            guard matches(listing, directory: directory) else { return nil }
+        }
+
+        private func matches(_ listing: Listing, directory: URL?) -> Bool {
+            guard source == listing.source, item.musicScope?.isCurrent != false,
+                  let match = listing.items.first(where: { $0.name == item.name }),
+                  match.name.utf8.elementsEqual(item.name.utf8), match.path.utf8.elementsEqual(item.path.utf8) else { return false }
+            return snapshot.validates([item], in: listing.items, directory: directory)
+        }
+
+        func approval(after check: UUID, in listing: Listing?, directory: URL?) -> FolderRenameApproval? {
+            guard check != originalRequest, let listing, listing.request == check, matches(listing, directory: directory) else { return nil }
+            return FolderRenameApproval(route: source.route, revision: source.revision, item: item, snapshot: snapshot)
+        }
     }
 
     @EnvironmentObject private var model: AppModel
@@ -37,9 +75,13 @@ struct FolderView: View {
     let path: String
     var highlightedName: String? = nil
     var revealDownloadedFile: Bool = false
+    var pickedReveal: CompletedFileRoute? = nil
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var revealUnavailable = false
     /// A request from Browse Folders applies to this visit, never the saved preference.
     var libraryKind: MediaKind? = nil
     @AccessibilityFocusState(for: .voiceOver) private var downloadedFileFocused: Bool
+    @AccessibilityFocusState(for: .voiceOver) private var focusedPhoto: String?
     @State private var didFocusDownloadedFile = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.pushFolder) private var pushFolder
@@ -65,7 +107,7 @@ struct FolderView: View {
     @State private var playlistRequest: PlaylistTrackRequest?
     @State private var playlistReceipt: PlaylistReceipt?
     @State private var showTransfers = false
-    @State private var renameItem: EngineItem?
+    @State private var renaming: Rename?
     @State private var deleting: Deletion?
     @State private var editConnection: Connection?
     @State private var renameText = ""
@@ -125,13 +167,24 @@ struct FolderView: View {
     /// not on every body evaluation.
     private var visible: [EngineItem] {
         visibleCache.rows(route: route, items: items, lyricsLinks: musicLyricsLinks, query: query,
-                          key: model.sortKey, direction: model.sortDirection)
+                          key: model.sortKey, direction: model.sortDirection,
+                          music: presentedMediaKind == .music ? media.store : nil)
     }
     private var local: Bool { if case .connection = location { return false }; return true }
 
     private var selectionDirectory: URL? { local ? try? localDirectory() : nil }
     private var canAct: Bool { currentListing != nil && !loading && failure == nil && !deletingBatch }
+    private var actionListing: Listing? {
+        guard !sample, !deletingBatch, let currentListing,
+              currentListing.isCurrent(request: reloadID, loading: loading, failed: failure != nil) else { return nil }
+        return currentListing
+    }
     private var selectedItems: [EngineItem] { presentedItems.filter(selection.contains) }
+    private var selectionChanges: [String] {
+        model.transfers.filter { job in
+            job.state == "completed" || (local && job.moveNotConfirmed && (job.source == location || job.destination == location))
+        }.map(\.id)
+    }
     private var selectedCount: Int { presentedMediaKind == .music ? selectedItems.count : selection.count }
     private var selectableVisible: [EngineItem] { googleDriveSample ? visible.filter { !$0.isDir && !isGoogleDoc($0) } : visible }
     private func showsSelection(_ item: EngineItem) -> Bool {
@@ -144,7 +197,7 @@ struct FolderView: View {
             selectedItems.count == selection.count && selectedItems.allSatisfy { !$0.isDir && !isGoogleDoc($0) }
     }
     private var useGrid: Bool {
-        !revealDownloadedFile && media.current(fallback: model.layout) == .grid && !dynamicTypeSize.isAccessibilitySize
+        !revealDownloadedFile && media.current(fallback: model.layout).effective(accessibilitySize: dynamicTypeSize.isAccessibilitySize) == .grid
     }
     /// Grid, Photos and Videos: tiles side by side in lines (Music and List
     /// are rows).
@@ -185,6 +238,10 @@ struct FolderView: View {
     @ViewBuilder
     private var selectionActions: some View {
         if selecting {
+            if !query.isEmpty && !selection.isEmpty {
+                let hidden = selectedCount - visible.count(where: selection.contains)
+                if hidden > 0 { Text("\(hidden) selected outside the search results").font(.footnote) }
+            }
             FileSelectionActions {
                 if offersDownload {
                     Button {
@@ -207,19 +264,24 @@ struct FolderView: View {
                 if !sample {
                     Menu {
                         Button("Move To…") { planSelection(action: "move") }.disabled(!canAct || selectedFiles.isEmpty)
-                        Button("Delete", role: .destructive) { prepareDeletion(selectedItems, batch: true) }
-                            .disabled(!canAct || selectedItems.isEmpty)
+                        if !selectedItems.isEmpty {
+                            Button("Delete", role: .destructive) { prepareDeletion(selectedItems, batch: true) }
+                                .disabled(!canAct)
+                        }
                     } label: {
                         Text("More").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }
-                    .disabled(deletingBatch)
+                    .disabled(deletingBatch || selectedCount == 0)
                 }
             }
         }
     }
 
     var body: some View {
-        if !model.allowsFolderRoute(location) {
+        if revealUnavailable {
+            ContentUnavailableView("Folder Unavailable", systemImage: "folder",
+                                   description: Text(verbatim: TransferFolderLink.unlinkedMessage))
+        } else if !model.allowsFolderRoute(location) {
             WharfEmptyState(Text("Connection Unavailable"), systemImage: "folder") { EmptyView() }
         } else if model.isEmail(location) {
             if let connection = model.emailConnection(for: location) {
@@ -264,14 +326,14 @@ struct FolderView: View {
                 Section {
                     Text("\(selectedCount) Selected").font(.headline)
                         .tiledLayoutRow()
+                    let action = selection.allAction(for: selectableVisible, searching: !query.isEmpty)
                     Button {
-                        selection.toggle(selectableVisible, directory: selectionDirectory)
+                        selection.apply(action, to: selectableVisible, directory: selectionDirectory)
                     } label: {
-                        Text(selectableVisible.allSatisfy { selection.contains($0) } && !selectableVisible.isEmpty ? "Deselect All" : "Select All")
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(action.label).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.wharfRowAction)
-                    .disabled(deletingBatch || selectableVisible.isEmpty)
+                    .disabled(deletingBatch || (selection.isEmpty && selectableVisible.isEmpty))
                     .tiledLayoutRow()
                     if !sample && selectedItems.contains(where: \.isDir) {
                         Text("Copy and move apply to selected files only. Selected folders can be deleted; folder copies and moves aren't available.").font(.footnote).foregroundStyle(WharfColor.mutedForeground)
@@ -296,7 +358,13 @@ struct FolderView: View {
                     .id(FolderGrid.lineID(row))
                 }
             } else {
-                ForEach(visible) { item in itemControl(item, grid: false).id(rowKey(item)) }
+                ForEach(visible) { item in
+                    itemControl(item, grid: false)
+                        // The 64 pt row includes its own breathing room. Keep
+                        // List's vertical margins for stacked, multiline AX rows.
+                        .listRowInsets(.vertical, dynamicTypeSize.isAccessibilitySize ? nil : 0)
+                        .id(rowKey(item))
+                }
             }
             if currentListing != nil && samplePageFailed {
                 Section {
@@ -334,8 +402,9 @@ struct FolderView: View {
         .onChange(of: loading) { _, loading in
             if !loading, let highlightedName { proxy.scrollTo(scrollID(for: highlightedName), anchor: .center) }
         }
+        .task(id: viewer.surface == nil && !loading && listWidth > 0) { await restorePhoto(using: proxy) }
         }
-
+        .onDisappear { _ = viewer.takePhotoReturn(in: route) }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await reload() }
@@ -345,7 +414,7 @@ struct FolderView: View {
         }
         .onChange(of: source) { _, _ in
             selecting = false; selection = FolderSelection(); deleting = nil
-            renameItem = nil; transferPlan = nil
+            renaming = nil; transferPlan = nil
             playlistRequest = nil; playlistReceipt = nil
         }
         .onChange(of: selecting) { _, selecting in if selecting { highlightCleared = true } }
@@ -389,19 +458,26 @@ struct FolderView: View {
         .playlistTrackSheet($playlistRequest, receipt: $playlistReceipt)
         .sheet(isPresented: $showTransfers) { TransfersView() }
         .sheet(item: $editConnection, onDismiss: { Task { await reload() } }) { connection in EditConnectionView(connection: connection) }
-        .onChange(of: model.transfers.filter { $0.state == "completed" }.map(\.id)) { old, new in
-            let completed = Set(new).subtracting(old)
-            for job in model.transfers where completed.contains(job.id) {
+        .onChange(of: selectionChanges) { old, new in
+            let changed = Set(new).subtracting(old)
+            for job in model.transfers where changed.contains(job.id) {
                 selection.completed(job, in: route)
                 deleting?.snapshot.completed(job, in: route)
+                renaming?.snapshot.completed(job, in: route)
             }
             Task { await reloadAfterMutation() }
         }
         .onChange(of: viewer.editorClosures) { Task { await reloadAfterMutation() } }
-        .alert("Rename", isPresented: Binding(get: { renameItem != nil }, set: { if !$0 { renameItem = nil } })) {
+        .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameText)
-            Button("Rename") { let item = renameItem; renameItem = nil; if let item { Task { await rename(item) } } }
-            Button("Cancel", role: .cancel) { renameItem = nil }
+            Button("Rename") {
+                guard let request = renaming else { return }
+                let name = renameText
+                renaming = nil
+                Task { await rename(request, to: name) }
+            }
+            .disabled(actionListing?.request != renaming?.originalRequest)
+            Button("Cancel", role: .cancel) { renaming = nil }
         }
         .confirmationDialog(deleting?.title ?? "Delete", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
@@ -421,7 +497,7 @@ struct FolderView: View {
             NavigationStack {
                 Form {
                     LabeledContent("Name", value: item.name)
-                    LabeledContent("Kind", value: item.isDir ? "Folder" : (item.name as NSString).pathExtension.uppercased())
+                    LabeledContent("Kind", value: FileSort.kind(item))
                     if item.hasSize { LabeledContent("Size", value: FileText.bytes(item.size)) }
                     LabeledContent("Location", value: model.title(for: location))
                     LabeledContent("Path", value: joined(item.name))
@@ -505,17 +581,30 @@ struct FolderView: View {
         }
     }
 
+    /// The wide viewer replaces the stack. Wait for this folder's new lines,
+    /// then consume the return even if the item has disappeared or is hidden.
+    private func restorePhoto(using proxy: ScrollViewProxy) async {
+        await Task.yield()
+        guard !Task.isCancelled, !loading, listWidth > 0, let photo = viewer.takePhotoReturn(in: route),
+              failure == nil, presentedMediaKind == .photos,
+              let row = MediaOrdering.photoReturnRow(photo, visible: visible, sort: media.sort,
+                                                     known: media.store.known, width: listWidth) else { return }
+        proxy.scrollTo(row, anchor: .center)
+        await Task.yield()
+        if !Task.isCancelled, viewer.surface == nil { focusedPhoto = photo.name }
+    }
+
     private func mediaSections(_ kind: MediaKind, proxy: ScrollViewProxy) -> some View {
         MediaFolderSections(
             kind: kind, items: visible, lyricsLinks: musicLyricsLinks ?? MusicLyricsLinks(), location: location, directory: path,
             handPicked: media.choice != .automatic, store: media.store, width: listWidth,
-            sort: $media.sort, proxy: proxy, selecting: selecting,
+            sort: $media.sort, proxy: proxy, photoFocus: $focusedPhoto, selecting: selecting,
             isSelected: { selection.contains($0) }, toggle: toggle,
-            open: { item, queue in viewer.open(item, location: location, directory: path, siblings: queue) },
+            open: { open($0, siblings: $1) },
             play: { viewer.playFolder($0, location: location, directory: path) },
             // Music rows already own the visible playlist command. Reuse
             // their verified metadata for Copy, not another local probe.
-            actions: { itemActions($0, musicRow: kind == .music) },
+            actions: { itemActions($0, mediaRow: kind) },
             otherRow: { itemControl($0, grid: false).id($0.name) },
             options: { ViewOptionsMenu(state: media, items: items, fallback: model.layout) { listSortPickers } }
         )
@@ -533,7 +622,7 @@ struct FolderView: View {
     }
 
     @ViewBuilder
-    private func itemActions(_ item: EngineItem, draft: LocalPlaylistTrack? = nil, musicRow: Bool = false) -> some View {
+    private func itemActions(_ item: EngineItem, draft: LocalPlaylistTrack? = nil, mediaRow: MediaKind? = nil) -> some View {
         if sample {
             if !item.isDir, failure == nil {
                 if canPreviewSample(item) { Button("Open") { open(item) }.disabled(loading) }
@@ -555,8 +644,10 @@ struct FolderView: View {
                 }
             }
         } else {
+            let menuRequest = actionListing?.request
             if !item.isDir {
-                Button("Open") { open(item) }
+                // Media rows already supplied Open with their displayed siblings.
+                if mediaRow == nil { Button("Open") { open(item) } }
                 playlistAction(draft)
                 if EditorRoute.file(for: item, location: location, directory: path) != nil { Button("Edit") { open(item) } }
                 PlaybackQueueActions(playback: viewer.playback, file: FileRef(item, location: location, directory: path), name: item.name)
@@ -575,10 +666,11 @@ struct FolderView: View {
                     .disabled(loading)
                 }
                 Button("Copy To…") {
+                    guard let menuRequest, actionListing?.request == menuRequest, items.contains(item) else { return }
                     var plan = TransferPlan(action: "copy", name: item.name, source: location, sourceDirectory: path)
-                    if canAct, !selecting, location == .local, items.contains(item) {
+                    if !selecting, location == .local {
                         let file = FileRef(item, location: location, directory: path)
-                        if musicRow, let details = media.store.slot(for: item).details {
+                        if mediaRow == .music, let details = media.store.slot(for: item).details {
                             plan.playlistTrack = model.localPlaylists.track(for: file, version: details.playlistVersion,
                                 title: details.title, artist: details.artist, duration: details.duration)
                         } else if let draft {
@@ -591,23 +683,65 @@ struct FolderView: View {
                     }
                     transferPlan = plan
                 }
-                Button("Move To…") { transferPlan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path) }
+                .disabled(menuRequest == nil)
+                Button("Move To…") {
+                    guard let menuRequest, actionListing?.request == menuRequest, items.contains(item) else { return }
+                    var plan = TransferPlan(action: "move", name: item.name, source: location, sourceDirectory: path)
+                    if local {
+                        var snapshot = FolderSelection()
+                        snapshot.toggle([item], directory: selectionDirectory)
+                        plan.moveSelection = snapshot.moveIdentities(for: [item])
+                    }
+                    transferPlan = plan
+                }
+                .disabled(menuRequest == nil)
                 if local, let url = try? localDirectory().appendingPathComponent(item.name) { ShareLink(item: url) }
             }
-            Button("Rename") { renameText = item.name; renameItem = item }
+            Button("Rename") {
+                guard let menuRequest, let listing = actionListing, listing.request == menuRequest else { return }
+                guard let request = Rename(item, in: listing, directory: selectionDirectory) else {
+                    renameVerificationFailed(item)
+                    return
+                }
+                renameText = item.name
+                renaming = request
+            }
+            .disabled(menuRequest == nil)
             Button("Get Info") { infoItem = item }
             Button("Delete", role: .destructive) { prepareDeletion([item], batch: false) }.disabled(!canAct)
         }
     }
 
-    private func rename(_ item: EngineItem) async {
+    private func renameVerificationFailed(_ item: EngineItem) {
+        operationError = OperationProblem(.rename(item.name), String(localized: "Wharf couldn’t verify this item. Refresh the folder and try again."))
+    }
+
+    private func rename(_ request: Rename, to name: String) async {
+        guard !Task.isCancelled, request.source == source else { return }
+        let item = request.item
         let change = FileText.Change.rename(item.name)
-        if let problem = NameRules.problem(for: renameText) { operationError = OperationProblem(change, problem); return }
+        if let problem = NameRules.problem(for: name) { operationError = OperationProblem(change, problem); return }
+        // As for Delete, require a successful, unsuperseded re-list after confirmation.
+        guard actionListing?.request == request.originalRequest, request.snapshot.isCurrent(item, directory: selectionDirectory) else {
+            renameVerificationFailed(item)
+            return
+        }
+        let check = UUID()
+        await reload(request: check)
+        guard !Task.isCancelled, request.source == source else { return }
+        guard let approval = request.approval(after: check, in: actionListing, directory: selectionDirectory) else {
+            renameVerificationFailed(item)
+            return
+        }
         do {
-            try await model.mutate(op: "rename", location: location, path: joined(item.name), newPath: renameText, isDir: item.isDir)
+            try await model.mutate(op: "rename", location: location, path: joined(item.name), newPath: name, isDir: item.isDir,
+                                   renaming: approval)
+            guard request.source == source else { return }
             selection.remove(item)
             await reload()
         } catch {
+            guard request.source == source else { return }
+            if (error as? EngineFailure)?.code == "source-changed" { renameVerificationFailed(item); return }
             operationError = OperationProblem(change, FileText.change(error, fallback: "The item couldn't be renamed. Check the name and your access to this location."))
         }
     }
@@ -743,6 +877,7 @@ struct FolderView: View {
                     rowText(item)
                     Spacer(minLength: 0)
                 }
+                .padding(.vertical, 8)
                 .frame(minHeight: 64)
             }
         }
@@ -796,6 +931,7 @@ struct FolderView: View {
         }
         var plan = TransferPlan(action: action, name: first.name, source: location, sourceDirectory: path,
                                 additionalNames: files.dropFirst().map(\.name), intent: intent)
+        if action == "move", local { plan.moveSelection = selection.moveIdentities(for: files) }
         if oneDriveSample {
             for file in files { plan.sourcePaths[file.name] = file.path }
         }
@@ -811,14 +947,16 @@ struct FolderView: View {
         let check = UUID()
         await reload(request: check)
         let targets = request.targets
+        let unverified = String(localized: "Wharf couldn’t verify the selected items. Check the folder and try again.")
         guard !Task.isCancelled, reloadID == check, failure == nil, currentListing?.source == request.source,
               !request.batch || targets.allSatisfy(selection.contains),
               request.snapshot.validates(targets, in: presentedItems, directory: selectionDirectory) else {
             let change = FileText.Change.deleteFailure(targets.map(\.name)) ?? .deleteItems(targets.count)
-            operationError = OperationProblem(change, String(localized: "Wharf couldn’t verify the selected items. Check the folder and try again."))
+            operationError = OperationProblem(change, unverified)
             return
         }
         var failed: [EngineItem] = []
+        var changed = false
         var denied = false
         var count = 0
         for item in targets {
@@ -828,12 +966,15 @@ struct FolderView: View {
                 continue
             }
             do {
-                try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir)
+                try await model.mutate(op: "delete", location: location, path: joined(item.name), isDir: item.isDir,
+                                       expectedLocalDelete: request.snapshot.localIdentity(of: item))
                 selection.remove(item)
                 count += 1
             } catch {
+                if (error as? EngineFailure)?.code == "changed" { changed = true }
                 if !request.batch {
-                    operationError = OperationProblem(.delete(item.name), FileText.change(error, fallback: "The item couldn't be deleted. Check your access to this location."))
+                    let reason = changed ? unverified : FileText.change(error, fallback: "The item couldn't be deleted. Check your access to this location.")
+                    operationError = OperationProblem(.delete(item.name), reason)
                     return
                 }
                 failed.append(item)
@@ -849,7 +990,7 @@ struct FolderView: View {
         }
         if !failed.isEmpty {
             let names = failed.map(\.name)
-            let reason = denied ? FileText.readOnlyLocation : "Check your access and try again."
+            let reason = changed ? unverified : (denied ? FileText.readOnlyLocation : "Check your access and try again.")
             let change = FileText.Change.deleteFailure(names) ?? .deleteItems(names.count)
             let retained = failed.allSatisfy(selection.contains) ? " These items remain selected." : ""
             operationError = OperationProblem(change, "Couldn't delete: \(names.joined(separator: ", ")).\(retained) \(reason)")
@@ -868,6 +1009,7 @@ struct FolderView: View {
     }
 
     private func reload(request: UUID = UUID()) async {
+        if pickedReveal != nil, scenePhase == .background || Task.isCancelled { return }
         let requestedSource = source
         reloadID = request
         loading = true
@@ -893,8 +1035,13 @@ struct FolderView: View {
                 }
                 return
             }
+            // A transfer route validates the actual directory when opened.
+            // A rename during the asynchronous list must not publish its replacement.
+            guard pickedReveal?.isCurrent(in: model) != false else { revealUnavailable = true; return }
             let items = try await model.list(location: location, path: path)
             guard reloadID == request, !Task.isCancelled, requestedSource == source, model.allowsFolderRoute(location) else { return }
+            if pickedReveal != nil, scenePhase == .background { return }
+            guard pickedReveal?.isCurrent(in: model) != false else { revealUnavailable = true; return }
             setListing(items, complete: true)
             failure = nil
             if !sample { await media.listed(items, fallback: model.layout) }
@@ -909,7 +1056,7 @@ struct FolderView: View {
 
     private func setListing(_ items: [EngineItem], complete: Bool) {
         let links = MusicLyricsLinks(listing: items, source: local ? .local : .connection)
-        listing = Listing(source: source, items: items, lyricsLinks: links)
+        listing = Listing(request: reloadID, source: source, items: items, lyricsLinks: links)
         if !selection.isEmpty {
             selection.reconcile(with: items, complete: complete, directory: selectionDirectory)
         }
@@ -983,14 +1130,14 @@ struct FolderView: View {
         return URL(fileURLWithPath: spec.root, isDirectory: true)
     }
 
-    private func open(_ item: EngineItem) {
+    private func open(_ item: EngineItem, siblings: [EngineItem]? = nil) {
         guard model.allowsFolderRoute(location) else { return }
         highlightCleared = true
         if sample {
             guard !loading, failure == nil, !item.isDir, items.contains(item) else { return }
             samplePreviewItem = item
         } else {
-            viewer.open(item, location: location, directory: path, siblings: visible)
+            viewer.open(item, location: location, directory: path, siblings: siblings ?? visible)
         }
     }
 
@@ -1062,6 +1209,21 @@ struct FolderImport {
     }
 }
 
+/// Only issued after checking a new listing against the original selection.
+struct FolderRenameApproval {
+    let route: FolderRoute
+    let revision: UUID?
+    let item: EngineItem
+    let snapshot: FolderSelection
+
+    fileprivate init(route: FolderRoute, revision: UUID?, item: EngineItem, snapshot: FolderSelection) {
+        self.route = route
+        self.revision = revision
+        self.item = item
+        self.snapshot = snapshot
+    }
+}
+
 /// The full listing record (including the opaque path, kind and version),
 /// not just a reusable display name. On disk, also pin the selected object:
 /// a replacement can have the same size and second-resolution modification time.
@@ -1078,9 +1240,16 @@ struct FolderSelection {
                 guard let path else { return false }
                 return Darwin.lstat(path, &info) == 0
             }), (info.st_mode & mode_t(S_IFMT)) == mode_t(item.isDir ? S_IFDIR : S_IFREG) else { return nil }
-            self = .local(DownloadFileIdentity(device: info.st_dev, inode: info.st_ino,
-                                               changedSeconds: Int64(info.st_ctimespec.tv_sec),
-                                               changedNanoseconds: Int64(info.st_ctimespec.tv_nsec)))
+            var proof = DownloadFileIdentity(device: info.st_dev, inode: info.st_ino,
+                                             changedSeconds: Int64(info.st_ctimespec.tv_sec),
+                                             changedNanoseconds: Int64(info.st_ctimespec.tv_nsec))
+            // A write several levels down need not change this folder's ctime.
+            // Capture at selection, not at confirmation or request dispatch.
+            if item.isDir {
+                guard let stamp = EngineClient.localDirectoryStamp(proof) else { return nil }
+                proof.directoryStamp = stamp
+            }
+            self = .local(proof)
         }
     }
 
@@ -1090,11 +1259,38 @@ struct FolderSelection {
     func contains(_ item: EngineItem) -> Bool { entries[item] != nil }
     mutating func remove(_ item: EngineItem) { entries[item] = nil }
 
+    enum AllAction {
+        case selectAll, selectAllResults, deselectAll
+
+        var label: LocalizedStringKey {
+            switch self {
+            case .selectAll: "Select All"
+            case .selectAllResults: "Select All Results"
+            case .deselectAll: "Deselect All"
+            }
+        }
+    }
+
+    func allAction(for visible: [EngineItem], searching: Bool) -> AllAction {
+        if !isEmpty && visible.allSatisfy(contains) { return .deselectAll }
+        return searching ? .selectAllResults : .selectAll
+    }
+
+    /// Search limits what we add, never what Deselect All clears. Keep the
+    /// displayed action even if the results change between drawing and tapping.
+    mutating func apply(_ action: AllAction, to visible: [EngineItem], directory: URL?) {
+        switch action {
+        case .deselectAll: entries.removeAll()
+        case .selectAll, .selectAllResults:
+            for item in visible where !contains(item) { entries[item] = Identity(item, directory: directory) }
+        }
+    }
+
     mutating func toggle(_ items: [EngineItem], directory: URL?) {
         if items.allSatisfy(contains) {
             for item in items { remove(item) }
         } else {
-            for item in items where !contains(item) { entries[item] = Identity(item, directory: directory) }
+            apply(.selectAll, to: items, directory: directory)
         }
     }
 
@@ -1105,10 +1301,10 @@ struct FolderSelection {
         entries = entries.filter { current.contains($0.key) && $0.value == Identity($0.key, directory: directory) }
     }
 
-    /// Invalidate known moves/replacements even if the refresh fails or the
-    /// server already lists an indistinguishable new entry at that path.
+    /// Invalidate known moves/replacements even if the refresh fails. A failed
+    /// Remove also disqualifies a same-name replacement from this selection.
     mutating func completed(_ job: TransferJob, in route: FolderRoute) {
-        guard job.state == "completed", !entries.isEmpty else { return }
+        guard job.state == "completed" || job.moveNotConfirmed, !entries.isEmpty else { return }
         if job.action == "move", job.source == route.location,
            job.sourcePath == (route.path.isEmpty ? job.name : route.path + "/" + job.name) {
             entries = entries.filter { $0.key.name != job.name }
@@ -1116,6 +1312,23 @@ struct FolderSelection {
         if job.replace, job.destination == route.location, job.destinationDirectory == route.path {
             entries = entries.filter { $0.key.name != job.destinationName }
         }
+        // Even a missed refresh must retire an affected folder, but not a
+        // sibling or a fresh selection made before this notification arrived.
+        entries = entries.filter { entry in
+            guard case .local(let proof) = entry.value, let stamp = proof.directoryStamp else { return true }
+            return EngineClient.localDirectoryStamp(proof) == stamp
+        }
+    }
+
+    func moveIdentities(for files: [EngineItem]) -> [String: DownloadFileIdentity] {
+        var identities: [String: DownloadFileIdentity] = [:]
+        for file in files { identities[file.name] = localIdentity(of: file) }
+        return identities
+    }
+
+    func localIdentity(of item: EngineItem) -> DownloadFileIdentity? {
+        guard case .local(let identity)? = entries[item] else { return nil }
+        return identity
     }
 
     func isCurrent(_ item: EngineItem, directory: URL?) -> Bool {
@@ -1231,6 +1444,7 @@ final class FolderVisibleCache {
         let items: [EngineItem]
         /// Music hides linked lyrics; the links come with the listing's items.
         let hidesLinkedLyrics: Bool
+        let musicRevision: Int?
         let query: String
         let sortKey: SortKey
         let direction: SortDirection
@@ -1242,13 +1456,22 @@ final class FolderVisibleCache {
     private(set) var computations = 0
 
     func rows(route: FolderRoute, items: [EngineItem], lyricsLinks: MusicLyricsLinks?, query: String,
-              key sortKey: SortKey, direction: SortDirection) -> [EngineItem] {
-        let key = Key(route: route, items: items, hidesLinkedLyrics: lyricsLinks != nil, query: query,
+              key sortKey: SortKey, direction: SortDirection, music: MediaFolderStore? = nil) -> [EngineItem] {
+        // Observe tag changes only for an active Music search, even when it
+        // currently has no results (and no MediaFolderSections on screen).
+        let key = Key(route: route, items: items, hidesLinkedLyrics: lyricsLinks != nil,
+                      musicRevision: query.isEmpty ? nil : music?.musicRevision, query: query,
                       sortKey: sortKey, direction: direction)
         if key == self.key { return cached }
         let presented = lyricsLinks?.visibleItems(in: items) ?? items
-        cached = FileSort.apply(presented.filter { query.isEmpty || $0.name.localizedStandardContains(query) },
-                                key: sortKey, direction: direction)
+        let matches = presented.filter { item in
+            if query.isEmpty || item.name.localizedStandardContains(query) { return true }
+            guard let details = music?.known[item.path], MediaKind.of(item) == .music else { return false }
+            return [details.title, details.artist, details.album, details.albumArtist].contains {
+                AudioTags.cleaned($0)?.localizedStandardContains(query) == true
+            }
+        }
+        cached = FileSort.apply(matches, key: sortKey, direction: direction)
         self.key = key
         computations += 1
         return cached

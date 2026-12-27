@@ -16,14 +16,12 @@ struct StorageConnectionForm: View {
     @State private var region = ""
     @State private var bucket = ""
     @State private var folder = ""
-    @State private var original: [String] = []
-    @State private var testing = false
-    @State private var testMessage = ""
+    @State private var original: [String]?
+    @State private var testStatus = ConnectionTestStatus()
     @State private var validation = ""
-    @State private var discard = false
 
     private var values: [String] { [name, address, port, user, password, accessKey, region, bucket, folder] }
-    private var dirty: Bool { !original.isEmpty && original != values }
+    private var testing: Bool { testStatus.attempt != nil }
     private var id: UUID { existing?.id ?? newID }
     private var endpoint: String {
         let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,7 +91,7 @@ struct StorageConnectionForm: View {
                 Button { Task { await test() } } label: {
                     HStack { Text(testing ? "Testing…" : "Test Connection"); if testing { Spacer(); ProgressView() } }
                 }.accessibilityIdentifier("test-connection")
-                if !testMessage.isEmpty { Text(testMessage).font(.footnote).foregroundStyle(WharfColor.mutedForeground) }
+                if let result = testStatus.result { ConnectionTestFeedback(result: result) }
                 if !validation.isEmpty { Text(validation).font(.footnote).foregroundStyle(WharfColor.error) }
             }
         }
@@ -101,22 +99,18 @@ struct StorageConnectionForm: View {
         .navigationTitle(existing == nil ? service.title : "Edit Connection")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if existing != nil {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { if dirty { discard = true } else { dismiss() } } }
-            }
             ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(testing).accessibilityIdentifier("save-connection") }
         }
         .alert("Check Connection Details", isPresented: Binding(get: { !validation.isEmpty }, set: { if !$0 { validation = "" } })) {
             Button("OK", role: .cancel) { validation = "" }
         } message: { Text(validation) }
-        .onAppear(perform: load)
-        .onChange(of: values) { _, _ in testMessage = ""; validation = "" }
-        .onChange(of: testMessage) { _, message in ConnectionTestAnnouncement.post(message) }
-        .interactiveDismissDisabled(dirty)
-        .confirmationDialog("Discard Changes?", isPresented: $discard, titleVisibility: .visible) {
-            Button("Discard Changes", role: .destructive) { dismiss() }
-            Button("Keep Editing", role: .cancel) { }
+        .onAppear { if original == nil { load() } }
+        .onDisappear { testStatus.invalidate() }
+        .onChange(of: values) { _, _ in testStatus.invalidate(); validation = "" }
+        .onChange(of: testStatus.result) { _, result in
+            if let result { ConnectionTestAnnouncement.post(result.announcement) }
         }
+        .modifier(ConnectionDraftGuard(isNew: existing == nil, original: original, current: values))
     }
 
     private var addressTitle: LocalizedStringKey { service == .webdav ? "Server URL" : (service == .ftp ? "Address" : "Endpoint") }
@@ -188,12 +182,13 @@ struct StorageConnectionForm: View {
     private func test() async {
         guard validate() else { return }
         let connection = draft()
-        testing = true; testMessage = "Testing…"
-        defer { testing = false }
+        let attempt = testStatus.begin()
         do {
             _ = try await EngineClient.call(EngineRequest(op: "list", spec: specification(connection), path: ""))
-            testMessage = "Connection Successful"
-        } catch { testMessage = FileText.listing(error, name: connection.name, isConnection: true).title }
+            testStatus.succeed(attempt)
+        } catch {
+            testStatus.fail(attempt, error: error, service: service)
+        }
     }
 
     private func save() {

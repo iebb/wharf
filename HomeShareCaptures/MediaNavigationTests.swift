@@ -203,7 +203,7 @@ final class MediaNavigationTests: XCTestCase {
     func testTimedLyricsAndPausedQueue() throws {
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
-        defer { if pad { XCUIDevice.shared.orientation = .portrait } }
+        defer { XCUIDevice.shared.orientation = .portrait }
         let app = XCUIApplication()
         app.launchEnvironment["WHARF_UI_FIXTURES"] = "1"
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US",
@@ -257,6 +257,33 @@ final class MediaNavigationTests: XCTestCase {
         }
         assertPaused(on: lyrics)
         capture("lyrics")
+
+        // Exercise the real root's sheet/column handoff, not the sample player host.
+        let close = app.buttons["nowPlaying.karaoke.close"].firstMatch
+        let options = app.descendants(matching: .any)["nowPlaying.karaoke.options"].firstMatch
+        func rotateKaraoke(landscape: Bool) {
+            XCUIDevice.shared.orientation = landscape ? .landscapeLeft : .portrait
+            visible(close, "Karaoke after rotation")
+            XCTAssertEqual(app.frame.width > app.frame.height, landscape)
+            XCTAssertTrue(visible(app.buttons["Play"].firstMatch, "Paused Karaoke").isEnabled)
+            XCTAssertTrue(visible(app.buttons["Now: Blue lantern at thirty-five"].firstMatch, "Same lyric").isSelected)
+            XCTAssertEqual(position.value as? String, pausedPosition)
+        }
+        visible(app.buttons["nowPlaying.lyrics.karaoke"].firstMatch, "Karaoke").tap()
+        visible(close, "Classic Karaoke")
+        rotateKaraoke(landscape: !pad)
+        rotateKaraoke(landscape: pad)
+        visible(options, "Lyrics Options").tap()
+        visible(app.descendants(matching: .any)["Poster Pop"].firstMatch, "Poster Pop").tap()
+        let changeStyle = app.buttons["nowPlaying.karaoke.changeStyle"].firstMatch
+        visible(changeStyle, "Change Poster Pop style").tap()
+        rotateKaraoke(landscape: !pad)
+        visible(changeStyle, "Change style after rotation").tap()
+        rotateKaraoke(landscape: pad)
+        XCTAssertTrue(visible(changeStyle, "Poster Pop remains selected").isEnabled)
+        visible(close, "Close Karaoke").tap()
+        visible(lyrics, "Return to Lyrics after closing Karaoke")
+        assertPaused(on: lyrics)
 
         let upNext = visible(app.buttons["Up Next"].firstMatch, "Up Next segment")
         upNext.tap()

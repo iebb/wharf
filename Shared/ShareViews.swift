@@ -67,13 +67,13 @@ struct ShareSheetView: View {
                 case .browse(let destination): ShareFolderBrowser(model: model, start: destination, path: $path)
                 }
             }
-            .alert(TelegramSendText.title(names: model.sendNames, chat: model.destination.folderName),
+            .alert(TelegramSendText.title(names: model.sendNames, chat: model.destination?.folderName ?? ""),
                    isPresented: $model.confirmSend) {
                 Button("Cancel", role: .cancel) { model.cancelTelegramSend() }
                 Button(TelegramSendText.button(count: model.sendNames.count)) { model.confirmTelegramSend() }
                     .keyboardShortcut(.defaultAction)
             } message: {
-                Text(TelegramSendText.message(savedMessages: model.destination.chat?.kind == .saved, chat: model.destination.folderName))
+                Text(TelegramSendText.message(savedMessages: model.destination?.chat?.kind == .saved, chat: model.destination?.folderName ?? ""))
             }
             .sheet(item: $model.conflict) { conflict in
                 FileConflictSheet(name: conflict.name, proposedName: conflict.proposedName, canReplace: conflict.canReplace,
@@ -182,13 +182,17 @@ struct ShareSheetView: View {
                 .padding(.horizontal, 16)
                 .frame(minHeight: 48)
             Button { path.append(.places) } label: {
-                PlaceRowLabel(kind: model.destination.kind, title: model.destination.folderName,
-                              detail: ShareText.destinationDetail(model.destination), detailTruncation: .head,
-                              icon: model.backend.icon(for: model.destination))
+                if let destination = model.destination {
+                    PlaceRowLabel(kind: destination.kind, title: destination.folderName,
+                                  detail: ShareText.destinationDetail(destination), detailTruncation: .head,
+                                  icon: model.backend.icon(for: destination))
+                } else {
+                    PlaceRowLabel(kind: .files, title: String(localized: "Choose Another Location"))
+                }
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: ShareText.destinationLabel(model.destination)))
+            .accessibilityLabel(Text(verbatim: model.destination.map(ShareText.destinationLabel) ?? String(localized: "Choose Another Location")))
             .accessibilityHint("Choose another place")
             .accessibilityAddTraits(.isButton)
             .accessibilityIdentifier("share-destination")
@@ -207,8 +211,8 @@ struct ShareSheetView: View {
         .buttonStyle(.wharfPrimary)
         .disabled(!model.primaryEnabled)
         .accessibilityIdentifier("share-primary")
-        .accessibilityHint(!model.primaryEnabled && model.destination.isTelegram && !model.destination.canSendFiles
-                           ? Text(verbatim: ShareText.destinationNote(model.destination) ?? "") : Text(verbatim: ""))
+        .accessibilityHint(!model.primaryEnabled && model.destination?.canSendFiles != true
+                           ? Text(verbatim: model.destinationNote ?? "") : Text(verbatim: ""))
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 8)

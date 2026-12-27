@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Both measures are physical, local to the lyric stage, not halves of the screen.
 /// Use the same exclusion for the ink, the single seek button and the reader drag.
-nonisolated struct LyricMVPanes: Shape {
+nonisolated struct LyricMVPanes: Shape, Equatable {
     let left, right, gutter: CGFloat
     var width: CGFloat { left + right + gutter }
 
@@ -71,7 +71,8 @@ struct LyricMVPages {
         let text = words.map(\.text)
         let base = text.joined()
         let upright = scene == .quiet && (5...(lyric.ruby.isEmpty ? 7 : 9)).contains(base.count)
-            && base.allSatisfy(Self.upright) && lyric.ruby.allSatisfy { $0.reading.allSatisfy(Self.upright) }
+            && words.allSatisfy { $0.separator.isEmpty } && base.allSatisfy(Self.upright)
+            && lyric.ruby.allSatisfy { $0.reading.allSatisfy(Self.upright) }
         func page(_ start: Int, _ end: Int, _ role: Role) -> Page? {
             let range = NSRange(location: start, length: end - start)
             return Page(lyric, groups: groups, span: range, role: role)
@@ -114,47 +115,88 @@ struct LyricMVPages {
             (0x3041...0x3096).contains(scalar.value) || (0x30A1...0x30FA).contains(scalar.value)
     }
 
+    struct Word {
+        let text: String
+        let separator: String // Literal gap before the visible text; may straddle a cue boundary.
+        let end: Int          // Original UTF-16 cut, independent of the printed gap and ruby.
+    }
+
     /// Use the saved groups when present, including their complete authored
     /// notation. For line-only timing, use ordinary word boundaries instead.
     /// Attach punctuation to its neighbour; never peel a reading off its base.
-    static func words(_ lyric: LyricWordText, groups: [NSRange]) -> [(text: String, end: Int)] {
+    static func words(_ lyric: LyricWordText, groups: [NSRange]) -> [Word] {
         let source = lyric.source
-        var starts = Set<Int>()
+        var starts = [Int: Int]() // Source start -> end of the protected word.
         if groups.isEmpty {
             source.enumerateSubstrings(in: source.startIndex..<source.endIndex, options: [.byWords, .substringNotRequired]) {
-                _, range, _, _ in starts.insert(range.lowerBound.utf16Offset(in: source))
+                _, range, _, _ in starts[range.lowerBound.utf16Offset(in: source)] = range.upperBound.utf16Offset(in: source)
             }
         } else {
             var end = 0
             for group in groups {
                 guard group.location >= end, lyric.validatedRange(group) != nil else { return [] }
-                starts.insert(group.location)
                 end = NSMaxRange(group)
+                starts[group.location] = end
             }
         }
+        // The scan below consumes the complete markup at the delimiter,
+        // skipping any lexical starts inside the pronunciation.
         for ruby in lyric.ruby {
-            if starts.contains(ruby.base.location) { starts.insert(ruby.source.location) }
-            starts = starts.filter { $0 <= ruby.source.location || $0 >= NSMaxRange(ruby.source) }
+            if let end = starts[ruby.base.location] { starts[ruby.source.location] = max(end, NSMaxRange(ruby.source)) }
         }
-        var result = [(text: String, end: Int)]()
-        var visible = ""
+        var result = [Word]()
+        var visible = [Character]()
+        var gap = ""
+        func emit(_ count: Int, endingAt end: Int) {
+            guard count > 0 else { return }
+            let part = visible.prefix(count)
+            defer { visible.removeFirst(count) }
+            // Only the outer gap belongs to layout. Keep literal whitespace
+            // inside a phrase, including on either side of a collapsed reading.
+            guard let first = part.firstIndex(where: { !$0.isWhitespace }),
+                  let last = part.lastIndex(where: { !$0.isWhitespace }) else {
+                gap += String(part)
+                return
+            }
+            gap += String(part[..<first])
+            result.append(Word(text: String(part[first...last]), separator: gap, end: end))
+            gap = String(part[(last + 1)...])
+        }
         let raw = source as NSString
         var offset = 0, readings = lyric.ruby[...]
-        var skip = 0
+        var skip = 0, protectedEnd = 0
+        var opener: (index: Int, offset: Int)?
         for c in source {
             defer { offset += c.utf16.count }
-            if offset < skip || c.isWhitespace { continue }
-            let ruby = readings.first.flatMap { $0.source.location == offset ? $0 : nil }
-            let printed = ruby.map { raw.substring(with: $0.base) } ?? String(c)
-            if starts.contains(offset), !visible.isEmpty, !"、。！？!?.,:;）」』】》…ーぁぃぅぇぉっゃゅょァィゥェォッャュョ".contains(c),
-               !"（(「『【《".contains(visible.last ?? " ") {
-                result.append((visible, offset))
-                visible = ""
+            if offset < skip { continue }
+            // A saved occurrence can start on *its own* leading spaces or
+            // punctuation. Honor that boundary before inspecting the glyph.
+            if let end = starts[offset] {
+                if !groups.isEmpty || !"、。！？!?.,:;）」』】》…ーぁぃぅぇぉっゃゅょァィゥェォッャュョ".contains(c) {
+                    emit(opener?.index ?? visible.count, endingAt: opener?.offset ?? offset)
+                }
+                protectedEnd = end
+                opener = nil
             }
-            visible += printed
-            if let ruby { skip = NSMaxRange(ruby.source); readings.removeFirst() }
+            if let ruby = readings.first, ruby.source.location == offset {
+                visible.append(contentsOf: raw.substring(with: ruby.base))
+                skip = NSMaxRange(ruby.source)
+                readings.removeFirst()
+                opener = nil
+                continue
+            }
+            // Carry an untimed opening mark into the next token instead of
+            // letting it glue two words (and two independent cues) together.
+            let kind = c.unicodeScalars.first?.properties.generalCategory
+            let quote = (c == "\"" || c == "'") && visible.last?.isWhitespace != false
+            if offset >= protectedEnd, opener == nil, kind == .openPunctuation || kind == .initialPunctuation || quote {
+                opener = (visible.count, offset)
+            } else if !c.isPunctuation && !c.isWhitespace {
+                opener = nil
+            }
+            visible.append(c)
         }
-        if !visible.isEmpty { result.append((visible, source.utf16.count)) }
+        emit(visible.count, endingAt: source.utf16.count)
         return result
     }
 

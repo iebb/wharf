@@ -74,15 +74,25 @@ struct TrackLyrics: Equatable, Sendable {
     let original: SyncedLyricsStore.Original
     private(set) var savedSync: SyncedLyricsStore.Saved? = nil
 
+    // The selected clock, indexed by display row, not sequence number. Inline
+    // intervals are display-only and never become part of the stored original.
+    private let timings: [SyncedLyricsStore.LineTiming?]
+    var hasWordTiming: Bool { timings.contains { $0?.words.isEmpty == false } }
+
+    func timing(at index: Int) -> SyncedLyricsStore.LineTiming? {
+        timings.indices.contains(index) ? timings[index] : nil
+    }
+
     // Plain rows may be interspersed with timed ones after alignment. Index
     // only the cues, never reorder the reader or treat sequence IDs as offsets.
     private var cueIndices: [Int]?
 
     init(contents: String, source: String) {
-        let parsed = LRCParser.lines(from: contents)
+        let parsed = LRCParser.parse(contents)
         self.source = source
         lines = parsed.lines
         isSynced = parsed.isSynced
+        timings = parsed.timings
         original = .init(source: .init(displayName: source), text: contents, lines: parsed.lines)
     }
 
@@ -105,12 +115,22 @@ struct TrackLyrics: Equatable, Sendable {
         self.savedSync = savedSync
         source = original.source.displayName
         if let savedSync, savedSync.useSyncedTiming {
-            lines = zip(original.lines, savedSync.alignment.lines).map { line, timing in
+            // A withheld slot keeps its original line cue but no word clock.
+            timings = savedSync.alignment.lines
+            lines = zip(original.lines, timings).map { line, timing in
                 guard let timing else { return line }
                 return LyricLine(sequence: line.sequence, time: timing.start, text: line.text)
             }
         } else {
             lines = original.lines
+            // A verified offline save may be the only copy of this source.
+            // Never project new ranges onto a different parse of its rows.
+            if original.text.contains("<") {
+                let parsed = LRCParser.parse(original.text)
+                timings = parsed.lines == original.lines ? parsed.timings : []
+            } else {
+                timings = []
+            }
         }
         let display = lines
         let cues = display.indices.filter { display[$0].time != nil }.sorted {
@@ -135,10 +155,8 @@ struct TrackLyrics: Equatable, Sendable {
         }
         guard start > 0 else { return nil }
         let index = cueIndices?[start - 1] ?? (start - 1)
-        // Aligned intervals are half-open. Don't revive an earlier cue in a
-        // rest. Withheld rows keep only their original LRC cue, if any.
-        if let savedSync, savedSync.useSyncedTiming,
-           let timing = savedSync.alignment.lines[index], elapsed >= timing.end { return nil }
+        // Both clocks are half-open. Don't revive an earlier cue in a rest.
+        if let timing = timing(at: index), elapsed >= timing.end { return nil }
         return lines[index]
     }
 }
@@ -169,9 +187,17 @@ struct LyricsMetadata: Equatable, Sendable {
 
 enum LRCParser {
     static func lines(from value: String) -> (lines: [LyricLine], isSynced: Bool) {
+        let parsed = parse(value, includingWords: false)
+        return (parsed.lines, parsed.isSynced)
+    }
+
+    fileprivate static func parse(_ value: String, includingWords: Bool = true)
+        -> (lines: [LyricLine], isSynced: Bool, timings: [SyncedLyricsStore.LineTiming?]) {
         let rawLines = value.replacingOccurrences(of: "\u{FEFF}", with: "").components(separatedBy: .newlines)
         let offset = rawLines.compactMap(metadataOffset).last ?? 0
-        var timed: [(time: TimeInterval, order: Int, text: String)] = []
+        var timed: [(time: TimeInterval, order: Int, text: String, shift: Double, segments: [Segment])] = []
+        // A short input can repeat a long inline phrase thousands of times.
+        var remaining = 16_384
 
         for (order, raw) in rawLines.enumerated() {
             var remainder = raw[...]
@@ -179,31 +205,52 @@ enum LRCParser {
             while remainder.first == "[", let close = remainder.firstIndex(of: "]") {
                 let token = remainder[remainder.index(after: remainder.startIndex)..<close]
                 guard let timestamp = timestamp(String(token)), timestamp.isFinite, (timestamp + offset).isFinite else { break }
-                timestamps.append(max(0, timestamp + offset))
+                timestamps.append(timestamp)
                 remainder = remainder[remainder.index(after: close)...]
             }
 
-            let text = stripEnhancedTimestamps(String(remainder))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !timestamps.isEmpty else { continue }
-            timed.append(contentsOf: timestamps.map { ($0, order, text) })
+            guard let origin = timestamps.first else { continue }
+            let body = String(remainder)
+            let stripped = stripEnhancedTimestamps(body)
+            let text = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+            var segments: [Segment] = []
+            if includingWords, remaining > 0, body.utf16.count != stripped.utf16.count {
+                let parsed = inlineSegments(in: body, stripped: stripped, text: text, origin: origin)
+                if parsed.count <= remaining / timestamps.count {
+                    segments = parsed
+                    remaining -= parsed.count * timestamps.count
+                }
+            }
+            // Rebase before applying the offset or clamping a negative onset.
+            for timestamp in timestamps {
+                timed.append((max(0, timestamp + offset), order, text, timestamp - origin, segments))
+            }
         }
 
-        if !timed.isEmpty {
-            guard timed.contains(where: { !$0.text.isEmpty }) else { return ([], false) }
-            let sorted = timed.sorted {
+        if timed.contains(where: { !$0.text.isEmpty }) {
+            timed.sort {
                 if $0.time != $1.time { return $0.time < $1.time }
                 return $0.order < $1.order
             }
-            return (
-                sorted.enumerated().map {
-                    LyricLine(sequence: $0.offset, time: $0.element.time, text: $0.element.text)
-                },
-                true
-            )
+            var timings: [SyncedLyricsStore.LineTiming?] = []
+            let lines = timed.enumerated().map { index, row in
+                if !row.segments.isEmpty {
+                    let next = index + 1 < timed.count ? timed[index + 1].time : nil
+                    if let timing = timing(row.segments, start: row.time, shift: row.shift, offset: offset, next: next) {
+                        if timings.isEmpty { timings = Array(repeating: nil, count: timed.count) }
+                        timings[index] = timing
+                    }
+                }
+                return LyricLine(sequence: index, time: row.time, text: row.text)
+            }
+            return (lines, true, timings)
         }
 
-        let plain = rawLines.compactMap { raw -> String? in
+        // Empty markers alone aren't lyrics, but they must not hide local
+        // plain words and accidentally invite an online fallback.
+        let markers = Set(timed.map(\.order))
+        let plain = rawLines.enumerated().compactMap { order, raw -> String? in
+            guard !markers.contains(order) else { return nil }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !isMetadataLine(trimmed) else { return nil }
             let text = stripEnhancedTimestamps(trimmed)
@@ -212,7 +259,7 @@ enum LRCParser {
         }
         return (
             plain.enumerated().map { LyricLine(sequence: $0.offset, time: nil, text: $0.element) },
-            false
+            false, []
         )
     }
 
@@ -250,12 +297,96 @@ enum LRCParser {
         }
     }
 
+    private static let enhanced = try? NSRegularExpression(pattern: #"<(\d{1,3}:\d{1,2}(?:\.\d{1,3})?)>"#)
+
     private static func stripEnhancedTimestamps(_ value: String) -> String {
-        value.replacingOccurrences(
-            of: #"<\d{1,3}:\d{1,2}(?:\.\d{1,3})?>"#,
-            with: "",
-            options: .regularExpression
-        )
+        guard value.contains("<"), let enhanced else { return value }
+        return enhanced.stringByReplacingMatches(in: value, range: NSRange(location: 0, length: value.utf16.count),
+                                                 withTemplate: "")
+    }
+
+    // A tag closes the preceding span and opens the next. An empty span is
+    // a rest; a final span without its own end needs the next real line cue.
+    private struct Segment {
+        let range: NSRange?
+        let end: TimeInterval?
+    }
+
+    private static func inlineSegments(in body: String, stripped: String, text: String, origin: Double) -> [Segment] {
+        guard let enhanced, !text.isEmpty, !text.contains("<"), !text.contains(">") else { return [] }
+        let raw = body as NSString
+        let length = text.utf16.count
+        let visible = CharacterSet.whitespacesAndNewlines.inverted
+        var removed = (stripped as NSString).rangeOfCharacter(from: visible).location
+        guard removed != NSNotFound else { return [] }
+        var segments = [Segment]()
+        var annotations = LyricAnnotation.parse(text)[...]
+        var cursor = text.startIndex
+        var location = 0
+
+        // Walk the *clean* line once. A cut inside a grapheme or authored ruby
+        // invalidates the clock. Never search by word value or insert a space.
+        func append(through limit: Int, end: Double?) -> Bool {
+            var range: NSRange?
+            while location < limit {
+                let ink: NSRange
+                if let ruby = annotations.first, ruby.source.location == location {
+                    ink = ruby.base
+                    location = NSMaxRange(ruby.source)
+                    cursor = text.utf16.index(cursor, offsetBy: ruby.source.length)
+                    annotations.removeFirst()
+                } else {
+                    let character = text[cursor]
+                    ink = NSRange(location: location, length: character.utf16.count)
+                    location = NSMaxRange(ink)
+                    text.formIndex(after: &cursor)
+                    if character.isWhitespace || character.isPunctuation { continue }
+                }
+                range = range.map { NSUnionRange($0, ink) } ?? ink
+            }
+            guard location == limit else { return false }
+            if range != nil || end != nil { segments.append(Segment(range: range, end: end)) }
+            return true
+        }
+
+        var previous = origin
+        let matches = enhanced.matches(in: body, range: NSRange(location: 0, length: raw.length))
+        for (index, match) in matches.enumerated() {
+            let limit = min(length, max(0, match.range.location - removed))
+            removed += match.range.length
+            guard let time = timestamp(raw.substring(with: match.range(at: 1))) else { return [] }
+            if index == 0, time == origin, limit == 0 { continue }
+            guard time > previous, append(through: limit, end: time) else { return [] }
+            previous = time
+        }
+        guard append(through: length, end: nil) else { return [] }
+        return segments
+    }
+
+    private static func timing(_ segments: [Segment], start: Double, shift: Double, offset: Double, next: Double?)
+        -> SyncedLyricsStore.LineTiming? {
+        func adjusted(_ mark: Double) -> Double {
+            // Repeating or offsetting decimal stamps can move an end a few
+            // rounding steps past a seek or the identical next-line boundary.
+            let shifted = max(0, mark + shift + offset)
+            let tolerance = 4 * max(mark.ulp, shift.ulp, offset.ulp)
+            if let next, abs(shifted - next) <= tolerance { return next }
+            let millis = (shifted * 1_000).rounded() / 1_000
+            return abs(shifted - millis) <= tolerance ? millis : shifted
+        }
+        var cursor = start
+        var words = [SyncedLyricsStore.Word]()
+        for segment in segments {
+            guard let end = segment.end.map(adjusted) ?? next,
+                  end.isFinite, end >= cursor, end <= (next ?? .infinity) else { return nil }
+            if let range = segment.range {
+                guard end > cursor else { return nil }
+                words.append(.init(location: range.location, length: range.length, start: cursor, end: end))
+            }
+            cursor = end
+        }
+        guard !words.isEmpty else { return nil }
+        return .init(start: start, end: cursor, words: words)
     }
 }
 
@@ -375,13 +506,19 @@ struct LRCLIBProvider: Sendable {
         return parsed
     }
 
+    private static let durationTolerance: TimeInterval = 8
+
     @concurrent
     private func parse(exact: Response? = nil, candidates: [Response] = [], metadata: LyricsMetadata, serverURL: URL) async -> Result {
-        if let exact { return result(exact, serverURL: serverURL) }
+        if let exact {
+            // A mismatched 200 is terminal, not a 404 that permits a search.
+            guard !clearlyMismatched(exact, metadata: metadata) else { return .unavailable }
+            return result(exact, serverURL: serverURL)
+        }
         let ranked = candidates.filter {
             comparable($0.trackName) == comparable(metadata.title)
                 && (metadata.artist.isEmpty || comparable($0.artistName) == comparable(metadata.artist))
-                && (metadata.duration <= 0 || abs($0.duration - metadata.duration) <= 8)
+                && (metadata.duration <= 0 || abs($0.duration - metadata.duration) <= Self.durationTolerance)
         }.sorted {
             let left = abs($0.duration - metadata.duration)
             let right = abs($1.duration - metadata.duration)
@@ -390,6 +527,26 @@ struct LRCLIBProvider: Sendable {
         }
         guard let match = ranked.first else { return .unavailable }
         return result(match, serverURL: serverURL)
+    }
+
+    // A different edition label, artist credit or runtime alone isn't enough
+    // to overrule /get. Require two independent conflicts; missing tags don't vote.
+    private func clearlyMismatched(_ response: Response, metadata: LyricsMetadata) -> Bool {
+        // A featured credit can move between the two fields. Don't count it twice.
+        func primaryName(_ value: String) -> String {
+            guard let credit = value.range(of: #"[\s(\[](?:feat(?:uring)?|ft)\.?\s"#,
+                                           options: [.caseInsensitive, .regularExpression]) else { return comparable(value) }
+            return comparable(String(value[..<credit.lowerBound]))
+        }
+        func namesDiffer(_ requested: String, _ returned: String) -> Bool {
+            let lhs = primaryName(requested), rhs = primaryName(returned)
+            return !lhs.isEmpty && !rhs.isEmpty && lhs != rhs
+        }
+        let titleDiffers = namesDiffer(metadata.title, response.trackName)
+        let artistDiffers = namesDiffer(metadata.artist, response.artistName)
+        if titleDiffers && artistDiffers { return true }
+        return (titleDiffers || artistDiffers) && metadata.duration.isFinite && metadata.duration > 0
+            && response.duration > 0 && abs(response.duration - metadata.duration) > Self.durationTolerance
     }
 
     private func comparable(_ text: String) -> String {

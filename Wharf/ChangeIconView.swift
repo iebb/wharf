@@ -7,6 +7,87 @@ enum IconSelection: Equatable {
     case automatic, photo, symbol
 }
 
+/// Keep the last good preview while a replacement loads. Only Done publishes a choice.
+@MainActor @Observable
+final class IconDraft {
+    private let existing: IconChoice
+    private var pendingPhoto: (id: UUID, task: Task<Void, Never>)?
+    private(set) var selection: IconSelection
+    private(set) var photo: Data?
+    private(set) var symbol: SymbolIcon
+    let colors: [UInt32]
+    var photoError = false
+
+    init(kind: PlaceKind, existing: IconChoice) {
+        self.existing = existing
+        selection = existing.photo != nil ? .photo : (existing.symbol != nil ? .symbol : .automatic)
+        photo = existing.photo
+        let name = [.smb, .sftp, .ftp, .s3].contains(kind) ? "server.rack" : (kind == .webdav ? "globe" : "folder.fill")
+        let initial = existing.symbol ?? SymbolIcon(symbol: name, hex: kind.hex)
+        symbol = initial
+        // Keep both the place's fill and any saved colour available after switching swatches.
+        var palette = IconSymbols.colors
+        for hex in [kind.hex, initial.hex] where !palette.contains(hex) { palette.append(hex) }
+        colors = palette
+    }
+
+    var isLoadingPhoto: Bool { pendingPhoto != nil }
+
+    var choiceForDone: IconChoice? {
+        guard !isLoadingPhoto else { return nil }
+        var choice = existing
+        choice.photo = selection == .photo ? photo : nil
+        choice.symbol = selection == .symbol ? symbol : nil
+        return choice
+    }
+
+    func selectDefault() {
+        cancelPhoto()
+        selection = .automatic
+    }
+
+    func selectSymbol(name: String? = nil, hex: UInt32? = nil) {
+        cancelPhoto()
+        if let name { symbol.symbol = name }
+        if let hex { symbol.hex = hex }
+        selection = .symbol
+    }
+
+    func isSelectedColor(_ hex: UInt32) -> Bool { selection == .symbol && symbol.hex == hex }
+
+    func cancelPhoto() {
+        pendingPhoto?.task.cancel()
+        pendingPhoto = nil
+        photoError = false
+    }
+
+    @discardableResult
+    func loadPhoto(_ load: @escaping @MainActor () async throws -> Data?) -> Task<Void, Never> {
+        cancelPhoto()
+        let id = UUID()
+        let task = Task { [weak self] in
+            let stored: Data?
+            do {
+                try Task.checkCancellation()
+                stored = try await load()
+            } catch is CancellationError {
+                if self?.pendingPhoto?.id == id { self?.pendingPhoto = nil }
+                return
+            } catch { stored = nil }
+
+            // A provider can still return a photo or throw after a later choice cancelled this task.
+            guard let self, self.pendingPhoto?.id == id else { return }
+            self.pendingPhoto = nil
+            guard !Task.isCancelled else { return }
+            guard let stored else { self.photoError = true; return }
+            self.photo = stored
+            self.selection = .photo
+        }
+        pendingPhoto = (id, task)
+        return task
+    }
+}
+
 /// Change Icon (design §10.4). Cancel discards; Done saves.
 struct ChangeIconSheet: View {
     let name: String
@@ -14,29 +95,25 @@ struct ChangeIconSheet: View {
     /// What Default shows: the account photo, site icon, or the kind square.
     let automatic: PlaceIcon
     let automaticDetail: String?
-    let existing: IconChoice
     let onDone: (IconChoice) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var selection: IconSelection
-    @State private var photo: Data?
-    @State private var symbol: SymbolIcon
+    @State private var draft: IconDraft
     @State private var pickerItem: PhotosPickerItem?
     @State private var showPicker = false
-    @State private var photoError = false
+
+    private var selection: IconSelection { draft.selection }
+    private var symbol: SymbolIcon { draft.symbol }
+    private var photo: Data? { draft.photo }
 
     init(name: String, kind: PlaceKind, automatic: PlaceIcon, automaticDetail: String?, existing: IconChoice, onDone: @escaping (IconChoice) -> Void) {
         self.name = name
         self.kind = kind
         self.automatic = automatic
         self.automaticDetail = automaticDetail
-        self.existing = existing
         self.onDone = onDone
-        let start: IconSelection = existing.photo != nil ? .photo : (existing.symbol != nil ? .symbol : .automatic)
-        _selection = State(initialValue: start)
-        _photo = State(initialValue: existing.photo)
-        _symbol = State(initialValue: existing.symbol ?? SymbolIcon(symbol: [.smb, .sftp, .ftp, .s3].contains(kind) ? "server.rack" : (kind == .webdav ? "globe" : "folder.fill"), hex: kind.hex))
+        _draft = State(initialValue: IconDraft(kind: kind, existing: existing))
     }
 
     private var preview: PlaceIcon {
@@ -87,23 +164,28 @@ struct ChangeIconSheet: View {
             .navigationTitle("Change Icon")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { draft.cancelPhoto(); dismiss() }
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { commit(); dismiss() }.fontWeight(.semibold)
+                    Button("Done") {
+                        guard let choice = draft.choiceForDone else { return }
+                        onDone(choice)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(draft.isLoadingPhoto)
                 }
             }
-            .photosPicker(isPresented: $showPicker, selection: $pickerItem, matching: .images)
-            .onChange(of: pickerItem) { _, item in
-                guard let item else { return }
-                Task { await load(item) }
-            }
-            .alert("Couldn't Use This Photo", isPresented: $photoError) {
+            .photosPicker(isPresented: $showPicker, selection: photoSelection, matching: .images)
+            .alert("Couldn't Use This Photo", isPresented: $draft.photoError) {
                 Button("OK", role: .cancel) { }
             } message: {
                 Text("Try a different photo.")
             }
         }
         .presentationDetents([.large])
+        .onDisappear { draft.cancelPhoto() }
     }
 
     private var deviceFooter: String {
@@ -119,7 +201,7 @@ struct ChangeIconSheet: View {
     }
 
     private var automaticRow: some View {
-        Button { selection = .automatic } label: {
+        Button { draft.selectDefault() } label: {
             HStack(spacing: 14) {
                 PlaceIconView(icon: automatic, kind: kind, size: 32)
                 VStack(alignment: .leading, spacing: 2) {
@@ -144,7 +226,9 @@ struct ChangeIconSheet: View {
     private var photoRow: some View {
         Button { choosePhoto() } label: {
             HStack(spacing: 14) {
-                if selection == .photo, let photo, let image = UIImage(data: photo) {
+                if draft.isLoadingPhoto {
+                    ProgressView().frame(width: 32, height: 32).accessibilityHidden(true)
+                } else if selection == .photo, let photo, let image = UIImage(data: photo) {
                     Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
                         .frame(width: 32, height: 32)
                         .clipShape(IconSlot.shape(32))
@@ -152,9 +236,13 @@ struct ChangeIconSheet: View {
                 } else {
                     Image(systemName: "photo.fill").font(.system(size: 22)).foregroundStyle(WharfColor.accent).frame(width: 32, height: 32)
                 }
-                Text(selection == .photo && photo != nil ? "Photo" : "Choose Photo…")
-                    .font(.body)
-                    .foregroundStyle(selection == .photo && photo != nil ? Color.primary : WharfColor.accent)
+                if draft.isLoadingPhoto {
+                    Text("Loading Photo…").font(.body).foregroundStyle(.primary)
+                } else {
+                    Text(selection == .photo && photo != nil ? "Photo" : "Choose Photo…")
+                        .font(.body)
+                        .foregroundStyle(selection == .photo && photo != nil ? Color.primary : WharfColor.accent)
+                }
                 Spacer(minLength: 8)
                 if selection == .photo { Image(systemName: "checkmark").foregroundStyle(WharfColor.accent).fontWeight(.semibold).accessibilityHidden(true) }
             }
@@ -174,20 +262,19 @@ struct ChangeIconSheet: View {
                 .foregroundStyle(WharfColor.mutedForeground)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.leading, 4)
+            let split = (draft.colors.count + 1) / 2
             ViewThatFits(in: .horizontal) {
-                // The fixed ideal row needs 8 × 44 pt of actual inner card width.
-                swatchRow(IconSymbols.colors[...])
+                swatchRow(draft.colors[...])
                 VStack(alignment: .leading, spacing: 0) {
-                    swatchRow(IconSymbols.colors.prefix(4))
-                    swatchRow(IconSymbols.colors.dropFirst(4))
+                    swatchRow(draft.colors.prefix(split))
+                    swatchRow(draft.colors.dropFirst(split))
                 }
             }
             let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 4 : 5)
             LazyVGrid(columns: columns, spacing: 8) {
                 ForEach(IconSymbols.all, id: \.self) { name in
                     Button {
-                        symbol.symbol = name
-                        selection = .symbol
+                        draft.selectSymbol(name: name)
                     } label: {
                         Image(systemName: name)
                             .font(.system(size: 22, weight: .medium))
@@ -209,10 +296,9 @@ struct ChangeIconSheet: View {
     private func swatchRow(_ colors: ArraySlice<UInt32>) -> some View {
         HStack(spacing: 0) {
             ForEach(colors, id: \.self) { hex in
-                let selected = selection == .symbol && symbol.hex == hex
+                let selected = draft.isSelectedColor(hex)
                 Button {
-                    symbol.hex = hex
-                    selection = .symbol
+                    draft.selectSymbol(hex: hex)
                 } label: {
                     Circle().fill(Color(WharfColor.hex(hex)))
                         .frame(width: 28, height: 28)
@@ -236,42 +322,33 @@ struct ChangeIconSheet: View {
     private func choosePhoto() {
         #if DEBUG
         if let sample = ProcessInfo.processInfo.environment["WHARF_SAMPLE_ICON_PHOTO"] {
-            if sample == "bad" { photoError = true; return }
-            if let data = HomeSamples.samplePhotoJPEG() { photo = data; selection = .photo }
+            draft.loadPhoto { sample == "bad" ? nil : HomeSamples.samplePhotoJPEG() }
             return
         }
         #endif
+        pickerItem = nil // Allow picking the same photo again after a failure.
         showPicker = true
     }
 
-    private func load(_ item: PhotosPickerItem) async {
-        let data = try? await item.loadTransferable(type: Data.self)
-        guard let data, let stored = CustomPhoto.stored(data) else { photoError = true; return }
-        photo = stored
-        selection = .photo
-    }
-
-    private func commit() {
-        var choice = existing
-        switch selection {
-        case .automatic:
-            choice.photo = nil
-            choice.symbol = nil
-        case .photo:
-            choice.photo = photo
-            choice.symbol = nil
-        case .symbol:
-            choice.photo = nil
-            choice.symbol = symbol
-        }
-        onDone(choice)
+    // Mark the draft busy in the picker's write, not on a later render or task turn.
+    private var photoSelection: Binding<PhotosPickerItem?> {
+        Binding(get: { pickerItem }, set: { item in
+            pickerItem = item
+            guard let item else { return }
+            draft.loadPhoto {
+                guard let data = try await item.loadTransferable(type: Data.self) else { return nil }
+                try Task.checkCancellation()
+                return await Task.detached(priority: .userInitiated) { CustomPhoto.stored(data) }.value
+            }
+        })
     }
 }
 
 extension IconSymbols {
     static func colorName(_ hex: UInt32) -> String {
         switch hex {
-        case 0x005AC1, 0x1E7CE8: "Blue"
+        case 0x005AC1: "Dark Blue"
+        case 0x1E7CE8: "Blue"
         case 0x0E8A9A: "Teal"
         case 0x2F8F5B: "Green"
         case 0xC76A0A: "Orange"
@@ -279,7 +356,10 @@ extension IconSymbols {
         case 0xB23A6B: "Pink"
         case 0x5856D6: "Purple"
         case 0x636366: "Grey"
-        default: "Blue"
+        case 0x4F6D8F: "Slate Blue"
+        case 0x71517D: "Plum"
+        case 0x355E87: "Steel Blue"
+        default: String(format: "#%06X", hex)
         }
     }
 
