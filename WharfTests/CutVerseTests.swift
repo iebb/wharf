@@ -46,6 +46,15 @@ struct CutVerseTests {
         #expect(Data(base64Encoded: bands.levels)?.count == 600)
     }
 
+    @Test func bundledBackgroundsAreSelectable() {
+        let catalog = CutVerseStyleDeck.backgrounds
+        #expect(catalog.count == 24)
+        #expect(catalog.values.allSatisfy { $0.count == 5 && Set($0).count == 5 })
+        #expect(catalog["Pixel"]?.last == "Cloud Islands")
+        #expect(catalog["Typewriter"]?.first == "Ribbon")
+        #expect(Set(CutVerseStyleDeck.looks).count == 30)
+    }
+
     @Test func shuffleAvoidsRepeatsAndUsesEveryStyle() {
         var deck = CutVerseStyleDeck()
         var current = "Auto"
@@ -201,6 +210,26 @@ struct CutVerseTests {
                    score.cues[1].words[0].until===3 && score.cues[1].ruby[0].reading==='でんしゃ'
             """, arguments: ["doc": patch], in: nil, contentWorld: .page)
         #expect(sameCue as? Bool == true)
+        let catalogue = try await web.evaluateJavaScript("CutVerseRender.variants")
+        #expect(catalogue as? [String: [String]] == CutVerseStyleDeck.backgrounds)
+        changed.visuals.look = "Pixel"
+        changed.visuals.variant = 3
+        let selected = try #require(changed.payload(after: revision))
+        #expect(selected["appearanceOnly"] as? Bool == true)
+        let pixel = try await web.callAsyncJavaScript("""
+            await CutVerseRender.fonts;
+            const cues=score.cues, names=Array.from(document.fonts,f=>f.family);
+            present({time:2.5,rate:0,calm:false},doc);
+            if(paint.look!=='Pixel'||paint.variant!==3||score.cues!==cues)return false;
+            present({time:0.9,rate:0,calm:true},{...doc,look:'Typewriter',variant:2});
+            if(paint.look!=='Typewriter'||paint.variant!==2)return false;
+            present({time:2.5,rate:0,calm:false},{...doc,look:'Auto',variant:-1});
+            const k=paint.variant;
+            present({time:0.4,rate:0,calm:false},null);
+            return ['CVType','CVPen','CVPixel','CVDot'].every(x=>names.includes(x)) &&
+                paint.look==='Transit' && paint.variant===k && score.cues===cues && active===0
+            """, arguments: ["doc": selected], in: nil, contentWorld: .page)
+        #expect(pixel as? Bool == true)
         changed.visuals.seed += 1
         #expect(changed.payload(after: revision)?["rows"] != nil)
     }

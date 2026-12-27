@@ -1,0 +1,170 @@
+{
+  "Bloom": [
+    "Sakura",
+    "Peony",
+    "Wisteria",
+    "Wildflower",
+    "Rosewood"
+  ],
+  "Clash": [
+    "Open Mic",
+    "Ringside",
+    "Sound Clash",
+    "Rival Flags",
+    "Chain Link"
+  ],
+  "Club": [
+    "Turntables",
+    "Laser Crowd",
+    "Mirrorball",
+    "Sequencer",
+    "Record Wall"
+  ],
+  "Dawn": [
+    "Ridgeline",
+    "Balloon Flight",
+    "Wind Farm",
+    "Open Road",
+    "Archway"
+  ],
+  "Embers": [
+    "Lava Field",
+    "Ripped Metal",
+    "Bonfire",
+    "Kiln",
+    "Scorched Vinyl"
+  ],
+  "Farewell": [
+    "Paper Cranes",
+    "Frayed Ends",
+    "Shattered Glass",
+    "Lost Umbrella",
+    "Empty Swing"
+  ],
+  "Festival": [
+    "Lantern Lane",
+    "Goldfish",
+    "Summer Fans",
+    "Wind Chimes",
+    "Fireworks"
+  ],
+  "Forest": [
+    "Cedars",
+    "Bamboo",
+    "Canopy",
+    "Mycelium",
+    "Fern Gully"
+  ],
+  "Frost": [
+    "Ice Floes",
+    "Alpine",
+    "Snow Village",
+    "Birchwood",
+    "Rime"
+  ],
+  "Graffiti": [
+    "Back Alley",
+    "Boombox",
+    "Torn Flyers",
+    "Spray Cans",
+    "Skate Deck"
+  ],
+  "Highway": [
+    "Overpass",
+    "Tunnel",
+    "Coast Road",
+    "Flyover",
+    "Rearview"
+  ],
+  "Home": [
+    "Tea Time",
+    "Window Cat",
+    "Bookshelf",
+    "Rooftops",
+    "Candlelight"
+  ],
+  "Jazz": [
+    "Ivories",
+    "Blue Note",
+    "Cabaret",
+    "Reeds",
+    "Cocktail Hour"
+  ],
+  "Keepsake": [
+    "Negatives",
+    "Instant Prints",
+    "Viewfinder",
+    "Twin Reels",
+    "Mixtape"
+  ],
+  "Labyrinth": [
+    "Vanishing Point",
+    "Penrose Steps",
+    "Ripple Mirror",
+    "Maze Walls",
+    "Hypnotic Iris"
+  ],
+  "Letters": [
+    "Wax Seal",
+    "Red Thread",
+    "Fountain Pen",
+    "Pressed Flowers",
+    "Paper Planes"
+  ],
+  "Monsoon": [
+    "Rain Glass",
+    "Crossing",
+    "Canal",
+    "Lotus Pond",
+    "Thunderhead"
+  ],
+  "Parade": [
+    "Bunting",
+    "Balloon Float",
+    "Pinwheels",
+    "Paper Chain",
+    "Brass Band"
+  ],
+  "Pixel": [
+    "Side Scroller",
+    "Dungeon",
+    "Handheld",
+    "Equalizer",
+    "Cloud Islands"
+  ],
+  "Skyline": [
+    "Radio Tower",
+    "Canal Lights",
+    "Rooftop",
+    "Rain Glass",
+    "High Rise"
+  ],
+  "Theatre": [
+    "Velvet",
+    "Masquerade",
+    "Marionette",
+    "Footlights",
+    "Opera Glasses"
+  ],
+  "Tide": [
+    "Lighthouse",
+    "Reef",
+    "Breakers",
+    "Marina",
+    "Palm Beach"
+  ],
+  "Transit": [
+    "Approach",
+    "Express",
+    "Hand Straps",
+    "Interchange",
+    "Station Clock"
+  ],
+  "Typewriter": [
+    "Ribbon",
+    "Field Notes",
+    "Carbon Copy",
+    "Telegram",
+    "Card Index"
+  ]
+}

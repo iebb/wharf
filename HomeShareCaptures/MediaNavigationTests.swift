@@ -221,18 +221,24 @@ final class MediaNavigationTests: XCTestCase {
         let shuffle = app.buttons["nowPlaying.cutVerse.shuffle"].firstMatch
         visible(shuffle, "Shuffle styles")
         XCTAssertTrue(shuffle.wait(for: \.isEnabled, toEqual: true, timeout: 12))
-        let styles = ["Poster", "Atlas", "Nebula", "Prism", "Ink", "Signal"]
+        // The full deck and catalog are checked by CutVerseTests.
         var drawn = Set<String>()
-        for _ in styles {
+        let legacyLooks: Set<String> = ["Poster", "Atlas", "Nebula", "Prism", "Ink", "Signal"]
+        for _ in 0..<14 {
             shuffle.tap()
             let name = try XCTUnwrap(shuffle.value as? String)
-            XCTAssertTrue(styles.contains(name))
+            XCTAssertFalse(["", "Auto", "Mix", "Celestial"].contains(name))
             XCTAssertTrue(drawn.insert(name).inserted)
             XCTAssertEqual(position.value as? String, paused)
+            if drawn.count >= 8 && !legacyLooks.contains(name) { break }
         }
         XCTAssertFalse(app.staticTexts["Animation unavailable"].exists)
         capture("cutverse")
         visible(app.buttons["nowPlaying.cutVerse.settings"].firstMatch, "Animation controls").tap()
+        let background = app.descendants(matching: .any)["nowPlaying.cutVerse.background"].firstMatch
+        visible(background, "Named backgrounds").tap()
+        let choice = app.buttons["Song default"].firstMatch
+        visible(choice, "Use automatic background").tap()
         visible(app.buttons["Done"].firstMatch, "Return to animation").tap()
         XCUIDevice.shared.orientation = .landscapeLeft
         XCTAssertTrue(visible(shuffle, "Shuffle after changing orientation").isEnabled)
