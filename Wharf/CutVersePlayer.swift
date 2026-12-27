@@ -81,6 +81,13 @@ nonisolated struct CutVerseBands: Equatable, Sendable {
     }
 }
 
+extension KaraokeContent {
+    func visualizerTrack(video: Bool, email: Bool) -> TrackLyrics? {
+        guard !video, !email, case .ready(let track) = self, track.isSynced else { return nil }
+        return track
+    }
+}
+
 struct CutVerseSettings: Equatable {
     var look = "Auto"
     var typographyOnly = false
@@ -128,9 +135,11 @@ struct CutVerseStyleDeck {
 
 struct CutVersePlayer: View {
     @ObservedObject var lyrics: LyricsCoordinator
+    var fromNowPlaying = false
+    @Environment(\.layoutDirection) private var direction
     @EnvironmentObject private var playback: PlaybackController
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.posterReducedMotion) private var reduced
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.scenePhase) private var phase
     @State private var style = "Auto"
@@ -143,6 +152,13 @@ struct CutVersePlayer: View {
     @State private var tuning = false
     @State private var hidden = false
     @State private var failed = false
+    @State private var measuredDeck: CGSize = .zero
+    @State private var transportHeight: CGFloat = 0
+
+    private var failureDetail: Text {
+        fromNowPlaying ? Text("Close the visualizer to return to Now Playing.")
+                       : Text("Close the visualizer to return to Karaoke.")
+    }
 
     private var palette: LyricMVPalette? {
         playback.preparedPosterCover?.palette ?? playback.posterPalette
@@ -169,7 +185,10 @@ struct CutVersePlayer: View {
         Button { dismiss() } label: {
             Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
         }
-        .accessibilityLabel("Close CutVerse")
+        .glassEffect(.regular.interactive(), in: .circle)
+        .accessibilityLabel("Close Visualizer")
+        .accessibilityHint(fromNowPlaying ? Text("Returns to Now Playing without changing playback.")
+                                         : Text("Returns to Karaoke without changing playback."))
         .accessibilityIdentifier("nowPlaying.cutVerse.close")
     }
 
@@ -177,23 +196,24 @@ struct CutVersePlayer: View {
         let content = KaraokeContent(status: playback.nowPlayingStatus, offline: playback.isOfflinePlayback,
                                       cached: playback.offlineLyrics, lyrics: lyrics.state)
         Group {
-            switch content {
-            case .ready(let track) where track.isSynced && !playback.hasVideo && !playback.isPlayingEmail:
+            if let track = content.visualizerTrack(video: playback.hasVideo || playback.isRoutedVideo, email: playback.isPlayingEmail) {
                 stage(track)
-            case .waiting:
+            } else if content == .waiting {
                 ProgressView("Finding lyrics…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .topLeading) { closeButton }
-            default:
+            } else {
                 Color.clear.onAppear { dismiss() }
             }
         }
         .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white).tint(.white).preferredColorScheme(.dark)
-        .statusBarHidden(hidden && !voiceOver)
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
         .accessibilityAction(.escape) { dismiss() }
         .onChange(of: playback.itemID) {
             failed = false
+            receivingEnergy = false
             visibleLook = nil
             if !CutVerseStyleDeck.looks.contains(visuals.look) {
                 visuals.variant = -1
@@ -203,14 +223,45 @@ struct CutVersePlayer: View {
         }
     }
 
+    private func transport(wide: Bool, size: CGSize) -> some View {
+        let layout = wide ? AnyLayout(HStackLayout(spacing: 22)) : AnyLayout(VStackLayout(spacing: 0))
+        return layout {
+            PlaybackScrubber(karaoke: true, compactTimes: true)
+            PlaybackTransport(tracksOnly: true, landscapeSpacing: wide ? 20 : nil)
+        }
+        .padding(.horizontal, wide ? 0 : 24).padding(.vertical, 4)
+        .frame(maxWidth: 760)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            transportHeight = height
+            measuredDeck = size
+        }
+    }
+
     private func stage(_ track: TrackLyrics) -> some View {
         GeometryReader { bounds in
             let panes = CutVersePanes(size: bounds.size, division: bounds.lyricDivision)
             let film = panes.film
             let deck = panes.deck ?? film
+            let inset = bounds.safeAreaInsets
+            // Expand only the painting surface. Keep controls and words off the
+            // camera, home indicator and any physical display division.
+            let art = bounds.lyricDivision == nil && !failed
+                ? CGRect(x: -(direction == .leftToRight ? inset.leading : inset.trailing), y: -inset.top,
+                         width: film.width + inset.leading + inset.trailing,
+                         height: film.height + inset.top + inset.bottom)
+                : film
             let separate = panes.deck != nil
             let meter = playback.cutVerseEnergy
             let show = separate || !hidden || voiceOver || failed || UIAccessibility.isSwitchControlRunning
+            let wide = deck.width > 610 && deck.height < 420
+            let topPad: CGFloat = !separate && film.width > film.height ? max(0, 8 - inset.top) : 0
+            let head = 44 + topPad
+            let reserved = !separate && !failed
+            // Measure the real transport on resize, not on a hide/show toggle.
+            // The hidden branch contains no buttons for assistive technology to visit.
+            let bottom = reserved ? min(transportHeight > 0 ? transportHeight : (wide ? 73 : 137), film.height * 0.55) : 0
+            let words = CGRect(x: film.minX - art.minX, y: film.minY - art.minY + (reserved ? head : 0),
+                               width: film.width, height: max(1, film.height - (reserved ? head : 0) - bottom))
             let suggestions = playback.readings.suggestions(itemID: playback.itemID, lyrics: track)
             let cue = KaraokeCue(track, at: playback.lyricPosition, ended: playback.lyricsAtEnd)
             let current = cue.current
@@ -221,7 +272,7 @@ struct CutVersePlayer: View {
             ZStack(alignment: .topLeading) {
                 Group {
                     if failed {
-                        ContentUnavailableView("Animation unavailable", systemImage: "film", description: Text("Close the preview to return to Karaoke."))
+                        ContentUnavailableView("Visualizer unavailable", systemImage: "film", description: failureDetail)
                     } else {
                         TimelineView(.periodic(from: .now, by: meter == nil ? 0.25 : 0.1)) { _ in
                             let time = playback.posterTime
@@ -232,7 +283,8 @@ struct CutVersePlayer: View {
                                                             bands: measuredItem == playback.itemID ? bands : nil, palette: palette)
                             CutVerseSurface(document: document, time: time,
                                             rate: playback.posterRunning && phase == .active ? Double(playback.player.rate) : 0,
-                                            calm: reduced, failed: $failed, visibleLook: $visibleLook, energy: energy)
+                                            calm: reduced, failed: $failed, visibleLook: $visibleLook, energy: energy,
+                                            lyricFrame: words, speed: Double(playback.rate))
                                 .onChange(of: energy != nil, initial: true) { _, live in receivingEnergy = live }
                         }
                         .onChange(of: phase == .active && !reduced, initial: true) { _, active in
@@ -242,32 +294,44 @@ struct CutVersePlayer: View {
                         .id(playback.itemID)
                     }
                 }
-                .frame(width: film.width, height: film.height)
+                .frame(width: art.width, height: art.height)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
-                .position(x: film.midX, y: film.midY)
-                // Give the lyrics a separate hit region. A full-film accessibility
-                // element would cover the Close button in the top leading corner.
-                Color.clear.contentShape(Rectangle())
-                    .onTapGesture { if !separate { hidden.toggle() } }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(failed ? Text("Animation unavailable") : label)
-                    .accessibilityIdentifier("nowPlaying.cutVerse.lyric")
-                    .padding(.top, show && !separate ? 44 : 0)
-                    .padding(.bottom, show && !separate ? min(140, film.height * 0.4) : 0)
-                    .frame(width: film.width, height: film.height)
-                    .position(x: film.midX, y: film.midY)
-                if show {
+                .position(x: art.midX, y: art.midY)
+                if failed {
+                    closeButton.padding(.horizontal, 8)
+                        .position(x: deck.minX + 30, y: deck.minY + 22)
+                } else if show {
+                    if !separate {
+                        let fade: CGFloat = wide ? 40 : 80
+                        let above = max(0, film.minY - art.minY) + head
+                        let below = max(0, art.maxY - film.maxY) + bottom
+                        ZStack {
+                            LinearGradient(stops: [.init(color: .black.opacity(0.64), location: 0),
+                                                   .init(color: .black.opacity(0.64), location: above / (above + fade)),
+                                                   .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
+                                .frame(height: above + fade).frame(maxHeight: .infinity, alignment: .top)
+                            LinearGradient(stops: [.init(color: .black.opacity(0.64), location: 0),
+                                                   .init(color: .black.opacity(0.64), location: below / (below + fade)),
+                                                   .init(color: .clear, location: 1)], startPoint: .bottom, endPoint: .top)
+                                .frame(height: below + fade).frame(maxHeight: .infinity, alignment: .bottom)
+                        }
+                        .frame(width: art.width, height: art.height).clipped()
+                        .position(x: art.midX, y: art.midY)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                        .transition(.opacity)
+                    }
                     VStack(spacing: 0) {
-                        HStack {
+                        HStack(spacing: 8) {
                             closeButton
                             Spacer(minLength: 0)
                             Button(action: shuffle) {
                                 Label {
                                     Text(verbatim: activeLook).lineLimit(1)
                                 } icon: { Image(systemName: "shuffle") }
-                                    .labelStyle(.titleAndIcon).frame(minWidth: 44, minHeight: 44)
+                                    .labelStyle(.titleAndIcon).padding(.horizontal, 16).frame(minWidth: 44, minHeight: 44)
                             }
+                            .glassEffect(.regular.interactive(), in: .capsule)
                             .disabled(visibleLook == nil)
                             .accessibilityLabel("Shuffle styles")
                             .accessibilityValue(Text(verbatim: activeLook))
@@ -275,11 +339,14 @@ struct CutVersePlayer: View {
                             Button { tuning = true } label: {
                                 Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44).contentShape(Rectangle())
                             }
+                            .glassEffect(.regular.interactive(), in: .circle)
                             .accessibilityLabel("Animation controls")
                             .accessibilityIdentifier("nowPlaying.cutVerse.settings")
                         }
-                        .padding(.horizontal, 8)
-                        .background(.black.opacity(0.81))
+                        .font(.body.weight(.medium))
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .padding(.horizontal, wide ? 0 : 16)
+                        .padding(.top, topPad)
                         Spacer(minLength: 0)
                         if separate, deck.height >= 320, let line {
                             LyricRubyText(line: visuals.ruby ? line : Self.withoutReadings(line),
@@ -290,19 +357,33 @@ struct CutVersePlayer: View {
                                 .padding().clipped().accessibilityHidden(true)
                             Spacer(minLength: 0)
                         }
-                        let layout = deck.width > 610 && deck.height < 420
-                            ? AnyLayout(HStackLayout(spacing: 22)) : AnyLayout(VStackLayout(spacing: 0))
-                        layout {
-                            PlaybackScrubber(karaoke: true)
-                            PlaybackTransport(tracksOnly: true)
-                        }
-                        .padding(.horizontal, 14).padding(.vertical, 4)
-                        .frame(maxWidth: 760)
-                        .background(.black.opacity(0.85))
+                        transport(wide: wide, size: deck.size)
                     }
                     .frame(width: deck.width, height: deck.height)
                     .position(x: deck.midX, y: deck.midY)
+                    .transition(.opacity)
+                } else if measuredDeck != deck.size {
+                    // Rotate while hidden: update our inset once, then remove this
+                    // measurement view. Nothing interactive remains over the art.
+                    transport(wide: wide, size: deck.size)
+                        .frame(width: deck.width).hidden().allowsHitTesting(false)
+                        .accessibilityElement(children: .ignore).accessibilityHidden(true)
                 }
+                // A bounded target above the stack keeps its full-screen spacer
+                // from intercepting a center tap, without covering a button.
+                let top = show && !separate ? head : 0
+                let height = max(1, film.height - top - (show ? bottom : 0))
+                Color.clear
+                    .frame(width: film.width, height: height)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard !separate, !failed, !voiceOver, !UIAccessibility.isSwitchControlRunning else { return }
+                        withAnimation(reduced ? nil : .easeInOut(duration: 0.2)) { hidden.toggle() }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(failed ? Text("Visualizer unavailable. \(failureDetail)") : label)
+                    .accessibilityIdentifier("nowPlaying.cutVerse.lyric")
+                    .position(x: film.midX, y: film.minY + top + height / 2)
             }
         }
         .task(id: playback.itemID) {
@@ -386,6 +467,7 @@ struct CutVersePlayer: View {
                 Text(verbatim: $0)
             }
         }
+        .accessibilityIdentifier("nowPlaying.cutVerse.look")
         if let names = CutVerseStyleDeck.backgrounds[activeLook] {
             Picker("Background", selection: $visuals.variant) {
                 Text("Song default").tag(-1)
@@ -434,7 +516,8 @@ struct CutVerseDocument: Equatable {
         let scenic = !visuals.typographyOnly
         return ["typography": scenic ? "Scenic" : visuals.treatment, "look": scenic ? visuals.look : "Auto",
                 "variant": scenic ? visuals.variant : -1, "prop": scenic ? visuals.prop : -1,
-                "colors": colors, "variety": visuals.variety, "motion": visuals.motion, "ruby": visuals.ruby]
+                "colors": colors, "variety": visuals.variety, "motion": visuals.motion,
+                "ruby": visuals.ruby, "useCover": visuals.useCover]
     }
 
     // Appearance changes can reuse the existing XL predictions and cue timeline.
@@ -500,6 +583,8 @@ struct CutVerseSurface: UIViewRepresentable {
     @Binding var failed: Bool
     var visibleLook: Binding<String?> = .constant(nil)
     var energy: CutVerseEnergy.Window? = nil
+    var lyricFrame: CGRect? = nil
+    var speed: Double = 1
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -510,6 +595,7 @@ struct CutVerseSurface: UIViewRepresentable {
         web.isOpaque = false
         web.isUserInteractionEnabled = false
         web.scrollView.isScrollEnabled = false
+        web.scrollView.contentInsetAdjustmentBehavior = .never
         web.navigationDelegate = context.coordinator
         context.coordinator.latest = self
         guard let file = Bundle.main.url(forResource: "CutVerse", withExtension: "html") else {
@@ -537,7 +623,7 @@ struct CutVerseSurface: UIViewRepresentable {
         private var ready = false
         private var sending = false
         private var pending = false
-        private var paused: (time: Double, calm: Bool)?
+        private var paused: (time: Double, calm: Bool, frame: CGRect?, speed: Double)?
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             ready = true
@@ -553,11 +639,13 @@ struct CutVerseSurface: UIViewRepresentable {
             guard !sending else { pending = true; return }
             // Avoid painting the same paused frame on every heartbeat. A fresh
             // document, late palette, seek or Reduce Motion change still wins.
-            if input.rate == 0, let paused, paused.time == input.time, paused.calm == input.calm,
-               input.visibleLook.wrappedValue != nil, input.document == sent { return }
-            paused = input.rate == 0 ? (input.time, input.calm) : nil
-            var clock: [String: Any] = ["time": input.time, "rate": input.rate, "calm": input.calm]
+            if input.rate == 0, let paused, paused.time == input.time, paused.calm == input.calm, paused.frame == input.lyricFrame,
+               paused.speed == input.speed, input.visibleLook.wrappedValue != nil, input.document == sent { return }
+            paused = input.rate == 0 ? (input.time, input.calm, input.lyricFrame, input.speed) : nil
+            var clock: [String: Any] = ["time": input.time, "rate": input.rate, "calm": input.calm,
+                                        "speed": input.rate > 0 ? input.rate : input.speed]
             clock["energy"] = input.energy?.payload
+            if let f = input.lyricFrame { clock["ink"] = [f.minX, f.minY, f.width, f.height] }
             var args: [String: Any] = ["clock": clock, "doc": NSNull()]
             if input.document != sent {
                 guard let payload = input.document.payload(after: sent) else {

@@ -120,6 +120,7 @@ struct KaraokeView: View {
     @State private var visiblePalette: LyricMVPalette?
     @State private var activity = KaraokeActivity()
     @State private var screening = false
+    @AccessibilityFocusState private var optionsFocused: Bool
     @State private var resting = false
     @State private var hoveringStyle = false
     @State private var lastContact = 0
@@ -413,12 +414,17 @@ struct KaraokeView: View {
         .foregroundStyle(poster ? inks.ink.color : .white)
         .tint(poster ? inks.ink.color : .white)
         .accessibilityAction(.escape) { dismiss() }
-        .fullScreenCover(isPresented: $screening, onDismiss: { reveal() }) {
+        .accessibilityHidden(screening)
+        .fullScreenCover(isPresented: $screening, onDismiss: {
+            reveal()
+            // The shortcut's menu has closed; return to its persistent trigger.
+            if case .ready = content { optionsFocused = true }
+        }) {
             CutVersePlayer(lyrics: lyrics)
         }
         // A skip to a track with no words belongs in Lyrics, which already
         // handles instrumental, unavailable and retry states.
-        .onChange(of: state == .unavailable, initial: true) { _, unavailable in
+        .onChange(of: !screening && state == .unavailable, initial: true) { _, unavailable in
             if unavailable { dismiss() }
         }
     }
@@ -555,6 +561,7 @@ struct KaraokeView: View {
         .menuIndicator(.hidden)
         .accessibilityLabel("Lyrics Options")
         .accessibilityIdentifier("nowPlaying.karaoke.options")
+        .accessibilityFocused($optionsFocused)
         .trackReadingPresentation(readings: playback.readings)
     }
 

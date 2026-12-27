@@ -91,6 +91,7 @@ struct ViewerChrome<Content: View, Actions: View>: View {
     var unsaved = false
     var minimizesPlayback = false
     var usesDoneForMinimize = false
+    var visualizer: AnyView? = nil
     let done: () -> Void
     @ViewBuilder var actions: Actions
     @ViewBuilder var content: Content
@@ -150,6 +151,10 @@ struct ViewerChrome<Content: View, Actions: View>: View {
                                     .accessibilityLabel(Text(title))
                                     .accessibilityAddTraits(.isHeader)
                             }
+                        }
+                        if let visualizer {
+                            ToolbarItem(placement: .topBarTrailing) { visualizer }
+                            ToolbarSpacer(.fixed, placement: .topBarTrailing)
                         }
                         ToolbarItemGroup(placement: .topBarTrailing) { actions }
                     }
@@ -680,14 +685,12 @@ private struct LandscapeControlStack: Layout {
 }
 
 /// Observe delayed lyric results even while the player clock is paused.
-/// The picker and the displayed section use the same synchronous resolution.
+/// The toolbar, picker and displayed section use the same snapshot.
 private struct PlayerPane<Content: View>: View {
     @ObservedObject var lyrics: LyricsCoordinator
-    @ViewBuilder var content: (GeometryProxy, LyricsLoadState) -> Content
+    @ViewBuilder var content: (LyricsLoadState) -> Content
 
-    var body: some View {
-        GeometryReader { pane in content(pane, lyrics.state) }
-    }
+    var body: some View { content(lyrics.state) }
 }
 
 /// In one column the reader, transport and scrolling details each have a
@@ -739,6 +742,10 @@ struct NowPlayingView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     var inColumn = false
     @State private var showingKaraoke = false
+    @State private var showingVisualizer = false
+    @State private var showsVisualizerTitle = false
+    @AccessibilityFocusState private var visualizerFocused: Bool
+    private var covered: Bool { showingKaraoke || showingVisualizer }
     @State private var lyricActivityConsent: UUID?
     @State private var playlistRequest: PlaylistTrackRequest?
     @State private var pendingPlaylist: PlaylistTrackRequest?
@@ -766,11 +773,16 @@ struct NowPlayingView: View {
     private var sections: [PlayerSection] { playback.playerSections }
 
     var body: some View {
+        PlayerPane(lyrics: playback.lyrics) { state in playerChrome(lyrics: state) }
+    }
+
+    private func playerChrome(lyrics: LyricsLoadState) -> some View {
         // Just like Videos, replace the browser stack with a single native
         // stack and toolbar. The iPad keeps a titled bar and a Done button;
         // the phone sheet keeps its chevron and visually hidden title.
         ViewerChrome(title: String(localized: "Now Playing"), inColumn: false,
-                     minimizesPlayback: !playback.isPlayingEmail, usesDoneForMinimize: inColumn) {
+                     minimizesPlayback: !playback.isPlayingEmail, usesDoneForMinimize: inColumn,
+                     visualizer: visualizerTrack(in: lyrics).map { AnyView(visualizerButton(for: $0)) }) {
             viewer.surface = nil
         } actions: {
             if let file = playback.fileForActions {
@@ -802,27 +814,31 @@ struct NowPlayingView: View {
                                     hasLists: !model.localPlaylists.isRestoring && !model.localPlaylists.playlists.isEmpty))
             }
         } content: {
-            PlayerPane(lyrics: playback.lyrics) { pane, state in
-                playerBody(in: pane, lyrics: state)
+            GeometryReader { pane in
+                playerBody(in: pane, lyrics: lyrics)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .onGeometryChange(for: Bool.self) { [inColumn] pane in
+                pane.size.width >= (inColumn ? 640 : 375)
+            } action: { showsVisualizerTitle = $0 }
             .environment(reading)
-            .onChange(of: showingKaraoke) { _, opened in
-                // Entering from automatic Lyrics is an intentional choice too.
-                if opened, viewer.playerSection != .lyrics { viewer.playerSection = .lyrics }
-            }
             .modifier(LyricActivityPresentation(liveLyrics: playback.liveLyrics, consent: $lyricActivityConsent))
             .background { NowPlayingPalette.surface(colorScheme).ignoresSafeArea() }
         }
-        .accessibilityHidden(showingKaraoke)
-        .onChange(of: showingKaraoke) { _, showing in
-            if showing { viewer.karaokeInColumn = inColumn }
-        }
+        .accessibilityHidden(covered)
         .fullScreenCover(isPresented: $showingKaraoke, onDismiss: {
             reading.returnFromKaraoke()
             viewer.karaokeInColumn = nil
         }) {
             KaraokeView(lyrics: playback.lyrics, poster: $viewer.posterKaraoke)
+        }
+        .fullScreenCover(isPresented: $showingVisualizer, onDismiss: {
+            viewer.karaokeInColumn = nil
+            if viewer.surface == .nowPlaying, visualizerTrack(in: playback.lyrics.state) != nil {
+                visualizerFocused = true
+            }
+        }) {
+            CutVersePlayer(lyrics: playback.lyrics, fromNowPlaying: true)
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -831,6 +847,48 @@ struct NowPlayingView: View {
         .playlistTrackSheet($playlistRequest, inPlayer: true, receipt: $viewer.playerPlaylistReceipt,
                             onDismiss: { optionsFocused = true })
         .viewerActions(.nowPlaying)
+    }
+
+    private func openKaraoke() {
+        guard !covered, viewer.surface == .nowPlaying else { return }
+        // Only Karaoke makes the automatic Lyrics pane an explicit choice.
+        if viewer.playerSection != .lyrics { viewer.playerSection = .lyrics }
+        viewer.karaokeInColumn = inColumn
+        showingKaraoke = true
+    }
+
+    private func visualizerTrack(in state: LyricsLoadState) -> TrackLyrics? {
+        guard playback.isActive else { return nil }
+        // Use the reader’s selected timing, not the original-only cover excerpt.
+        let content = KaraokeContent(status: playback.nowPlayingStatus, offline: playback.isOfflinePlayback,
+                                     cached: playback.offlineLyrics, lyrics: state)
+        return content.visualizerTrack(video: playback.hasVideo || playback.isRoutedVideo, email: playback.isPlayingEmail)
+    }
+
+    private func visualizerButton(for track: TrackLyrics) -> some View {
+        let item = playback.itemID
+        return Button {
+            guard !covered, viewer.surface == .nowPlaying, playback.itemID == item,
+                  visualizerTrack(in: playback.lyrics.state) == track else { return }
+            // Pin only the presenter through rotation, not the song or reader.
+            viewer.karaokeInColumn = inColumn
+            showingVisualizer = true
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                if showsVisualizerTitle {
+                    Label("Visualizer", systemImage: "music.note.tv").labelStyle(.titleAndIcon).fixedSize()
+                }
+                Label("Visualizer", systemImage: "music.note.tv").labelStyle(.iconOnly)
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .dynamicTypeSize(.large)
+        .accessibilityLabel("Visualizer")
+        .accessibilityHint("Opens CutVerse XL full screen without changing playback.")
+        .accessibilityIdentifier("nowPlaying.visualizer")
+        .accessibilityFocused($visualizerFocused)
+        .accessibilityShowsLargeContentViewer { Label("Visualizer", systemImage: "music.note.tv") }
     }
 
     @ViewBuilder private var playlistOptions: some View {
@@ -956,16 +1014,23 @@ struct NowPlayingView: View {
                     // A manually revealed Back to Now stays in the safe area.
                     let readingManually = section == .lyrics && reading.anchor(for: playback.itemID) != nil
                     let extend = layout != nil && !readingManually && !voiceOver && !UIAccessibility.isSwitchControlRunning
-                    let fade = extend && contrast != .increased
+                    let fade = extend && contrast != .increased && section != .lyrics
                     Group {
-                        if section == .lyrics { lyricsPanel(sideways: layout != nil) }
-                        else { PlayerQueue { EmptyView() } }
+                        if section == .lyrics {
+                            lyricsPanel(sideways: layout != nil)
+                                .padding(.leading, layout?.horizontalInset ?? 0)
+                                .padding(.top, layout == nil ? 0 : 3)
+                        } else { PlayerQueue { EmptyView() } }
                     }
                     .safeAreaInset(edge: .top, spacing: 0) { PlaylistConfirmation() }
                     .contentMargins(.bottom, extend ? max(44, bottom) : nil, for: .scrollContent)
-                    .scrollEdgeEffectHidden(layout != nil, for: .top)
+                    .scrollEdgeEffectHidden(layout != nil || section == .lyrics, for: .top)
+                    .scrollEdgeEffectHidden(section == .lyrics, for: .bottom)
                     .frame(width: room.size.width, height: room.size.height + (extend ? bottom : 0), alignment: .topLeading)
+                    // Clip vertically, leaving the marker and the outer half of the options target in the margin.
+                    .padding(.horizontal, section == .lyrics ? 14 : 0)
                     .clipped()
+                    .padding(.horizontal, section == .lyrics ? -14 : 0)
                     .overlay(alignment: .bottom) {
                         if fade {
                             let surface = NowPlayingPalette.surface(colorScheme)
@@ -1046,7 +1111,10 @@ struct NowPlayingView: View {
                         .id(PlayerScrollAnchor.reader)
                 }
                 .padding(.vertical, 12)
+                .padding(.horizontal, 14)
             }
+            .padding(.horizontal, -14)
+            .scrollEdgeEffectHidden(true, for: .vertical)
             .onAppear {
                 let assistive = voiceOver || UIAccessibility.isSwitchControlRunning
                 let saved = reading.anchor(for: playback.itemID)
@@ -1073,12 +1141,12 @@ struct NowPlayingView: View {
                 Group {
                     if playback.isOfflinePlayback {
                         if let lyrics = playback.offlineLyrics {
-                            LoadedLyricsPanel.DocumentTools(value: lyrics, proxy: proxy,
-                                                           scrollPhase: documentScrollPhase, paneHeight: paneHeight)
+                            LoadedLyricsPanel.DocumentTools(value: lyrics, proxy: proxy, scrollPhase: documentScrollPhase,
+                                                           paneHeight: paneHeight, covered: covered)
                         }
                     } else {
-                        LyricsPanel.DocumentTools(lyrics: playback.lyrics, proxy: proxy,
-                                                  scrollPhase: documentScrollPhase, paneHeight: paneHeight)
+                        LyricsPanel.DocumentTools(lyrics: playback.lyrics, proxy: proxy, scrollPhase: documentScrollPhase,
+                                                  paneHeight: paneHeight, covered: covered)
                     }
                 }
                 .id(playback.itemID)
@@ -1098,7 +1166,7 @@ struct NowPlayingView: View {
                 if let lyrics = playback.offlineLyrics {
                     // The cached route uses only the authorized local snapshot and its embedded words.
                     LyricsReader(value: lyrics, sharesPlayerScroll: sharesPlayerScroll,
-                                 showingKaraoke: $showingKaraoke)
+                                 covered: covered, openKaraoke: openKaraoke)
                 }
             } else if sideways, playback.nowPlayingStatus.visibleLyrics(playback.lyrics.state) == .idle {
                 // The authorized lookup starts only after the track opens. Keep
@@ -1110,7 +1178,7 @@ struct NowPlayingView: View {
                 .padding(.vertical, 20)
             } else {
                 LyricsPanel(lyrics: playback.lyrics, playbackStatus: playback.nowPlayingStatus,
-                            sharesPlayerScroll: sharesPlayerScroll, showingKaraoke: $showingKaraoke)
+                            sharesPlayerScroll: sharesPlayerScroll, covered: covered, openKaraoke: openKaraoke)
             }
         }
         .environment(\.sidewaysLyrics, sideways && !sharesPlayerScroll)
@@ -1128,7 +1196,7 @@ struct NowPlayingView: View {
                 case .cover:
                     coverSleeve(side: min(200, layout.width, max(0, layout.panelHeight - 24)))
                 case .lyrics:
-                    lyricsPanel(sideways: true)
+                    lyricsPanel(sideways: layout.height < 420)
                         .safeAreaInset(edge: .top, spacing: 0) { PlaylistConfirmation() }
                 case .queue:
                     PlayerQueue { EmptyView() }
@@ -1137,7 +1205,9 @@ struct NowPlayingView: View {
             }
             .frame(width: layout.width, height: layout.panelHeight, alignment: .topLeading)
             .scrollEdgeEffectHidden(true, for: .vertical)
+            .padding(.horizontal, section == .lyrics ? 14 : 0)
             .clipped().contentShape(Rectangle())
+            .padding(.horizontal, section == .lyrics ? -14 : 0)
 
             Group {
                 if layout.width >= 284 { PlaybackTransport(landscapeSpacing: layout.buttonSpacing) }
@@ -1166,7 +1236,9 @@ struct NowPlayingView: View {
         }
         .frame(width: layout.width, height: layout.height)
         .background(NowPlayingPalette.surface(colorScheme))
+        .padding(.horizontal, section == .lyrics ? 14 : 0)
         .clipped()
+        .padding(.horizontal, section == .lyrics ? -14 : 0)
     }
 
     @ViewBuilder private func sidewaysControls(_ layout: NowPlayingLandscapeLayout, section: PlayerSection) -> some View {
@@ -1392,7 +1464,7 @@ struct PlaybackTransport: View {
 
     var body: some View {
         if tracksOnly {
-            HStack(spacing: 37) { previousControl; playControl; nextControl }
+            HStack(spacing: landscapeSpacing ?? 37) { previousControl; playControl; nextControl }
         } else if let landscapeSpacing {
             singleRow(spacing: landscapeSpacing)
         } else if dynamicTypeSize.isAccessibilitySize || rows != .both {

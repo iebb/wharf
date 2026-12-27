@@ -232,7 +232,9 @@ final class MediaNavigationTests: XCTestCase {
             XCTAssertEqual(position.value as? String, paused)
             if drawn.count >= 8 && !legacyLooks.contains(name) { break }
         }
-        XCTAssertFalse(app.staticTexts["Animation unavailable"].exists)
+        // The full-screen accessibility element speaks the title plus the error detail.
+        let unavailable = NSPredicate(format: "label BEGINSWITH %@", "Visualizer unavailable")
+        XCTAssertFalse(app.descendants(matching: .any).matching(unavailable).firstMatch.exists)
         capture("cutverse")
         visible(app.buttons["nowPlaying.cutVerse.settings"].firstMatch, "Animation controls").tap()
         let background = app.descendants(matching: .any)["nowPlaying.cutVerse.background"].firstMatch

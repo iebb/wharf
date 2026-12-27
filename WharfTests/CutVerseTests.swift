@@ -7,6 +7,27 @@ import WebKit
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct CutVerseTests {
+    @Test func visualizerRequiresTheSelectedTimedAudioTrack() {
+        let source = TrackLyrics(contents: "[00:00]Sky", source: "Loaded")
+        let cache = TrackLyrics(contents: "[00:01]Bay", source: "Cached")
+        let plain = TrackLyrics(contents: "Untimed", source: "Fixture")
+        func selected(_ state: LyricsLoadState, status: NowPlayingStatus = .ready, offline: Bool = false,
+                      cached: TrackLyrics? = nil, video: Bool = false, email: Bool = false) -> TrackLyrics? {
+            KaraokeContent(status: status, offline: offline, cached: cached, lyrics: state)
+                .visualizerTrack(video: video, email: email)
+        }
+        #expect(selected(.loaded(source), status: .buffering) == source)
+        #expect(selected(.loaded(source), offline: true, cached: cache) == cache)
+        #expect(selected(.loaded(source), offline: true) == nil)
+        #expect(selected(.loaded(source), video: true) == nil)
+        #expect(selected(.loaded(source), email: true) == nil)
+        #expect(selected(.loaded(source), status: .opening) == nil)
+        #expect(selected(.loaded(source), status: .inactive) == nil)
+        for state in [LyricsLoadState.idle, .loading, .failed, .instrumental, .unavailable, .loaded(plain)] {
+            #expect(selected(state) == nil)
+        }
+    }
+
     @Test func reservedAreasNeverCrossTheFilm() throws {
         let size = CGSize(width: 780, height: 740)
         let flat = CutVersePanes(size: size, division: nil)
@@ -307,10 +328,12 @@ struct CutVerseTests {
             const energy = {first:0,levels:btoa('\\x30\\x41\\x09'.repeat(450) + '\\x74\\x32\\x40'.repeat(550))};
             present({time:0,rate:1,calm:false},fresh);
             if(score.themePlan.source!=='lyrics')return false;
+            const original=[paint.look,paint.variant,paint.prop].join();
             present({time:8.5,rate:1,calm:false,energy},null);
             present({time:9.5,rate:1,calm:false,energy},null);
             const plan=score.themePlan;
-            if(plan.source!=='combined'||plan.style!==score.style)return false;
+            if(plan.source!=='combined'||plan.style!==score.style||
+               original!==[paint.look,paint.variant,paint.prop].join())return false;
             const look=paint.look, prop=paint.prop;
             present({time:15.1,rate:1,calm:false,energy},null);
             present({time:1.1,rate:0,calm:false},null);
@@ -319,5 +342,261 @@ struct CutVerseTests {
         #expect(stable as? Bool == true)
         changed.visuals.seed += 1
         #expect(changed.payload(after: revision)?["rows"] != nil)
+        try await checkCanvasPlayback(web)
+        try await checkPunctuation(web)
+    }
+
+    private func checkPunctuation(_ web: WKWebView) async throws {
+        for (look, vertical) in [("Atlas", true), ("Ink", false)] {
+            let doc = try await punctuationPayload(look, web: web)
+            let errors = try await web.callAsyncJavaScript("""
+                const ink=surface.getContext('2d'), samples=[], errors=[];
+                for(const name of ['fillText','strokeText']){
+                    const base=ink[name];
+                    ink[name]=function(ch,...args){
+                        const m=this.getTransform();
+                        samples.push([name,ch,Math.atan2(m.b,m.a)]);
+                        return base.call(this,ch,...args)
+                    }
+                }
+                try {
+                    present({time:1,rate:0,calm:true,ink:[50,44,750,267]},doc);
+                } finally {delete ink.fillText;delete ink.strokeText}
+                const c=score.cues[active], shape=surface.getBoundingClientRect();
+                if(c.text!=='(駅)（港）「ローカル」'||c.ruby.length!==2||!c.words.some(w=>w.t<=1&&1<w.until))errors.push('timing');
+                if(shape.width!==750||shape.height!==267||shape.x!==50||shape.y!==44||
+                   getComputedStyle(surface).objectFit!=='contain'||getComputedStyle(ground).objectFit!=='cover')errors.push('fit');
+                const ref=samples.find(([name,ch])=>name==='fillText'&&ch==='駅')?.[2];
+                const drawn=vertical?'（駅）（港）「ローカル」':c.text;
+                if(samples.filter(s=>s[0]==='fillText'&&drawn.includes(s[1])).map(s=>s[1]).join('')!==drawn)errors.push('order');
+                for(const ch of drawn){
+                    const target=ref+(vertical&&'()（）ー「」'.includes(ch)?Math.PI/2:0);
+                    const angles=samples.filter(row=>row[1]===ch);
+                    if(!angles.some(([name])=>name==='fillText')||!angles.some(([name])=>name==='strokeText')||
+                       !angles.every(row=>Math.abs(row[2]-target)<0.01))errors.push(ch);
+                }
+                return errors.join(',')
+                """, arguments: ["doc": doc, "vertical": vertical], in: nil, contentWorld: .page)
+            let actual = try #require(errors as? String)
+            #expect(actual.isEmpty, "\(look): \(actual)")
+        }
+    }
+
+    fileprivate func punctuationPayload(_ look: String, web: WKWebView) async throws -> [String: Any] {
+        let source = "[00:00]<00:00>(<00:00.50>駅<00:01.50>)<00:02>（<00:02.50>港<00:03.50>）<00:04>「ローカル」<00:04.90>"
+        let track = TrackLyrics(contents: source, source: "Fixture")
+        let line = try #require(track.lines.first)
+        let settings = CutVerseSettings(look: look, seed: 12, randomness: 0.58, variety: 0.83)
+        var document = CutVerseDocument(track: track, duration: 5, style: "Rap", visuals: settings)
+        document.suggestions = [line.id: [(1, "えき"), (4, "みなと")].map { index, reading in
+            let range = NSRange(location: index, length: 1)
+            return LyricWordText.Ruby(source: range, base: range, reading: reading)
+        }]
+        var payload = try #require(document.payload())
+        if look == "Ink" || look == "Atlas" || look == "Poster" {
+            // Select a real Remix with the intended orientation, not an assumed one.
+            let seed = try await web.callAsyncJavaScript("""
+                for(let seed=1;seed<=64;seed++){
+                    const input={...doc,seed,randomness:1};
+                    const candidate=CueStage.compile(input,MODEL,MOVES);
+                    const choice=CutVerseScenes.select(candidate,input);
+                    const down=candidate.cues[0].op==='Vertical';
+                    if(doc.look==='Atlas'?choice.seed%2===0:doc.look==='Poster'?down:!down)return seed
+                }
+                return null
+                """, arguments: ["doc": payload], in: nil, contentWorld: .page)
+            payload["seed"] = try #require(seed as? Int)
+            payload["randomness"] = 1.0
+        }
+        return payload
+    }
+
+    private func checkCanvasPlayback(_ web: WKWebView) async throws {
+        let track = TrackLyrics(contents: """
+        [00:00]A
+        [00:01]B
+        [00:02]C
+        [00:03]D
+        [00:04.30]<00:04.30>Q<00:04.45> <00:04.60>Q<00:05>
+        """, source: "Fixture")
+        let settings = CutVerseSettings(look: "Mix", seed: 12, randomness: 0.58, variety: 0.83)
+        let mix = CutVerseDocument(track: track, duration: 11, style: "Auto", visuals: settings)
+        var covered = mix
+        covered.palette = .fallback
+        let doc = try #require(mix.payload())
+        let cover = try #require(covered.payload(after: mix))
+        covered.bands = CutVerseBands(levels: Data(repeating: 80, count: 3300).base64EncodedString(), seconds: 11)
+        let analysis = try #require(covered.payload())
+        let failures = try await web.callAsyncJavaScript("""
+            const ctx=surface.getContext('2d'), art=ground.getContext('2d'), errors=[];
+            const pixels=(layer,...r)=>new Uint32Array(layer.getImageData(...r).data.buffer);
+            const same=(a,b)=>a.length===b.length && a.every((v,i)=>v===b[i]);
+            const plate=()=>pixels(art,0,0,ground.width,ground.height);
+            // Song default: the very first Mix frame must survive the chorus and late revisions.
+            present({time:0,rate:0,calm:false},doc);
+            const activeLook=paint.look, variant=paint.variant, first=plate();
+            const songVariant=CutVerseRender.variants[activeLook], firstProp=paint.prop;
+            if (activeLook!==score.themePlan.look || (songVariant
+                ? !songVariant[variant] || !CutVerseRender.objects[activeLook]?.[firstProp]
+                : !['Poster','Atlas','Nebula','Prism','Ink','Signal'].includes(activeLook) || variant!==-1 || firstProp!==-1))
+                errors.push('Wrong Mix background or object');
+            score.cues[1].section='Verse';
+            score.cues[2].section='Chorus';
+            score.cues[3].section='Verse';
+            const fill=art.fillRect;
+            let repainted=false;
+            try {
+                art.fillRect=(...args)=>{ repainted=true; fill.apply(art,args) };
+                for (const [time,patch] of [[1],[2],[3],[3,cover],[3,analysis]]) {
+                    present({time,rate:0,calm:false},patch);
+                    if (score.cues[active]?.t!==time || paint.look!==activeLook || paint.variant!==variant || paint.prop!==firstProp ||
+                        repainted || !same(first,plate())) errors.push(`Mix changed at ${time} (${score.clock})`);
+                }
+            } finally { delete art.fillRect }
+            if (score.clock!=='audio' || !score.colors.length) errors.push('Missing late analysis or cover');
+
+            // Compare packed edge pixels, not full-canvas strings, for every picker style.
+            const {width:w,height:h}=surface, edges=[[0,0,w,2],[0,h-2,w,2],[0,0,2,h],[w-2,0,2,h]];
+            const border=()=>[art,ctx].flatMap(layer=>edges.map(r=>pixels(layer,...r)));
+            const stable=baseline=>border().every((r,i)=>same(r,baseline[i]));
+            for (const look of ['Mix','Auto','Celestial',...looks]) {
+                let baseline;
+                for (const calm of [false,true]) {
+                    const bare={...cover,look,colors:[]};
+                    for (const [time,patch] of [[0,bare],[1],[2],[3],[4.30],[4.30,{...cover,look}],[4.45],[5],[6]]) {
+                        present({time,rate:0,calm},patch);
+                        if (!baseline) baseline=border();
+                        else if (!stable(baseline)) errors.push(`${look} calm=${calm} border at ${time}`);
+                    }
+                }
+            }
+
+            // A very wide Poster rest lasts past the former four-second scene change.
+            try {
+                for (const layer of [ground,details,surface]) CutVerseRender.fit(layer,1280,400);
+                present({time:4.30,rate:0,calm:false},{...cover,look:'Poster'});
+                const wide=plate();
+                present({time:10,rate:0,calm:false},null);
+                if (active!==-1 || !same(wide,plate())) errors.push('Wide Poster rest');
+            } finally { resize() }
+
+            // A manual choice changes the actual plate. Song default brings it back.
+            const bloom={...cover,look:'Bloom'}, paused={time:1,rate:0,calm:false};
+            present(paused,bloom);
+            const song=plate(), choice=paint.variant, manual=(choice+1)%5;
+            present(paused,{...bloom,variant:manual});
+            if (paint.look!=='Bloom' || paint.variant!==manual || same(song,plate())) errors.push('Manual background');
+            present(paused,bloom);
+            if (paint.variant!==choice || !same(song,plate())) errors.push('Song default');
+
+            // One second of media is a normal line at 1×, but just half a second
+            // at 2×. The paused clock must keep the chosen speed on direct seeks.
+            const inkAt=(time,speed)=>{
+                present({time,speed,rate:0,calm:false},null);
+                return pixels(ctx,0,0,surface.width,surface.height);
+            };
+            const regular=inkAt(1.15,1), rapid=inkAt(1.15,2);
+            if (!rapid.some(v=>v) || !same(rapid,inkAt(1.55,2)) || same(regular,inkAt(1.55,1)) ||
+                !same(rapid,inkAt(1.15,2))) errors.push('Rate-sensitive steady line');
+
+            // Change an object on the paused artwork, then return to Song default.
+            present(paused,bloom);
+            const object=paint.prop, baseInk=inkAt(1,1), previous=plate();
+            present(paused,{...bloom,prop:(object+1)%3});
+            if (paint.variant!==choice || paint.prop!==(object+1)%3 || same(previous,plate()) ||
+                !same(baseInk,inkAt(1,1))) errors.push('Paused object');
+            present(paused,bloom);
+            if (paint.prop!==object || !same(previous,plate())) errors.push('Song object');
+
+            // In type-only mode the two artwork canvases are hidden. Even a
+            // round trip to the original size erases their backing buffers.
+            const contents=canvas=>pixels(canvas.getContext('2d'),0,0,canvas.width,canvas.height);
+            for (const [calm,motion] of [[false,.84],[true,.84],[false,0]]) {
+                const held={...paused,calm},manualScene={...bloom,prop:(object+1)%3,variant:manual,motion};
+                present(held,manualScene);
+                const chosen=plate(),chosenInk=contents(surface),decor=contents(details),originalCues=score.cues;
+                present(held,{...cover,typography:'Pixel',motion});
+                try {
+                    for (const layer of [ground,details,surface]) CutVerseRender.fit(layer,1280,400);
+                    present(held,null);
+                } finally { resize() }
+                present(held,manualScene);
+                if (score.cues!==originalCues || position!==1 || rate!==0 || paint.look!=='Bloom' ||
+                    paint.variant!==manual || paint.prop!==manualScene.prop || !same(chosen,plate()) ||
+                    !same(decor,contents(details)) || !same(chosenInk,contents(surface)))
+                    errors.push(`Rotated text-only return calm=${calm}, motion=${motion}`);
+            }
+            present(paused,bloom);
+
+            const {clearRect,drawImage,fillRect,fillText}=ctx, {requestAnimationFrame,cancelAnimationFrame}=window;
+            let now=0, next, glyphs=[], marks=[];
+            const advance=t=>{ now=t; const tick=next; next=null; tick?.(now) };
+            try {
+                performance.now=()=>now;
+                window.requestAnimationFrame=f=>{ next=f; return 1 };
+                window.cancelAnimationFrame=()=>{ next=null };
+                const fine=()=>pixels(details.getContext('2d'),0,0,details.width,details.height);
+                for (const [calm,motion] of [[false,doc.motion],[true,doc.motion],[false,0]]) {
+                    present({time:1,rate:1,calm},{...bloom,motion});
+                    const before=fine();
+                    advance(now+500);
+                    if (same(before,fine())!==(!motion||calm) || !same(song,plate()))
+                        errors.push(`Bloom calm=${calm} motion=${motion}`);
+                }
+
+                // Only a clear replaces a held frame. No outgoing layer may cover a word.
+                ctx.clearRect=(...args)=>{ glyphs=[]; marks=[]; clearRect.apply(ctx,args) };
+                ctx.drawImage=(...args)=>{ errors.push('Image over lyrics'); drawImage.apply(ctx,args) };
+                ctx.fillRect=(x,y,w,h)=>{
+                    if (y===56) marks.push({x,w,h,color:ctx.fillStyle,row:ctx.getTransform().inverse()});
+                    fillRect.call(ctx,x,y,w,h);
+                };
+                ctx.fillText=(s,x,y,max)=>{
+                    // Ignore Pixel's offset shadow. Store the face center in device pixels.
+                    if (!x && !y) glyphs.push({s,color:ctx.fillStyle,alpha:ctx.globalAlpha,width:max/1.07,
+                                              center:ctx.getTransform().transformPoint({x,y})});
+                    fillText.call(ctx,s,x,y,max);
+                };
+                for (const look of ['Ink','Pixel','Typewriter']) for (const calm of [false,true])
+                for (const motion of [doc.motion,0]) {
+                    const start=now, early=look==='Typewriter' && motion && !calm?'Q':'QQ';
+                    ctx.save(); ctx.fillStyle=look==='Pixel'?'#fff':'#aa3627';
+                    const accent=ctx.fillStyle; ctx.restore();
+                    present({time:4.25,rate:2,calm},{...cover,look,motion});
+                    if (paint.look!==look) errors.push(`Missing ${look}`);
+                    const baseline=border();
+                    // At 2x [4.30,4.45) is [25,100) ms. Masks distinguish equal occurrences.
+                    const frames=[[24,'D',0],[25,early,1],[99,early,1],[100,early,0],[174,early,0],
+                                  [175,'QQ',2],[374,'QQ',2],[375,'',0]];
+                    for (const [ms,text,mask] of frames) {
+                        advance(start+ms);
+                        const label=`${look} calm=${calm} motion=${motion} +${ms}ms`;
+                        let colored=0, underlined=0;
+                        glyphs.forEach((g,i)=>{
+                            if (g.color===accent) colored|=1<<i;
+                            if (g.s==='Q' && g.alpha!==1) errors.push(`${label}: dim glyph`);
+                            for (const m of marks) {
+                                // Project each center into the rotated row, not paint order.
+                                const p=m.row.transformPoint(g.center);
+                                if (Math.abs(p.x-m.x-m.w/2)<1 && Math.abs(p.y)<1 && m.color===accent &&
+                                    m.h===4 && m.w>0 && Math.abs(m.w-(g.width-6))<1) underlined|=1<<i;
+                            }
+                        });
+                        const drawn=glyphs.map(g=>g.s).join('');
+                        if (drawn!==text || marks.length!==Number(!!mask) || colored!==mask || underlined!==mask)
+                            errors.push(`${label}: ${drawn} ink=${colored} line=${underlined}, expected ${text}/${mask}`);
+                        if (!stable(baseline)) errors.push(`${label}: border changed`);
+                    }
+                }
+                present({time:5,rate:0,calm:false},null);
+            } finally {
+                delete ctx.clearRect; delete ctx.drawImage; delete ctx.fillRect; delete ctx.fillText;
+                delete performance.now;
+                Object.assign(window,{requestAnimationFrame,cancelAnimationFrame});
+            }
+            return errors;
+            """, arguments: ["doc": doc, "cover": cover, "analysis": analysis, "looks": CutVerseStyleDeck.looks],
+            in: nil, contentWorld: .page)
+        #expect(failures as? [String] == [])
     }
 }
