@@ -153,6 +153,22 @@ struct CutVerseTests {
             #expect(index as? Int == expected)
         }
 
+        let reactive = try await web.callAsyncJavaScript("""
+            const cues = score.cues;
+            const energy = {first:0, levels:btoa('\\x00'.repeat(750) + '\\x60'.repeat(900))};
+            const sample = (time, calm=false, packet=energy) => {
+                present({time,rate:0,calm,energy:packet},null);
+                return [opts.level,opts.liveGain]
+            };
+            const [quiet,low]=sample(1);
+            const [loud,high]=sample(5.1);
+            const trained=Number.isFinite(trend) && Math.abs(trend)>0;
+            const reduced=sample(5.1,true), seek=sample(9), missing=sample(1,false,null);
+            return quiet===0 && loud>0.5 && high>low && trained && score.cues===cues &&
+                    [reduced,seek,missing].every(([level,gain])=>level===0 && gain===1)
+            """, arguments: [:], in: nil, contentWorld: .page)
+        #expect(reactive as? Bool == true)
+
         let lyric = TrackLyrics(contents: "[00:00.00]｜待つ《まつ》\n[00:02.00]<00:02.00>電車<00:03.00>へ<00:04.00>", source: "Lyrics file")
         let range = NSRange(location: 0, length: 2)
         let kana = LyricWordText.Ruby(source: range, base: range, reading: "でんしゃ")

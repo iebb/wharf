@@ -737,7 +737,8 @@ function unpack(spec,{scalar=false}={}){
     }
     return score
   }
-  return {apply,decode,latent,backends,autoStyle,styles:spec.styles,kinds:spec.kinds}
+  return {apply,decode,latent,backends,autoStyle,styles:spec.styles,kinds:spec.kinds,
+    dynamics:a=>musicDynamics(a,spec.dynamics)}
 }
 if(typeof module!=='undefined'&&module.exports)module.exports={unpack,musicWindows,musicDynamics};else root.CutVerseMotion={unpack};
 })(globalThis);
@@ -1326,7 +1327,7 @@ function makeRenderer(canvas){
       if(dt>-.06&&dt<.36)beat=Math.max(beat,hits[j][1]*(dt<0?smooth(1+dt/.06):1-smooth(dt/.36)))
     }
     const emphasis=c.section==='Chorus'?1.12:c.section==='Bridge'?.78:1;
-    const move=c.move,gain=amount*(move?.gain??.65)*emphasis;
+    const move=c.move,gain=amount*(move?.gain??.65)*emphasis*(options.liveGain??1);
     beat=Math.max(beat,clamp(options.level||0))*gain;
     const pose=j=>move?sample(move.knots,q,j)*gain:0;
     const dx=pose(0)*42,dy=pose(1)*62,z=pose(2),rot=pose(3)*.065,pulse=pose(4);
@@ -1562,12 +1563,58 @@ const MODEL={"ops":["Impact","Vertical","Slash","Echo","Orbit","Stack"],"mean":[
 const surface=document.querySelector('canvas'),paint=CutVerseRender.makeRenderer(surface);
 let opts={},score,indefinite=false,raf,active=-2,position=0,when=0,rate=0,calm=false;
 function current(now){return position+rate*(now-when)*.001}
+// Absolute media times prevent decode-ahead from firing accents early. Only
+// the short energy envelope changes. XL cue positions and word/ruby maps persist.
+let live=null,historyEnd=-1,trend=0;
+function updateEnergy(packet,time){
+  if(!packet){
+    live=null;historyEnd=-1;trend=0;
+    return
+  }
+  const first=packet.first,bytes=atob(packet.levels),end=first+bytes.length/3;
+  live={first,end,bytes};
+  // Use complete, already played 2.5 s windows with the same dynamics network
+  // as local files. Keep up to four windows, aligned to the track clock.
+  const stop=Math.floor(Math.min(end,time*100)/250)*250;
+  if(stop===historyEnd&&first<=stop-500)return;
+  const n=Math.min(4,Math.floor((stop-first)/250));
+  historyEnd=stop;
+  trend=0;
+  if(n>=2){
+    const history=bytes.slice((stop-first-n*250)*3,(stop-first)*3);
+    trend=MOVES.dynamics(Engine.fromLevels(btoa(history),n*2.5)).at(-1)??0
+  }
+}
+function react(time){
+  opts.liveGain=1;opts.level=0;
+  if(!live||calm)return;
+  const tick=time*100;
+  if(tick<live.first||tick>=live.end+15)return;
+  // An attack is an increase in band power, independent of the singer's
+  // average volume. Decay peaks in media time so pausing freezes the picture.
+  const last=Math.min(Math.floor(tick),live.end-1);
+  let peak=0,previous=0;
+  for(let i=Math.max(live.first,last-22);i<=last;i++){
+    const j=(i-live.first)*3;
+    const bass=(live.bytes.charCodeAt(j)/255)**2;
+    const mid=(live.bytes.charCodeAt(j+1)/255)**2;
+    const high=(live.bytes.charCodeAt(j+2)/255)**2;
+    const power=Math.hypot(bass*1.25,mid,high*1.35);
+    const attack=Math.max(0,power-previous);
+    peak=Math.max(peak,Engine.clamp(3.6*power+5*attack)*Math.exp((i-tick)/11));
+    previous=power
+  }
+  opts.level=peak;
+  const fade=Engine.clamp((live.end+15-tick)/15);
+  opts.liveGain=1+fade*((.72+.48*peak)*(1+.16*trend)-1)
+}
 function frame(){
   cancelAnimationFrame(raf);
   if(!score||document.hidden)return;
   const clock=Math.max(0,current(performance.now()));
   const t=indefinite?clock:Math.min(score.duration,clock);
   opts.calm=calm;
+  react(clock);
   const index=paint(score,t,opts);
   if(index!==active){active=index;paint.warm(score,t,opts)}
   if(rate&&!calm&&(indefinite||t<score.duration))raf=requestAnimationFrame(frame)
@@ -1596,6 +1643,7 @@ function present(clock,doc){
     }
     active=-2
   }
+  updateEnergy(clock.energy,clock.time);
   const error=clock.time-current(now);
   // A seek or pause replaces the clock. Filter ordinary delivery jitter.
   position=doc||clock.calm||!clock.rate||rate!==clock.rate||Math.abs(error)>.09

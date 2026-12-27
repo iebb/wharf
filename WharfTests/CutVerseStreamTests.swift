@@ -8,12 +8,76 @@ import WebKit
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct CutVerseStreamTests {
+    @Test func enablingEnergyDuringPlaybackDoesNotReadTheStreamAgain() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let name = "Tone.m4a"
+        try await DebugMediaFixtures.writeAudio(to: root.appending(path: name), seconds: 18, frequency: 440, tags: [])
+        let local = await CutVerseEnergy.audioTrack(in: AVURLAsset(url: root.appending(path: name)))
+        #expect(local == nil)
+        let session = try await StreamSession.open(spec: EngineSpec(kind: "local", root: root.path), path: name)
+        defer { Task { await session.close() } }
+        let asset = AVURLAsset(url: session.url)
+        let streamTrack = try #require(await CutVerseEnergy.audioTrack(in: asset))
+        let item = AVPlayerItem(asset: asset)
+        let meter = try #require(CutVerseEnergy(item: item, track: streamTrack))
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        defer { player.pause(); player.replaceCurrentItem(with: nil) }
+        let second = CutVerseEnergy(item: item, track: streamTrack)
+        #expect(second == nil) // Preserve an existing mix.
+        player.play()
+        // Let AVPlayer prefetch this small file before comparing counters.
+        try await waitForPlayback(player, past: 0.6)
+        let before = try #require(await session.stats())
+        try #require((before.requests ?? 0) > 0 && (before.bytes ?? 0) > 0)
+        #expect(meter.window(at: 0.5) == nil)
+        let mix = item.audioMix
+        meter.setActive(true)
+        try await waitForPlayback(player, past: 2.5)
+        let strong = try #require(meter.window(at: 2.25))
+        // The test tone swells near 2.24s and goes quiet near 6.73s.
+        let mid = (225 - Int(strong.firstTick)) * 3 + 1
+        try #require(strong.levels.indices.contains(mid + 1))
+        #expect(strong.levels[mid] > strong.levels[mid - 1])
+        #expect(strong.levels[mid] > strong.levels[mid + 1])
+        #expect(meter.window(at: 16) == nil)
+        try await waitForPlayback(player, past: 7)
+        let soft = try #require(meter.window(at: 6.73))
+        let quiet = (673 - Int(soft.firstTick)) * 3 + 1
+        try #require(soft.levels.indices.contains(quiet))
+        #expect(Int(strong.levels[mid]) > 4 * Int(soft.levels[quiet]))
+        let during = try #require(await session.stats())
+        meter.setActive(false)
+        #expect(meter.window(at: 6.73) == nil)
+        try await waitForPlayback(player, past: 7.3)
+        #expect(item.audioMix === mix)
+        let after = try #require(await session.stats())
+        #expect(before.requests == during.requests && before.requests == after.requests)
+        #expect(before.bytes == during.bytes && before.bytes == after.bytes)
+        // AVPlayer may probe headers and overlap ranges. There must be no
+        // second transfer of the body, including while the item was created.
+        let size = try #require(session.size)
+        let bytes = try #require(after.bytes)
+        #expect(bytes < 2 * size)
+    }
+
+    private func waitForPlayback(_ player: AVPlayer, past time: Double) async throws {
+        for _ in 0..<400 {
+            if player.timeControlStatus == .playing && player.currentTime().seconds > time { return }
+            if player.currentItem?.status == .failed { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try #require(player.timeControlStatus == .playing && player.currentTime().seconds > time)
+    }
+
     @Test func followsLoopbackPlayerAcrossPauseAndSeeks() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let name = "Silence.m4a"
-        try await DebugMediaFixtures.writeAudio(to: root.appending(path: name), seconds: 12, frequency: 0, tags: [])
+        let name = "Pulse.m4a"
+        try await DebugMediaFixtures.writeAudio(to: root.appending(path: name), seconds: 12, frequency: 440, tags: [])
         let session = try await StreamSession.open(spec: EngineSpec(kind: "local", root: root.path), path: name)
         defer { Task { await session.close() } }
         try #require(session.url.host() == "127.0.0.1" && session.url.scheme == "http")
@@ -47,25 +111,26 @@ struct CutVerseStreamTests {
         #expect((untouched.requests ?? 0) == 0)
         #expect((untouched.bytes ?? 0) == 0)
 
-        let player = AVPlayer(url: session.url)
+        let asset = AVURLAsset(url: session.url)
+        let streamTrack = try #require(await CutVerseEnergy.audioTrack(in: asset))
+        let item = AVPlayerItem(asset: asset)
+        let meter = try #require(CutVerseEnergy(item: item, track: streamTrack))
+        meter.setActive(true)
+        let player = AVPlayer(playerItem: item)
         player.isMuted = true
         defer { player.pause(); player.replaceCurrentItem(with: nil) }
         func pushClock() {
             let rate = player.timeControlStatus == .playing ? Double(player.rate) : 0
-            coordinator.latest = CutVerseSurface(document: doc, time: player.currentTime().seconds,
+            let time = player.currentTime().seconds
+            coordinator.latest = CutVerseSurface(document: doc, time: time,
                                                  rate: rate, calm: false, failed: .constant(false),
-                                                 visibleLook: .constant("Auto"))
+                                                 visibleLook: .constant("Auto"), energy: meter.window(at: time))
             coordinator.push(web)
         }
         player.play()
-        for _ in 0..<400 {
-            if player.timeControlStatus == .playing && player.currentTime().seconds > 0.15 { break }
-            if player.currentItem?.status == .failed { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        try #require(player.timeControlStatus == .playing && player.currentTime().seconds > 0.15)
+        try await waitForPlayback(player, past: 0.4)
         pushClock()
-        try await waitFor(web, "rate > 0 && current(performance.now()) > position")
+        try await waitFor(web, "rate > 0 && current(performance.now()) > position && opts.level > 0.05")
         player.pause()
         pushClock()
         try await waitFor(web, "rate === 0")

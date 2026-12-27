@@ -115,6 +115,7 @@ struct CutVersePlayer: View {
     @State private var visibleLook: String?
     @State private var bands: CutVerseBands?
     @State private var measuredItem: UUID?
+    @State private var receivingEnergy = false
     @State private var visuals = CutVerseSettings()
     @State private var tuning = false
     @State private var hidden = false
@@ -170,6 +171,7 @@ struct CutVersePlayer: View {
             let film = panes.film
             let deck = panes.deck ?? film
             let separate = panes.deck != nil
+            let meter = playback.cutVerseEnergy
             let show = separate || !hidden || voiceOver || failed || UIAccessibility.isSwitchControlRunning
             let suggestions = playback.readings.suggestions(itemID: playback.itemID, lyrics: track)
             let cue = KaraokeCue(track, at: playback.lyricPosition, ended: playback.lyricsAtEnd)
@@ -183,15 +185,22 @@ struct CutVersePlayer: View {
                     if failed {
                         ContentUnavailableView("Animation unavailable", systemImage: "film", description: Text("Close the preview to return to Karaoke."))
                     } else {
-                        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                        TimelineView(.periodic(from: .now, by: meter == nil ? 0.25 : 0.1)) { _ in
+                            let time = playback.posterTime
+                            let energy = meter?.window(at: time)
                             // A stream's cover can finish preparing even while paused.
                             let document = CutVerseDocument(track: track, duration: playback.duration, style: style,
                                                             suggestions: suggestions, visuals: visuals,
                                                             bands: measuredItem == playback.itemID ? bands : nil, palette: palette)
-                            CutVerseSurface(document: document, time: playback.posterTime,
+                            CutVerseSurface(document: document, time: time,
                                             rate: playback.posterRunning && phase == .active ? Double(playback.player.rate) : 0,
-                                            calm: reduced, failed: $failed, visibleLook: $visibleLook)
+                                            calm: reduced, failed: $failed, visibleLook: $visibleLook, energy: energy)
+                                .onChange(of: energy != nil, initial: true) { _, live in receivingEnergy = live }
                         }
+                        .onChange(of: phase == .active && !reduced, initial: true) { _, active in
+                            meter?.setActive(active)
+                        }
+                        .onDisappear { meter?.setActive(false) }
                         .id(playback.itemID)
                     }
                 }
@@ -262,7 +271,7 @@ struct CutVersePlayer: View {
             let id = playback.itemID
             bands = nil
             measuredItem = nil
-            // Remote playback stays on the player clock. No asset loads or extra requests.
+            // Only local files get a separate full-track pass. Streams use the playback tap.
             guard let asset = playback.player.currentItem?.asset as? AVURLAsset, CutVerseBands.canMeasure(asset.url),
                   (try? await asset.load(.hasProtectedContent)) == false,
                   let result = try? await CutVerseBands.read(asset.url),
@@ -273,7 +282,8 @@ struct CutVersePlayer: View {
         .sheet(isPresented: $tuning) {
             NavigationStack {
                 Form {
-                    Text(bands == nil ? "Using lyric timing" : "Using audio features and lyric timing")
+                    Text(receivingEnergy ? "Using live audio and lyric timing" :
+                         bands == nil ? "Using lyric timing" : "Using audio features and lyric timing")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Shuffle styles", systemImage: "shuffle", action: shuffle)
                         .disabled(visibleLook == nil)
@@ -411,6 +421,7 @@ struct CutVerseSurface: UIViewRepresentable {
     let calm: Bool
     @Binding var failed: Bool
     var visibleLook: Binding<String?> = .constant(nil)
+    var energy: CutVerseEnergy.Window? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -467,7 +478,9 @@ struct CutVerseSurface: UIViewRepresentable {
             if input.rate == 0, let paused, paused.time == input.time, paused.calm == input.calm,
                input.visibleLook.wrappedValue != nil, input.document == sent { return }
             paused = input.rate == 0 ? (input.time, input.calm) : nil
-            var args: [String: Any] = ["clock": ["time": input.time, "rate": input.rate, "calm": input.calm] as [String: Any], "doc": NSNull()]
+            var clock: [String: Any] = ["time": input.time, "rate": input.rate, "calm": input.calm]
+            clock["energy"] = input.energy?.payload
+            var args: [String: Any] = ["clock": clock, "doc": NSNull()]
             if input.document != sent {
                 guard let payload = input.document.payload(after: sent) else {
                     DispatchQueue.main.async { input.failed = true }

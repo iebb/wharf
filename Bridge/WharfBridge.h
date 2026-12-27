@@ -7,6 +7,9 @@ char *WharfCall(const char *request);
 void WharfFree(char *value);
 
 #include <stdint.h>
+#ifndef WHARF_SHARE_EXTENSION
+#include "../Wharf/CutVerseTap.h"
+#endif
 #include "../Wharf/HyperSync/Native/WharfAlign.h"
 #include "../Wharf/Readings/Native/WharfReadings.h"
 #include <fcntl.h>

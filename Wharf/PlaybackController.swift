@@ -345,6 +345,7 @@ final class PlaybackController: ObservableObject {
     private let model: AppModel
     private var capture: PlayedMusicCapture?
     private(set) var session: StreamSession?
+    private(set) var cutVerseEnergy: CutVerseEnergy?
     private(set) var itemID = UUID()
     // Preserve explicit Pause through rapid manual skips, even while the
     // previous choice is still loading. The observed rate may already be 0 at
@@ -1205,6 +1206,9 @@ final class PlaybackController: ObservableObject {
                 let visual = try? await asset.loadTracks(withMediaCharacteristic: .visual)
                 let (metadata, picture) = await SongMetadata.prepare(from: asset)
                 guard id == itemID, !Task.isCancelled else { return }
+                let measureStream = opened != nil && visual?.isEmpty == true && !isRoutedVideo && email == nil
+                let streamTrack = measureStream ? await CutVerseEnergy.audioTrack(in: asset) : nil
+                guard id == itemID, !Task.isCancelled else { return }
                 // AV property loading suspended above. Recheck the same lease
                 // before installing the item and letting AVPlayer reopen it.
                 _ = try snapshot?.validatedURL()
@@ -1242,6 +1246,7 @@ final class PlaybackController: ObservableObject {
                     artist = snapshot?.entry.musicInfo?.artist ?? metadata.artist ?? saved?.artist
                 }
                 let item = AVPlayerItem(asset: asset)
+                cutVerseEnergy = streamTrack.flatMap { CutVerseEnergy(item: item, track: $0) }
                 observe(item, id: id)
                 player.replaceCurrentItem(with: item)
                 if let capture, let opened, visual?.isEmpty == true, assetDuration != nil {
@@ -1716,6 +1721,8 @@ final class PlaybackController: ObservableObject {
         clearEnrichment()
         player.pause()
         player.currentItem?.cancelPendingSeeks()
+        cutVerseEnergy?.setActive(false)
+        cutVerseEnergy = nil
         player.replaceCurrentItem(with: nil)
         activeSource = nil
         itemObservation = nil
