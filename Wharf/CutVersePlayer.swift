@@ -1,0 +1,492 @@
+import AVFoundation
+import SwiftUI
+import WebKit
+
+/// A single safe canvas. Keep words clear of the actual reserved region, including
+/// a tabletop fold. A flat display gets a tap-to-hide overlay instead.
+struct CutVersePanes {
+    let film: CGRect
+    let deck: CGRect?
+    init(size: CGSize, division: CGRect?) {
+        let bounds = CGRect(origin: .zero, size: size)
+        guard let cut = division?.intersection(bounds), !cut.isNull, !cut.isEmpty else {
+            film = bounds; deck = nil
+            return
+        }
+        let book = cut.height > cut.width
+        let a = CGRect(x: 0, y: 0, width: book ? cut.minX : size.width, height: book ? size.height : cut.minY)
+        let b = CGRect(x: book ? cut.maxX : 0, y: book ? 0 : cut.maxY,
+                       width: book ? size.width - cut.maxX : size.width, height: book ? size.height : size.height - cut.maxY)
+        if a.width >= 235, a.height >= 148, b.width >= 255, b.height >= 205 {
+            film = a; deck = b
+        } else {
+            film = a.width * a.height > b.width * b.height ? a : b
+            deck = nil
+        }
+    }
+}
+
+/// Decode only an already available local player item. Bound peak memory to a
+/// small PCM buffer plus three energy bytes per 10 ms. Never open a network URL.
+nonisolated struct CutVerseBands: Equatable, Sendable {
+    let levels: String
+    let seconds: Double
+
+    static func canMeasure(_ url: URL) -> Bool {
+        url.isFileURL && (url.host ?? "").isEmpty && !["m3u", "m3u8", "pls"].contains(url.pathExtension.lowercased())
+    }
+
+    @concurrent static func read(_ url: URL) async throws -> Self? {
+        guard canMeasure(url) else { return nil }
+        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        defer { file.close() }
+        let format = file.processingFormat
+        let hz = format.sampleRate
+        let total = file.length
+        let seconds = Double(total) / hz
+        guard (8000...192000).contains(hz), (1...2).contains(format.channelCount),
+              (1...1200).contains(seconds) else { return nil }
+        let hop = Int((hz / 100).rounded())
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(hop * 20)) else { return nil }
+        let bass = Float(1 - exp(-2 * Double.pi * 160 / hz))
+        let top = Float(1 - exp(-2 * Double.pi * 3000 / hz))
+        var lo: Float = 0, mid: Float = 0
+        var data = Data()
+        data.reserveCapacity(Int(seconds * 301))
+        var read = 0
+        while read < total {
+            try Task.checkCancellation()
+            let count = min(Int(total) - read, Int(buffer.frameCapacity))
+            try file.read(into: buffer, frameCount: AVAudioFrameCount(count))
+            guard let planes = buffer.floatChannelData, Int(buffer.frameLength) == count else { return nil }
+            let left = planes[0], right = planes[format.channelCount == 2 ? 1 : 0]
+            for start in stride(from: 0, to: count, by: hop) {
+                var x: Float = 0, y: Float = 0, z: Float = 0
+                for i in start..<min(count, start + hop) {
+                    let v = (left[i] + right[i]) * 0.5
+                    lo += bass * (v - lo)
+                    mid += top * (v - mid)
+                    x += lo * lo
+                    y += (mid - lo) * (mid - lo)
+                    z += (v - mid) * (v - mid)
+                }
+                for energy in [x, y, z] {
+                    guard energy.isFinite else { return nil }
+                    data.append(UInt8(min(255, (energy / Float(hop)).squareRoot().squareRoot() * 255)))
+                }
+            }
+            read += count
+        }
+        return Self(levels: data.base64EncodedString(), seconds: seconds)
+    }
+}
+
+struct CutVerseSettings: Equatable {
+    var look = "Auto"
+    var seed = 12
+    var randomness = 0.58
+    var variety = 0.83
+    var motion = 0.84
+    var ruby = true
+    var useCover = true
+}
+
+/// Shuffle the concrete looks, keeping the genre, motion seed and playhead.
+struct CutVerseStyleDeck {
+    static let looks = ["Poster", "Atlas", "Nebula", "Prism", "Ink", "Signal"]
+    private var remaining = [String]()
+
+    mutating func next(avoiding current: String) -> String {
+        if remaining.isEmpty || remaining == [current] { remaining = Self.looks.shuffled() }
+        if remaining.last == current { remaining.swapAt(0, remaining.count - 1) }
+        return remaining.removeLast()
+    }
+}
+
+struct CutVersePlayer: View {
+    @ObservedObject var lyrics: LyricsCoordinator
+    @EnvironmentObject private var playback: PlaybackController
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.scenePhase) private var phase
+    @State private var style = "Auto"
+    @State private var styles = CutVerseStyleDeck()
+    @State private var visibleLook: String?
+    @State private var bands: CutVerseBands?
+    @State private var measuredItem: UUID?
+    @State private var visuals = CutVerseSettings()
+    @State private var tuning = false
+    @State private var hidden = false
+    @State private var failed = false
+
+    private var palette: LyricMVPalette? {
+        playback.preparedPosterCover?.palette ?? playback.posterPalette
+    }
+
+    private func shuffle() {
+        // Auto, Mix and Celestial can already be showing a concrete look.
+        let current = CutVerseStyleDeck.looks.contains(visuals.look) ? visuals.look : visibleLook ?? visuals.look
+        visuals.look = styles.next(avoiding: current)
+    }
+
+    private var closeButton: some View {
+        Button { dismiss() } label: {
+            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel("Close CutVerse")
+        .accessibilityIdentifier("nowPlaying.cutVerse.close")
+    }
+
+    var body: some View {
+        let content = KaraokeContent(status: playback.nowPlayingStatus, offline: playback.isOfflinePlayback,
+                                      cached: playback.offlineLyrics, lyrics: lyrics.state)
+        Group {
+            switch content {
+            case .ready(let track) where track.isSynced && !playback.hasVideo && !playback.isPlayingEmail:
+                stage(track)
+            case .waiting:
+                ProgressView("Finding lyrics…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .topLeading) { closeButton }
+            default:
+                Color.clear.onAppear { dismiss() }
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .foregroundStyle(.white).tint(.white).preferredColorScheme(.dark)
+        .statusBarHidden(hidden && !voiceOver)
+        .accessibilityAction(.escape) { dismiss() }
+        .onChange(of: playback.itemID) {
+            failed = false
+            visibleLook = nil
+            tuning = false
+        }
+    }
+
+    private func stage(_ track: TrackLyrics) -> some View {
+        GeometryReader { bounds in
+            let panes = CutVersePanes(size: bounds.size, division: bounds.lyricDivision)
+            let film = panes.film
+            let deck = panes.deck ?? film
+            let separate = panes.deck != nil
+            let show = separate || !hidden || voiceOver || failed || UIAccessibility.isSwitchControlRunning
+            let suggestions = playback.readings.suggestions(itemID: playback.itemID, lyrics: track)
+            let cue = KaraokeCue(track, at: playback.lyricPosition, ended: playback.lyricsAtEnd)
+            let current = cue.current
+            let line = current.map {
+                LyricWordText($0.text, showsReadings: true, suggestions: suggestions[$0.id] ?? [])
+            }
+            let label = line?.accessibilityLabel ?? Text(verbatim: playback.title)
+            ZStack(alignment: .topLeading) {
+                Group {
+                    if failed {
+                        ContentUnavailableView("Animation unavailable", systemImage: "film", description: Text("Close the preview to return to Karaoke."))
+                    } else {
+                        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                            // A stream's cover can finish preparing even while paused.
+                            let document = CutVerseDocument(track: track, duration: playback.duration, style: style,
+                                                            suggestions: suggestions, visuals: visuals,
+                                                            bands: measuredItem == playback.itemID ? bands : nil, palette: palette)
+                            CutVerseSurface(document: document, time: playback.posterTime,
+                                            rate: playback.posterRunning && phase == .active ? Double(playback.player.rate) : 0,
+                                            calm: reduced, failed: $failed, visibleLook: $visibleLook)
+                        }
+                        .id(playback.itemID)
+                    }
+                }
+                .frame(width: film.width, height: film.height)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .position(x: film.midX, y: film.midY)
+                // Give the lyrics a separate hit region. A full-film accessibility
+                // element would cover the Close button in the top leading corner.
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture { if !separate { hidden.toggle() } }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(failed ? Text("Animation unavailable") : label)
+                    .accessibilityIdentifier("nowPlaying.cutVerse.lyric")
+                    .padding(.top, show && !separate ? 44 : 0)
+                    .padding(.bottom, show && !separate ? min(140, film.height * 0.4) : 0)
+                    .frame(width: film.width, height: film.height)
+                    .position(x: film.midX, y: film.midY)
+                if show {
+                    VStack(spacing: 0) {
+                        HStack {
+                            closeButton
+                            Spacer(minLength: 0)
+                            Button(action: shuffle) {
+                                Label {
+                                    Text(verbatim: visuals.look).lineLimit(1)
+                                } icon: { Image(systemName: "shuffle") }
+                                    .labelStyle(.titleAndIcon).frame(minWidth: 44, minHeight: 44)
+                            }
+                            .disabled(visibleLook == nil)
+                            .accessibilityLabel("Shuffle styles")
+                            .accessibilityValue(Text(verbatim: visuals.look))
+                            .accessibilityIdentifier("nowPlaying.cutVerse.shuffle")
+                            Button { tuning = true } label: {
+                                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("Animation controls")
+                            .accessibilityIdentifier("nowPlaying.cutVerse.settings")
+                        }
+                        .padding(.horizontal, 8)
+                        .background(.black.opacity(0.81))
+                        Spacer(minLength: 0)
+                        if separate, deck.height >= 320, let line {
+                            LyricRubyText(line: visuals.ruby ? line : Self.withoutReadings(line),
+                                          range: visuals.ruby ? cue.highlight.map {
+                                              NSRange(location: $0.word.location, length: $0.word.length)
+                                          } : nil, ink: .white, weight: .bold, selectable: false,
+                                          scaledFontSize: 22, karaoke: true, centered: true)
+                                .padding().clipped().accessibilityHidden(true)
+                            Spacer(minLength: 0)
+                        }
+                        let layout = deck.width > 610 && deck.height < 420
+                            ? AnyLayout(HStackLayout(spacing: 22)) : AnyLayout(VStackLayout(spacing: 0))
+                        layout {
+                            PlaybackScrubber(karaoke: true)
+                            PlaybackTransport(tracksOnly: true)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 4)
+                        .frame(maxWidth: 760)
+                        .background(.black.opacity(0.85))
+                    }
+                    .frame(width: deck.width, height: deck.height)
+                    .position(x: deck.midX, y: deck.midY)
+                }
+            }
+        }
+        .task(id: playback.itemID) {
+            let id = playback.itemID
+            bands = nil
+            measuredItem = nil
+            // Remote playback stays on the player clock. No asset loads or extra requests.
+            guard let asset = playback.player.currentItem?.asset as? AVURLAsset, CutVerseBands.canMeasure(asset.url),
+                  (try? await asset.load(.hasProtectedContent)) == false,
+                  let result = try? await CutVerseBands.read(asset.url),
+                  !Task.isCancelled, id == playback.itemID, playback.player.currentItem?.asset === asset else { return }
+            measuredItem = id
+            bands = result
+        }
+        .sheet(isPresented: $tuning) {
+            NavigationStack {
+                Form {
+                    Text(bands == nil ? "Using lyric timing" : "Using audio features and lyric timing")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("Shuffle styles", systemImage: "shuffle", action: shuffle)
+                        .disabled(visibleLook == nil)
+                    Picker("Visual style", selection: $visuals.look) {
+                        ForEach(["Auto", "Mix", "Celestial"] + CutVerseStyleDeck.looks, id: \.self) {
+                            Text(verbatim: $0)
+                        }
+                    }
+                    Picker("Genre", selection: $style) {
+                        ForEach(["Auto", "Rap", "Pop", "Rock", "Dance", "Trance", "Ballad"], id: \.self) {
+                            Text(verbatim: $0)
+                        }
+                    }
+                    Stepper("Seed \(visuals.seed)", value: $visuals.seed, in: 0...99999)
+                    Button("Remix") { visuals.seed = .random(in: 0...99999) }
+                    VStack(alignment: .leading) {
+                        Text("Randomness")
+                        Slider(value: $visuals.randomness, in: 0...1, step: 0.05).accessibilityLabel("Randomness")
+                        Text("Scene variety")
+                        Slider(value: $visuals.variety, in: 0...1, step: 0.05).accessibilityLabel("Scene variety")
+                        Text("Motion")
+                        Slider(value: $visuals.motion, in: 0...1.5, step: 0.05).accessibilityLabel("Motion").disabled(reduced)
+                    }
+                    Toggle("Use cover colors", isOn: $visuals.useCover).disabled(palette == nil)
+                    Toggle("Show ruby", isOn: $visuals.ruby)
+                    if JapaneseReaderModel.shared.isAvailable {
+                        Menu("Japanese readings") { TrackReadingMenuItems(readings: playback.readings) }
+                            .trackReadingPresentation(readings: playback.readings)
+                        TrackReadingStatus(readings: playback.readings)
+                    }
+                    if !playback.isOfflinePlayback, lyrics.state == .loaded(track),
+                       lyrics.canSync || track.savedSync != nil {
+                        LyricSyncRow(lyrics: lyrics, value: track)
+                    }
+                    Button("Reset") {
+                        visuals = CutVerseSettings()
+                        style = "Auto"
+                        styles = CutVerseStyleDeck()
+                    }
+                }
+                .navigationTitle("Animation")
+                .toolbar { Button("Done") { tuning = false } }
+            }
+            .presentationDetents([.medium, .large])
+        }
+    }
+
+    private static func withoutReadings(_ line: LyricWordText) -> LyricWordText {
+        let text = NSMutableString(string: line.source)
+        for group in line.ruby.reversed() {
+            text.replaceCharacters(in: group.source, with: (line.source as NSString).substring(with: group.base))
+        }
+        return LyricWordText(text as String, showsReadings: false)
+    }
+}
+
+struct CutVerseDocument: Equatable {
+    let track: TrackLyrics
+    let duration: Double?
+    let style: String
+
+    var suggestions: [Int: [LyricWordText.Ruby]] = [:]
+    var visuals = CutVerseSettings()
+    var bands: CutVerseBands? = nil
+    var palette: LyricMVPalette? = nil
+
+    private var appearance: [String: Any] {
+        let colors = visuals.useCover ? (palette?.swatches ?? []).prefix(3).map { color in
+            String(format: "#%02x%02x%02x", Int((color.red * 255).rounded()),
+                   Int((color.green * 255).rounded()), Int((color.blue * 255).rounded()))
+        } : []
+        return ["look": visuals.look, "colors": colors, "variety": visuals.variety,
+                "motion": visuals.motion, "ruby": visuals.ruby]
+    }
+
+    // Appearance changes can reuse the existing XL predictions and cue timeline.
+    func payload(after previous: Self? = nil) -> [String: Any]? {
+        if let previous, previous.track == track, previous.duration == duration,
+           previous.suggestions == suggestions, previous.bands == bands, previous.style == style,
+           previous.visuals.seed == visuals.seed, previous.visuals.randomness == visuals.randomness {
+            var update = appearance
+            update["appearanceOnly"] = true
+            return update
+        }
+
+        guard track.lines.count <= 3000 else { return nil }
+        var rows = [[String: Any]]()
+        var last = 0.0
+        for (i, line) in track.lines.enumerated() {
+            guard let start = line.time, start.isFinite, start >= 0 else { continue }
+            guard line.text.utf16.count <= 512 else { return nil }
+            var row: [String: Any] = ["t": start, "text": line.text]
+            let phrase = LyricWordText(line.text, showsReadings: true, suggestions: suggestions[line.id] ?? [])
+            row["groups"] = phrase.ruby.map { group -> [Any] in
+                let place = group.placement
+                return [group.source.location, NSMaxRange(group.source), group.base.location, NSMaxRange(group.base),
+                        place.base.location, NSMaxRange(place.base), place.reading]
+            }
+            if let timing = track.timing(at: i) {
+                row["words"] = timing.words.compactMap { word -> [Double]? in
+                    let source = NSRange(location: word.location, length: word.length)
+                    guard phrase.validatedRange(source) != nil else { return nil }
+                    return [Double(word.location), word.start, Double(word.length), word.end]
+                }
+                row["end"] = timing.end
+                last = max(last, timing.end)
+            }
+            rows.append(row)
+            last = max(last, start)
+        }
+        guard !rows.isEmpty else { return nil }
+        // Unknown stream durations can be indefinite. Extend the score from the
+        // last known cue until a finite duration or a later lyric revision arrives.
+        let length = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        var info = appearance
+        info["rows"] = rows
+        info["duration"] = length ?? bands?.seconds ?? (last + 10)
+        info["indefinite"] = length == nil && bands == nil
+        info["style"] = style
+        info["seed"] = visuals.seed
+        info["randomness"] = visuals.randomness
+        if let bands, abs(bands.seconds - (length ?? bands.seconds)) < 2 {
+            info["levels"] = bands.levels
+            info["seconds"] = bands.seconds
+        }
+        return info
+    }
+}
+
+/// Only native code sends data. A document travels once per revision, and time
+/// samples follow the existing player. No AVPlayer, network or message handler.
+struct CutVerseSurface: UIViewRepresentable {
+    let document: CutVerseDocument
+    let time, rate: Double
+    let calm: Bool
+    @Binding var failed: Bool
+    var visibleLook: Binding<String?> = .constant(nil)
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let settings = WKWebViewConfiguration()
+        settings.websiteDataStore = .nonPersistent()
+        let web = WKWebView(frame: .zero, configuration: settings)
+        web.isOpaque = false
+        web.isUserInteractionEnabled = false
+        web.scrollView.isScrollEnabled = false
+        web.navigationDelegate = context.coordinator
+        context.coordinator.latest = self
+        guard let file = Bundle.main.url(forResource: "CutVerse", withExtension: "html") else {
+            DispatchQueue.main.async { failed = true }
+            return web
+        }
+        web.loadFileURL(file, allowingReadAccessTo: file)
+        return web
+    }
+
+    func updateUIView(_ web: WKWebView, context: Context) {
+        context.coordinator.latest = self
+        context.coordinator.push(web)
+    }
+
+    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.latest = nil
+        web.navigationDelegate = nil
+        web.stopLoading()
+    }
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+        var latest: CutVerseSurface?
+        private var sent: CutVerseDocument?
+        private var ready = false
+        private var sending = false
+        private var pending = false
+        private var paused: (time: Double, calm: Bool)?
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            ready = true
+            push(webView)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { latest?.failed = true }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { latest?.failed = true }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { latest?.failed = true }
+
+        func push(_ web: WKWebView) {
+            guard ready, let input = latest, input.time.isFinite else { return }
+            guard !sending else { pending = true; return }
+            // Avoid painting the same paused frame on every heartbeat. A fresh
+            // document, late palette, seek or Reduce Motion change still wins.
+            if input.rate == 0, let paused, paused.time == input.time, paused.calm == input.calm,
+               input.visibleLook.wrappedValue != nil, input.document == sent { return }
+            paused = input.rate == 0 ? (input.time, input.calm) : nil
+            var args: [String: Any] = ["clock": ["time": input.time, "rate": input.rate, "calm": input.calm] as [String: Any], "doc": NSNull()]
+            if input.document != sent {
+                guard let payload = input.document.payload(after: sent) else {
+                    DispatchQueue.main.async { input.failed = true }
+                    return
+                }
+                args["doc"] = payload
+                sent = input.document
+            }
+            sending = true
+            web.callAsyncJavaScript("present(clock,doc);return paint.look", arguments: args, in: nil, in: .page) { [weak self, weak web] result in
+                guard let self, let web else { return }
+                self.sending = false
+                if case .failure = result { self.latest?.failed = true; return }
+                if case .success(let value) = result, let look = value as? String,
+                   let visible = self.latest?.visibleLook, visible.wrappedValue != look {
+                    visible.wrappedValue = look
+                }
+                if self.pending { self.pending = false; self.push(web) }
+            }
+        }
+    }
+}

@@ -200,6 +200,50 @@ final class MediaNavigationTests: XCTestCase {
     // Exercise the lyrics path even if a history assertion failed. This suite
     // runs serially in default name order, after the fresh-install scenario.
     @MainActor
+    func testCutVerseStyleShuffle() throws {
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchEnvironment["WHARF_UI_FIXTURES"] = "1"
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-lyrics.onlineConsent.v1", "disabled"]
+        app.launch()
+        visible(app.buttons["media-music"].firstMatch, "Music").tap()
+        openMusicFolder("Player Lyrics Check", in: app, device: pad ? "On My iPad" : "On My iPhone")
+        visible(app.buttons["Play All"].firstMatch, "Play the timed fixture").tap()
+        visible(app.buttons["Pause Lantern Row"].firstMatch, "Pause the fixture").tap()
+        visible(app.buttons["Lyrics"].firstMatch, "Lyrics").tap()
+        let position = app.descendants(matching: .any)["Playback Position"].firstMatch
+        let paused = try XCTUnwrap(position.value as? String)
+        visible(app.buttons["nowPlaying.lyrics.karaoke"].firstMatch, "Karaoke").tap()
+        visible(app.descendants(matching: .any)["nowPlaying.karaoke.options"].firstMatch, "Lyrics Options").tap()
+        visible(app.descendants(matching: .any)["CutVerse XL"].firstMatch, "CutVerse XL").tap()
+        let shuffle = app.buttons["nowPlaying.cutVerse.shuffle"].firstMatch
+        visible(shuffle, "Shuffle styles")
+        XCTAssertTrue(shuffle.wait(for: \.isEnabled, toEqual: true, timeout: 12))
+        let styles = ["Poster", "Atlas", "Nebula", "Prism", "Ink", "Signal"]
+        var drawn = Set<String>()
+        for _ in styles {
+            shuffle.tap()
+            let name = try XCTUnwrap(shuffle.value as? String)
+            XCTAssertTrue(styles.contains(name))
+            XCTAssertTrue(drawn.insert(name).inserted)
+            XCTAssertEqual(position.value as? String, paused)
+        }
+        XCTAssertFalse(app.staticTexts["Animation unavailable"].exists)
+        capture("cutverse")
+        visible(app.buttons["nowPlaying.cutVerse.settings"].firstMatch, "Animation controls").tap()
+        visible(app.buttons["Done"].firstMatch, "Return to animation").tap()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(visible(shuffle, "Shuffle after changing orientation").isEnabled)
+        XCTAssertEqual(position.value as? String, paused)
+        capture("cutverse-rotated")
+        visible(app.buttons["nowPlaying.cutVerse.close"].firstMatch, "Close CutVerse").tap()
+        visible(app.buttons["nowPlaying.karaoke.close"].firstMatch, "Back in Karaoke")
+        XCTAssertEqual(position.value as? String, paused)
+    }
+
+    @MainActor
     func testTimedLyricsAndPausedQueue() throws {
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait

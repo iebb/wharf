@@ -119,6 +119,7 @@ struct KaraokeView: View {
     // its own palette; a presented one must never flash to a new base.
     @State private var visiblePalette: LyricMVPalette?
     @State private var activity = KaraokeActivity()
+    @State private var screening = false
     @State private var resting = false
     @State private var hoveringStyle = false
     @State private var lastContact = 0
@@ -183,7 +184,7 @@ struct KaraokeView: View {
     }
 
     @ViewBuilder private var boundaries: some View {
-        if score != nil && scenePhase == .active && playback.posterRunning {
+        if !screening && score != nil && scenePhase == .active && playback.posterRunning {
             TimelineView(.animation) { _ in
                 let slot = boundary(at: playback.posterTime)
                 Color.clear.onChange(of: slot, initial: true) { _, value in
@@ -379,8 +380,8 @@ struct KaraokeView: View {
             guard !Task.isCancelled, target == requested else { return }
             presented = target
         }
-        .task(id: poster && scenePhase == .active ? compiled : nil) {
-            if poster, scenePhase == .active, let compiled { await observeEdges(compiled) }
+        .task(id: !screening && poster && scenePhase == .active ? compiled : nil) {
+            if !screening, poster, scenePhase == .active, let compiled { await observeEdges(compiled) }
         }
         .onChange(of: !poster || scenePhase != .active || track == nil || playback.phase != .ready ? nil : playback.posterListenID, initial: true) { _, listen in
             if let listen { playback.presentPoster(listen: listen) }
@@ -412,6 +413,9 @@ struct KaraokeView: View {
         .foregroundStyle(poster ? inks.ink.color : .white)
         .tint(poster ? inks.ink.color : .white)
         .accessibilityAction(.escape) { dismiss() }
+        .fullScreenCover(isPresented: $screening, onDismiss: { reveal() }) {
+            CutVersePlayer(lyrics: lyrics)
+        }
         // A skip to a track with no words belongs in Lyrics, which already
         // handles instrumental, unavailable and retry states.
         .onChange(of: state == .unavailable, initial: true) { _, unavailable in
@@ -522,6 +526,13 @@ struct KaraokeView: View {
         let item = playback.itemID
         return Menu {
             stylePicker(for: value, item: item)
+            if value.isSynced {
+                Button("CutVerse XL", systemImage: "film") {
+                    guard playback.itemID == item, synced == value else { return }
+                    screening = true
+                }
+                .accessibilityIdentifier("nowPlaying.karaoke.cutVerse")
+            }
             if let saved = value.savedSync, !playback.isOfflinePlayback {
                 LyricTimingChoice(saved: saved) { enabled in
                     guard playback.itemID == item, lyrics.state == .loaded(value) else { return }
