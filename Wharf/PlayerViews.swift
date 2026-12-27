@@ -1361,7 +1361,7 @@ struct PlaybackScrubber: View {
                 .accessibilityValue(PlaybackSpeech.position(elapsed: value, duration: total))
                 .modifier(PlaybackAdjustment(enabled: adjustable))
             } else {
-                Capsule().fill(ink?.opacity(0.25) ?? Color.secondary.opacity(0.22)).frame(height: 3)
+                Capsule().fill(ink?.opacity(0.52) ?? Color.secondary.opacity(0.22)).frame(height: 3)
                     .frame(height: 44)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Playback Position")

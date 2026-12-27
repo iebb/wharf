@@ -4,6 +4,7 @@ import UIKit
 extension EnvironmentValues {
     @Entry var sidewaysLyrics: Bool = false
     @Entry var documentManuallyScrolling: Bool = false
+    @Entry var posterReaderColors: MVColors? = nil
 }
 
 enum LyricsInk {
@@ -225,6 +226,7 @@ struct LoadedLyricsPanel: View {
     @State private var measures = SingingMeasure()
     @State private var posterPair = PosterPairMeasure()
     @Environment(\.posterPairViewport) private var posterViewport
+    @Environment(\.posterReducedMotion) private var posterReducedMotion
     @Environment(\.posterSideBleed) private var posterBleed
     @ScaledMetric(relativeTo: .body) private var singingFloor: CGFloat = 18
     @EnvironmentObject private var playback: PlaybackController
@@ -248,6 +250,7 @@ struct LoadedLyricsPanel: View {
     @State private var lastFollowTarget: FollowTarget?
     @State private var wordIntervals: PosterIntervals?
     @State private var wordSlot = 0
+    @State private var coveredTime: Double?
     @Environment(\.scenePhase) private var scenePhase
 
     private var manualReveal: Bool { voiceOver || UIAccessibility.isSwitchControlRunning }
@@ -257,6 +260,7 @@ struct LoadedLyricsPanel: View {
     // The slot only requests a redraw; never infer progress from ticks.
     private func readerTime(at _: Int) -> Double {
         if let poster { return poster.time }
+        if covered, let coveredTime { return coveredTime }
         return karaoke != nil || wordIntervals != nil ? playback.posterTime : playback.lyricPosition
     }
 
@@ -337,11 +341,11 @@ struct LoadedLyricsPanel: View {
 
         var active: Bool { self == .current || self == .synced }
 
-        func ink(karaoke: Bool) -> Color {
+        func ink(karaoke: Bool, poster: MVColors?) -> Color {
             switch self {
-            case .past: karaoke ? KaraokePalette.past : LyricsInk.past
-            case .current, .synced: karaoke ? .white : .primary
-            case .future: karaoke ? KaraokePalette.next : LyricsInk.future
+            case .past: poster?.sung.color ?? (karaoke ? KaraokePalette.past : LyricsInk.past)
+            case .current, .synced: poster?.ink.color ?? (karaoke ? .white : .primary)
+            case .future: poster?.muted.color ?? (karaoke ? KaraokePalette.next : LyricsInk.future)
             }
         }
     }
@@ -401,9 +405,13 @@ struct LoadedLyricsPanel: View {
     }
 
     private func posterReader(active: LyricLine?, width: CGFloat) -> some View {
-        lyricsViewport(active: active)
+        // Browsing, VoiceOver and an oversized line all use this same reader.
+        // Classic also carries a frame, but keeps its original navy card.
+        let colors = classicStage ? nil : poster?.inks.colors
+        return lyricsViewport(active: active)
             .frame(width: width)
-            .background(KaraokePalette.base, in: RoundedRectangle(cornerRadius: 16))
+            .background(colors?.ground.color ?? KaraokePalette.base, in: RoundedRectangle(cornerRadius: 16))
+            .environment(\.posterReaderColors, colors)
     }
 
     // Budget for the preview before laying out a single glyph on the poster.
@@ -422,9 +430,18 @@ struct LoadedLyricsPanel: View {
     private func pairStage(_ frame: PosterFrame, page: PosterPairPage, panes: LyricMVPanes?) -> some View {
         let item = playback.itemID
         let quiet = frame.cue.isQuiet
-        let changing = frame.exit != nil && !reduceMotion
+        let changing = frame.exit != nil && !posterReducedMotion
+        let pending = page.next.map { next in
+            PosterPairMeasure.Preparation(
+                canvas: .init(theme: frame.direction.theme, size: page.layout.size, viewport: posterViewport,
+                              bleed: posterBleed, scale: singingFloor / 18, panes: panes),
+                next: next.id, track: value, readings: frame.suggestions)
+        }
         return ZStack(alignment: .topLeading) {
             PosterPairView(frame: frame, page: page, track: value)
+                .task(id: pending, priority: .utility) {
+                    if let pending { await posterPair.prepare(pending) }
+                }
             if let line = page.current, let lyric = frame.cue.current, let target = page.layout.firstTarget {
                 let label = if !quiet {
                     Text("Now: \(lyric.accessibilityLabel)")
@@ -544,7 +561,17 @@ struct LoadedLyricsPanel: View {
         }
     }
 
+    // Classify the reader's actual row, not just the painted page: its scroll
+    // anchor can already be the next line during a rest. Keep burst rows in
+    // the same ink before, during and after their cue.
+    static func steadyPosterReader(_ poster: PosterFrame?, lineID: Int?, classic: Bool, reduced: Bool) -> Bool {
+        guard let poster, !classic else { return false }
+        return reduced || (poster.intervals?.still(lineID: lineID, rate: poster.rate) ?? poster.dense)
+    }
+
     private func lyricsViewport(active: LyricLine?) -> some View {
+        let reduced = reduceMotion || (!classicStage && poster?.dense == true) ||
+            Self.steadyPosterReader(poster, lineID: active?.id, classic: classicStage, reduced: posterReducedMotion)
         let eager = Self.canMeasureEagerly(value.lines)
         let readings = playback.readings.visibleSelection
         let cueHeight = measuredCue?.id == active?.id && measuredCue?.readings == readings ? measuredCue?.height : nil
@@ -569,11 +596,11 @@ struct LoadedLyricsPanel: View {
                                   tallHeight: tallHeight)
         // During a seek the scrubber may already show the proposed position;
         // wait for the player’s lyric clock before moving to the new row.
-        let seeking = playback.elapsed != playback.lyricPosition
+        let seeking = !playback.posterCanSample
         // Opening Karaoke is an explicit reveal. Do it once with VoiceOver or
         // Switch Control, then keep the reader still until Back to Now.
         let reveal = !manualReveal || (karaoke != nil && lastFollowTarget == nil)
-        let requested = isLaidOut && following && reading?.anchor(for: playback.itemID) == nil && !seeking && !userScrolling && reveal ? target : nil
+        let requested = !covered && isLaidOut && following && reading?.anchor(for: playback.itemID) == nil && !seeking && !userScrolling && reveal ? target : nil
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 ScrollView { lyricRows(active: active, eager: eager) }
@@ -599,7 +626,7 @@ struct LoadedLyricsPanel: View {
                         guard let request else { return }
                         let animate = request.advances(from: lastFollowTarget)
                         lastFollowTarget = request
-                        Self.scroll(proxy, to: request.id, anchor: request.anchor, animated: animate && !reduceMotion)
+                        Self.scroll(proxy, to: request.id, anchor: request.anchor, animated: animate && !reduced)
                     }
                     .onScrollPhaseChange { _, phase in
                         if phase == .interacting || phase == .decelerating {
@@ -728,11 +755,13 @@ struct LoadedLyricsPanel: View {
         let value: TrackLyrics
         var karaokeCue: KaraokeCue?
         let action: () -> Void
+        @Environment(\.posterReaderColors) private var posterColors
         @EnvironmentObject private var playback: PlaybackController
         @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
         var body: some View {
             let karaoke = karaokeCue != nil
+            let colors = karaoke ? posterColors : nil
             let item = playback.itemID
             Button {
                 guard item == playback.itemID else { return }
@@ -749,11 +778,11 @@ struct LoadedLyricsPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, karaoke ? 18 : 0)
                     .frame(maxWidth: karaoke ? nil : .infinity, minHeight: 44, alignment: .leading)
-                    .background(karaoke ? Color(WharfColor.hex(0x31394D)) : .clear, in: Capsule())
+                    .background(colors?.t2.color ?? (karaoke ? Color(WharfColor.hex(0x31394D)) : .clear), in: Capsule())
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(karaoke ? .white : LyricsInk.action)
+            .foregroundStyle(colors?.ink.color ?? (karaoke ? .white : LyricsInk.action))
             .accessibilityHint("Shows the current line without changing playback.")
             .frame(maxWidth: .infinity, minHeight: karaoke ? 52 : 44, alignment: karaoke ? .center : .leading)
         }
@@ -803,6 +832,11 @@ struct LoadedLyricsPanel: View {
         .frame(minHeight: viewportSize.height, alignment: .top)
         .padding(.top, edgeSpace - topInset)
         .background { wordClock.allowsHitTesting(false).accessibilityHidden(true) }
+        .onChange(of: covered, initial: true) { _, covered in
+            // Freeze only this offscreen reader, not playback or its clock.
+            // On return, readerTime immediately samples the current position.
+            coveredTime = covered ? playback.posterTime : nil
+        }
     }
 
     @ViewBuilder
@@ -814,14 +848,18 @@ struct LoadedLyricsPanel: View {
         let suggestions = playback.readings.suggestions(itemID: item, lyrics: value)
         let position = readerTime(at: wordSlot)
         let height = viewportSize.height
-        let fadeEdges = value.isSynced && !sharesPlayerScroll && following && !userScrolling && !manualReveal
-            && contrast != .increased && !dynamicTypeSize.isAccessibilitySize && height > 240
+        // Poster inks are proofed at full opacity, including past and future lines.
+        let fadeEdges = (poster == nil || classicStage) && value.isSynced && !sharesPlayerScroll
+            && following && !userScrolling && !manualReveal && contrast != .increased
+            && !dynamicTypeSize.isAccessibilitySize && height > 240
         // Wrap every row from its own complete occurrence map, including
         // before it becomes current. Only the ink follows the playhead.
         ForEach(value.lines.enumerated(), id: \.element.id) { index, line in
             let timing = value.timing(at: index)
             let role = emphasis(for: line, active: active, timing: timing, at: position)
-            let marks = role == .synced ? WordMarks(timing, at: position) : WordMarks()
+            let steady = following && !manualReveal && !userScrolling &&
+                Self.steadyPosterReader(poster, lineID: line.id, classic: classicStage, reduced: posterReducedMotion)
+            let marks = WordMarks(role == .synced ? timing : nil, at: position, steady: steady)
             let next = karaoke?.next?.id == line.id
             let floor: Double = sideways ? 0 : 0.16
             let depth: CGFloat = fadeEdges && !role.active && !next ? min(height * 0.18, karaoke == nil ? 42 : 90) : 0
@@ -870,9 +908,15 @@ struct LoadedLyricsPanel: View {
         private(set) var singing: NSRange?
         private(set) var sung: [NSRange] = []
 
+        private(set) var steady = false
+        private(set) var wordOnly = false
+
         init() {}
 
-        init(_ timing: SyncedLyricsStore.LineTiming?, at position: Double) {
+        init(_ timing: SyncedLyricsStore.LineTiming?, at position: Double, steady: Bool = false) {
+            self.steady = steady
+            // A rest inside a word-timed line is not a line-only cue.
+            wordOnly = steady && timing?.words.isEmpty == false
             guard let timing, position.isFinite, timing.start <= position, position < timing.end else { return }
             for word in timing.words {
                 guard word.start <= position else { break }
@@ -881,7 +925,7 @@ struct LoadedLyricsPanel: View {
                     singing = range
                     break
                 }
-                sung.append(range)
+                if !steady { sung.append(range) }
             }
         }
     }
@@ -984,6 +1028,7 @@ struct LoadedLyricsPanel: View {
         let timed: Bool
         let karaoke: Bool
         let selectable: Bool
+        @Environment(\.posterReaderColors) private var posterColors
         @ScaledMetric(relativeTo: .title3) private var normalSize: CGFloat = 20
         @ScaledMetric(relativeTo: .title) private var karaokeSize: CGFloat = 31
 
@@ -992,14 +1037,15 @@ struct LoadedLyricsPanel: View {
 
         var body: some View {
             let size = karaoke ? karaokeSize : normalSize
-            let accent = karaoke ? KaraokePalette.accent : LyricsInk.singing
-            let ink: Color = timed ? role.ink(karaoke: karaoke) : (karaoke ? .white : .primary)
+            let colors = karaoke ? posterColors : nil
+            let accent = colors?.sig.color ?? (karaoke ? KaraokePalette.accent : LyricsInk.singing)
+            let ink = (marks.steady ? .current : (timed ? role : .current)).ink(karaoke: karaoke, poster: colors)
             let weight: UIFont.Weight = karaoke ? .medium : .regular
             let room = Self.readingRoom(size) // LyricRubyText's reading ascent
             let lineHeight = UIFont.systemFont(ofSize: size, weight: weight).lineHeight
             HStack(alignment: .top, spacing: karaoke ? 13 : 8) {
                 Capsule()
-                    .fill(role.active ? accent : Color.clear)
+                    .fill(role.active && !marks.wordOnly ? accent : Color.clear)
                     .frame(width: karaoke ? 4 : 3, height: size)
                     .padding(.top, LyricRubyText.Reader.ruleSpace + room + (lineHeight - size) / 2)
                     .accessibilityHidden(true)
@@ -1007,7 +1053,7 @@ struct LoadedLyricsPanel: View {
                 // Only the ink and rules change, never the font metrics.
                 LyricRubyText(line: lyric, range: marks.singing, ink: ink, weight: weight,
                               selectable: selectable, scaledFontSize: size, karaoke: karaoke, sung: marks.sung,
-                              wrapWords: wrapWords)
+                              wrapWords: wrapWords, ruleOnly: marks.wordOnly)
                     .allowsHitTesting(selectable)
                     .accessibilityHidden(true)
                     // Center the base, not the combined ruby rectangle. Reserve the

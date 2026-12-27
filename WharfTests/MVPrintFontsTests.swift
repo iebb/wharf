@@ -72,6 +72,23 @@ import UIKit
         return value.doubleValue
     }
 
+    @Test func sleeveKeepsTheTextCutWhenMeasuredAtDisplaySizes() throws {
+        let optical = NSNumber(value: 0x6f70737a)
+        for size: CGFloat in [27, 73, PosterPairText.em] {
+            let pair = PosterPairFaces.pair(style: 19, content: "playing", size: size)
+            for (font, expected) in [(pair.regular, 400.0), (pair.live, 700.0)] {
+                let face = font as CTFont
+                let axes = try #require(CTFontCopyVariationAxes(face) as? [[String: Any]])
+                let axis = try #require(axes.first { ($0[kCTFontVariationAxisIdentifierKey as String] as? NSNumber) == optical })
+                let values = CTFontCopyVariation(face) as? [NSNumber: NSNumber]
+                let value = try #require(values?[optical] ?? axis[kCTFontVariationAxisDefaultValueKey as String] as? NSNumber)
+                #expect(abs(value.doubleValue - 11) < 0.01, "Sleeve opsz at \(size): \(value)")
+                let actual = try weight(of: font)
+                #expect(abs(actual - expected) < 0.5)
+            }
+        }
+    }
+
     @Test func allPosterPairsUseTheirOfflineCutsAndNotices() throws {
         let noticeURL = try #require(Bundle.main.url(forResource: "Poster-Licences", withExtension: "txt"))
         let notices = try String(contentsOf: noticeURL, encoding: .utf8)
@@ -98,7 +115,7 @@ import UIKit
             (15, kaku, .variable("Inter-Regular", 300, 600)),
             (16, maru, .variable("Nunito-ExtraLight", 400, 700)),
             (17, plus, .files("IBMPlexMono-Regular", "IBMPlexMono-SemiBold")),
-            (18, sans, .variable("Overpass-Regular", 400, 700)),
+            (18, maru, .variable("Overpass-Regular", 400, 700)),
             (19, mincho, .variable("BodoniModa-Regular", 400, 700)),
             (20, .variable("MPLUS1-Thin", 500, 600), .variable("Outfit-Thin", 400, 600)),
             (21, kaku, .variable("Manrope-ExtraLight", 400, 700)),

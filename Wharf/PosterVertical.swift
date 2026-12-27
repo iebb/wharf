@@ -55,10 +55,16 @@ import UIKit
 
     struct Letter {
         let plain, bold: PosterPairText.Glyphs
-        let frame: CGRect
+        private(set) var frame: CGRect
         let turn: Bool
         let offset: CGPoint
         let size: CGFloat
+
+        func shifted(x: CGFloat, y: CGFloat) -> Self {
+            var copy = self
+            copy.frame = frame.offsetBy(dx: x, dy: y)
+            return copy
+        }
 
         /// Use the same nominal centre for both cuts. A small kana sits high
         /// and to the right; a stop goes in the upper right of its square.
@@ -94,6 +100,7 @@ import UIKit
     let nextCount: Int
     let firstTimed: Bool
     let gridShift: CGFloat
+    let grid: Grid?
 
     /// Measures below use the em of their own line. Refit if the absolute
     /// minimum for readings becomes binding as the type gets smaller.
@@ -116,16 +123,19 @@ import UIKit
         let line: Line
         let style: Style
         let groups: [Group]
+        let pitch: CGFloat
         var tallest: CGFloat { groups.map(\.height).max() ?? 0 }
         var rail: CGFloat { groups.map(\.rail).max() ?? 0 }
 
-        init(_ line: Line, style: Style, rubyMin: CGFloat) {
+        init(_ line: Line, style: Style, rubyMin: CGFloat, grid: Grid? = nil) {
             self.line = line
             self.style = style
+            let pitch = grid.map { $0.square / $0.typeSize } ?? style.pitch
+            self.pitch = pitch
             // On ruled paper a separator leaves whole empty squares. On an
             // unruled column keep the exact source gap, including half spaces.
             func gap(_ value: CGFloat) -> CGFloat {
-                style == .manuscript ? ceil(value - 0.001) * style.pitch : value
+                style == .manuscript ? ceil(value - 0.001) * pitch : value
             }
             groups = line.text.words.map { word in
                 var y: CGFloat = 0, previous: CGFloat = 0, rail: CGFloat = 0, depth: CGFloat = 0
@@ -133,7 +143,7 @@ import UIKit
                 for part in word.parts {
                     if !segments.isEmpty { y += gap(max(0, part.x - previous)) }
                     previous = part.x + part.width
-                    let height = CGFloat(part.plain.text.count) * style.pitch
+                    let height = CGFloat(part.plain.text.count) * pitch
                     let n = CGFloat(part.note?.text.count ?? 0)
                     let ruby = n > 0 ? max(rubyMin, min(0.4, height * 1.3 / n)) : 0
                     let step = n > 0 ? max(1.02 * ruby, min(1.6 * ruby, height * 0.8 / n)) : 0
@@ -146,7 +156,7 @@ import UIKit
                     y += height
                 }
                 var height = max(y, depth)
-                if style == .manuscript && depth > y { height = ceil(depth / style.pitch) * style.pitch }
+                if style == .manuscript && depth > y { height = ceil(depth / pitch) * pitch }
                 return Group(word: word, segments: segments, height: height, rail: rail, gap: gap(word.gap))
             }
         }
@@ -158,7 +168,7 @@ import UIKit
             let parts = group.segments.map { segment in
                 let p = segment.part
                 let base = CGRect(x: x, y: y + segment.top * size, width: size, height: segment.height * size)
-                let pitch = style.pitch * size
+                let pitch = self.pitch * size
                 let letters = p.plain.text.enumerated().map { i, ch in
                     let rect = CGRect(x: x, y: base.minY + CGFloat(i) * pitch, width: size, height: pitch)
                     return Letter(ch, plain: p.plain, bold: p.bold, frame: rect)
@@ -191,6 +201,20 @@ import UIKit
         let plans: [Plan]
         let stacked: Bool
         let score: CGFloat
+    }
+
+    init(grid: Grid, columns: [Column], first: PosterPairText?, next: PosterPairText?) {
+        style = .manuscript
+        self.grid = grid
+        self.columns = columns
+        gridShift = 0
+        book = false
+        firstBox = grid.box
+        nextBox = grid.footer
+        firstTimed = first?.timed == true
+        nextCount = next?.words.count ?? 0
+        firstTarget = first == nil ? nil : grid.box
+        nextTarget = next == nil ? nil : grid.footer
     }
 
     init?(first: PosterPairText?, next: PosterPairText?, theme: Int, firstBox: CGRect, nextBox: CGRect?,
@@ -235,6 +259,7 @@ import UIKit
         let columns = style == .noren ? Self.hang(fit, book: split) : Self.printColumns(fit, book: split)
         guard !columns.isEmpty else { return nil }
         self.style = style
+        grid = nil
         self.columns = columns
         self.firstBox = firstBox
         self.nextBox = nextBox ?? firstBox

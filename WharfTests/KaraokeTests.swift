@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftUI
 import Testing
@@ -6,6 +7,85 @@ import UIKit
 
 @Suite(.timeLimit(.minutes(1)))
 struct KaraokeTests {
+    @Test @MainActor func firstPosterLayoutUsesTheCurrentBurstEvenBeforeCompilation() throws {
+        typealias Key = KaraokeView.ScoreKey
+        let rows = """
+        [00:08]<00:08>Blue<00:08.10>
+        [00:08.60]<00:08.60>Blue<00:08.70>
+        [00:09]<00:09>Blue<00:09.10>
+        [00:09.70]<00:09.70>Blue<00:09.80>
+        """
+        let item = UUID()
+        let burst = Key(item: item, track: TrackLyrics(contents: rows, source: "Fixture"))
+        // Identical displayed text and line starts, but different word timings.
+        let revised = rows.replacingOccurrences(of: "<00:08.70>", with: "<00:09>")
+        let before = Key(item: item, track: TrackLyrics(contents: revised, source: "Fixture"))
+        let id = try #require(KaraokeCue(burst.track, at: 8.62, ended: false).current?.id)
+        let old = PosterIntervals(before.track)
+        #expect(old.isolatedDash(lineID: id, rate: 2) == nil)
+        for previous: Key? in [nil, before, Key(item: UUID(), track: before.track), burst] {
+            let cached = previous == nil ? PosterIntervals() : PosterIntervals(previous?.track)
+            let map = Key.intervals(for: burst, cachedFor: previous, cached: cached)
+            #expect(map.still(lineID: id, rate: 2))
+            #expect(map.isolatedDash(lineID: id, rate: 2)?.index == 1)
+            #expect(map.slot(at: 8.69) < map.slot(at: 8.70))
+        }
+        let fresh = PosterIntervals(burst.track)
+        #expect(Key.intervals(for: nil, cachedFor: burst, cached: fresh).playerBoundaries.isEmpty)
+        #expect(Key.intervals(for: before, cachedFor: burst, cached: fresh).isolatedDash(lineID: id, rate: 2) == nil)
+    }
+
+    @Test @MainActor func rapidFallbackKeepsOnlyTheLiveRuleThroughRestsAndSeeks() throws {
+        let track = TrackLyrics(contents: """
+        [00:01]<00:01>ים<00:01.10> <00:01.20>ים<00:01.30>
+        [00:01.40]רוח
+        [00:08]אור
+        """, source: "Fixture")
+        let live = KaraokeCue(track, at: 1.21, ended: false)
+        let score = LyricMVScore(track: track)
+        let direction = score.direction(at: 1.21).themed(9, beat: score.beat(at: 1.21))
+        let inks = LyricMVInks(palette: .fallback, scene: direction.scene, beat: direction.beat, theme: 9)
+        var frame = PosterFrame.projected(track: track, live: live, at: 1.21, direction: direction, picture: nil,
+                                          inks: inks, exit: nil, quiet: nil, suggestions: [:], itemID: nil)
+        frame.intervals = PosterIntervals(track)
+        frame.rate = 2
+        let active = try #require(live.current)
+        let last = try #require(track.lines.last)
+        typealias Panel = LoadedLyricsPanel
+        #expect(Panel.steadyPosterReader(frame, lineID: active.id, classic: false, reduced: false))
+        #expect(!Panel.steadyPosterReader(frame, lineID: last.id, classic: false, reduced: false))
+        #expect(Panel.steadyPosterReader(frame, lineID: last.id, classic: false, reduced: true))
+        #expect(!Panel.steadyPosterReader(frame, lineID: active.id, classic: true, reduced: true))
+        #expect(!Panel.steadyPosterReader(nil, lineID: active.id, classic: false, reduced: true))
+        #expect(!Panel.WordMarks(nil, at: 1.4, steady: true).wordOnly)
+        let first = NSRange(location: 0, length: 2)
+        let second = NSRange(location: 3, length: 2)
+        let line = LyricWordText("ים ים", showsReadings: true)
+        let timing = SyncedLyricsStore.LineTiming(start: 1, end: 1.4, words: [
+            .init(location: 0, length: 2, start: 1, end: 1.1),
+            .init(location: 3, length: 2, start: 1.2, end: 1.3)])
+        let checks: [(Double, NSRange?)] = [(1, first), (1.1, nil), (1.2, second), (1.3, nil), (1.01, first)]
+        for (time, expected) in checks {
+            let marks = Panel.WordMarks(timing, at: time, steady: true)
+            #expect(marks.wordOnly && marks.singing == expected && marks.sung.isEmpty)
+            let row = LyricRubyText(line: line, range: marks.singing, ink: .white, weight: .medium,
+                                    selectable: true, karaoke: true, sung: [first], ruleOnly: marks.wordOnly)
+            #expect(row.inkRules.isEmpty)
+            #expect(row.rules.map(\.source) == [expected].compactMap { $0 })
+        }
+        #expect(Panel.WordMarks(timing, at: 1.2).sung == [first])
+    }
+
+    @Test func wordBoundaryRequestsDoNotDuplicateSharedStartsOrFireInsideRests() {
+        let track = TrackLyrics(contents: "[00:01]<00:01>Go <00:01.20>Go<00:01.35>\n[00:02]Blue", source: "Fixture")
+        let clock = PosterIntervals(track)
+        let wakes = clock.playerBoundaries.map { $0.timeValue.seconds }
+        #expect(wakes == [1, 1.2, 1.35, 2])
+        #expect(clock.slot(at: Double(1.2).nextDown) < clock.slot(at: 1.2))
+        #expect(clock.slot(at: 1.35) == clock.slot(at: 1.99))
+        #expect(PosterIntervals().playerBoundaries.isEmpty)
+    }
+
     @Test func skippedItemNeverInheritsTheOutgoingLyricsOrAnUnrelatedOfflineDocument() {
         let first = TrackLyrics(contents: "[00:00]One", source: "Song file")
         let second = TrackLyrics(contents: "Two", source: "Song file")
@@ -127,6 +207,69 @@ struct KaraokeTests {
                 #expect(measured == CGSize(width: 44, height: 44))
             }
         }
+    }
+
+    @Test @MainActor func posterLargeTitleKeepsTwoLinesWithoutSpendingTheLyricReservation() {
+        let cover = UIImage(systemName: "circle.fill")
+        func height(_ artwork: UIImage?, poster: Bool) -> CGFloat {
+            let title = KaraokeHeaderTitle(title: "Harbor Line", artist: "June Ferry", artwork: artwork,
+                                           compact: false, muted: .gray, accessibilityPoster: poster)
+            let host = UIHostingController(rootView: title.dynamicTypeSize(.accessibility5))
+            return host.sizeThatFits(in: CGSize(width: 192, height: 400)).height
+        }
+        let compact = height(cover, poster: true)
+        #expect(compact >= 44 && compact < 67)
+        #expect(compact == height(nil, poster: true))
+        #expect(compact < height(cover, poster: false))
+    }
+
+    @Test @MainActor func unverifiedArtworkCannotRepaintAPresentedPoster() {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let playback = PlaybackController(model: model)
+        let foreign = UIImage(systemName: "circle.fill")
+        let warm = LyricMVPalette(base: .paper, swatches: [.dark, .dark, .paper])
+        playback.holdPosterPalette(.fallback, for: playback.itemID, picture: foreign)
+        playback.holdPosterPalette(warm, for: playback.itemID, picture: foreign)
+        #expect(playback.posterPalette == .fallback && playback.posterPicture == nil)
+        #expect(warm.retainingGround(of: .fallback).colors.ground == LyricMVPalette.fallback.colors.ground)
+        #expect(LyricMVPalette.fallback.retainingGround(of: warm).colors.ground == warm.colors.ground)
+    }
+
+    @Test @MainActor func clearedTelegramPosterRejectsLatePicturesAcrossStyleChangesButKeepsSongArtwork() throws {
+        let suite = "KaraokeTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var deck = LyricMVThemeDeck(defaults: defaults)
+        let item = UUID(), generation = UUID()
+        let listen = deck.load(itemID: item)
+        deck.draw(.presentation, listen: listen, activeListen: listen)
+        let thumbnail = UIImage(), embedded = UIImage()
+        func cover(_ image: UIImage) -> PosterCover {
+            PosterCover(key: PosterCoverKey(item: item, artwork: image), palette: .fallback, picture: image)
+        }
+        let cached = PlaybackController.PosterPicture(cover: cover(thumbnail), source: .telegramThumbnail(generation))
+        let song = PlaybackController.PosterPicture(cover: cover(embedded), source: .artwork)
+        var held = cached.eligible(for: item, telegramGeneration: generation)
+        #expect(held?.cover.picture === thumbnail)
+        #expect(held?.eligible(for: UUID(), telegramGeneration: generation) == nil)
+
+        // Clearing revokes the held thumbnail even if the song's artwork is now live.
+        held = held?.eligible(for: item, telegramGeneration: nil)
+        #expect(held == nil)
+        #expect(cached.eligible(for: item, telegramGeneration: nil) == nil)
+        #expect(song.eligible(for: item, telegramGeneration: nil)?.cover.picture === embedded)
+
+        let previous = deck.theme
+        deck.draw(.change, listen: listen, activeListen: listen)
+        #expect(deck.theme != previous)
+        // A late preparation from before the clear cannot enter either style,
+        // even if a new generation has since been granted for this item.
+        #expect(cached.eligible(for: item, telegramGeneration: nil) == nil)
+        let next = UUID()
+        #expect(cached.eligible(for: item, telegramGeneration: next) == nil)
+        #expect(song.eligible(for: item, telegramGeneration: next)?.cover.picture === embedded)
     }
 
     @Test @MainActor func longHeaderDropsCoverThenShortensWithoutAddingRows() {

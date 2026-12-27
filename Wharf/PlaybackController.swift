@@ -142,7 +142,17 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isPlaying = false
     @Published private(set) var isBuffering = false
-    @Published private(set) var elapsed: Double = 0
+    // A tick updates only views that actually displayed this position. In
+    // particular, don't invalidate the whole player and the covered lyrics
+    // document at every original line boundary. Poster uses AV time directly.
+    @MainActor @Observable fileprivate final class Progress {
+        var position: Double = 0
+    }
+    private let progress = Progress()
+    private(set) var elapsed: Double {
+        get { progress.position }
+        set { progress.position = newValue }
+    }
     @Published private(set) var duration: Double?
     @Published private(set) var seekable = false
     @Published private(set) var embeddedTitle: String?
@@ -152,10 +162,13 @@ final class PlaybackController: ObservableObject {
         didSet {
             nowPlayingArtworkScope?.retire()
             nowPlayingArtworkScope = nil
+            preparePosterCover()
         }
     }
     @Published private(set) var hasVideo = false
     @Published private(set) var multipleRoutes = false
+    // A rapid switch away and back can be coalesced into one view update.
+    private(set) var posterRateEpoch: UInt64 = 0
     @Published private(set) var rate: Float = 1
 
     @Published private(set) var backgroundAudioEnabled = false
@@ -232,8 +245,10 @@ final class PlaybackController: ObservableObject {
     private var cueBoundary: (time: Double, token: Any)?
     private var filteredCue: (boundary: Double?, words: LyricActivityFrame.Words)?
     private(set) var lyricSeekEpoch: UInt64 = 0
-    private var lyricSeek: (id: UUID, previous: Double)?
-    private(set) var lyricsAtEnd = false
+    // Start/end must still redraw even if a seek lands at exactly the same
+    // position. The progress value alone cannot announce that transition.
+    @Published private var lyricSeek: (id: UUID, previous: Double)?
+    @Published private(set) var lyricsAtEnd = false
     private var lyricProtectionCheck: Task<Void, Never>?
     private var telegramPermissions: AnyCancellable?
     @Published private var mayDisplayOutside = false
@@ -242,6 +257,71 @@ final class PlaybackController: ObservableObject {
     private(set) var posterListenID = UUID()
     @Published private var posterDeck = LyricMVThemeDeck()
     var posterTheme: Int { posterDeck.theme }
+
+    // Prep off the playhead. Only a bounded still is held and never written to
+    // disk. Losing access to the original must also remove its derived image.
+    private var posterPreparation: Task<Void, Never>?
+    private(set) var posterPalette: LyricMVPalette?
+
+    // Capture provenance before preparing the still. Embedded artwork can replace
+    // the live thumbnail without changing the source of an already frozen picture.
+    struct PosterPicture {
+        enum Source { case artwork, telegramThumbnail(UUID) }
+        let cover: PosterCover
+        let source: Source
+
+        func eligible(for item: UUID, telegramGeneration: UUID?) -> Self? {
+            guard cover.key.item == item else { return nil }
+            if case .telegramThumbnail(let generation) = source, generation != telegramGeneration { return nil }
+            return self
+        }
+    }
+    private var preparedPoster: PosterPicture?
+    private var frozenPosterPicture: PosterPicture?
+    private func eligiblePoster(_ picture: PosterPicture?) -> PosterPicture? {
+        picture?.eligible(for: itemID, telegramGeneration: telegramImageGeneration)
+    }
+    var preparedPosterCover: PosterCover? { eligiblePoster(preparedPoster)?.cover }
+    var posterPicture: UIImage? { eligiblePoster(frozenPosterPicture)?.cover.picture }
+
+    private func preparePosterCover() {
+        posterPreparation?.cancel()
+        preparedPoster = nil
+        guard let artwork, let cg = artwork.cgImage else {
+            frozenPosterPicture = nil
+            return
+        }
+        guard posterPalette == nil else { return }
+        let source: PosterPicture.Source
+        if usingTelegramThumbnail {
+            guard let telegramImageGeneration else { return }
+            source = .telegramThumbnail(telegramImageGeneration)
+        } else {
+            source = .artwork
+        }
+        let key = PosterCoverKey(item: itemID, artwork: artwork)
+        posterPreparation = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let palette = await PosterCover.resolve(cg, orientation: artwork.imageOrientation)
+            guard !Task.isCancelled, palette != .fallback,
+                  let picture = await artwork.byPreparingThumbnail(ofSize: CGSize(width: 640, height: 640)),
+                  !Task.isCancelled, let self, posterPalette == nil,
+                  key == PosterCoverKey(item: itemID, artwork: self.artwork) else { return }
+            let cover = PosterCover(key: key, palette: palette, picture: picture)
+            preparedPoster = eligiblePoster(PosterPicture(cover: cover, source: source))
+        }
+    }
+
+    func holdPosterPalette(_ entry: LyricMVPalette, for item: UUID, picture: UIImage? = nil) {
+        guard item == itemID, posterPalette == nil else { return }
+        posterPreparation?.cancel()
+        posterPalette = entry
+        if let picture, let prepared = eligiblePoster(preparedPoster), prepared.cover.picture === picture,
+           prepared.cover.key == PosterCoverKey(item: item, artwork: artwork) {
+            frozenPosterPicture = prepared
+        }
+        preparedPoster = nil
+    }
 
     // Karaoke uses the reader's saved timing, not just the original cues
     // available for export. Pausing does not revoke a presentation.
@@ -377,7 +457,12 @@ final class PlaybackController: ObservableObject {
         })
         tokens.append(center.addObserver(forName: .wharfTelegramImagesCleared, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.telegramLogin != nil else { return }
+                guard let self else { return }
+                if let frozen = self.frozenPosterPicture, frozen.eligible(for: self.itemID, telegramGeneration: nil) == nil {
+                    self.objectWillChange.send()
+                    self.frozenPosterPicture = nil
+                }
+                guard self.telegramLogin != nil else { return }
                 self.telegramImageGeneration = nil
                 if self.usingTelegramThumbnail {
                     self.usingTelegramThumbnail = false
@@ -802,8 +887,11 @@ final class PlaybackController: ObservableObject {
         capture?.interruptRefill()
         let target = max(0, min(seconds, duration ?? seconds))
         let request = UUID()
+        // Hold the actual last sampled word, not an older published tick,
+        // while the player resolves a seek. A second pending seek reuses it.
+        let previous = posterTime
         lyricSeekEpoch &+= 1
-        lyricSeek = (request, lyricPosition)
+        lyricSeek = (request, previous)
         // A slow seek (including an interruption during a remote seek) must
         // not keep the outgoing lyric on the Lock Screen.
         liveLyrics.clearForTransition()
@@ -828,7 +916,10 @@ final class PlaybackController: ObservableObject {
 
     func setRate(_ value: Float) {
         // Even two speed changes between polls invalidate the listening span.
-        if value != rate { capture?.interruptRefill() }
+        if value != rate {
+            posterRateEpoch &+= 1
+            capture?.interruptRefill()
+        }
         rate = value
         player.defaultRate = value
         if transportIntent.playing && canPause { player.rate = value }
@@ -837,6 +928,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func close() {
+        posterPalette = nil
         liveLyrics.stop()
         endHistory()
         historyQueue = [:]
@@ -920,6 +1012,7 @@ final class PlaybackController: ObservableObject {
         endHistory()
         localVersion = nil
         let id = UUID()
+        if continuingListen == nil || continuingListen != posterListenID { posterPalette = nil }
         itemID = id
         posterListenID = posterDeck.load(itemID: id, continuingListen: continuingListen)
         lyrics.cancel()

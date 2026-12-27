@@ -21,18 +21,23 @@ struct MVChangeTests {
     }
 
     /// Use the same projection as the painted stage, leaving Karaoke's live
-    /// selection separate. Give the two controls bands distinguishable inks.
+    /// selection separate. Give the outgoing layer distinct ink so any
+    /// midpoint swap in the control band is detectable.
     private func sample(_ track: TrackLyrics, at time: Double, theme: Int = 10, reduced: Bool = false,
-                        ended: Bool = false) -> (live: KaraokeCue, frame: PosterFrame) {
-        let projection = PosterIntervals(track).projection(at: time, theme: theme, reduced: reduced, ended: ended)
+                        ended: Bool = false, rate: Double = 1) -> (live: KaraokeCue, frame: PosterFrame) {
+        let intervals = PosterIntervals(track)
+        let projection = intervals.projection(at: time, theme: theme, reduced: reduced, ended: ended, rate: rate)
         let live = KaraokeCue(track, at: time, ended: ended)
         let direction = LyricMVDirection(scene: .quiet, mirrored: false, entryMotion: false, theme: theme)
         let inks = LyricMVInks(palette: .fallback, theme: theme)
         let previous = LyricMVInks(palette: .fallback, highContrast: true, theme: theme)
-        // Match KaraokeView: the same quiet page, but no outgoing layer for Reduce Motion.
+        // Match KaraokeView: neither accessibility setting needs an outgoing layer.
         let exit = reduced ? nil : projection.change.map { PosterExit(change: $0, direction: direction, inks: previous) }
-        let frame = PosterFrame.projected(track: track, live: live, at: time, direction: direction, picture: nil,
+        var frame = PosterFrame.projected(track: track, live: live, at: time, direction: direction, picture: nil,
                                           inks: inks, exit: exit, quiet: projection.quiet, suggestions: [:], itemID: nil)
+        frame.rate = rate
+        frame.intervals = intervals
+        frame.dense = intervals.still(lineID: projection.quiet?.current.id ?? live.current?.id, rate: rate)
         return (live, frame)
     }
 
@@ -106,9 +111,11 @@ struct MVChangeTests {
         ])
         let old = sample(track, at: 5.8.nextDown).frame
         #expect(old.exit == nil && old.cue.pop?.text.source == "jetty")
-        let start = 6.1 - 0.20
-        for time in [5.8, start.nextDown] {
-            let (live, held) = sample(track, at: time)
+        // The same saved gap is 240 ms at 1.25×. Hold both seek targets
+        // right up to the cue rather than rushing a move through that gap.
+        let start = 5.8
+        for time in [start, 5.95, 6.1.nextDown] {
+            let (live, held) = sample(track, at: time, rate: 1.25)
             #expect(live.current == nil && live.highlight == nil && held.exit == nil)
             #expect(held.cue.isQuiet && held.cue.pop == nil && held.cue.spans == old.cue.spans)
             #expect(held.cue.current?.source == "Past the last jetty" && held.cue.spans.last?.end == 5.8)
@@ -116,7 +123,8 @@ struct MVChangeTests {
             #expect(actions.line?.id == 9 && actions.band?.id == 4 && !actions.selected)
         }
         let event = try #require(sample(track, at: start).frame.exit?.change)
-        #expect(event.start == start && abs(event.duration - 0.20) < 1e-10)
+        #expect(event.start == start && abs(event.duration - 0.30) < 1e-10 && event.end == 6.1)
+        #expect(event.fraction(at: start) == 0 && event.eased(at: start) == 0)
         let half = event.start + event.duration / 2
         let onset = sample(track, at: 6.1)
         for time in [event.start, half.nextDown, half, 6.1.nextDown, 5.93] {
@@ -131,7 +139,7 @@ struct MVChangeTests {
             let stage = frame.stage(for: live)
             #expect(!stage.selected && stage.line?.time == 6.1)
             #expect(frame.holdsBand == (time < half))
-            #expect(frame.band == (time < half ? exit.inks : frame.inks))
+            #expect(frame.band == frame.inks)
             #expect(stage.band == nil)
         }
         #expect(event.fraction(at: 6.1) == 1)
@@ -140,6 +148,11 @@ struct MVChangeTests {
         let hit = try #require(onset.frame.cue.pop)
         #expect(hit.id.lineID == 4 && hit.text.source == "Flicker," && hit.elapsed == 0)
         #expect(hit.range == NSRange(location: 0, length: 8) && hit.start == 6.1 && hit.end == 6.56)
+        for rate in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+            let (live, frame) = sample(track, at: 6.1, rate: rate)
+            #expect(frame.exit == nil && frame.cue.pop?.id == hit.id && frame.cue.pop?.elapsed == 0)
+            #expect(frame.stage(for: live).selected && live.highlight?.sequence == 4)
+        }
         #expect(sample(track, at: 6.56.nextDown).frame.cue.pop?.id == hit.id)
         #expect(sample(track, at: 6.56).frame.cue.pop?.range == NSRange(location: 9, length: 8))
         #expect(sample(track, at: 6.1).frame.cue.pop?.id == hit.id)
@@ -155,7 +168,7 @@ struct MVChangeTests {
         #expect(sample(track, at: 5.93).frame.exit?.change == event)
     }
 
-    @Test func savedGapsAloneBoundChangesEvenOnFastRepeatedLines() async throws {
+    @Test func sparseApproachToFastRepeatedLinesDoesNotSlideEvenAcrossALongGap() async throws {
         let starts = [1.0, 4.0, 4.41, 4.669, 4.769]
         let ends = [2.0, 4.25, 4.51, 4.769, 4.9]
         let rows = starts.indices.map { Store.Line(sequence: 90 - $0, text: "Tin cup", time: starts[$0]) }
@@ -168,42 +181,96 @@ struct MVChangeTests {
         }
         let track = try await aligned(rows, timing)
         let intervals = PosterIntervals(track)
+        // Independent rolling window in real seconds. Count across rows,
+        // including those BEFORE the fifth onset, without rounding to ticks.
+        for rate in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+            var words: [(row: Int, time: Double)] = []
+            for i in timing.indices {
+                let line = try #require(timing[i])
+                for word in line.words { words.append((i, word.start / rate)) }
+            }
+            var dense = Set<Int>()
+            for first in words {
+                let window = words.filter { $0.time >= first.time && $0.time <= first.time + 1 }
+                if window.count >= 5 { dense.formUnion(window.map { $0.row }) }
+            }
+            for i in starts.indices {
+                let id = track.lines[i].id
+                #expect(intervals.dense(lineID: id, rate: rate) == dense.contains(i))
+                #expect(intervals.rapid(lineID: id, rate: rate) == (i != 0))
+            }
+        }
         for theme in 1...24 {
             for reduced in [false, true] {
-                func change(_ time: Double) -> PosterChange? {
-                    intervals.change(at: time, theme: theme, reduced: reduced)
-                }
                 func marker(_ time: Double) -> Int {
                     intervals.marker(at: time, theme: theme, reduced: reduced)
                 }
-                // No intro, no change during a word, a 159 ms gap, or a direct join.
-                for time in [0.99, 1, 1.5, 2, 4, 4.0625, 4.41, 4.51, 4.669.nextDown, 4.669, 4.769.nextDown, 4.769] {
-                    #expect(change(time) == nil)
+                // No intro, long-gap slide into the burst, 160 or 159 ms
+                // transition, or motion over a direct join.
+                for time in [0.99, 1, 1.5, 2, 2.25, 3.8, 4.0.nextDown, 4, 4.0625, 4.25, 4.33, 4.41.nextDown,
+                             4.41, 4.51, 4.669.nextDown, 4.669, 4.769.nextDown, 4.769] {
+                    #expect(intervals.change(at: time, theme: theme, reduced: reduced) == nil)
                 }
-                for (start, end) in [(4.0 - 0.20, 4.0), (4.25, 4.41)] {
-                    let event = try #require(change(start), "Theme \(theme), reduced \(reduced)")
-                    #expect(event.start == start && event.duration == end - start)
-                    #expect(change(start.nextDown) == nil && event.fraction(at: start) == 0)
-                    #expect(abs(event.fraction(at: start + event.duration / 4) - 0.25) < 1e-10)
-                    let half = start + event.duration / 2
-                    #expect(marker(start.nextDown) != marker(start) && marker(half.nextDown) != marker(half))
-                    #expect(change(end.nextDown) == event && change(end) == nil && event.fraction(at: end) == 1)
-                    #expect(marker(end.nextDown) != marker(end))
-                }
+                #expect(marker(2.3) == marker(4.0.nextDown))
+                for edge in starts + ends + [4.0625] { #expect(marker(edge.nextDown) != marker(edge)) }
             }
         }
         // The first line's timing outlasts its final word. The second line's
         // first attack is delayed; neither offset moves the actual onset.
         let (live, rest) = sample(track, at: 2)
         #expect(live.current != nil && rest.cue.isQuiet && !rest.stage(for: live).selected)
+        #expect(rest.stage(for: live).line?.id == 90 && rest.stage(for: live).band?.id == 89)
         #expect(sample(track, at: 2.3).frame.cue.quietPage == rest.cue.quietPage)
+        #expect(sample(track, at: 4.0.nextDown).frame.cue.quietPage == rest.cue.quietPage)
         #expect(sample(track, at: 4.0625.nextDown).frame.cue.pop == nil)
         #expect(sample(track, at: 4.0625).frame.cue.pop?.elapsed == 0)
-        for start in starts.dropFirst(2) {
-            let frame = sample(track, at: start).frame
+        for i in starts.indices.dropFirst(2) {
+            let (live, frame) = sample(track, at: starts[i])
             #expect(frame.exit == nil && frame.cue.pop?.range == NSRange(location: 0, length: 3))
+            #expect(frame.cue.pop?.elapsed == 0 && frame.cue.pop?.id.lineID == 90 - i)
+            #expect(frame.stage(for: live).selected && frame.stage(for: live).line?.id == 90 - i)
         }
         #expect(PosterIntervals(track.asOriginal).change(at: 3.9, theme: 10, reduced: false) == nil)
+    }
+
+    @Test(arguments: [12, 23]) func incomingDensityProtectsTheFirstOnsetBeforeTheLineBreak(_ theme: Int) throws {
+        // The five starts span exactly [3.50, 4.50] in track time. Neither
+        // row alone is dense; both starts are well clear of the no-slide rule.
+        let track = TrackLyrics(contents: """
+        [00:01]<00:01>West <00:03.50>go <00:03.55>to<00:03.60>
+        [00:04]<00:04>North <00:04.20>Gate <00:04.50>Open<00:05>
+        """, source: "Fixture")
+        let map = PosterIntervals(track)
+        let measure = PosterPairMeasure()
+        for rate in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+            let dense = (4.50 - 3.50) / rate <= 1
+            for line in track.lines {
+                #expect(!map.rapid(lineID: line.id, rate: rate))
+                #expect(map.dense(lineID: line.id, rate: rate) == dense)
+            }
+            let (live, frame) = sample(track, at: 1, theme: theme, rate: rate)
+            let page = try #require(measure.compose(frame, live: live, track: track, size: CGSize(width: 354, height: 480),
+                                                    panes: nil, viewport: CGSize(width: 402, height: 874), bleed: 24, scale: 1))
+            #expect(page.layout.nextCount == 3)
+            let deadline = 4.0 - 0.30 * rate
+            if dense {
+                #expect(page.arrival == nil && map.change(at: 3.6, theme: theme, reduced: false, rate: rate) == nil)
+            } else {
+                let preview = try #require(page.arrival)
+                let handoff = map.projection(at: 3.6, theme: theme, reduced: false, rate: rate)
+                #expect(preview.end <= min(deadline, 3.6) && preview.opacity(2, at: deadline) == 1)
+                if theme == 23 {
+                    #expect(handoff.change == nil && handoff.quiet?.current.time == 4)
+                } else {
+                    let move = try #require(handoff.change)
+                    #expect(move.start == 3.60 && move.end <= 4 && move.duration / rate <= 0.55)
+                }
+            }
+            let first = sample(track, at: 3.5, theme: theme, rate: rate).frame
+            #expect(first.dense == dense && first.cue.pop?.text.source == "go" && first.cue.pop?.elapsed == 0)
+            let north = sample(track, at: 4, theme: theme, rate: rate).frame
+            #expect(north.dense == dense && north.cue.pop?.text.source == "North" && north.cue.pop?.elapsed == 0)
+        }
     }
 
     @Test func projectedPairKeepsTheExactOccurrenceAcrossTheRestAndBackwardSeek() async throws {
@@ -231,17 +298,36 @@ struct MVChangeTests {
             let before = sample(track, at: 5.24, theme: theme)
             #expect(before.frame.cue.current?.source == "Blue Blue playing" && before.frame.cue.pop == nil)
             #expect(before.frame.cue.next?.source == "阿弥陀籤" && before.frame.exit == nil)
-            for time in [5.25, 5.32, 5.35, 5.38, 5.44, 5.45, 5.35] {
+            // The following 1.19 s interval protects even the transition
+            // into this line. The long rest does not override that veto.
+            for time in [4.3, 4.55, 5.25, 5.35, 5.45.nextDown, 5.45, 5.35] {
                 let (live, frame) = sample(track, at: time, theme: theme)
                 let targets = frame.stage(for: live)
-                #expect(targets.line?.id == 5 && frame.cue.current?.source == "阿弥陀籤")
-                #expect(frame.cue.spans.count == 1 && frame.cue.spans.first?.start == 5.45)
+                #expect(frame.exit == nil)
                 if time < 5.45 {
-                    #expect(frame.exit?.change.start == 5.25 && frame.cue.pop == nil)
-                    #expect(targets.band == nil && !targets.selected && live.highlight == nil)
+                    #expect(targets.line?.id == 19 && targets.band?.id == 5 && !targets.selected)
+                    #expect(frame.cue.spans == fast.frame.cue.spans && frame.cue.next?.source == "阿弥陀籤")
+                    #expect(frame.cue.pop == nil && live.highlight == nil)
                 } else {
-                    #expect(frame.exit == nil && frame.cue.pop?.start == 5.45)
+                    #expect(targets.line?.id == 5 && frame.cue.current?.source == "阿弥陀籤")
+                    #expect(frame.cue.spans.count == 1 && frame.cue.spans.first?.start == 5.45)
+                    #expect(frame.cue.pop?.start == 5.45 && frame.cue.pop?.elapsed == 0)
                     #expect(targets.selected && targets.band?.id == 7)
+                }
+            }
+            // Half speed gives both neighbours room. The exact same saved
+            // occurrence moves once and remains unlit until the original cue.
+            let settled = 4.3 + 0.55 * 0.5
+            for time in [4.3, settled.nextDown, settled, 5.45.nextDown, 4.4] {
+                let (live, frame) = sample(track, at: time, theme: theme, rate: 0.5)
+                let targets = frame.stage(for: live)
+                #expect(targets.line?.id == 5 && !targets.selected && frame.cue.pop == nil)
+                #expect(frame.cue.current?.source == "阿弥陀籤" && frame.cue.spans.first?.start == 5.45)
+                if theme != 23 && time < settled {
+                    #expect(frame.exit?.change.start == 4.3 && frame.exit?.change.end == settled)
+                    #expect(targets.band == nil)
+                } else {
+                    #expect(frame.exit == nil && targets.band?.id == 7)
                 }
             }
         }
@@ -252,7 +338,9 @@ struct MVChangeTests {
         [00:01]<00:01>Echo<00:02.84>
         [00:03]<00:03>Echo<00:04>
         [00:05]<00:05>After<00:06>
+        [00:07]<00:07>Later<00:08>
         """, source: "Fixture")
+        let intervals = PosterIntervals(track)
         #expect(!PosterIntervals.usesNewStage(0))
         #expect(!PosterIntervals.usesNewStage(25))
         for theme in 1...24 {
@@ -263,19 +351,34 @@ struct MVChangeTests {
                 let onset = sample(track, at: 3, theme: theme, reduced: reduced)
                 #expect(onset.frame.exit == nil && onset.frame.cue.pop?.id.lineID == 1)
                 #expect(onset.frame.stage(for: onset.live).band?.id == 2)
-                // At the minimum gap, release and change coincide. The layout reserves
-                // the following line immediately, even while the wipe hides its action.
+                // Too little room: identical words, distinct original seek targets.
                 for time in [2.84, 2.92, 3.0.nextDown, 2.85] {
                     let (live, frame) = sample(track, at: time, theme: theme, reduced: reduced)
                     let actions = frame.stage(for: live)
                     #expect(frame.cue.isQuiet && frame.cue.pop == nil && live.highlight == nil)
-                    #expect(frame.cue.spans == onset.frame.cue.spans && frame.cue.next?.source == "After")
-                    #expect(actions.line?.id == 1 && !actions.selected)
-                    if reduced {
-                        #expect(frame.exit == nil && !frame.holdsBand && frame.band == frame.inks)
-                        #expect(actions.band?.id == 2)
+                    #expect(frame.cue.spans == before.frame.cue.spans && frame.cue.next?.source == "Echo")
+                    #expect(actions.line?.id == 0 && actions.band?.id == 1 && !actions.selected)
+                    #expect(frame.exit == nil && !frame.holdsBand && frame.band == frame.inks)
+                }
+                // The second rest has room. The following action appears
+                // exactly once, immediately in still mode, otherwise at settle.
+                func marker(_ time: Double) -> Int {
+                    intervals.marker(at: time, theme: theme, reduced: reduced)
+                }
+                #expect(marker(4.0.nextDown) != marker(4))
+                #expect(marker(4) == marker(4.275) && marker(4.275) == marker(4.55.nextDown))
+                #expect((marker(4.55.nextDown) == marker(4.55)) == (reduced || theme == 23))
+                #expect(marker(5.0.nextDown) != marker(5))
+                for time in [4, 4.275, 4.55.nextDown, 4.55, 5.0.nextDown, 4.1] {
+                    let (live, frame) = sample(track, at: time, theme: theme, reduced: reduced)
+                    let actions = frame.stage(for: live)
+                    #expect(frame.cue.isQuiet && frame.cue.pop == nil && live.highlight == nil)
+                    #expect(frame.cue.current?.source == "After" && frame.cue.next?.source == "Later")
+                    #expect(actions.line?.id == 2 && !actions.selected && frame.band == frame.inks)
+                    if reduced || theme == 23 || time >= 4.55 {
+                        #expect(frame.exit == nil && !frame.holdsBand && actions.band?.id == 3)
                     } else {
-                        #expect(frame.exit?.change.start == 2.84 && frame.exit?.cue?.pop == nil)
+                        #expect(frame.exit?.change.start == 4 && frame.exit?.cue?.pop == nil)
                         #expect(actions.band == nil)
                     }
                 }
@@ -283,6 +386,8 @@ struct MVChangeTests {
         }
     }
 
+    // Legacy MVChange compositor only. Its clip and seam tests do not
+    // describe Poster Pop, which uses the measured pair and never calls it.
     private typealias Pixel = SIMD4<UInt8>
     private let red = Pixel(255, 0, 0, 255)
     private let blue = Pixel(0, 0, 255, 255)

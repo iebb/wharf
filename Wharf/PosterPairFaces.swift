@@ -15,14 +15,14 @@ import UIKit
         case 2, 17: .variable("MPLUS1-Thin", 400, 600)
         case 4, 24: .files("YuseiMagic-Regular")
         case 5: .files("ZenKurenaido-Regular")
-        case 6, 7, 16: .files("ZenMaruGothic-Regular", "ZenMaruGothic-Bold")
+        case 6, 7, 16, 18: .files("ZenMaruGothic-Regular", "ZenMaruGothic-Bold")
         case 10: .files("Stick-Regular")
         case 11: .files("YujiSyuku-Regular")
         case 12: .files("DotGothic16-Regular")
         case 14: .files("Yomogi-Regular")
         case 20: .variable("MPLUS1-Thin", 500, 600)
         case 22: .files("KaiseiDecol-Regular", "KaiseiDecol-Bold")
-        default: nil // 8, 13, 19: Hiragino Mincho ProN; 18, 23: Hiragino Sans
+        default: nil // 8, 13, 19: Hiragino Mincho ProN; 23: Hiragino Sans
         }
     }
 
@@ -60,11 +60,67 @@ import UIKit
     // coordinates. Leave process-wide registration to the legacy renderer.
     private static var descriptors = [String: CTFontDescriptor]()
 
+    // A cold Japanese font can occupy more than one frame. Read only local
+    // type resources off the drawing path; never register fonts globally.
+    // CTFontDescriptor is immutable. The descriptor table itself stays on
+    // the main actor, including lookups by the synchronous layout fallback.
+    private struct Prepared: @unchecked Sendable {
+        let files: [String: CTFontDescriptor]
+    }
+    private static var prepared = Set<Int>()
+
+    static func prepare(style: Int) async {
+        guard !prepared.contains(style) else { return }
+        var needs: [String: [Int]] = [:]
+        for cut in [latin(style), japanese(style), style == 5 ? japanese(1) : nil] {
+            switch cut {
+            case let .files(a, b):
+                needs[a] = []
+                if let b { needs[b] = [] }
+            case let .variable(name, a, b): needs[name] = [a, b]
+            case nil: break
+            }
+        }
+        let files = needs.filter { descriptors[$0.key] == nil }
+        let family = japanese(style) == nil ? ([8, 13, 19].contains(style) ? "HiraMinProN" : "HiraginoSans") : nil
+        let loader = Task.detached(priority: .userInitiated) { () -> Prepared in
+            // Shaping primes the face tables, not just the file directory.
+            func open(_ face: CTFont, _ text: String) {
+                let sample = NSAttributedString(string: text, attributes: [.init(kCTFontAttributeName as String): face])
+                let line = CTLineCreateWithAttributedString(sample)
+                _ = CTLineGetTypographicBounds(line, nil, nil, nil)
+            }
+            var found = [String: CTFontDescriptor]()
+            for (name, weights) in files {
+                guard !Task.isCancelled, let face = resource(name) else { continue }
+                found[name] = face
+                if weights.isEmpty { open(CTFontCreateWithFontDescriptor(face, 100, nil), "A") }
+                for weight in weights {
+                    let cut = CTFontDescriptorCreateCopyWithVariation(face, NSNumber(value: 0x77676874), CGFloat(weight))
+                    open(CTFontCreateWithFontDescriptor(cut, 100, nil), "A")
+                }
+            }
+            if let family, !Task.isCancelled {
+                for suffix in ["-W3", "-W6"] {
+                    open(CTFontCreateWithName((family + suffix) as CFString, 100, nil), "字")
+                }
+            }
+            return Prepared(files: found)
+        }
+        let result = await withTaskCancellationHandler { await loader.value } onCancel: { loader.cancel() }
+        descriptors.merge(result.files) { old, _ in old }
+        if !Task.isCancelled { prepared.insert(style) }
+    }
+
+    nonisolated private static func resource(_ name: String) -> CTFontDescriptor? {
+        guard let url = Bundle.main.url(forResource: "Poster-" + name, withExtension: "ttf"),
+              let faces = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] else { return nil }
+        return faces.first
+    }
+
     private static func descriptor(_ name: String) -> CTFontDescriptor? {
         if let cached = descriptors[name] { return cached }
-        guard let url = Bundle.main.url(forResource: "Poster-" + name, withExtension: "ttf"),
-              let faces = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
-              let face = faces.first else { return nil }
+        guard let face = resource(name) else { return nil }
         descriptors[name] = face
         return face
     }
@@ -81,7 +137,17 @@ import UIKit
             return url?.lastPathComponent == "Poster-" + name + ".ttf" ? font : nil
         }
         let axis = NSNumber(value: 0x77676874) // OpenType wght, not normalized UIFont.Weight
-        let cut = CTFontDescriptorCreateCopyWithVariation(base, axis, CGFloat(weight))
+        var cut = CTFontDescriptorCreateCopyWithVariation(base, axis, CGFloat(weight))
+        if name == "BodoniModa-Regular" {
+            // Sleeve is measured at a reusable 100 pt em, not the intended
+            // optical size. Pin the text cut on both weights before shaping.
+            let optical = NSNumber(value: 0x6f70737a) // opsz
+            // Without this override Core Text silently replaces the
+            // coordinate with the em (clamped to the font's display cut).
+            let options = [kCTFontOpticalSizeAttribute as String: "none"] as CFDictionary
+            cut = CTFontDescriptorCreateCopyWithAttributes(cut, options)
+            cut = CTFontDescriptorCreateCopyWithVariation(cut, optical, 11)
+        }
         let font = CTFontCreateWithFontDescriptor(cut, size, nil)
         let axes = CTFontCopyVariation(font) as? [NSNumber: NSNumber]
         if let actual = axes?[axis] {

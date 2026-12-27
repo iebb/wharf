@@ -192,8 +192,9 @@ extension MVPrint {
         if !wide, let y = frames.map(\.minY).min() {
             frames = frames.map { $0.offsetBy(dx: 0, dy: (box.minY - y) * 0.6) }
         }
-        let inks = [dark, jacketMix(dark, paper, 0.14), jacketMix(dark, paper, 0.32),
-                    sig.isEqual(dark) ? onSig : sig, paper]
+        // Only skipped squares show the ground. Keep all five jacket tones
+        // within the quiet artwork range, including the darkest fallback tile.
+        let inks = [t1, jacketMix(t1, t2, 0.25), jacketMix(t1, t2, 0.5), jacketMix(t1, t2, 0.75), t2]
         let plate = jacketPlate(inks, mosaic: true)
         let unit = bookTile?.pitch ?? Self.tilePitch(width: w, height: h)
         let origin = wide ? floor(w * 0.5 / unit) * unit : artBounds.minX

@@ -5,137 +5,54 @@ import UIKit
 /// blur, transparency or blend mode under a reading or an upcoming cue.
 nonisolated struct LyricMVInks: Equatable, Sendable {
     typealias Pigment = LyricMVPalette.Swatch
-    enum Print: Equatable, Sendable { case solid, horizon, circle }
-    let ground, ink, accent, muted, motif, deck: Pigment
-    let sung, sig, onSig, now, t1, t2, dark, paper: Pigment
-    let deep, mid, hot: Pigment
-    let groundRole: MVColors.Ground
+    let colors: MVColors
     let highContrast: Bool
-    let print: Print
-    let sun: LyricMVSun?
     let distinguish: Bool
-    let block: Bool
     let theme: Int
-    let beat: LyricMVBeat?
 
-    init(palette: LyricMVPalette, highContrast: Bool = false, scene: LyricMVScene = .quiet,
-         beat: LyricMVBeat? = nil, distinguish: Bool = false, theme: Int = 1) {
+    // Scene and beat describe the composition, not the material it is printed on.
+    init(palette: LyricMVPalette, highContrast: Bool = false, scene _: LyricMVScene = .quiet,
+         beat _: LyricMVBeat? = nil, distinguish: Bool = false, theme: Int = 1) {
+        colors = MVColors(palette: palette, highContrast: highContrast)
         self.distinguish = distinguish || highContrast
         self.highContrast = highContrast
         self.theme = theme
-        self.beat = beat
-        if theme != 1 {
-            let colors = MVColors.resolve(palette, theme: theme, beat: beat, scene: scene, highContrast: highContrast)
-            // Print themes own the entire word rectangle, not the controls.
-            print = .solid
-            sun = nil
-            block = distinguish || highContrast
-            ground = colors.ground
-            motif = colors.ground
-            deck = colors.deck
-            ink = colors.ink
-            accent = colors.ink
-            muted = colors.muted
-            sung = colors.sung
-            sig = colors.sig
-            onSig = colors.onSig
-            now = colors.now
-            t1 = colors.t1
-            t2 = colors.t2
-            dark = colors.dark
-            paper = colors.paper
-            deep = colors.deep
-            mid = colors.mid
-            hot = colors.hot
-            groundRole = colors.groundRole
-            return
-        }
-        let cool = (beat == .far && palette != .fallback && palette.field.saturationSpan >= 0.11) || beat == .page
-        let noArt = palette == .fallback
-        let base = noArt ? Pigment(red: 0.055, green: 0.165, blue: 0.278) : palette.base
-        let fallbackBlue = Pigment(red: 0.471, green: 0.71, blue: 1)
-        let spot = noArt ? fallbackBlue : palette.field
-        let grey = !noArt && max(base.saturationSpan, spot.saturationSpan) < 0.11
-        let stock = grey ? Pigment.paperWhite : (noArt ? Pigment(red: 0.96, green: 0.97, blue: 0.98) :
-            Pigment(red: 0.96, green: 0.946, blue: 0.911))
-        let bright = base.isPale ? base : stock
-        let shade = grey ? Pigment.blackPoint : (base.isPale ? spot.mixed(with: .blackPoint, amount: 0.61) : base)
-        let deep = shade.deepen(minimum: 9.0, against: bright)
-        let minRatio = highContrast ? 7.0 : 4.6
-        // Hold the jacket's hue through all four scenes. A single ink must
-        // work on the stock, the spot and the fold, including between cues.
-        let homeLight = switch scene {
-        case .quiet: !base.isPale
-        case .returnHit: base.isPale
-        case .breath: true
-        case .rush: false
-        }
-        let lightType = cool || homeLight
-        let pen = lightType ? stock : deep
-        let blaze = spot.separated(from: pen, by: minRatio)
-        let sheet: Pigment = switch scene {
-        case .quiet: cool ? palette.secondary.mixed(with: base, amount: 0.40) : base
-        case .returnHit: base.isPale ? deep : stock
-        case .rush: blaze
-        case .breath: (noArt ? base : palette.secondary).mixed(with: deep, amount: 0.28)
-        }
-        let page = sheet.separated(from: pen, by: cool ? 8.5 : (scene == .breath ? max(6.6, minRatio) : minRatio))
-        let form: Print = highContrast || cool || scene == .breath || scene == .rush ? .solid :
-            (palette.compactSpot ? .circle : .horizon)
-        let floor = page.mixed(with: lightType ? .blackPoint : .paperWhite, amount: 0.20)
-        // Leave just one full-strength occurrence, including while paused.
-        // Choose the resting ink first, then proof the artwork behind it. If the
-        // stock cannot support two strengths, reverse the live word instead.
-        let proof = min(page.contrast(with: pen), floor.contrast(with: pen))
-        // In hush and wide only the large live letters overprint the sun.
-        // Proof the original cover pigment against those letters, not against
-        // the dimmed waiting ink; fine type gets its own cut at the edge.
-        let local = form == .circle && scene == .quiet && (beat == .hush || beat == .wide)
-        let disc = local ? spot.separated(from: pen, by: 3) : page
-        let counter = local ? deep.separated(from: disc, by: 4.5) : deep
-        let lineInk = page.contrast(with: disc) > pen.contrast(with: disc) ? page : pen
-        sun = local ? LyricMVSun(center: palette.accentCenter, wide: beat == .wide,
-                                 counter: counter, lineInk: lineInk) : nil
-        let knockout = scene == .rush || scene == .returnHit || highContrast || distinguish || proof < 10.9
-            || (local && counter.contrast(with: pen) < 2.4)
-        var waiting = pen
-        if !knockout {
-            var low = 0.0, high = 1.0
-            let target = max(4.55, proof / 2.45)
-            for _ in 0..<12 {
-                let mid = (low + high) / 2
-                let candidate = pen.mixed(with: page, amount: mid)
-                if min(candidate.contrast(with: page), candidate.contrast(with: floor)) >= target {
-                    low = mid
-                    waiting = candidate
-                } else { high = mid }
-            }
-        }
-        // A lighter/darker related pigment under the text avoids overprinting
-        // two equal-luminance colours. The main spot remains pure on blaze.
-        let shape = form == .solid || local ? page : blaze.separated(from: waiting, by: 4.5)
-        ground = page
-        ink = pen
-        if local { motif = disc }
-        else { motif = shape.contrast(with: pen) >= minRatio && shape.contrast(with: waiting) >= 4.5 ? shape : page }
-        deck = floor
-        print = form
-        muted = waiting
-        block = knockout
-        accent = pen
-        sung = waiting
-        sig = pen
-        onSig = page
-        now = pen
-        t1 = page.mixed(with: pen, amount: 0.09)
-        t2 = page.mixed(with: pen, amount: 0.18)
-        dark = deep
-        paper = stock
-        self.deep = deep
-        mid = palette.secondary
-        hot = blaze
-        groundRole = lightType ? .night : .paper
     }
+
+    var ground: Pigment { colors.ground }
+    var deck: Pigment { colors.deck }
+    // A second, still paper for styles built from bands, tiles and strips.
+    // Keep the cover stock and the seven already-proofed illustrations intact.
+    // All artwork in a given scene is between ground and t2 in every channel;
+    // the text and active rails use that far endpoint as their proof surface.
+    private var layered: Bool {
+        switch theme {
+        case 2, 3, 4, 6, 8, 9, 10, 11, 14, 16, 17, 21, 24:
+            return ground != MVColors.navy && ground.red + ground.green + ground.blue < 1.5
+        default: return false
+        }
+    }
+    var t1: Pigment { layered ? colors.t2 : colors.t1 }
+    var t2: Pigment { layered ? ground.mixed(with: .paperWhite, amount: 0.104) : colors.t2 }
+    var ink: Pigment { colors.ink }
+    var muted: Pigment { colors.muted }
+    var sung: Pigment { colors.sung }
+    var sig: Pigment { colors.sig }
+    var onSig: Pigment { ground }
+    var now: Pigment { sig }
+    var accent: Pigment { sig }
+
+    // Keep the older text and print renderers on the same stock too. Horizon
+    // draws its own small sun inside the lyric illustration, never a second disc.
+    var groundRole: MVColors.Ground { ground.isPale ? .paper : .night }
+    var dark: Pigment { ground }
+    var paper: Pigment { ink }
+    var deep: Pigment { t1 }
+    var mid: Pigment { t2 }
+    var hot: Pigment { sig }
+    var block: Bool { distinguish }
+    var motif: Pigment { ground }
+    var sun: LyricMVSun? { nil }
 }
 
 /// One path in the measured current-line rectangle, never in screen space.
@@ -182,6 +99,7 @@ struct PosterCoverKey: Equatable {
 struct PosterCover {
     let key: PosterCoverKey
     let palette: LyricMVPalette
+    let picture: UIImage
 
     nonisolated static func resolve(_ image: CGImage, orientation: UIImage.Orientation) async -> LyricMVPalette {
         await Task.detached(priority: .utility) {
@@ -190,54 +108,15 @@ struct PosterCover {
     }
 }
 
-/// Both surfaces have been contrast-tested against the type. Paint past
-/// the safe insets, keeping the real division in the content coordinate space.
+/// One uninterrupted, opaque ground behind the lyrics, chrome and safe insets.
 struct LyricMVBackdrop: View {
     let inks: LyricMVInks
-    let center: CGPoint
-    let mirrored: Bool
-    let deck: CGFloat?
-    let scene: LyricMVScene
 
     var body: some View {
-        GeometryReader { bounds in
-            let origin = bounds.frame(in: .global).origin
-            let ends = bounds.safeAreaInsets
-            let upper = deck ?? bounds.size.height
-            let width = bounds.size.width
-            let height = bounds.size.height
-            let spread = max(ends.leading, ends.trailing, origin.x, origin.y, 96)
-            Canvas { context, _ in
-                context.translateBy(x: spread, y: spread)
-                let full = CGRect(x: -spread, y: -spread, width: width + 2 * spread, height: height + 2 * spread)
-                context.fill(Path(full), with: .color(inks.ground.color))
-                let color = GraphicsContext.Shading.color(inks.motif.color)
-                let x = mirrored ? 1 - center.x : center.x
-                // Hush/wide print their sun together with the letters so the
-                // colour change is cut at exactly the same physical edge.
-                switch inks.sun == nil ? inks.print : .solid {
-                case .solid: break
-                case .horizon:
-                    let level = upper * (scene == .returnHit ? 0.68 : 0.34 + 0.17 * center.y)
-                    context.fill(Path(CGRect(x: -spread, y: -spread, width: full.width, height: level + spread)), with: color)
-                case .circle:
-                    let large = scene == .returnHit
-                    let diameter = large ? min(width * 1.17, upper * 1.23) : min(width * 0.82, upper * 0.58)
-                    let fx = large ? 0.5 : 0.5 + (x - 0.5) * 0.97
-                    let fy = large ? 0.46 : 0.50 + (center.y - 0.5) * 0.4
-                    let circle = CGRect(x: width * fx - diameter / 2, y: upper * fy - diameter / 2,
-                                        width: diameter, height: diameter)
-                    context.fill(Path(ellipseIn: circle), with: color)
-                }
-                if let deck {
-                    let desk = CGRect(x: -spread, y: deck, width: full.width, height: height - deck + spread)
-                    context.fill(Path(desk), with: .color(inks.deck.color))
-                }
-            }
-            .padding(-spread)
-        }
-        .accessibilityHidden(true).allowsHitTesting(false)
-        .transaction { $0.animation = nil }
+        inks.ground.color
+            .ignoresSafeArea()
+            .accessibilityHidden(true).allowsHitTesting(false)
+            .transaction { $0.animation = nil }
     }
 }
 
@@ -257,6 +136,10 @@ extension GeometryProxy {
 // targets, fallback reader and all words in the existing safe measure.
 extension EnvironmentValues {
     @Entry var posterSideBleed: CGFloat = 0
+
+    // Derived from the live environment, including changes while paused. Only
+    // Poster consumers opt in; Classic retains the system Reduce Motion value.
+    var posterReducedMotion: Bool { accessibilityReduceMotion || accessibilityDimFlashingLights }
 }
 
 /// Maintain three placement slots, even when the header and transport are absent.
@@ -307,6 +190,14 @@ struct LyricMVPlacement: Layout {
                     chrome = page
                 }
             }
+        }
+        // Landscape Poster keeps 8 pt above its controls. Preserve the
+        // bottom transport position, Classic and the independent fold deck.
+        if poster && short && split == nil && bounds.width > bounds.height && !resting {
+            let top = max(0, 8 - edge)
+            chrome.origin.y += top
+            chrome.size.height = max(0, chrome.height - top)
+            page = chrome
         }
         let titleH = subviews[0].sizeThatFits(.init(width: chrome.width, height: nil)).height
         let width = min(720, chrome.width)

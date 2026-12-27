@@ -82,7 +82,58 @@ struct LyricMVPaletteTests {
         }
     }
 
-    @Test func onlyAbsentArtFallsBackAndMonochromeStaysNeutral() throws {
+    @Test func retainingGroundCarriesTheExactStockAcrossSkipsAndReproofsTheIncomingSpot() throws {
+        let paper: Pixel = (0.99, 0.93, 0.80, 1)
+        let indigo: Pixel = (0.06, 0.09, 0.26, 1)
+        let coral: Pixel = (0.98, 0.39, 0.34, 1)
+        let day = LyricMVPalette.sample(try cover([paper, paper, blue, paper]))
+        let night = LyricMVPalette.sample(try cover([indigo, coral, indigo, indigo]))
+        let entries: [LyricMVPalette] = [day, night, .fallback]
+        let light = LyricMVInks(palette: day), dark = LyricMVInks(palette: night)
+        #expect(light.ground.isPale && !light.ink.isPale)
+        #expect(light.ground.red > light.ground.blue && light.sig.blue > light.sig.red)
+        #expect(!dark.ground.isPale && dark.ink.isPale)
+        #expect(dark.ground.blue > dark.ground.red && dark.sig.red > dark.sig.blue)
+        for first in entries {
+            var previous = first
+            for entry in entries + Array(entries.reversed()) {
+                let held = entry.retainingGround(of: previous)
+                #expect(held.base == first.base && held.ink == first.ink)
+                #expect(held.swatches == entry.swatches && held.field == entry.field)
+                #expect(held.compactSpot == entry.compactSpot && held.accentCenter == entry.accentCenter)
+                #expect(held == entry.retainingGround(of: first))
+                for high in [false, true] {
+                    let initial = LyricMVInks(palette: first, highContrast: high)
+                    let inks = LyricMVInks(palette: held, highContrast: high)
+                    #expect(inks.ground == initial.ground && inks.deck == initial.deck)
+                    #expect(inks.t1 == initial.t1 && inks.t2 == initial.t2)
+                    #expect(inks.ink == initial.ink && inks.sung == initial.sung && inks.muted == initial.muted)
+                    #expect(inks.sig.contrast(with: inks.t2) >= (high ? 7 : 5.6))
+                    #expect(inks.onSig.contrast(with: inks.sig) >= (high ? 7 : 5.6))
+                    #expect((inks.sig.red > inks.sig.blue) == (entry == night))
+                }
+                previous = held
+            }
+        }
+    }
+
+    @Test func unsuitableFieldsUseTheSameNavyAndBlueAsMissingArtwork() throws {
+        let bad = Swatch(red: .nan, green: 0, blue: 0)
+        #expect(LyricMVPalette(base: .paper, swatches: []) == .fallback)
+        #expect(LyricMVPalette(base: bad, swatches: [.paper, .dark, .paper]) == .fallback)
+        #expect(LyricMVPalette(base: .paper, swatches: [bad, .dark, .paper]) == .fallback)
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try #require(CGContext(data: nil, width: 48, height: 48,
+                                             bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.clear(CGRect(x: 0, y: 0, width: 48, height: 48))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 10, y: 10, width: 2, height: 2))
+        let image = try #require(context.makeImage())
+        #expect(LyricMVPalette.sample(image) == .fallback)
+    }
+
+    @Test func monochromeArtworkStaysNeutral() throws {
         let gray: Pixel = (0.52, 0.52, 0.52, 1)
         #expect(LyricMVPalette.sample(nil) == .fallback)
         #expect(LyricMVPalette.sample(nil, orientation: .right) == .fallback)

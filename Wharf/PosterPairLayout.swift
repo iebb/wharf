@@ -30,6 +30,7 @@ import SwiftUI
     let rows: [Row]
     let vertical: PosterVertical?
     let pictureRect: CGRect?
+    let pictureScale: CGFloat
     let matchboxFrames: [CGRect]
     let firstTarget, nextTarget: CGRect?
     let firstTimed: Bool
@@ -49,22 +50,26 @@ import SwiftUI
         let text: PosterPairText
         let style: Style
         let panel: Panel
-        let minimumRuby: CGFloat
+        let minimumRuby, rubyScale, wordGap: CGFloat
         let plans: [[Plan]]
 
-        init(_ text: PosterPairText, style: Style, panel: Panel, minimumRuby: CGFloat) {
+        init(_ text: PosterPairText, style: Style, panel: Panel, minimumRuby: CGFloat,
+             rubyScale: CGFloat = 0.4, maxRows: Int = 3, extraGap: CGFloat = 0) {
             self.text = text
             self.style = style
             self.panel = panel
             self.minimumRuby = minimumRuby
-            let widths = text.words.map { $0.measure(size: 1, ruby: 0.4).width }
+            self.rubyScale = rubyScale
+            let wordGap = style.gap + extraGap
+            self.wordGap = wordGap
+            let widths = text.words.map { $0.measure(size: 1, ruby: rubyScale).width }
             let minima = text.words.map { $0.measure(size: 0, ruby: minimumRuby).width }
             let readings = widths.indices.filter { minima[$0] > 0 }.sorted {
                 minima[$0] * widths[$1] > minima[$1] * widths[$0]
             }
             var prefix: [CGFloat] = [0]
             for (i, word) in text.words.enumerated() {
-                let step = widths[i] + 2 * style.pad + style.gap + word.gap
+                let step = widths[i] + 2 * style.pad + wordGap + word.gap
                 prefix.append(prefix[i] + step)
             }
             let count = widths.count
@@ -74,7 +79,7 @@ import SwiftUI
                 // literal space at the very start or end remains in the line.
                 let gap = start == 0 ? 0 : text.words[start].gap
                 let tail = end == count ? text.trailing : 0
-                return prefix[end] - prefix[start] - style.gap - gap + tail
+                return prefix[end] - prefix[start] - wordGap - gap + tail
             }
             func limit(_ piece: Range<Int>, width: CGFloat) -> CGFloat {
                 // Once a reading hits the floor its width is fixed. Subtract
@@ -107,14 +112,16 @@ import SwiftUI
             let words = Array(1..<count)
             let phrases = words.filter { text.words[$0].phrase }
             let cuts = phrases.count >= 2 ? phrases : words
-            for (i, a) in cuts.enumerated() {
+            for (i, a) in cuts.enumerated() where maxRows >= 2 {
                 consider([0..<a, a..<count])
-                for b in cuts.dropFirst(i + 1) { consider([0..<a, a..<b, b..<count]) }
+                if maxRows >= 3 {
+                    for b in cuts.dropFirst(i + 1) { consider([0..<a, a..<b, b..<count]) }
+                }
             }
             self.plans = plans.filter { !$0.isEmpty }
         }
 
-        func ruby(_ size: CGFloat) -> CGFloat { max(0.4 * size, minimumRuby) }
+        func ruby(_ size: CGFloat) -> CGFloat { max(rubyScale * size, minimumRuby) }
 
         func head(_ size: CGFloat) -> CGFloat {
             guard text.rubyAscent > 0 else { return 0 }
@@ -136,9 +143,10 @@ import SwiftUI
             return (top, min(panel.box.maxY, edge))
         }
 
-        func put(_ plan: Plan, size: CGFloat, y: CGFloat, next: Bool, offset: Int, total: Int) -> [Row] {
+        func put(_ plan: Plan, size: CGFloat, y: CGFloat, next: Bool, offset: Int, total: Int,
+                 pitch: CGFloat? = nil) -> [Row] {
             let head = self.head(size), small = ruby(size), box = panel.box
-            let step = head + (text.ascent + text.descent + style.lead) * size
+            let step = pitch ?? (head + (text.ascent + text.descent + style.lead) * size)
             var result = [Row]()
             for (i, piece) in plan.pieces.enumerated() {
                 let n = i + offset
@@ -153,7 +161,7 @@ import SwiftUI
                 }
                 var width = piece.upperBound == text.words.count ? text.trailing * size : 0
                 for (j, value) in zip(piece, measured) {
-                    let between = j == piece.lowerBound ? 0 : style.gap
+                    let between = j == piece.lowerBound ? 0 : wordGap
                     width += value.width + (2 * style.pad + between + gap(j)) * size
                 }
                 var x = box.minX + max(0, box.width - width) * style.alignment(n, of: total)
@@ -171,7 +179,7 @@ import SwiftUI
                     }
                     words.append(Word(group: group, frame: frame, notes: notes, readings: measure.glyphs,
                                       baseX: x + (measure.width - group.width * size) / 2))
-                    x += measure.width + (style.gap + style.pad) * size
+                    x += measure.width + (wordGap + style.pad) * size
                 }
                 result.append(Row(next: next, index: n, size: size, ruby: small, top: top, baseline: base,
                                   inkTop: inkTop, bottom: bottom, zone: panel.zone, box: box, words: words,
@@ -188,7 +196,8 @@ import SwiftUI
 
     /// All partitions with the same row count have the same height. Find the
     /// height cap just once for each count, including any minimum-size ruby.
-    private static func fit(_ a: Measure, _ b: Measure?, cap: CGFloat, floor: CGFloat, nextFloor: CGFloat) -> Fit? {
+    private static func fit(_ a: Measure, _ b: Measure?, cap: CGFloat, floor: CGFloat, nextFloor: CGFloat,
+                            nextCap: CGFloat = .infinity, manuscriptPitch: CGFloat? = nil) -> Fit? {
         var best: Fit?
         // In a stack only the width and number of rows of the preview affect
         // the score. Never take a quadratic product of both lines' splits.
@@ -204,13 +213,21 @@ import SwiftUI
                 guard let rows = group.first?.pieces.count else { continue }
                 for q in choices {
                     func fits(_ size: CGFloat) -> Bool {
+                        if let manuscriptPitch {
+                            // Reserve the widest cue rail on both sides before
+                            // centring the complete ink + ruby in a ruled row.
+                            let rail = PosterPairDrawing.Rail(theme: 5, size: size)
+                            let rim = max(0.06 * size, rail.resting / 2 + 0.5)
+                            let air = rim + max(rail.resting, rail.travelled) / 2 + 1
+                            return a.block(1, at: size) + 2 * air <= manuscriptPitch
+                        }
                         var h = a.block(rows, at: size)
                         if let b, let q { h += a.style.mid * size + b.block(q.pieces.count, at: size * ratio) }
                         let edges = a.edges(size, last: q == nil ? nil : size * ratio)
                         return h <= edges.bottom - edges.top
                     }
                     var limit = cap
-                    if let q { limit = min(limit, q.ceiling / ratio) }
+                    if let q { limit = min(limit, min(q.ceiling, nextCap) / ratio) }
                     guard limit >= minimum, fits(minimum) else { continue }
                     if !fits(limit) {
                         var low = minimum, high = limit
@@ -242,28 +259,143 @@ import SwiftUI
                   viewport: viewport, panes: panes, bleed: bleed, scale: scale)
     }
 
+    /// Latin or mixed text runs horizontally over the stationary ruling.
+    /// The short preview uses the existing word and ruby measurement, so it
+    /// has exactly the same source grouping and reveal indices as other pages.
+    private static func manuscript(first: PosterPairText?, next: PosterPairText?, grid: PosterVertical.Grid,
+                                   style: Style, scale: CGFloat) -> (vertical: PosterVertical, rows: [Row])? {
+        var rows = [Row]()
+        let columns = first.flatMap { $0.latin ? nil : PosterVertical.manuscriptColumns($0, grid: grid) }
+        if let first, columns == nil {
+            let panel = Panel(target: grid.box, zone: grid.box, style: style, book: false)
+            // The fixed gap belongs to the setting, not the lyric or its
+            // source intervals. Leave it between measured reading envelopes.
+            let line = Measure(first, style: style, panel: panel, minimumRuby: 11, extraGap: 0.16)
+            let aligned = fit(line, nil, cap: grid.typeSize, floor: 22, nextFloor: 0, manuscriptPitch: grid.square)
+            // On very dense grids, prefer readable horizontal type to forcing
+            // ink and readings into a square smaller than the minimum setting.
+            guard let print = aligned ?? fit(line, nil, cap: grid.typeSize, floor: 22, nextFloor: 0) else { return nil }
+            let count = print.a.pieces.count
+            let y: CGFloat
+            if aligned != nil {
+                let top = CGFloat((grid.rows - count) / 2) * grid.square
+                y = top + (grid.square - line.block(1, at: print.size)) / 2
+            } else {
+                let edges = line.edges(print.size, last: nil)
+                let h = line.block(count, at: print.size)
+                y = max(edges.top, min(grid.box.midY - h / 2, edges.bottom - h))
+            }
+            rows = line.put(print.a, size: print.size, y: y, next: false, offset: 0, total: count,
+                            pitch: aligned == nil ? nil : grid.square)
+        }
+        if let next {
+            let panel = Panel(target: grid.footer, zone: grid.footer, style: style, book: false)
+            let line = Measure(next, style: style, panel: panel, minimumRuby: 11,
+                               rubyScale: 0.42, maxRows: grid.previewRows)
+            // At large type, use the footer's spare leading before changing
+            // the size of any square or dropping an otherwise printable row.
+            let cap = min(40, grid.previewSize * scale)
+            guard let print = fit(line, nil, cap: cap, floor: 17, nextFloor: 0) else {
+                // The footer cannot borrow a third row from the grid. Keep the
+                // existing current setting; only a preview-only page needs the
+                // full-page fallback. The queued cue still owns its real onset.
+                guard first != nil else { return nil }
+                return (PosterVertical(grid: grid, columns: columns ?? [], first: first, next: nil), rows)
+            }
+            let count = print.a.pieces.count, h = line.block(count, at: print.size)
+            let edges = line.edges(print.size, last: nil)
+            let y = max(edges.top, edges.bottom - h)
+            rows += line.put(print.a, size: print.size, y: y, next: true, offset: rows.count, total: rows.count + count)
+        }
+        return (PosterVertical(grid: grid, columns: columns ?? [], first: first, next: next), rows)
+    }
+
+    private var pointSizes: (first: CGFloat, last: CGFloat) {
+        (vertical?.columns.first?.size ?? rows.first?.size ?? 0,
+         rows.last?.size ?? vertical?.columns.last?.size ?? 0)
+    }
+
     init?(first: PosterPairText?, next: PosterPairText?, phase: Int, theme: Int, size: CGSize,
-          viewport: CGSize, panes: LyricMVPanes?, bleed: CGFloat, scale: CGFloat) {
+          viewport: CGSize, panes: LyricMVPanes?, bleed: CGFloat, scale: CGFloat, grid: PosterVertical.Grid? = nil) {
+        // The picture belongs to the stage, not the cue. Even the fallback
+        // setting measures its words in the requested artwork reservation.
+        let requested = min(1.5, max(1, scale))
+        var grid = grid
+        if grid == nil, theme == 5, panes == nil, first?.japanese == true || next?.japanese == true {
+            // A stand-alone page has no document. Use both lines for the same fit.
+            let lines = [first, next].compactMap { $0 }
+            grid = PosterVertical.Manuscript(lines: lines).grid(size: size, viewport: viewport == .zero ? size : viewport)
+        }
+        func setting(_ factor: CGFloat, minimum: CGFloat, baseline: Self? = nil) -> Self? {
+            Self(first: first, next: next, phase: phase, theme: theme, size: size, viewport: viewport,
+                 panes: panes, bleed: bleed, artworkScale: requested, factor: factor, minimum: minimum,
+                 baseline: baseline?.pointSizes, grid: grid)
+        }
+        let standard = setting(1, minimum: 1)
+        // The ruling and reading lanes are a document-level decision. A new
+        // line cannot independently trade grid height for a larger footer.
+        if let standard, standard.vertical?.grid != nil {
+            self = standard
+            return
+        }
+        if requested > 1 {
+            // A higher ruby floor or a new wrap can make either line smaller.
+            // Try the larger setting with ordinary minimums before giving up
+            // the extra room, and never lose a printable pair to fit(nil).
+            for minimum in [requested, 1] {
+                guard let page = setting(requested, minimum: minimum, baseline: standard) else { continue }
+                if let standard {
+                    // A failed vertical setting must not move Front Page's
+                    // picture to the other leaf when trying a larger print.
+                    guard page.pictureRect == standard.pictureRect,
+                          page.pointSizes.first >= standard.pointSizes.first,
+                          page.pointSizes.last >= standard.pointSizes.last else { continue }
+                }
+                self = page
+                return
+            }
+        }
+        guard let standard else { return nil }
+        self = standard
+    }
+
+    private init?(first: PosterPairText?, next: PosterPairText?, phase: Int, theme: Int, size: CGSize,
+                  viewport: CGSize, panes: LyricMVPanes?, bleed: CGFloat, artworkScale: CGFloat,
+                  factor: CGFloat, minimum: CGFloat, baseline: (first: CGFloat, last: CGFloat)?, grid: PosterVertical.Grid?) {
         guard let main = first ?? next, size.width >= 170, size.height >= 88,
               size.width.isFinite, size.height.isFinite, (1...24).contains(theme) else { return nil }
         let second = first == nil ? nil : next
-        let style = Style(theme: theme)
+        let style = Style(theme: theme, scale: factor)
         let view = viewport == .zero ? size : viewport
         let short = min(view.width, view.height)
         guard short.isFinite, short > 0 else { return nil }
         // A compact sideways stage (including a tent or tabletop) is viewed
         // from farther away. A wide, fully open sheet isn't a sideways phone.
         let sideways = panes == nil && view.width > view.height * 1.2 && view.height < 480
-        let factor = min(1.5, max(1, scale))
         self.size = size
         self.viewport = view
         self.style = style
         self.phase = phase
-        if [5, 11, 13].contains(theme), !main.latin, second?.latin != true,
+        pictureScale = artworkScale
+        if theme == 5, let grid, panes == nil,
+           let print = Self.manuscript(first: first, next: next, grid: grid, style: style, scale: artworkScale) {
+            vertical = print.vertical
+            rows = print.rows
+            firstTarget = print.vertical.firstTarget
+            nextTarget = print.vertical.nextTarget
+            firstTimed = print.vertical.firstTimed
+            nextCount = print.vertical.nextCount
+            book = false
+            pictureRect = nil
+            matchboxFrames = []
+            return
+        }
+        if (theme == 11 || theme == 13 || (theme == 5 && panes != nil)), !main.latin, second?.latin != true,
            main.japanese || second?.japanese == true {
-            let page = Ground(size: size, panes: panes, bleed: bleed, style: style, phase: phase, short: short, vertical: true)
+            let page = Ground(size: size, panes: panes, bleed: bleed, style: style,
+                              artworkScale: artworkScale, short: short, vertical: true)
             if let print = PosterVertical(first: first, next: next, theme: theme, firstBox: page.main.box,
-                                          nextBox: page.other?.box, viewport: view, scale: factor, sideways: sideways) {
+                                          nextBox: page.other?.box, viewport: view, scale: minimum, sideways: sideways) {
                 vertical = print
                 firstTarget = print.firstTarget
                 nextTarget = print.nextTarget
@@ -279,22 +411,29 @@ import SwiftUI
         // An unsuccessful vertical setting falls back to a fresh left-to-right
         // page (including the correct first pane and cover on Front Page).
         vertical = nil
-        let page = Ground(size: size, panes: panes, bleed: bleed, style: style, phase: phase, short: short, vertical: false)
+        let page = Ground(size: size, panes: panes, bleed: bleed, style: style,
+                          artworkScale: artworkScale, short: short, vertical: false)
         guard page.main.box.size.height > 0, !page.main.box.isEmpty, page.other?.box.isEmpty != true else { return nil }
         let book = page.other != nil
         self.book = book
         pictureRect = page.picture
         matchboxFrames = [page.main.matchbox, page.other?.matchbox].compactMap { $0 }
-        let cap = short * style.cap * (sideways ? 1.1 : 1) * (theme == 7 ? 1 : factor)
-        let floorB = (sideways ? 22 : 17) * factor
-        let floorA = first == nil ? floorB : (sideways ? 30 : 22) * factor
-        let a = Measure(main, style: style, panel: page.main, minimumRuby: 12 * factor)
-        let b = second.map { Measure($0, style: style, panel: page.other ?? page.main, minimumRuby: 12 * factor) }
-        guard var fit = Self.fit(a, book ? nil : b, cap: cap, floor: floorA, nextFloor: floorB) else { return nil }
+        // Bound each line by its own fitted size, not just a screen-relative
+        // ceiling. A higher-scoring split must not shrink the preview.
+        let cap = min(short * style.cap * (sideways ? 1.1 : 1) * (theme == 7 ? 1 : factor),
+                      (baseline?.first ?? .infinity) * factor)
+        let nextCap = (baseline?.last ?? .infinity) * factor
+        let floorB = max((sideways ? 22 : 17) * minimum, baseline?.last.nextDown ?? 0)
+        let floorA = first == nil ? floorB : max((sideways ? 30 : 22) * minimum, baseline?.first ?? 0)
+        let a = Measure(main, style: style, panel: page.main, minimumRuby: 12 * minimum)
+        let b = second.map { Measure($0, style: style, panel: page.other ?? page.main, minimumRuby: 12 * minimum) }
+        guard var fit = Self.fit(a, book ? nil : b, cap: cap, floor: floorA, nextFloor: floorB, nextCap: nextCap)
+        else { return nil }
         if book, let b {
             // Each leaf has its own best split. Keep any intermediate ratio
             // up to 75%; shrink the first leaf only when 68% won't fit.
-            guard let other = Self.fit(b, nil, cap: fit.size * 0.75, floor: max(floorB, floorA * 0.68), nextFloor: 0)
+            guard let other = Self.fit(b, nil, cap: min(nextCap, fit.size * 0.75),
+                                       floor: max(floorB, floorA * 0.68), nextFloor: 0)
             else { return nil }
             fit = Fit(a: fit.a, b: other.a, size: min(fit.size, other.size / 0.68), preview: other.size, score: fit.score)
         }

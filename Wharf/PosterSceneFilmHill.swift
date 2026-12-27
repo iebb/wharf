@@ -1,6 +1,17 @@
 import CoreText
 import UIKit
 
+extension PosterSceneArt {
+    func hill() {
+        let crest = point(0.48, 0.73)
+        let radius = max(short, bounds.width * bounds.width / (1.8 * short))
+        let center = CGPoint(x: crest.x, y: crest.y + radius)
+        disc(wash, at: center, radius: radius)
+        disc(detail, at: center, radius: radius - short * 0.06)
+        disc(wash, at: center, radius: radius - short * 0.07)
+    }
+}
+
 @MainActor extension PosterPairDrawing {
     /// Every row, including its reading rail, goes around the same centre.
     /// The radius uses the reserved ink box, never the current font weight.
@@ -46,13 +57,6 @@ import UIKit
             return CGPoint(x: center.x + radius * sin(angle), y: center.y - radius * cos(angle))
         }
 
-        func band(_ cg: CGContext, top: CGFloat, ink: Ink) {
-            let r = originY - top
-            guard r > 0 else { return }
-            cg.setFillColor(ink.uiColor.cgColor)
-            cg.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r))
-        }
-
         func arc(_ cg: CGContext, y: CGFloat, from a: CGFloat, to b: CGFloat, ink: Ink, width: CGFloat) {
             guard b > a, y < originY else { return }
             cg.addArc(center: center, radius: originY - y,
@@ -64,70 +68,93 @@ import UIKit
         }
     }
 
-    func filmHill(_ cg: CGContext, rows: [Row], time: Double) {
-        guard let first = rows.first, let last = rows.last else { return }
-        let target = first.next ? layout.nextTarget : layout.firstTarget
-        let horizontal = layout.book ? (target ?? first.zone) : first.zone
-        let hill = FilmHill(first: first, last: last, rows: rows, horizontal: horizontal)
-        let colors = rows.enumerated().map { i, row in
-            tone(on: i.isMultiple(of: 2) ? inks.t2 : inks.t1, next: row.next)
-        }
-        for (row, color) in zip(rows, colors) {
-            hill.band(cg, top: row.top - row.size * 0.26, ink: color.ground)
-        }
-        // The lower hill is scenery, not a second singing mark. Keep the
-        // signal ink exclusive to the active arc and travelling contours.
-        hill.band(cg, top: last.bottom + last.size * 0.34, ink: inks.ground)
-        let glow = inks.sig.separated(from: inks.ground, by: inks.groundRole == .paper ? 3.6 : 4.6)
-        filmMoves(rows, time: time, base: 0.56, extra: 0.6) { row, origin, p in
-            let middle = hill.angle(origin.midX, row: row)
-            let reach = row.zone.width * 0.62 / (hill.originY - row.baseline)
-            let following = rows.first { $0.index > row.index }
-            let room = following.map { $0.top - row.bottom } ?? row.size
-            let count = room > row.size * 0.74 ? 3 : (room > row.size * 0.58 ? 2 : 1)
-            // Here the knockout is radial. Stop before the next reading's
-            // outer radius, even when that row wraps farther around the hill.
-            let clearance = following.map { $0.size * 0.14 } ?? 0
-            let stroke = row.size * 0.055
-            for k in 0..<count {
-                let i = CGFloat(k), offset = row.size * (0.3 + i * 0.13)
-                guard offset + stroke / 2 + clearance <= room else { break }
-                let front = Self.out(p * 1.2 - i * 0.09) * reach
-                let tail = Self.filmEase(p * 1.5 - 0.5 - i * 0.04) * reach
-                guard front - tail > 0.004 else { continue }
-                let ink = k.isMultiple(of: 2) ? glow : inks.ink
-                hill.arc(cg, y: row.bottom + offset, from: middle + tail, to: middle + front, ink: ink, width: stroke)
-                hill.arc(cg, y: row.bottom + offset, from: middle - front, to: middle - tail, ink: ink, width: stroke)
-            }
-        }
-        for (row, color) in zip(rows, colors) where !row.next || exit == nil {
-            for word in row.words {
-                let alpha = opacity(word, row: row, time: time)
-                guard alpha > 0 else { continue }
-                let live = lit(word, row: row, time: time)
-                cg.saveGState()
-                cg.setAlpha(alpha)
-                if live {
-                    let a = hill.angle(word.frame.minX - 0.03 * row.size, row: row)
-                    let b = hill.angle(word.frame.maxX + 0.03 * row.size, row: row)
-                    hill.arc(cg, y: row.bottom + row.size * 0.13, from: a, to: b, ink: glow, width: row.size * 0.11)
+    /// Bend the typography only. The contours underneath it are independent
+    /// of page breaks, word widths, advances and the current mark.
+    func hillLyrics(_ cg: CGContext, time: Double) {
+        let rows = layout.rows
+        let pages = layout.book ? [rows.filter { !$0.next }, rows.filter(\.next)] : [rows]
+        for sheet in pages {
+            guard let first = sheet.first, let last = sheet.last else { continue }
+            let target = first.next ? layout.nextTarget : layout.firstTarget
+            let horizontal = layout.book ? (target ?? first.zone) : first.zone
+            let hill = FilmHill(first: first, last: last, rows: sheet, horizontal: horizontal)
+            cg.saveGState()
+            cg.clip(to: first.zone)
+            for row in sheet {
+                let color = tone(on: inks.t2, next: row.next)
+                for word in row.words {
+                    let alpha = opacity(word, row: row, time: time)
+                    guard alpha > 0 else { continue }
+                    cg.saveGState()
+                    cg.setAlpha(alpha)
+                    filmHillWord(cg, hill: hill, row: row, word: word, color: color, time: time)
+                    cg.restoreGState()
                 }
-                filmHillWord(cg, hill: hill, row: row, word: word, color: color, live: live, time: time)
-                cg.restoreGState()
             }
+            cg.restoreGState()
         }
     }
 
     /// Like paint, except each shaped glyph takes its own tangent and the
     /// trace follows the concentric baseline rather than a straight chord.
     private func filmHillWord(_ cg: CGContext, hill: FilmHill, row: Row, word: Word,
-                              color: Tone, live: Bool, time: Double) {
-        let whole = !row.next && !quiet && !layout.firstTimed
+                              color: Tone, time: Double) {
+        let cue = mark(word, row: row, time: time)
+        if let cue {
+            // Work in the same angular coordinates as the lettering. Draw a
+            // complete guide first, then reveal a fixed heavier arc up to the
+            // sampled angle. Never rebuild a partial Bezier as the tip moves.
+            let y = row.bottom + row.size * 0.11
+            let weight = max(2.5, row.size * 0.08)
+            if let dash = dashRange(cue) {
+                hill.arc(cg, y: y, from: hill.angle(dash.lowerBound, row: row),
+                         to: hill.angle(dash.upperBound, row: row), ink: color.full, width: max(2.5, row.size * 0.06))
+            } else if cue.beat != nil {
+                let a = hill.angle(cue.left, row: row), b = hill.angle(cue.right, row: row)
+                let radius = hill.originY - y
+                if let fraction = cue.progress, radius > 0, b > a {
+                    hill.arc(cg, y: y, from: a, to: b, ink: sleeveLead(ink: color.onLive), width: weight / 1.5)
+                    if fraction > 0 {
+                        // Render the stroke on the same small surface at each
+                        // sample. Intersecting a moving clip with an antialiased
+                        // stroke can round off *already* printed pixels again.
+                        let left = hill.point(a, y: y), right = hill.point(b, y: y)
+                        let apex = hill.point(min(b, max(a, 0)), y: y)
+                        let tile = CGRect(x: left.x, y: apex.y, width: right.x - left.x,
+                                          height: max(left.y, right.y) - apex.y)
+                            .insetBy(dx: -weight - 1, dy: -weight - 1).integral
+                        cg.saveGState()
+                        cg.beginTransparencyLayer(in: tile, auxiliaryInfo: nil)
+                        hill.arc(cg, y: y, from: a, to: b, ink: color.onLive, width: weight)
+                        let slope = tan(a + fraction * (b - a))
+                        let x = { (v: CGFloat) in hill.center.x + (hill.center.y - v) * slope }
+                        let top = tile.minY - 1, bottom = tile.maxY + 1
+                        cg.setBlendMode(.destinationOut)
+                        cg.setFillColor(UIColor.black.cgColor)
+                        cg.move(to: CGPoint(x: x(top), y: top))
+                        cg.addLine(to: CGPoint(x: max(tile.maxX + 1, x(top)), y: top))
+                        cg.addLine(to: CGPoint(x: max(tile.maxX + 1, x(bottom)), y: bottom))
+                        cg.addLine(to: CGPoint(x: x(bottom), y: bottom))
+                        cg.closePath()
+                        cg.fillPath()
+                        cg.endTransparencyLayer()
+                        cg.restoreGState()
+                    }
+                } else {
+                    hill.arc(cg, y: y, from: a, to: b, ink: color.onLive, width: weight)
+                }
+            } else {
+                let half = min(cue.width * 0.24, row.size * 0.35)
+                let center = (row.first + row.last) / 2
+                hill.arc(cg, y: y, from: hill.angle(center - half, row: row),
+                         to: hill.angle(center + half, row: row), ink: color.onLive, width: weight)
+            }
+        }
         var index = 0
         for part in word.group.parts {
-            let active = live && (part.beat.map { $0.start <= time && time < $0.end } ?? false)
-            let done = !row.next && (part.beat?.end ?? .infinity) <= time
-            let ink = live ? color.onLive : (whole ? color.full : (done ? color.sung : color.waiting))
+            let active = !steadyType && cue?.beat != nil && part.beat == cue?.beat
+            let done = !steadyType && !row.next && (part.beat?.end ?? .infinity) <= time
+            let ink = active ? color.onLive : (done ? color.sung : color.waiting)
             cg.setFillColor(ink.uiColor.cgColor)
             let x = word.baseX + part.x * row.size
             filmCurve(cg, hill: hill, row: row, line: active ? part.bold : part.plain,
@@ -142,7 +169,7 @@ import UIKit
             if done {
                 let a = hill.angle(x, row: row), b = hill.angle(x + part.width * row.size, row: row)
                 hill.arc(cg, y: row.bottom + row.size * 0.1, from: a, to: b,
-                         ink: live ? color.onLive : color.rule, width: max(1.75, row.size * 0.034))
+                         ink: color.rule, width: min(1.5, max(1, row.size * 0.016)))
             }
         }
     }

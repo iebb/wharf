@@ -176,6 +176,7 @@ struct LyricRubyText: UIViewRepresentable {
 
     let line: LyricWordText
     let rules: [Rule]
+    let inkRules: [Rule]
     let wrapWords: [SyncedLyricsStore.Word]
     let ink: Color
     let weight: UIFont.Weight
@@ -191,7 +192,8 @@ struct LyricRubyText: UIViewRepresentable {
 
     init(line: LyricWordText, range: NSRange?, ink: Color, weight: UIFont.Weight, selectable: Bool,
          plain: Bool = false, scaledFontSize: CGFloat? = nil, karaoke: Bool = false, centered: Bool = false,
-         posterPreview: Bool = false, sung: [NSRange] = [], wrapWords: [SyncedLyricsStore.Word] = []) {
+         posterPreview: Bool = false, sung: [NSRange] = [], wrapWords: [SyncedLyricsStore.Word] = [],
+         ruleOnly: Bool = false) {
         self.posterPreview = posterPreview
         self.centered = centered
         self.karaoke = karaoke
@@ -200,7 +202,7 @@ struct LyricRubyText: UIViewRepresentable {
         // groups. Keep ink and rules on exactly the same occurrences.
         var rules = [Rule]()
         if !posterPreview {
-            for word in sung {
+            for word in sung where !ruleOnly {
                 if let display = line.displayRange(word) {
                     rules.append(Rule(source: word, display: display, active: false))
                 }
@@ -210,6 +212,7 @@ struct LyricRubyText: UIViewRepresentable {
             }
         }
         self.rules = rules
+        inkRules = ruleOnly ? [] : rules
         self.wrapWords = wrapWords
         self.ink = ink
         self.weight = weight
@@ -453,11 +456,22 @@ struct LyricRubyText: UIViewRepresentable {
         let font = UIFont.systemFont(ofSize: scaledFontSize ?? (plain ? bodySize : titleSize), weight: weight)
         let color = resolved(ink)
         let high = context.environment.colorSchemeContrast == .increased
-        let accent = karaoke ? (high ? WharfColor.hex(0xCCEDFF) : resolved(KaraokePalette.accent)) : resolved(LyricsInk.singing)
-        let sungInk = karaoke ? WharfColor.hex(high ? 0xB8D4EB : 0xAECBE3) : resolved(LyricsInk.sung)
+        let accent, sungInk: UIColor
+        if karaoke, let colors = context.environment.posterReaderColors {
+            // The attributed runs, their ruby attachments and both underline
+            // layers must follow the same opaque sheet as the poster stage.
+            accent = colors.sig.uiColor
+            sungInk = colors.sung.uiColor
+        } else if karaoke {
+            accent = high ? WharfColor.hex(0xCCEDFF) : resolved(KaraokePalette.accent)
+            sungInk = WharfColor.hex(high ? 0xB8D4EB : 0xAECBE3)
+        } else {
+            accent = resolved(LyricsInk.singing)
+            sungInk = resolved(LyricsInk.sung)
+        }
         let reader = !karaoke && !plain && !posterPreview
         let style = Style(font: font, ruby: line.ruby, ink: color, accent: accent, sungInk: sungInk,
-                          thickness: karaoke || high ? 3 : 2, rules: rules, wrapWords: wrapWords, reader: reader,
+                          thickness: karaoke || high ? 3 : 2, rules: inkRules, wrapWords: wrapWords, reader: reader,
                           centered: centered, selectable: selectable, scale: scale)
         apply(style, to: view)
     }
@@ -466,7 +480,12 @@ struct LyricRubyText: UIViewRepresentable {
         let font = style.font, color = style.ink, reader = style.reader
         // Don't invalidate text selection or rebuild Core Text runs at clock frequency.
         let sameLine = view.line?.source.utf8.elementsEqual(line.source.utf8) == true
-        guard !sameLine || style != view.style else { return }
+        guard !sameLine || style != view.style else {
+            // A still Poster cue replaces only the rule path. Keep the original
+            // text storage, ruby attachments and selection through each rest.
+            if view.rules != rules, view.line?.ruby == line.ruby { view.rules = rules }
+            return
+        }
         let sameText = sameLine && view.line?.ruby == line.ruby
         let selection = sameText && selectable ? view.selectedRange : nil
         if !sameText || view.style?.reader != reader || view.style?.wrapWords != wrapWords {
@@ -497,7 +516,7 @@ struct LyricRubyText: UIViewRepresentable {
         }
         if centered { paragraph.alignment = .center }
         let text = NSMutableAttributedString(string: line.source, attributes: [.font: font, .foregroundColor: color])
-        for rule in rules {
+        for rule in style.rules {
             if rule.active {
                 text.addAttributes([.foregroundColor: style.accent, .strokeWidth: Self.extraInk], range: rule.source)
             } else {

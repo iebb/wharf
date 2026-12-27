@@ -118,9 +118,12 @@ struct PreviewPassage: Equatable {
     let theme: Int
     let time: Double
     var holding = false
+    var speed: Double = 1
+    var speedEpoch: UInt64 = 0
 
     func admits(_ slot: Double, after previous: Self?, continuing: Double?) -> Bool {
         guard let previous, previous.seek == seek,
+              previous.speedEpoch == speedEpoch, previous.speed == speed, speed.isFinite, speed > 0,
               previous.theme == theme, previous.track == track,
               previous.time <= time, time >= slot else { return false }
         if previous.time < slot { return previous.running && running }

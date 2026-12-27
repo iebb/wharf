@@ -91,92 +91,86 @@ extension PosterVertical {
         return result
     }
 
-    func drawCloths(_ cg: CGContext, bounds: CGRect, drawing: PosterPairDrawing, time: Double) {
-        let inks = drawing.inks
-        let colors: [Ink]
-        switch inks.groundRole {
-        case .hot, .paper: colors = [inks.deep, inks.mid]
-        case .night: colors = [inks.mid, inks.deep]
-        default: colors = [inks.dark, inks.groundRole == .deep ? inks.mid : inks.deep]
-        }
-        let now = colors.map { drawing.tone(on: $0, signal: inks.sig, next: false) }
-        let washed = now.map { drawing.tone(on: $0.ground.mixed(with: inks.sig, amount: 0.3), next: false) }
-        let next = colors.map { drawing.tone(on: $0.mixed(with: inks.ground, amount: 0.5), next: true) }
-        var rods = [(CGRect, Ink)]()
+    /// Only a line without word times gets the single stationary knot.
+    func knot(_ cg: CGContext, x: CGFloat, y: CGFloat, width w: CGFloat) {
+        cg.addLines(between: [CGPoint(x: x, y: y - w), CGPoint(x: x + w / 2, y: y),
+                              CGPoint(x: x, y: y + w), CGPoint(x: x - w / 2, y: y)])
+        cg.closePath()
+        cg.fillPath()
+    }
 
-        // All moving hems are behind *every* still cloth. The next cloth's
-        // reading can therefore never end up on a swinging neighbour.
-        if !drawing.reduced && !drawing.quiet && firstTimed {
-            cg.saveGState()
-            if book { cg.clip(to: firstBox) }
-            let flash = inks.groundRole == .hot ? inks.paper : inks.sig
-            cg.setFillColor(flash.uiColor.cgColor)
-            var previous: Double?
-            for column in columns where !column.next {
-                guard let cloth = column.cloth, let start = column.words.first?.group.start else { continue }
-                let age = time - start
-                defer { previous = start }
-                guard (0...1.05).contains(age) else { continue }
-                let fast = previous.map { start <= ($0 + 0.27).nextUp } ?? false
-                let swing = sin(age * 9.5) * exp(-3.4 * age) * (fast ? 0.372 : 0.62)
-                let down = 0.26 * exp(-2.6 * age) * min(1, age / 0.06) * min(1, (1.1 - age) / 0.3)
-                clothPath(cg, cloth, drop: (0.12 + CGFloat(down)) * column.size, swing: CGFloat(swing) * column.size)
-            }
-            cg.restoreGState()
-        }
-        for (i, column) in columns.enumerated() where !column.next || drawing.exit == nil {
-            guard let cloth = column.cloth, let word = column.words.first else { continue }
-            let rail = book ? column.box : bounds
-            let thickness = max(4, column.size * 0.08)
-            let rod = CGRect(x: rail.minX, y: cloth.minY - thickness / 2, width: rail.width, height: thickness)
-            if rods.last?.0.midY != rod.midY || rods.last?.0.minX != rod.minX {
-                let ink = column.next ? inks.ink.mixed(with: inks.ground, amount: 0.45) : inks.ink
-                rods.append((rod, ink))
-            }
-            let opacity = column.next ? drawing.reveal?.opacity(word.group.index, at: time) ?? 1 : 1
-            guard opacity > 0 else { continue }
-            if opacity < 1 {
-                cg.saveGState()
-                cg.setAlpha(opacity)
-                cg.beginTransparencyLayer(in: cloth.insetBy(dx: -1, dy: -10), auxiliaryInfo: nil)
-            }
-            let beat = column.next || drawing.quiet ? nil : word.live(at: time)
-            let done = (word.group.end ?? .infinity) <= time
-            let index = (i + drawing.layout.phase) & 1
-            let tone = column.next ? next[index] : done ? washed[index] : now[index]
-            let growth = drawing.reduced ? 1 : PosterPairDrawing.out(CGFloat((time - (word.group.start ?? time) + 0.03) / 0.15))
-            cg.setFillColor((beat == nil ? tone.ground : tone.live).uiColor.cgColor)
-            clothPath(cg, cloth, drop: beat == nil ? 0 : column.size * 0.16 * growth, swing: 0)
-            typeset(cg, word: word, tone: tone, next: column.next, time: time, live: beat,
-                    full: !column.next && !firstTimed && !drawing.quiet, reversed: beat != nil)
-            if opacity < 1 {
-                cg.endTransparencyLayer()
-                cg.restoreGState()
-            }
-        }
-        for (rect, ink) in rods {
-            cg.setFillColor(ink.uiColor.cgColor)
-            cg.fill(rect)
+    /// The live edge and the underlying fabric share the same hem. Its actual
+    /// excursion is half the height of the quadratic controls on either side.
+    private func clothPath(_ cloth: CGRect) -> CGPath {
+        let bottom = cloth.maxY, h = min(9, cloth.width * 0.06)
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: cloth.minX, y: cloth.minY))
+        path.addLine(to: CGPoint(x: cloth.maxX, y: cloth.minY))
+        path.addLine(to: CGPoint(x: cloth.maxX, y: bottom))
+        path.addQuadCurve(to: CGPoint(x: cloth.midX, y: bottom),
+                          control: CGPoint(x: cloth.midX + cloth.width / 4, y: bottom + h))
+        path.addQuadCurve(to: CGPoint(x: cloth.minX, y: bottom),
+                          control: CGPoint(x: cloth.midX - cloth.width / 4, y: bottom - h))
+        path.closeSubpath()
+        return path
+    }
+
+    /// Both rails print before any lettering, including a hidden preview. Each
+    /// short rod belongs to its cloth, never a page-wide rule at a moving y.
+    func drawCloths(_ cg: CGContext, inks: LyricMVInks) {
+        let stock = inks.ground.mixed(with: inks.t2, amount: 0.86).uiColor.cgColor
+        let rod = inks.t2.uiColor.cgColor
+        for column in columns {
+            guard let cloth = column.cloth else { continue }
+            cg.setFillColor(stock)
+            cg.addPath(clothPath(cloth))
+            cg.fillPath()
+            let thickness = min(5, max(2, column.size * 0.065))
+            let overhang = cloth.width * 0.03
+            cg.setFillColor(rod)
+            cg.fill(CGRect(x: cloth.minX - overhang, y: cloth.minY - thickness / 2,
+                           width: cloth.width + 2 * overhang, height: thickness))
         }
     }
 
-    private func clothPath(_ cg: CGContext, _ rect: CGRect, drop: CGFloat, swing: CGFloat) {
-        let y = rect.minY, bottom = rect.maxY + drop
-        let left = rect.minX, right = rect.maxX
-        let h = min(9, rect.width * 0.06)
-        let middle = (y + bottom) / 2, foot = y + 0.8 * (bottom - y)
-        cg.beginPath()
-        cg.move(to: CGPoint(x: left, y: y))
-        cg.addLine(to: CGPoint(x: right, y: y))
-        cg.addCurve(to: CGPoint(x: right + swing, y: bottom), control1: CGPoint(x: right, y: middle),
-                    control2: CGPoint(x: right + swing / 2, y: foot))
-        cg.addQuadCurve(to: CGPoint(x: rect.midX + swing, y: bottom),
-                        control: CGPoint(x: right - rect.width / 4 + swing, y: bottom + h))
-        cg.addQuadCurve(to: CGPoint(x: left + swing, y: bottom),
-                        control: CGPoint(x: left + rect.width / 4 + swing, y: bottom - h))
-        cg.addCurve(to: CGPoint(x: left, y: y), control1: CGPoint(x: left + swing / 2, y: foot),
-                    control2: CGPoint(x: left, y: middle))
-        cg.closePath()
-        cg.fillPath()
+    func traceCloth(_ cg: CGContext, segment: Stroke.Segment, tint: Ink) {
+        let frame = segment.frame
+        guard let column = columns.first(where: { !$0.next && $0.frame.minX == frame.minX }),
+              let cloth = column.cloth, let last = column.words.first?.parts.last else { return }
+        let path = clothPath(cloth)
+        let rail = PosterPairDrawing.Rail(theme: 11, size: frame.width)
+        let half = rail.travelled / 2
+        let outer = path.boundingBoxOfPath.insetBy(dx: -half, dy: -half)
+        // A shared wrapping group still has just one cloth. Stop at the real
+        // run boundary, without drawing a crossbar through borrowed readings.
+        let head = frame.minY <= column.frame.minY + 0.001 ? outer.minY : frame.minY
+        let foot = frame.maxY >= last.frame.maxY - 0.001 ? outer.maxY : frame.maxY
+        let run = CGRect(x: outer.minX, y: head, width: outer.width, height: foot - head)
+        let cut = segment.depth.map { depth in
+            CGRect(x: run.minX, y: head, width: run.width, height: run.height * depth / frame.height)
+        }
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        cg.clip(to: run)
+        if let cut, !cut.isEmpty {
+            cg.saveGState()
+            cg.addPath(path)
+            cg.clip()
+            cg.setFillColor(tint.uiColor.cgColor)
+            cg.fill(cut)
+            cg.restoreGState()
+        }
+        cg.setLineJoin(.round)
+        cg.setLineWidth(rail.outline)
+        cg.addPath(path)
+        cg.strokePath()
+        guard let cut, !cut.isEmpty else { return }
+        // Rasterize a fixed rim before the clock cut so already-sung curves
+        // cannot be retessellated as the leading edge passes the hem.
+        cg.setLineWidth(rail.travelled)
+        cg.addPath(path)
+        cg.replacePathWithStrokedPath()
+        cg.clip()
+        cg.fill(cut)
     }
 }

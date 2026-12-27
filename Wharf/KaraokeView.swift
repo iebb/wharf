@@ -1,8 +1,9 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 
 enum KaraokePalette {
-    static let base = Color(WharfColor.hex(0x10182A))
+    static let base = MVColors.navy.color
     static let past = Color(WharfColor.hex(0xBDC2D9))
     static let next = Color(WharfColor.hex(0xE3E8FA))
     static let accent = Color(WharfColor.hex(0xA3D7FF))
@@ -69,19 +70,22 @@ struct KaraokeHeaderTitle: View {
     let artwork: UIImage?
     let compact: Bool
     let muted: Color
+    var accessibilityPoster = false
+    @ScaledMetric(relativeTo: .callout) var titleSize: CGFloat = 16
     @ScaledMetric(relativeTo: .subheadline) var artistSize: CGFloat = 14
 
     var body: some View {
         let metadata = VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: title).font(.callout.weight(.semibold))
+            Text(verbatim: title).font(accessibilityPoster
+                ? .system(size: min(28, titleSize), weight: .semibold) : .callout.weight(.semibold))
             if let artist, !artist.isEmpty {
-                Text(verbatim: artist).font(.system(size: artistSize)).foregroundStyle(muted)
+                Text(verbatim: artist).font(.system(size: accessibilityPoster ? min(20, artistSize) : artistSize)).foregroundStyle(muted)
             }
         }
         .lineLimit(1)
         .truncationMode(.tail)
         ViewThatFits(in: .horizontal) {
-            if let artwork {
+            if let artwork, !accessibilityPoster {
                 HStack(spacing: 10) {
                     MusicSleeve(image: artwork, side: compact ? 44 : 46, radius: 8)
                     metadata.fixedSize()
@@ -103,7 +107,7 @@ struct KaraokeView: View {
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Binding var poster: Bool
-    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.posterReducedMotion) private var reducedMotion
 
     private var content: KaraokeContent {
         guard !playback.hasVideo, !playback.isPlayingEmail else { return .unavailable }
@@ -111,8 +115,9 @@ struct KaraokeView: View {
                               cached: playback.offlineLyrics, lyrics: lyrics.state)
     }
 
-    @State private var cover: PosterCover?
-    @State private var pending: PosterCover?
+    // Retain only the last ground through a skip. An unseen track may choose
+    // its own palette; a presented one must never flash to a new base.
+    @State private var visiblePalette: LyricMVPalette?
     @State private var activity = KaraokeActivity()
     @State private var resting = false
     @State private var hoveringStyle = false
@@ -121,38 +126,65 @@ struct KaraokeView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.scenePhase) private var scenePhase
 
-    private var coverKey: PosterCoverKey {
-        PosterCoverKey(item: playback.itemID, artwork: playback.artwork)
-    }
-
-    private var palette: LyricMVPalette {
-        guard let cover, cover.key.item == playback.itemID, playback.artwork != nil else { return .fallback }
-        return cover.palette
-    }
-
-    private struct ScoreKey: Equatable {
+    struct ScoreKey: Equatable {
         let item: UUID
         // Equal line text and line starts can still have new inline word times.
         let track: TrackLyrics
+
+        // body can run before the initial onChange or a replacement document's
+        // onChange. In either case the first word needs this exact burst map.
+        static func intervals(for source: Self?, cachedFor compiled: Self?, cached: PosterIntervals) -> PosterIntervals {
+            source == compiled ? cached : PosterIntervals(source?.track)
+        }
     }
     @State private var compiled: ScoreKey?
     @State private var score: LyricMVScore?
     @State private var intervals = PosterIntervals()
     @State private var marker = 0
+    private struct Style: Equatable {
+        let item: UUID
+        let theme: Int
+    }
+    @State private var presented: Style?
+    private var requested: Style? {
+        poster ? Style(item: playback.itemID, theme: playback.posterTheme) : nil
+    }
+    private var displayedTheme: Int {
+        guard poster, let presented, presented.item == playback.itemID else { return playback.posterTheme }
+        return presented.theme
+    }
 
     private func sample(at _: Int) -> Double { playback.posterTime }
 
     private func boundary(at time: Double) -> Int {
-        let theme = playback.posterTheme
+        let theme = displayedTheme
         if poster && PosterIntervals.usesNewStage(theme) {
-            return intervals.marker(at: time, theme: theme, reduced: reducedMotion)
+            return intervals.marker(at: time, theme: theme, reduced: reducedMotion, rate: Double(playback.rate))
         }
         return intervals.slot(at: time)
     }
 
+    // This task belongs to the presented track, not to a single theme or
+    // highlight. Coalesce wakes and always re-read current AV time on the
+    // main actor: a callback in flight during a seek cannot select an old cue.
+    private func observeEdges(_ key: ScoreKey) async {
+        let player = playback.player
+        let edges = intervals.playerBoundaries
+        guard !edges.isEmpty else { return }
+        let (wakes, sender) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let token = player.addBoundaryTimeObserver(forTimes: edges, queue: .main) { sender.yield(()) }
+        defer { player.removeTimeObserver(token); sender.finish() }
+        for await _ in wakes {
+            guard !Task.isCancelled, compiled == key, playback.itemID == key.item else { break }
+            guard playback.posterRunning else { continue }
+            let now = boundary(at: playback.posterTime)
+            if marker != now { marker = now }
+        }
+    }
+
     @ViewBuilder private var boundaries: some View {
         if score != nil && scenePhase == .active && playback.posterRunning {
-            TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
+            TimelineView(.animation) { _ in
                 let slot = boundary(at: playback.posterTime)
                 Color.clear.onChange(of: slot, initial: true) { _, value in
                     if marker != value { marker = value }
@@ -172,57 +204,42 @@ struct KaraokeView: View {
         return track.isSynced ? track : nil
     }
 
-    private func sampleCover(key: PosterCoverKey) async {
-        pending = nil
-        guard let art = playback.artwork, let cg = art.cgImage else { cover = nil; return }
-        guard cover?.key != key else { return }
-        let swatch = await PosterCover.resolve(cg, orientation: art.imageOrientation)
-        guard !Task.isCancelled, key == coverKey else { return }
-        let updated = PosterCover(key: key, palette: swatch)
-        // Prewarm in Classic. A late cover may join the song only at a cut.
-        if let track = synced, playback.posterRunning {
-            let time = playback.posterTime
-            let page = intervals.projection(at: time, theme: playback.posterTheme, reduced: reducedMotion)
-            if page.quiet != nil || track.activeLine(at: time) != nil { pending = updated; return }
-        }
-        cover = updated
-    }
-
     var body: some View {
         let state = content
         let retry = KaraokeTimingRetry(item: playback.itemID, content: state, offline: playback.isOfflinePlayback,
                                       issue: lyrics.syncIssue)
         let idle = activity.allowsRest(for: playback.itemID) && lyrics.syncPhase != .changing && retry == nil
-        let key = coverKey
+        let item = playback.itemID
+        let entry = playback.preparedPosterCover
+        let incoming = entry?.palette ?? .fallback
+        let palette = playback.posterPalette ?? visiblePalette.map { incoming.retainingGround(of: $0) } ?? incoming
+        let picture = playback.posterPalette == nil ? entry?.picture : playback.posterPicture
         let track = synced
         let time = track != nil ? sample(at: marker) : playback.lyricPosition
-        let theme = playback.posterTheme
+        let theme = displayedTheme
         // The first render of a replacement document precedes onChange. Never
         // project a held page from the previous item or timing into that render.
         let source = track.map { value in
             ScoreKey(item: playback.itemID, track: value)
         }
+        let clock = ScoreKey.intervals(for: source, cachedFor: compiled, cached: intervals)
         let score = source == compiled ? self.score : nil
         // Only the picture anticipates the next sung line. Derive the whole
         // page from media time on every boundary, including a paused seek.
         let projected = poster && score != nil && PosterIntervals.usesNewStage(theme)
-            ? intervals.projection(at: time, theme: theme, reduced: reducedMotion, ended: playback.lyricsAtEnd)
+            ? clock.projection(at: time, theme: theme, reduced: reducedMotion, ended: playback.lyricsAtEnd, rate: Double(playback.rate))
             : PosterIntervals.Projection()
         let pageStart = projected.quiet?.current.time ?? time
         let direction = (score?.direction(at: pageStart) ?? LyricMVDirection(scene: .quiet, mirrored: false, entryMotion: false))
             .themed(theme, beat: score?.beat(at: pageStart))
-        let page = LyricMVInks(palette: palette, highContrast: contrast == .increased, scene: direction.scene,
-                               beat: direction.beat, distinguish: differentiate, theme: direction.theme)
+        let inks = LyricMVInks(palette: palette, highContrast: contrast == .increased,
+                               distinguish: differentiate, theme: theme)
         let outgoing: PosterExit? = projected.change.flatMap { change in
             guard !reducedMotion, let score else { return nil }
             let t = change.previous.current.time ?? change.previousTime
             let prior = score.direction(at: t).themed(theme, beat: score.beat(at: t))
-            let old = LyricMVInks(palette: palette, highContrast: contrast == .increased, scene: prior.scene,
-                                  beat: prior.beat, distinguish: differentiate, theme: theme)
-            return PosterExit(change: change, direction: prior, inks: old)
+            return PosterExit(change: change, direction: prior, inks: inks)
         }
-        let inks = outgoing.flatMap { $0.change.holdsBand(at: time) ? $0.inks : nil } ?? page
-        let phrase = projected.quiet?.current.id ?? track?.activeLine(at: time)?.id
         return GeometryReader { bounds in
             let compact = bounds.size.height < 480
             let split = bounds.lyricDivision
@@ -230,9 +247,19 @@ struct KaraokeView: View {
             let tabletop = split != nil && !vertical
             let wide = poster && bounds.size.width > bounds.size.height * 1.2
             let inline = (compact || wide) && bounds.size.width >= 520 && !vertical && !tabletop
-            // Keep the existing upright lyric and transport positions. The
-            // space beneath the transport is now just an inset, not a control.
+            // The old upright inset is spare room. Give it back to the words
+            // as the title and clocks grow; preserve Classic and standard size.
             let upright = split == nil && bounds.size.width < 520 && bounds.size.width <= bounds.size.height
+            let lift: CGFloat = switch typeSize {
+            case .xLarge: 6
+            case .xxLarge: 12
+            case .xxxLarge: 18
+            case .accessibility1: 28
+            case .accessibility2: 38
+            default: typeSize.isAccessibilitySize ? 55 : 0
+            }
+            // Placement adds 9 pt and the band adds 4: leave at least 16 pt.
+            let bottom = upright && track != nil ? 58 - (poster ? lift : 0) : 0
             let mayRest = poster && compact && inline && split == nil && playback.posterRunning &&
                 !voiceOver && !UIAccessibility.isSwitchControlRunning && scenePhase == .active && !touching && idle
             let hidden = mayRest && resting
@@ -256,9 +283,15 @@ struct KaraokeView: View {
                 ZStack {
                     switch state {
                     case .ready(let value):
-                        KaraokeWords(track: value, poster: poster, inks: page, time: time, direction: direction,
-                                     picture: contrast != .increased && cover?.key == key && palette.field.saturationSpan >= 0.11 ? playback.artwork : nil,
-                                     quiet: projected.quiet, outgoing: outgoing)
+                        KaraokeWords(track: value, poster: poster, inks: inks, time: time, direction: direction,
+                                     picture: poster ? picture : nil, quiet: projected.quiet, outgoing: outgoing, intervals: clock)
+                            .transaction { transaction in
+                                if poster && reducedMotion {
+                                    transaction.animation = nil
+                                    transaction.disablesAnimations = true
+                                }
+                            }
+                            .environment(\.posterReaderColors, poster ? inks.colors : nil)
                             .environment(\.posterPairViewport, CGSize(
                                 width: bounds.size.width + bounds.safeAreaInsets.leading + bounds.safeAreaInsets.trailing,
                                 height: (tabletop ? split?.minY : nil).map { $0 + bounds.safeAreaInsets.top }
@@ -282,17 +315,11 @@ struct KaraokeView: View {
                         PlaybackScrubber(karaoke: true)
                         PlaybackTransport(tracksOnly: true)
                     }
-                    .padding(.bottom, upright && track != nil ? 58 : 0)
+                    .padding(.bottom, bottom)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, poster ? 12 : 0)
                     .padding(.vertical, poster ? 4 : 0)
                     .environment(\.posterTransportInk, poster ? inks.ink.color : nil)
-                }
-            }
-            .background {
-                if poster {
-                    LyricMVBackdrop(inks: inks, center: palette.accentCenter, mirrored: direction.mirrored,
-                                    deck: tabletop ? split?.midY : nil, scene: direction.scene)
                 }
             }
             .contentShape(Rectangle())
@@ -315,7 +342,7 @@ struct KaraokeView: View {
             }
         }
         .background {
-            if poster { inks.ground.color.ignoresSafeArea() }
+            if poster { LyricMVBackdrop(inks: inks) }
             else { backdrop.ignoresSafeArea() }
         }
         .environment(activity)
@@ -336,18 +363,43 @@ struct KaraokeView: View {
             Text("Your previous lyric timing is still in use.")
         }
         .background { boundaries }
+        // Never freeze the playhead or turn the page blank while a style
+        // loads. Only the most recent request for this track can take over.
+        .task(id: requested) {
+            guard let target = requested else { presented = nil; return }
+            if let old = presented, old.item == target.item, old != target, playback.posterRunning {
+                // One quiet interval after the *last* tap. A superseded
+                // request must not even start laying out the intermediate
+                // style. The old style's clock and draw loop stay mounted.
+                do { try await Task.sleep(for: .milliseconds(150)) }
+                catch { return }
+                guard !Task.isCancelled, requested == target else { return }
+                await PosterPairFaces.prepare(style: target.theme)
+            }
+            guard !Task.isCancelled, target == requested else { return }
+            presented = target
+        }
+        .task(id: poster && scenePhase == .active ? compiled : nil) {
+            if poster, scenePhase == .active, let compiled { await observeEdges(compiled) }
+        }
         .onChange(of: !poster || scenePhase != .active || track == nil || playback.phase != .ready ? nil : playback.posterListenID, initial: true) { _, listen in
             if let listen { playback.presentPoster(listen: listen) }
         }
         .onChange(of: source, initial: true) { _, value in
             compiled = value
             self.score = track.map { LyricMVScore(track: $0) }
-            intervals = PosterIntervals(track)
+            intervals = clock
             marker = boundary(at: playback.posterTime)
         }
-        .task(id: key) { await sampleCover(key: key) }
-        .onChange(of: phrase) { _, _ in
-            if let pending, pending.key == coverKey { cover = pending; self.pending = nil }
+        .onChange(of: poster ? item : nil, initial: true) { _, presented in
+            guard let presented else { visiblePalette = nil; return }
+            if visiblePalette == nil { visiblePalette = palette }
+            // During a skip keep the previous ground, including in the loading
+            // interval. Freeze the new small accent and picture on entry.
+            if track != nil { playback.holdPosterPalette(palette, for: presented, picture: picture) }
+        }
+        .onChange(of: poster && track != nil) { _, ready in
+            if ready { playback.holdPosterPalette(palette, for: item, picture: picture) }
         }
         .onChange(of: playback.itemID) {
             activity.menuOpen = false
@@ -356,7 +408,7 @@ struct KaraokeView: View {
         .onChange(of: state, initial: true) { _, newState in
             if case .ready(let track) = newState, !track.isSynced { poster = false }
         }
-        .preferredColorScheme(poster && !inks.ink.isPale ? .light : .dark)
+        .preferredColorScheme(poster && inks.ground.isPale ? .light : .dark)
         .foregroundStyle(poster ? inks.ink.color : .white)
         .tint(poster ? inks.ink.color : .white)
         .accessibilityAction(.escape) { dismiss() }
@@ -393,8 +445,9 @@ struct KaraokeView: View {
     private func header(_ state: KaraokeContent, compact: Bool, inks: LyricMVInks) -> some View {
         let title = KaraokeHeaderTitle(title: playback.title,
                                        artist: compact && typeSize > .large ? nil : playback.artist,
-                                       artwork: playback.artwork, compact: compact,
-                                       muted: poster ? inks.muted.color : KaraokePalette.next)
+                                       artwork: poster ? (playback.posterPicture ?? playback.preparedPosterCover?.picture) : playback.artwork, compact: compact,
+                                       muted: poster ? inks.muted.color : KaraokePalette.next,
+                                       accessibilityPoster: poster && typeSize.isAccessibilitySize)
         // iPad pointer hover doesn't reliably show a system help tooltip.
         // Keep the callout inside the title slot, clear of the words and buttons.
         .overlay(alignment: .trailing) {
@@ -414,6 +467,9 @@ struct KaraokeView: View {
         .accessibilityLabel(Text(verbatim: [playback.title, playback.artist].compactMap { $0 }.joined(separator: ", ")))
         .accessibilityValue(Text(verbatim: playback.nowPlayingStatus.wait ?? playback.playerStateLabel ?? ""))
         .accessibilityAddTraits(.isHeader)
+        .accessibilityShowsLargeContentViewer {
+            Text(verbatim: [playback.title, playback.artist].compactMap { $0 }.joined(separator: "\n"))
+        }
         let actions = HStack(spacing: 10) {
             changeStyle(for: state)
             if case .ready(let value) = state {
@@ -585,7 +641,7 @@ private struct KaraokeRevealButton: UIViewRepresentable {
         slider.setMinimumTrackImage(track(alpha: 1), for: .normal)
         // 42% white over the Increase Contrast base (#10182A) gives ~4:1
         // against the base and ~4.4:1 against the elapsed track.
-        slider.setMaximumTrackImage(track(alpha: poster ? 0.25 : 0.42), for: .normal)
+        slider.setMaximumTrackImage(track(alpha: poster ? 0.52 : 0.42), for: .normal)
     }
 
     @ViewBuilder static func icon(_ symbol: String) -> some View {

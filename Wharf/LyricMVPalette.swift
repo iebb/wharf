@@ -33,7 +33,11 @@ nonisolated struct LyricMVPalette: Sendable, Equatable {
             0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
         }
 
-        private var luminance: Double { Self.luminance(of: linearRGB) }
+        var luminance: Double { Self.luminance(of: linearRGB) }
+
+        fileprivate var isDisplayable: Bool {
+            (0...1).contains(red) && (0...1).contains(green) && (0...1).contains(blue)
+        }
 
         /// WCAG contrast ratio of two final (already composited) colors, 1...21.
         func contrast(with other: Self) -> Double {
@@ -61,7 +65,7 @@ nonisolated struct LyricMVPalette: Sendable, Equatable {
             return adjusted(toward: light ? .white : .black, against: light ? .black : .white, minimum: 8)
         }
 
-        private func adjusted(toward end: Self, against other: Self, minimum: Double) -> Self {
+        func adjusted(toward end: Self, against other: Self, minimum: Double) -> Self {
             guard contrast(with: other) < minimum else { return self }
             var low = 0.0, high = 1.0
             for _ in 0..<8 {
@@ -97,19 +101,36 @@ nonisolated struct LyricMVPalette: Sendable, Equatable {
     /// Keep the actual pigment and coverage as well as the quieter spot inks.
     let field: Swatch
     let compactSpot: Bool
+    // Only the already-proofed value is selected when Increase Contrast changes.
+    let colors, increasedColors: MVColors
 
     init(base: Swatch, swatches: [Swatch], accentCenter: CGPoint = CGPoint(x: 0.5, y: 0.5),
          field: Swatch? = nil, compactSpot: Bool = true) {
+        guard let accent = swatches.first, base.isDisplayable, swatches.allSatisfy(\.isDisplayable),
+              field?.isDisplayable != false else {
+            self = .fallback
+            return
+        }
         self.base = base
         self.ink = base.contrastingInk
         self.swatches = swatches
         self.accentCenter = accentCenter
-        self.field = field ?? swatches[0]
+        self.field = field ?? accent
         self.compactSpot = compactSpot
+        colors = MVColors(base: base, accent: accent, highContrast: false)
+        increasedColors = MVColors(base: base, accent: accent, highContrast: true)
     }
 
-    static let fallback = Self(base: Swatch(red: 0.100, green: 0.110, blue: 0.125), swatches: [
-        Swatch(red: 0.725, green: 0.655, blue: 0.565),
+    /// A skip, immediate vocal or still presentation may need the existing
+    /// sheet. Re-proof the new entry's spot against it; never sample again.
+    func retainingGround(of previous: Self) -> Self {
+        guard base != previous.base else { return self }
+        return Self(base: previous.base, swatches: swatches, accentCenter: accentCenter,
+                    field: field, compactSpot: compactSpot)
+    }
+
+    static let fallback = Self(base: MVColors.navy, swatches: [
+        MVColors.neutralSignal,
         Swatch(red: 0.410, green: 0.475, blue: 0.510),
         Swatch(red: 0.805, green: 0.815, blue: 0.780)
     ])
@@ -196,7 +217,9 @@ nonisolated struct LyricMVPalette: Sendable, Equatable {
             bands[index].add(color, x: (Double(pixel % width) + 0.5) / Double(width),
                              y: (Double(pixel / width) + 0.5) / Double(height), weight: opacity)
         }
-        guard visible > 0, let dominant = bands.max(by: { $0.weight < $1.weight }) else { return .fallback }
+        // A few opaque flecks on a transparent sleeve are not a usable field.
+        guard visible >= Double(width * height) * 0.01,
+              let dominant = bands.max(by: { $0.weight < $1.weight }) else { return .fallback }
         let source = dominant.mean
         let base = source.ground
 
