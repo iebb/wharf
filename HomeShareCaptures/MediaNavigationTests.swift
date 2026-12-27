@@ -239,6 +239,9 @@ final class MediaNavigationTests: XCTestCase {
         visible(background, "Named backgrounds").tap()
         let choice = app.buttons["Song default"].firstMatch
         visible(choice, "Use automatic background").tap()
+        let prop = app.descendants(matching: .any)["nowPlaying.cutVerse.object"].firstMatch
+        visible(prop, "Object variations").tap()
+        visible(choice, "Use automatic object").tap()
         visible(app.buttons["Done"].firstMatch, "Return to animation").tap()
         XCUIDevice.shared.orientation = .landscapeLeft
         XCTAssertTrue(visible(shuffle, "Shuffle after changing orientation").isEnabled)

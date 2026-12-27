@@ -84,6 +84,7 @@ nonisolated struct CutVerseBands: Equatable, Sendable {
 struct CutVerseSettings: Equatable {
     var look = "Auto"
     var variant = -1
+    var prop = -1
     var seed = 12
     var randomness = 0.58
     var variety = 0.83
@@ -95,12 +96,14 @@ struct CutVerseSettings: Equatable {
 /// Shuffle the concrete looks, keeping the genre, motion seed and playhead.
 struct CutVerseStyleDeck {
     // Generated with the renderer so the picker and the canvas use the same indices.
-    static let backgrounds: [String: [String]] = {
-        guard let file = Bundle.main.url(forResource: "CutVerseCatalog", withExtension: "json"),
+    private static func catalog(_ name: String) -> [String: [String]] {
+        guard let file = Bundle.main.url(forResource: name, withExtension: "json"),
               let data = try? Data(contentsOf: file),
               let catalog = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
         return catalog
-    }()
+    }
+    static let backgrounds = catalog("CutVerseCatalog")
+    static let objects = catalog("CutVerseObjects")
     static let looks = backgrounds.keys.sorted() + ["Poster", "Atlas", "Nebula", "Prism", "Ink", "Signal"]
     private var remaining = [String]()
 
@@ -140,6 +143,7 @@ struct CutVersePlayer: View {
     private func shuffle() {
         visuals.look = styles.next(avoiding: activeLook)
         visuals.variant = -1
+        visuals.prop = -1
     }
 
     private var closeButton: some View {
@@ -172,7 +176,10 @@ struct CutVersePlayer: View {
         .onChange(of: playback.itemID) {
             failed = false
             visibleLook = nil
-            if !CutVerseStyleDeck.looks.contains(visuals.look) { visuals.variant = -1 }
+            if !CutVerseStyleDeck.looks.contains(visuals.look) {
+                visuals.variant = -1
+                visuals.prop = -1
+            }
             tuning = false
         }
     }
@@ -302,6 +309,7 @@ struct CutVersePlayer: View {
                     Picker("Visual style", selection: Binding(get: { visuals.look }, set: {
                         visuals.look = $0
                         visuals.variant = -1
+                        visuals.prop = -1
                     })) {
                         ForEach(["Auto", "Mix", "Celestial"] + CutVerseStyleDeck.looks, id: \.self) {
                             Text(verbatim: $0)
@@ -315,6 +323,15 @@ struct CutVersePlayer: View {
                             }
                         }
                         .accessibilityIdentifier("nowPlaying.cutVerse.background")
+                    }
+                    if let objects = CutVerseStyleDeck.objects[activeLook] {
+                        Picker("Object", selection: $visuals.prop) {
+                            Text("Song default").tag(-1)
+                            ForEach(objects.indices, id: \.self) { i in
+                                Text(verbatim: objects[i]).tag(i)
+                            }
+                        }
+                        .accessibilityIdentifier("nowPlaying.cutVerse.object")
                     }
                     Picker("Genre", selection: $style) {
                         ForEach(["Auto", "Rap", "Pop", "Rock", "Dance", "Trance", "Ballad"], id: \.self) {
@@ -379,8 +396,8 @@ struct CutVerseDocument: Equatable {
             String(format: "#%02x%02x%02x", Int((color.red * 255).rounded()),
                    Int((color.green * 255).rounded()), Int((color.blue * 255).rounded()))
         } : []
-        return ["look": visuals.look, "variant": visuals.variant, "colors": colors, "variety": visuals.variety,
-                "motion": visuals.motion, "ruby": visuals.ruby]
+        return ["look": visuals.look, "variant": visuals.variant, "prop": visuals.prop,
+                "colors": colors, "variety": visuals.variety, "motion": visuals.motion, "ruby": visuals.ruby]
     }
 
     // Appearance changes can reuse the existing XL predictions and cue timeline.

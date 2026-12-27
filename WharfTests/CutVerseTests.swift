@@ -49,6 +49,8 @@ struct CutVerseTests {
     @Test func bundledBackgroundsAreSelectable() {
         let catalog = CutVerseStyleDeck.backgrounds
         #expect(catalog.count == 24)
+        #expect(Set(CutVerseStyleDeck.objects.keys) == Set(catalog.keys))
+        #expect(CutVerseStyleDeck.objects.values.allSatisfy { $0.count == 3 && Set($0).count == 3 })
         #expect(catalog.values.allSatisfy { $0.count == 5 && Set($0).count == 5 })
         #expect(catalog["Pixel"]?.last == "Cloud Islands")
         #expect(catalog["Typewriter"]?.first == "Ribbon")
@@ -213,23 +215,43 @@ struct CutVerseTests {
         let catalogue = try await web.evaluateJavaScript("CutVerseRender.variants")
         #expect(catalogue as? [String: [String]] == CutVerseStyleDeck.backgrounds)
         changed.visuals.look = "Pixel"
+        let objects = try await web.evaluateJavaScript("CutVerseRender.objects")
+        #expect(objects as? [String: [String]] == CutVerseStyleDeck.objects)
         changed.visuals.variant = 3
+        changed.visuals.prop = 2
         let selected = try #require(changed.payload(after: revision))
         #expect(selected["appearanceOnly"] as? Bool == true)
         let pixel = try await web.callAsyncJavaScript("""
             await CutVerseRender.fonts;
             const cues=score.cues, names=Array.from(document.fonts,f=>f.family);
             present({time:2.5,rate:0,calm:false},doc);
-            if(paint.look!=='Pixel'||paint.variant!==3||score.cues!==cues)return false;
+            if(paint.look!=='Pixel'||paint.variant!==3||paint.prop!==2||score.cues!==cues)return false;
             present({time:0.9,rate:0,calm:true},{...doc,look:'Typewriter',variant:2});
             if(paint.look!=='Typewriter'||paint.variant!==2)return false;
             present({time:2.5,rate:0,calm:false},{...doc,look:'Auto',variant:-1});
             const k=paint.variant;
             present({time:0.4,rate:0,calm:false},null);
             return ['CVType','CVPen','CVPixel','CVDot'].every(x=>names.includes(x)) &&
-                paint.look==='Transit' && paint.variant===k && score.cues===cues && active===0
+                score.themePlan.source==='combined' && score.style==='Rap' &&
+                paint.look===score.themePlan.look && paint.variant===k && score.cues===cues && active===0
             """, arguments: ["doc": selected], in: nil, contentWorld: .page)
         #expect(pixel as? Bool == true)
+        let stable = try await web.callAsyncJavaScript("""
+            const fresh = {rows:[{t:0,text:'First sample'},{t:9,text:'Turn the page'},{t:15,text:'Change'}],
+                           style:'Auto',look:'Auto',seed:7,randomness:.4,duration:20,colors:[],motion:.6};
+            const energy = {first:0,levels:btoa('\\x30\\x41\\x09'.repeat(450) + '\\x74\\x32\\x40'.repeat(550))};
+            present({time:0,rate:1,calm:false},fresh);
+            if(score.themePlan.source!=='lyrics')return false;
+            present({time:8.5,rate:1,calm:false,energy},null);
+            present({time:9.5,rate:1,calm:false,energy},null);
+            const plan=score.themePlan;
+            if(plan.source!=='combined'||plan.style!==score.style)return false;
+            const look=paint.look, prop=paint.prop;
+            present({time:15.1,rate:1,calm:false,energy},null);
+            present({time:1.1,rate:0,calm:false},null);
+            return score.themePlan===plan&&paint.look===look&&paint.prop===prop&&active===0
+            """, arguments: [:], in: nil, contentWorld: .page)
+        #expect(stable as? Bool == true)
         changed.visuals.seed += 1
         #expect(changed.payload(after: revision)?["rows"] != nil)
     }
