@@ -242,9 +242,19 @@ final class MediaNavigationTests: XCTestCase {
         let prop = app.descendants(matching: .any)["nowPlaying.cutVerse.object"].firstMatch
         visible(prop, "Object variations").tap()
         visible(choice, "Use automatic object").tap()
+        let typeOnly = app.switches["nowPlaying.cutVerse.typographyOnly"].firstMatch
+        visible(typeOnly, "Typography only").coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        let treatment = app.descendants(matching: .any)["nowPlaying.cutVerse.treatment"].firstMatch
+        visible(treatment, "Text treatment").tap()
+        visible(app.buttons["Pixel"].firstMatch, "Pixel type").tap()
+        XCTAssertFalse(background.exists)
+        XCTAssertFalse(prop.exists)
         visible(app.buttons["Done"].firstMatch, "Return to animation").tap()
         XCUIDevice.shared.orientation = .landscapeLeft
         XCTAssertTrue(visible(shuffle, "Shuffle after changing orientation").isEnabled)
+        XCTAssertEqual(shuffle.value as? String, "Pixel")
+        shuffle.tap()
+        XCTAssertNotEqual(shuffle.value as? String, "Pixel")
         XCTAssertEqual(position.value as? String, paused)
         capture("cutverse-rotated")
         visible(app.buttons["nowPlaying.cutVerse.close"].firstMatch, "Close CutVerse").tap()

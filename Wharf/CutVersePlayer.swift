@@ -83,6 +83,8 @@ nonisolated struct CutVerseBands: Equatable, Sendable {
 
 struct CutVerseSettings: Equatable {
     var look = "Auto"
+    var typographyOnly = false
+    var treatment = "Auto"
     var variant = -1
     var prop = -1
     var seed = 12
@@ -105,10 +107,20 @@ struct CutVerseStyleDeck {
     static let backgrounds = catalog("CutVerseCatalog")
     static let objects = catalog("CutVerseObjects")
     static let looks = backgrounds.keys.sorted() + ["Poster", "Atlas", "Nebula", "Prism", "Ink", "Signal"]
+    static let treatments = ["Slam", "Outline", "Echo", "Wave", "Neon", "Chromatic",
+                             "Typewriter", "Pixel", "Cascade", "Drift", "Columns", "Bounce"]
     private var remaining = [String]()
+    private var remainingTreatments = [String]()
 
-    mutating func next(avoiding current: String) -> String {
-        if remaining.isEmpty || remaining == [current] { remaining = Self.looks.shuffled() }
+    mutating func next(avoiding current: String, typographyOnly: Bool = false) -> String {
+        if typographyOnly {
+            return Self.draw(Self.treatments, avoiding: current, remaining: &remainingTreatments)
+        }
+        return Self.draw(Self.looks, avoiding: current, remaining: &remaining)
+    }
+
+    private static func draw(_ choices: [String], avoiding current: String, remaining: inout [String]) -> String {
+        if remaining.isEmpty || remaining == [current] { remaining = choices.shuffled() }
         if remaining.last == current { remaining.swapAt(0, remaining.count - 1) }
         return remaining.removeLast()
     }
@@ -137,13 +149,20 @@ struct CutVersePlayer: View {
     }
 
     private var activeLook: String {
-        CutVerseStyleDeck.looks.contains(visuals.look) ? visuals.look : visibleLook ?? visuals.look
+        if visuals.typographyOnly {
+            return visuals.treatment == "Auto" ? visibleLook ?? "Auto" : visuals.treatment
+        }
+        return CutVerseStyleDeck.looks.contains(visuals.look) ? visuals.look : visibleLook ?? visuals.look
     }
 
     private func shuffle() {
-        visuals.look = styles.next(avoiding: activeLook)
-        visuals.variant = -1
-        visuals.prop = -1
+        if visuals.typographyOnly {
+            visuals.treatment = styles.next(avoiding: activeLook, typographyOnly: true)
+        } else {
+            visuals.look = styles.next(avoiding: activeLook)
+            visuals.variant = -1
+            visuals.prop = -1
+        }
     }
 
     private var closeButton: some View {
@@ -301,38 +320,23 @@ struct CutVersePlayer: View {
         .sheet(isPresented: $tuning) {
             NavigationStack {
                 Form {
+                    Button("Shuffle styles", systemImage: "shuffle", action: shuffle)
+                        .disabled(visibleLook == nil)
+                    Toggle("Typography only", isOn: $visuals.typographyOnly)
+                        .accessibilityIdentifier("nowPlaying.cutVerse.typographyOnly")
+                    if visuals.typographyOnly {
+                        Picker("Treatment", selection: $visuals.treatment) {
+                            ForEach(["Auto"] + CutVerseStyleDeck.treatments, id: \.self) {
+                                Text(verbatim: $0)
+                            }
+                        }
+                        .accessibilityIdentifier("nowPlaying.cutVerse.treatment")
+                    } else {
+                        scenicControls
+                    }
                     Text(receivingEnergy ? "Using live audio and lyric timing" :
                          bands == nil ? "Using lyric timing" : "Using audio features and lyric timing")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Button("Shuffle styles", systemImage: "shuffle", action: shuffle)
-                        .disabled(visibleLook == nil)
-                    Picker("Visual style", selection: Binding(get: { visuals.look }, set: {
-                        visuals.look = $0
-                        visuals.variant = -1
-                        visuals.prop = -1
-                    })) {
-                        ForEach(["Auto", "Mix", "Celestial"] + CutVerseStyleDeck.looks, id: \.self) {
-                            Text(verbatim: $0)
-                        }
-                    }
-                    if let names = CutVerseStyleDeck.backgrounds[activeLook] {
-                        Picker("Background", selection: $visuals.variant) {
-                            Text("Song default").tag(-1)
-                            ForEach(names.indices, id: \.self) { i in
-                                Text(verbatim: names[i]).tag(i)
-                            }
-                        }
-                        .accessibilityIdentifier("nowPlaying.cutVerse.background")
-                    }
-                    if let objects = CutVerseStyleDeck.objects[activeLook] {
-                        Picker("Object", selection: $visuals.prop) {
-                            Text("Song default").tag(-1)
-                            ForEach(objects.indices, id: \.self) { i in
-                                Text(verbatim: objects[i]).tag(i)
-                            }
-                        }
-                        .accessibilityIdentifier("nowPlaying.cutVerse.object")
-                    }
                     Picker("Genre", selection: $style) {
                         ForEach(["Auto", "Rap", "Pop", "Rock", "Dance", "Trance", "Ballad"], id: \.self) {
                             Text(verbatim: $0)
@@ -372,6 +376,36 @@ struct CutVersePlayer: View {
         }
     }
 
+    @ViewBuilder private var scenicControls: some View {
+        Picker("Visual style", selection: Binding(get: { visuals.look }, set: {
+            visuals.look = $0
+            visuals.variant = -1
+            visuals.prop = -1
+        })) {
+            ForEach(["Auto", "Mix", "Celestial"] + CutVerseStyleDeck.looks, id: \.self) {
+                Text(verbatim: $0)
+            }
+        }
+        if let names = CutVerseStyleDeck.backgrounds[activeLook] {
+            Picker("Background", selection: $visuals.variant) {
+                Text("Song default").tag(-1)
+                ForEach(names.indices, id: \.self) { i in
+                    Text(verbatim: names[i]).tag(i)
+                }
+            }
+            .accessibilityIdentifier("nowPlaying.cutVerse.background")
+        }
+        if let objects = CutVerseStyleDeck.objects[activeLook] {
+            Picker("Object", selection: $visuals.prop) {
+                Text("Song default").tag(-1)
+                ForEach(objects.indices, id: \.self) { i in
+                    Text(verbatim: objects[i]).tag(i)
+                }
+            }
+            .accessibilityIdentifier("nowPlaying.cutVerse.object")
+        }
+    }
+
     private static func withoutReadings(_ line: LyricWordText) -> LyricWordText {
         let text = NSMutableString(string: line.source)
         for group in line.ruby.reversed() {
@@ -396,7 +430,10 @@ struct CutVerseDocument: Equatable {
             String(format: "#%02x%02x%02x", Int((color.red * 255).rounded()),
                    Int((color.green * 255).rounded()), Int((color.blue * 255).rounded()))
         } : []
-        return ["look": visuals.look, "variant": visuals.variant, "prop": visuals.prop,
+        // Keep the user's scene intact while Auto typography follows the song.
+        let scenic = !visuals.typographyOnly
+        return ["typography": scenic ? "Scenic" : visuals.treatment, "look": scenic ? visuals.look : "Auto",
+                "variant": scenic ? visuals.variant : -1, "prop": scenic ? visuals.prop : -1,
                 "colors": colors, "variety": visuals.variety, "motion": visuals.motion, "ruby": visuals.ruby]
     }
 
@@ -531,7 +568,8 @@ struct CutVerseSurface: UIViewRepresentable {
                 sent = input.document
             }
             sending = true
-            web.callAsyncJavaScript("present(clock,doc);return paint.look", arguments: args, in: nil, in: .page) { [weak self, weak web] result in
+            let script = "present(clock,doc);return paint.typography==='Scenic' ? paint.look : paint.typography"
+            web.callAsyncJavaScript(script, arguments: args, in: nil, in: .page) { [weak self, weak web] result in
                 guard let self, let web else { return }
                 self.sending = false
                 if case .failure = result { self.latest?.failed = true; return }

@@ -72,6 +72,53 @@ struct CutVerseTests {
         }
     }
 
+    @Test func typographyShuffleKeepsIndependentDecks() {
+        var deck = CutVerseStyleDeck()
+        var scene = "Auto", treatment = "Auto"
+        var scenes = Set<String>(), treatments = Set<String>()
+        for i in CutVerseStyleDeck.looks.indices {
+            let nextScene = deck.next(avoiding: scene)
+            #expect(nextScene != scene)
+            scene = nextScene
+            scenes.insert(scene)
+            if i < CutVerseStyleDeck.treatments.count {
+                let nextType = deck.next(avoiding: treatment, typographyOnly: true)
+                #expect(nextType != treatment)
+                treatment = nextType
+                treatments.insert(treatment)
+            }
+        }
+        #expect(scenes == Set(CutVerseStyleDeck.looks))
+        #expect(treatments.count == 12)
+        #expect(treatments == Set(CutVerseStyleDeck.treatments))
+    }
+
+    @Test func typographyToggleRestoresSceneryWithoutRecompiling() throws {
+        let track = TrackLyrics(contents: "[00:00.00]Start\n[00:03.00]End", source: "Lyrics file")
+        var scene = CutVerseDocument(track: track, duration: 6, style: "Auto")
+        scene.visuals.look = "Pixel"
+        scene.visuals.variant = 3
+        scene.visuals.prop = 2
+        #expect(scene.payload()?["typography"] as? String == "Scenic")
+        var text = scene
+        text.visuals.typographyOnly = true
+        let automatic = try #require(text.payload(after: scene))
+        #expect(automatic["appearanceOnly"] as? Bool == true)
+        #expect(automatic["typography"] as? String == "Auto")
+        #expect(automatic["look"] as? String == "Auto")
+        #expect(automatic["variant"] as? Int == -1 && automatic["prop"] as? Int == -1)
+        text.visuals.treatment = "Outline"
+        #expect(text.payload()?["typography"] as? String == "Outline")
+        var restored = text
+        restored.visuals.typographyOnly = false
+        let patch = try #require(restored.payload(after: text))
+        #expect(patch["appearanceOnly"] as? Bool == true)
+        #expect(patch["rows"] == nil && patch["levels"] == nil)
+        #expect(patch["typography"] as? String == "Scenic")
+        #expect(patch["look"] as? String == "Pixel")
+        #expect(patch["variant"] as? Int == 3 && patch["prop"] as? Int == 2)
+    }
+
     @Test func coverSwatchesFollowCurrentPalette() throws {
         let palette = LyricMVPalette(base: .paper, swatches: [
             .init(red: 1, green: 0, blue: 0.5), .init(red: 0, green: 1, blue: 0),
@@ -236,6 +283,24 @@ struct CutVerseTests {
                 paint.look===score.themePlan.look && paint.variant===k && score.cues===cues && active===0
             """, arguments: ["doc": selected], in: nil, contentWorld: .page)
         #expect(pixel as? Bool == true)
+        let treatments = try await web.evaluateJavaScript("CutVerseRender.typography")
+        #expect(treatments as? [String] == CutVerseStyleDeck.treatments)
+        var textOnly = changed
+        textOnly.visuals.typographyOnly = true
+        let textPatch = try #require(textOnly.payload(after: changed))
+        let typeBridge = try await web.callAsyncJavaScript("""
+            const cues=score.cues, clock={time:2.5,rate:0,calm:false};
+            present(clock,doc);
+            if(!CutVerseRender.typography.includes(paint.typography))return false;
+            for(const treatment of CutVerseRender.typography) {
+                present(clock,{...doc,typography:treatment});
+                if(paint.typography!==treatment || score.cues!==cues || active!==1)return false;
+            }
+            present(clock,scene);
+            return paint.typography==='Scenic' && paint.look==='Pixel' && paint.variant===3 &&
+                   paint.prop===2 && score.cues===cues && position===2.5;
+            """, arguments: ["doc": textPatch, "scene": selected], in: nil, contentWorld: .page)
+        #expect(typeBridge as? Bool == true)
         let stable = try await web.callAsyncJavaScript("""
             const fresh = {rows:[{t:0,text:'First sample'},{t:9,text:'Turn the page'},{t:15,text:'Change'}],
                            style:'Auto',look:'Auto',seed:7,randomness:.4,duration:20,colors:[],motion:.6};
