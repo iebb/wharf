@@ -607,16 +607,19 @@ struct LyricRubyText: UIViewRepresentable {
 
     private func rubyGroup(base: String, anchor: NSRange, reading: String, font: UIFont, color: UIColor,
                            active: Bool, scale: CGFloat) -> NSTextAttachment? {
+        // Core Text sizes the stroke relative to each run's em. Match the
+        // word's emphasis without changing either advance or the line breaks.
+        let stroke = active ? Self.extraInk : 0
         let annotation = CTRubyAnnotationCreateWithAttributes(.center, .none, .before, reading as CFString, [
             kCTRubyAnnotationSizeFactorAttributeName as String: 0.52,
             kCTForegroundColorAttributeName as String: color.cgColor,
-            kCTStrokeWidthAttributeName as String: 0,
+            kCTStrokeWidthAttributeName as String: stroke,
             kCTUnderlineStyleAttributeName as String: 0
         ] as CFDictionary)
         let attributed = NSMutableAttributedString(string: base, attributes: [
             .font: font,
             NSAttributedString.Key(kCTLanguageAttributeName as String): "ja",
-            NSAttributedString.Key(kCTStrokeWidthAttributeName as String): active ? Self.extraInk : 0,
+            NSAttributedString.Key(kCTStrokeWidthAttributeName as String): stroke,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor
         ])
         attributed.addAttribute(NSAttributedString.Key(kCTRubyAnnotationAttributeName as String), value: annotation, range: anchor)

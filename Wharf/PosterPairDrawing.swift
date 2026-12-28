@@ -695,13 +695,10 @@ import UIKit
             cg.setFillColor(foreground.uiColor.cgColor)
             let x = word.baseX + part.x * row.size
             (active ? part.bold : part.plain).draw(in: cg, at: x, baseline: row.baseline, size: row.size)
-            if part.note != nil {
-                let rect = word.notes[noteIndex]
-                let note = word.readings[noteIndex]
+            if part.reading != nil {
+                let note = word.ruby[noteIndex]
                 noteIndex += 1
-                let ratio = row.ruby / PosterPairText.em
-                note.draw(in: cg, at: rect.minX - note.bounds.minX * ratio,
-                          baseline: rect.minY + note.bounds.maxY * ratio, size: row.ruby)
+                note.glyphs(active: active).draw(in: cg, at: note.origin.x, baseline: note.origin.y, size: row.ruby)
             }
             if played && underline && !Self.framed.contains(theme) && !Self.linear.contains(theme) {
                 cg.setFillColor(color.rule.uiColor.cgColor)

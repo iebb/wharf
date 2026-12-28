@@ -40,6 +40,36 @@ import UIKit
         }
     }
 
+    @Test(arguments: [2, 7, 8, 9, 12, 23])
+    func bothReadingCutsFitOneAnchorOnCurrentAndPreviewRows(_ theme: Int) throws {
+        let lyric = LyricWordText("｜名前《なまえ》 ｜港《みなと》", showsReadings: true)
+        let line = try #require(PosterPairText(lyric, beats: [], theme: theme, latin: false))
+        let size = CGSize(width: 354, height: 480)
+        let layout = try #require(PosterPairLayout(first: line, next: line, phase: 0, theme: theme,
+                                                   size: size, viewport: size, panes: nil, bleed: 0, scale: 1))
+        try #require(layout.rows.flatMap(\.words).flatMap(\.ruby).count == 4)
+        for row in layout.rows {
+            let scale = row.ruby / PosterPairText.em
+            for word in row.words {
+                let part = try #require(word.group.parts.first { $0.note != nil })
+                let note = try #require(word.ruby.first)
+                for active in [false, true] {
+                    let run = note.glyphs(active: active)
+                    #expect(run.face == (active ? part.bold.face : part.plain.face))
+                    let ink = CGRect(x: note.origin.x + run.bounds.minX * scale,
+                                     y: note.origin.y - run.bounds.maxY * scale,
+                                     width: run.bounds.width * scale, height: run.bounds.height * scale)
+                    #expect(note.frame.insetBy(dx: -0.01, dy: -0.01).contains(ink))
+                    #expect(run.advance * scale <= word.frame.width + 0.01)
+                }
+                #expect(word.frame.insetBy(dx: -0.01, dy: -0.01).contains(note.frame))
+                if part.plain.face == part.bold.face {
+                    #expect(note.cuts.plain.line === note.cuts.bold.line)
+                }
+            }
+        }
+    }
+
     @Test(arguments: [false, true]) func sourceOffsetsSurviveGapsAndRepeatedWords(_ route: Bool) throws {
         let line = try text(["e\u{301}cho  ", "Blue ", "Blue　", "｜山《やま》"], route: route, latin: true)
         #expect(line.words.map(\.separator) == ["", "  ", " ", "　"])
@@ -94,6 +124,42 @@ import UIKit
             drawing.draw(cg, bounds: bounds, at: time)
         }
         return pixels
+    }
+
+    @Test(arguments: [7, 8, 9, 13])
+    func onlyAnActiveWordAddsWeightInsideItsReading(_ theme: Int) throws {
+        let track = TrackLyrics(contents: "[00:01]<00:01.25>｜名前《なまえ》<00:03.25>\n[00:06]｜朝《あさ》", source: "Fixture")
+        let live = KaraokeCue(track, at: 1.25, ended: false)
+        let inks = LyricMVInks(palette: .fallback, theme: theme)
+        let direction = LyricMVDirection(scene: .quiet, mirrored: false, entryMotion: false, theme: theme)
+        var frame = PosterFrame(cue: LyricMVCue(track: track, cue: live, at: 1.25), time: 1.25,
+                                direction: direction, picture: nil, inks: inks)
+        let size = CGSize(width: 354, height: 480)
+        let page = try #require(PosterPairMeasure().compose(frame, live: live, track: track, size: size,
+                                                           panes: nil, viewport: size, bleed: 0, scale: 1))
+        let box: CGRect
+        if theme == 13 {
+            let sheet = try #require(page.layout.vertical)
+            let part = try #require(sheet.columns.first?.words.first?.parts.first)
+            box = part.notes.reduce(CGRect.null) { $0.union($1.frame) }
+        } else {
+            box = try #require(page.layout.rows.first?.words.first?.notes.first)
+        }
+        // Count contrasting glyph pixels, not a hue change or the perimeter
+        // mark. Sample the attack before the moving wash reaches the type.
+        func coverage(_ time: Double) throws -> Int {
+            let draw = PosterPairDrawing(frame: frame, page: page, reduced: false, reveal: nil)
+            let pixels = try raster(draw, at: time, crop: box.integral, density: 4)
+            return pixels.filter { p in
+                let ink = LyricMVPalette.Swatch(red: Double(p.x) / 255, green: Double(p.y) / 255, blue: Double(p.z) / 255)
+                return ink.contrast(with: inks.ground) >= 3
+            }.count
+        }
+        let waiting = try coverage(1.25.nextDown), active = try coverage(1.25), sung = try coverage(3.25)
+        frame.dense = true
+        let steady = try coverage(1.25)
+        #expect(min(waiting, sung, steady) > 0)
+        #expect(active > max(waiting, sung, steady))
     }
 
     @Test func pixelSignStaysStillThroughWordGapsAndRegroupedCues() throws {

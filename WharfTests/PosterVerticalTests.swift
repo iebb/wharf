@@ -26,6 +26,11 @@ import UIKit
         let port = words[0].parts.flatMap(\.notes)
         #expect(port.map(\.plain.text).joined() == "みなと")
         let first = try #require(port.first)
+        let base = try #require(words[0].parts.first?.letters.first)
+        for kana in port {
+            #expect(kana.plain.face == base.plain.face)
+            #expect(kana.bold.face == base.bold.face)
+        }
         #expect(abs(first.frame.minY - words[0].frame.minY) < 0.01)
         let stem = try #require(words[1].parts.flatMap(\.notes).first)
         #expect(stem.plain.text == "ま" && stem.frame.midY < words[1].frame.midY)

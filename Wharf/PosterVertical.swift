@@ -174,16 +174,16 @@ import UIKit
                     return Letter(ch, plain: p.plain, bold: p.bold, frame: rect)
                 }
                 var notes = [Letter]()
-                if let note = p.note {
+                if let note = p.reading {
                     // Centre on the annotated stem only. Borrow room from the
                     // suffix if necessary, never from an adjacent word.
                     let ideal = segment.top + (segment.height - segment.depth) / 2
                     let start = max(edge, min(ideal, group.height - remaining))
                     let side = segment.ruby * size
-                    for (i, ch) in note.text.enumerated() {
+                    for (i, ch) in note.plain.text.enumerated() {
                         let top = y + (start + CGFloat(i) * segment.step) * size
                         let rect = CGRect(x: base.maxX + style.air * size, y: top, width: side, height: side)
-                        notes.append(Letter(ch, plain: note, bold: note, frame: rect))
+                        notes.append(Letter(ch, plain: note.plain, bold: note.bold, frame: rect))
                     }
                     edge = start + segment.depth
                     remaining -= segment.depth

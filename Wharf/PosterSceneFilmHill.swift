@@ -159,11 +159,10 @@ extension PosterSceneArt {
             let x = word.baseX + part.x * row.size
             filmCurve(cg, hill: hill, row: row, line: active ? part.bold : part.plain,
                       x: x, baseline: row.baseline, size: row.size)
-            if part.note != nil, index < word.notes.count, index < word.readings.count {
-                let box = word.notes[index], note = word.readings[index]
-                let scale = row.ruby / PosterPairText.em
-                filmCurve(cg, hill: hill, row: row, line: note, x: box.minX - note.bounds.minX * scale,
-                          baseline: box.minY + note.bounds.maxY * scale, size: row.ruby)
+            if part.reading != nil, index < word.ruby.count {
+                let note = word.ruby[index]
+                filmCurve(cg, hill: hill, row: row, line: note.glyphs(active: active),
+                          x: note.origin.x, baseline: note.origin.y, size: row.ruby)
                 index += 1
             }
             if done {

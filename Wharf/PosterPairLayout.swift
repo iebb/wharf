@@ -3,11 +3,21 @@ import SwiftUI
 /// A measured, immutable two-line print. The scene, the words and the two
 /// original seek actions all consume this same coordinate space.
 @MainActor struct PosterPairLayout {
+    struct Reading {
+        let cuts: PosterPairText.Cuts
+        let frame: CGRect
+        let origin: CGPoint
+
+        func glyphs(active: Bool) -> PosterPairText.Glyphs {
+            active ? cuts.bold : cuts.plain
+        }
+    }
     struct Word {
         let group: PosterPairText.Word
         let frame: CGRect
-        let notes: [CGRect]
-        let readings: [PosterPairText.Glyphs]
+        let ruby: [Reading]
+        var notes: [CGRect] { ruby.map(\.frame) }
+        var readings: [PosterPairText.Glyphs] { ruby.map(\.cuts.plain) }
         let baseX: CGFloat
     }
     struct Row {
@@ -171,13 +181,15 @@ import SwiftUI
                     x += (gap(j) + style.pad) * size
                     let wordTop = measure.notes.isEmpty ? inkTop : top
                     let frame = CGRect(x: x, y: wordTop, width: measure.width, height: bottom - wordTop)
-                    let notes = zip(measure.notes, measure.glyphs).map { place, glyphs in
-                        let ratio = small / PosterPairText.em
-                        return CGRect(x: x + place.midX - glyphs.bounds.width * ratio / 2,
-                                      y: noteBase - glyphs.bounds.maxY * ratio,
-                                      width: glyphs.bounds.width * ratio, height: glyphs.bounds.height * ratio)
+                    let ruby = zip(measure.notes, measure.glyphs).map { place, cuts in
+                        let ratio = small / PosterPairText.em, ink = cuts.bounds
+                        let box = CGRect(x: x + place.midX - ink.width * ratio / 2,
+                                         y: noteBase - ink.maxY * ratio,
+                                         width: ink.width * ratio, height: ink.height * ratio)
+                        return Reading(cuts: cuts, frame: box,
+                                       origin: CGPoint(x: box.minX - ink.minX * ratio, y: noteBase))
                     }
-                    words.append(Word(group: group, frame: frame, notes: notes, readings: measure.glyphs,
+                    words.append(Word(group: group, frame: frame, ruby: ruby,
                                       baseX: x + (measure.width - group.width * size) / 2))
                     x += measure.width + (wordGap + style.pad) * size
                 }

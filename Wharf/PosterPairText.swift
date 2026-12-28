@@ -51,11 +51,25 @@ import UIKit
         }
     }
 
+    /// Both cuts print at the same origin. Fit the full ink envelope even
+    /// when the wider advance and the furthest overhang are different cuts.
+    struct Cuts {
+        let plain, bold: Glyphs
+        var advance: CGFloat { max(plain.advance, bold.advance) }
+        var bounds: CGRect { plain.bounds.union(bold.bounds) }
+
+        func spread(to width: CGFloat) -> Self {
+            let a = plain.spread(to: width)
+            return Self(plain: a, bold: plain.face == bold.face ? a : bold.spread(to: width))
+        }
+    }
+
     struct Part {
         let source: NSRange
         let beat: Beat?
         let plain, bold: Glyphs
-        let note: Glyphs?
+        let reading: Cuts?
+        var note: Glyphs? { reading?.plain }
         let x, width: CGFloat
     }
 
@@ -72,13 +86,13 @@ import UIKit
         /// Reserve readings *before* choosing the row split. A wide reading
         /// can borrow room over its own suffix, but not the next sign. Leave
         /// unannotated kana on the original baseline, with no inserted spaces.
-        func measure(size: CGFloat, ruby: CGFloat, spread: Bool = false) -> (width: CGFloat, notes: [CGRect], glyphs: [Glyphs]) {
+        func measure(size: CGFloat, ruby: CGFloat, spread: Bool = false) -> (width: CGFloat, notes: [CGRect], glyphs: [Cuts]) {
             let marked = parts.filter { $0.note != nil }
             let natural = width * size
             guard !marked.isEmpty else { return (natural, [], []) }
             let air = ruby * 0.06
-            let notes = marked.compactMap { part -> Glyphs? in
-                guard let note = part.note else { return nil }
+            let notes = marked.compactMap { part -> Cuts? in
+                guard let note = part.reading else { return nil }
                 let base = part.width * size * PosterPairText.em / ruby
                 return spread ? note.spread(to: (base + note.advance) / 2) : note
             }
@@ -185,7 +199,10 @@ import UIKit
         // CTLines are shaped at one em; the drawing scales them to print size.
         let content = units.map(\.text).joined() + lyric.ruby.map { $0.placement.reading }.joined()
         let faces = PosterPairFaces.pair(style: theme, content: content, size: Self.em)
-        let small = theme == 8 || theme == 9 ? faces.live : faces.regular
+        func shape(_ text: String) -> Cuts {
+            let a = Glyphs(text, faces.regular)
+            return Cuts(plain: a, bold: faces.live == faces.regular ? a : Glyphs(text, faces.live))
+        }
         let usesLatin = latin || content.contains(#/\p{sc=Latin}|[0-9]/#)
         self.latin = usesLatin
         japanese = japaneseSong || content.contains(#/[\p{sc=Hiragana}\p{sc=Katakana}]/#)
@@ -203,23 +220,22 @@ import UIKit
                 if text.allSatisfy(\.isWhitespace) { pending += text; return }
                 if !parts.isEmpty { x += Self.gap(pending, latin: usesLatin) }
                 pending = ""
-                let a = Glyphs(text, faces.regular)
-                let b = faces.live == faces.regular ? a : Glyphs(text, faces.live)
-                let advance = max(a.advance, b.advance)
-                let plain = a.spread(to: advance), bold = b.spread(to: advance)
-                let box = plain.bounds.union(bold.bounds)
+                let cuts = shape(text)
+                let base = cuts.spread(to: cuts.advance)
+                let box = base.bounds
                 up = max(up, box.maxY / Self.em)
                 down = max(down, -box.minY / Self.em)
-                let note = reading.map { Glyphs($0, small) }
-                if let note {
-                    above = max(above, note.bounds.maxY / Self.em)
-                    below = max(below, -note.bounds.minY / Self.em)
+                let note = reading.map(shape)
+                if let ink = note?.bounds {
+                    above = max(above, ink.maxY / Self.em)
+                    below = max(below, -ink.minY / Self.em)
                 }
-                let width = max(a.advance, b.advance) / Self.em
+                let width = cuts.advance / Self.em
                 x = max(x, -box.minX / Self.em)
                 rightEdge = max(rightEdge, x + box.maxX / Self.em)
                 let interval = beats.first { NSIntersectionRange($0.range, range).length > 0 }
-                parts.append(Part(source: range, beat: interval, plain: plain, bold: bold, note: note, x: x, width: width))
+                parts.append(Part(source: range, beat: interval, plain: base.plain, bold: base.bold,
+                                  reading: note, x: x, width: width))
                 x += width
             }
             // Split only at real source boundaries. Shape a Latin run whole,

@@ -344,6 +344,67 @@ struct CutVerseTests {
         #expect(changed.payload(after: revision)?["rows"] != nil)
         try await checkCanvasPlayback(web)
         try await checkPunctuation(web)
+        try await checkRubyInk(web)
+    }
+
+    private func checkRubyInk(_ web: WKWebView) async throws {
+        let failures = try await web.callAsyncJavaScript("""
+            await CutVerseRender.fonts;
+            // Two unbreakable phrases on a square stage exercise alternating row/column inks.
+            const sample=CueStage.compile({duration:5,seed:12,colors:['#123456','#975426','#227755'],
+                rows:[{t:0,end:5,text:'砂の箱　霧の鍵',words:[[0,1,3,2],[4,3,3,4]],
+                       groups:[[0,1,0,1,0,1,'すな'],[4,5,4,5,4,5,'きり']]}]
+            },MODEL,MOVES);
+            const layer=()=>{const c=document.createElement('canvas');c.width=c.height=320;return c};
+            const canvas=layer(),ctx=canvas.getContext('2d'),render=CutVerseRender.makeRenderer(canvas,layer());
+            const font=document.createElement('span').style,calls=[],errors=[];
+            for(const [method,style] of [['fillText','fillStyle'],['strokeText','strokeStyle']]){
+                const draw=ctx[method];
+                ctx[method]=function(text,x,y,...args){
+                    font.font=this.font;
+                    calls.push({text,x,y,method,face:font.fontFamily,weight:font.fontWeight,
+                                size:parseFloat(font.fontSize),color:this[style],alpha:this.globalAlpha});
+                    return draw.call(this,text,x,y,...args)
+                }
+            }
+            const check=(look,typography,motion=0)=>{
+                const vertical=look==='Atlas'||typography==='Columns';
+                sample.cues[0].op=vertical?'Vertical':'Impact';
+                // Reuse the layout when seeking from a highlighted word back before its onset.
+                for(const time of [.99,1,.99,1,2,3,4]){
+                    calls.length=0;
+                    render(sample,time,{look,typography,motion,ruby:true});
+                    const label=`${look}/${typography} motion=${motion} t=${time}`;
+                    if(ctx.globalAlpha!==1)errors.push(`${label}: leaked alpha ${ctx.globalAlpha}`);
+                    for(const [ch,reading,start] of [['砂','すな',1],['霧','きり',3]]){
+                        const pair=calls.filter(g=>g.text===ch||reading.includes(g.text));
+                        const lit=time>=start&&time<start+1;
+                        const hidden=motion&&(look==='Typewriter'||typography==='Typewriter')&&time<start;
+                        // Ignore offset shadows, glow and outlines except the unlit Outline face.
+                        const front=typography==='Outline'&&!lit?'strokeText':'fillText';
+                        const base=pair.find(g=>g.text===ch&&g.method===front&&!g.x&&!g.y);
+                        const marks=(vertical?[...reading]:[reading]).map(text=>
+                            pair.findLast(g=>g.text===text&&g.method==='fillText'));
+                        const matches=base?.alpha>0&&marks.every(g=>g?.size>0&&g.size<base.size&&
+                            g.face===base.face&&g.weight===base.weight&&g.color===base.color&&g.alpha===base.alpha);
+                        if(hidden?pair.length!==0:!matches){
+                            errors.push(`${label} ${ch}/${reading} expected ${hidden?'hidden':front}: ${JSON.stringify(pair)}`);
+                            return
+                        }
+                    }
+                }
+            };
+            try {
+                for(const look of ['Poster','Ink','Signal','Atlas','Typewriter','Pixel'])check(look,'Scenic');
+                for(const mode of CutVerseRender.typography)check('Auto',mode);
+                check('Typewriter','Scenic',1);
+                check('Auto','Typewriter',1);
+                check('Auto','Wave',1);
+                check('Auto','Outline',1);
+            } finally {delete ctx.fillText;delete ctx.strokeText}
+            return errors
+            """, arguments: [:], in: nil, contentWorld: .page)
+        #expect(failures as? [String] == [])
     }
 
     private func checkPunctuation(_ web: WKWebView) async throws {

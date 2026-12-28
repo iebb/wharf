@@ -4836,12 +4836,16 @@ function makeRenderer(canvas,ground,details){
     const data=cuts.map(([i,j],row)=>{
       const glyphs=chars.slice(i,j),width=glyphs.reduce((s,g)=>s+g.w,0);
       const spans=(c.ruby||[]).filter(r=>r.start>=glyphs[0].ix&&r.end<=glyphs.at(-1).end).map(r=>{
-        let start=-width/2,len=0,word;
+        let start=-width/2,len=0,anchor;
         for(const g of glyphs){
           if(g.ix<r.start)start+=g.w;
-          else if(g.ix<r.end){len+=g.w;word=g.word}
+          else if(g.ix<r.end){len+=g.w;if(/\S/.test(g.ch))anchor??=g}
         }
-        return {pos:start+len/2,len,word,reading:r.reading,onset:c.at[r.start]||0}
+        const kana=LyricWords.clusters(r.reading);
+        const size=Math.min(35,len/Math.max(1,kana.length));
+        const mark={pos:start+len/2,len,reading:r.reading,kana,size};
+        if(anchor)anchor.mark=mark;
+        return mark
       });
       return {glyphs,row,vertical,face,width,spans}
     });
@@ -4856,21 +4860,22 @@ function makeRenderer(canvas,ground,details){
   const side=ch=>'(（「『［【〈《〔'.includes(ch)?-1:')）」』］】〉》〕'.includes(ch)?1:0;
   const turns=ch=>side(ch)!==0||'ー〜～…‥―—–'.includes(ch);
   const columnGlyph=ch=>ch==='('?'（':ch===')'?'）':ch;
-  function rubyMark(span,vertical,t,light,lane=85){
-    const chars=LyricWords.clusters(span.reading);
-    const size=Math.min(35,span.len/Math.max(1,chars.length));
-    const lit=span.word&&t>=span.word.t&&t<span.word.until;
-    const fg=light?(lit?'#8a2e19':'#241b11'):(lit?'#ffdc7d':'#fff9e9');
-    const bg=light?'#ffefd9':'#080d1b';
+  // Keep the reading in its own lane but use this frame's actual base ink,
+  // including the reveal, cover palette, word highlight and fade.
+  function rubyMark(mark,vertical,face,weight,outline,modern){
+    const {kana,size,pos,len,reading,color,alpha}=mark;
+    if(!alpha)return;
+    ctx.globalAlpha=alpha;
+    const lane=modern?92:101,edge=size*(modern?.18:.26);
     const write=(s,x,y,m)=>{
-      type(s,x,y,size,bg,m,goth,700,'center',5);
-      type(s,x,y,size,fg,m,goth,700)
+      type(s,x,y,size,outline,m,face,weight,'center',edge);
+      type(s,x,y,size,color,m,face,weight)
     };
-    if(vertical)chars.forEach(({ch},j)=>{
-      const y=span.pos+(j-(chars.length-1)*.5)*size;
+    if(vertical)kana.forEach(({ch},j)=>{
+      const y=pos+(j-(kana.length-1)*.5)*size;
       group(lane,y,turns(ch)?PI/2:0,1,()=>write(columnGlyph(ch),0,0,size))
     });
-    else write(span.reading,span.pos,-75,span.len)
+    else write(reading,pos,modern?-75:-80,len)
   }
   function pigments(a,c,o){
     return a.colors.length?a.colors.map(x=>CoverColor.mix(x,'#ffffff',.26)):palettes[(c.ink+(o.palette||0))%palettes.length]
@@ -4990,14 +4995,16 @@ function makeRenderer(canvas,ground,details){
         const marks=[];
         if(ruby)for(const r of c.ruby){
           if(r.start<chars[start].ix||r.end>until)continue;
-          let len=0,left=0;
+          let len=0,left=0,anchor;
           for(let j=start;j<i;j++){
             if(chars[j].ix<r.start)left+=chars[j].w;
-            else if(chars[j].ix<r.end)len+=chars[j].w
+            else if(chars[j].ix<r.end){len+=chars[j].w;if(!chars[j].space)anchor??=chars[j]}
           }
+          if(!anchor)continue;
           const kana=LyricWords.clusters(r.reading);
           const size=Math.min(34,len/Math.max(1,kana.length));
-          marks.push({pos:groupStart+left+len/2-mid,len,text:r.reading,kana,size,font:'700 '+size+'px '+goth})
+          anchor.mark={pos:groupStart+left+len/2-mid,len,text:r.reading,kana,size,font:weight+' '+size+'px '+face};
+          marks.push(anchor.mark)
         }
         const word=chars[start].word;
         groups.push({start,end:i,mid,marks,onset:word?word.t-c.t:(c.at?.[chars[start].ix]??0)})
@@ -5025,10 +5032,12 @@ function makeRenderer(canvas,ground,details){
       ctx.strokeText(ch,0,0,max);
       if(!lit){
         if(kick>0){
-          ctx.globalAlpha*=kick;ctx.fillStyle=l.paper;
-          ctx.fillText(ch,0,0,max)
+          const alpha=ctx.globalAlpha;
+          ctx.globalAlpha=alpha*kick;ctx.fillStyle=l.paper;
+          ctx.fillText(ch,0,0,max);ctx.globalAlpha=alpha
         }
-        return
+        // The outline is the persistent ink, not the momentary white flash.
+        return accent
       }
       break;
     }
@@ -5072,7 +5081,8 @@ function makeRenderer(canvas,ground,details){
       ctx.strokeStyle=opposite;ctx.lineWidth=5+kick*3;ctx.strokeText(ch,0,0,max);
       break
     }
-    ctx.fillStyle=front;ctx.fillText(ch,0,0,max)
+    ctx.fillStyle=front;ctx.fillText(ch,0,0,max);
+    return front
   }
 
   function typographyFrame(score,c,index,time,o){
@@ -5143,25 +5153,23 @@ function makeRenderer(canvas,ground,details){
         case 'Chromatic':
           ctx.translate(phase*3*energy,0);break
         }
-        let active=false;
         for(let j=run.start;j<run.end;j++){
           const glyph=l.chars[j],word=glyph.word;
           if(glyph.space)continue;
           const lit=word&&time>=word.t&&time<word.until;
-          if(lit)active=true;
           ctx.globalAlpha=(1-tail)*(word?(lit?1:time<word.t ? .56 : .86):1-.5*gain*(1-rise));
           const pos=glyph.center-run.mid;
           if(pos)ctx.translate(vertical?0:pos,vertical?pos:0);
           if(glyph.turn)ctx.rotate(PI/2);
-          letter(glyph,l,lit,energy,kick,shade,phase);
+          const ink=letter(glyph,l,lit,energy,kick,shade,phase);
+          if(glyph.mark){glyph.mark.color=ink;glyph.mark.alpha=ctx.globalAlpha}
           if(glyph.turn)ctx.rotate(-PI/2);
           if(pos)ctx.translate(vertical?0:-pos,vertical?-pos:0)
         }
         if(o.ruby!==false&&run.marks.length){
-          ctx.globalAlpha=1-tail;ctx.fillStyle=active?l.x:l.paper;
           for(let j=0;j<run.marks.length;j++){
             const r=run.marks[j];
-            ctx.font=r.font;
+            ctx.globalAlpha=r.alpha;ctx.fillStyle=r.color;ctx.font=r.font;
             if(vertical){
               for(let n=0;n<r.kana.length;n++)
                 ctx.fillText(r.kana[n].ch,75,r.pos+(n-(r.kana.length-1)*.5)*r.size,r.size)
@@ -5284,7 +5292,9 @@ function makeRenderer(canvas,ground,details){
               vertical?box(modern?57:66,from,5,len,ink):box(from,modern?56:59,len,4,ink)
             }
             let pos=-width/2;
-            for(const {ch,ix,w,word,strike,next} of glyphs){
+            const weight=typing||pixel?400:900;
+            for(const {ch,ix,w,word,strike,next,mark} of glyphs){
+              if(mark)mark.alpha=0; // A backward seek may hide this word again.
               const at=strike??c.at[ix]??0;
               const age=word||!amount||(!i&&c.t===0)?1:t-at;
               const f=smooth((age+.068)/Math.min(.185,d*.33+.06));
@@ -5320,8 +5330,9 @@ function makeRenderer(canvas,ground,details){
               const scaleIn=typing||pixel?1:.92+.08*f+bounce*.106;
               ctx.scale(scaleIn,scaleIn);
               const drawn=vertical?columnGlyph(ch):ch;
-              const glyph=(x,y,color,stroke=0)=>type(drawn,x,y,100,color,(vertical?100:w)*1.07,face,typing||pixel?400:900,'center',stroke);
+              const glyph=(x,y,color,stroke=0)=>type(drawn,x,y,100,color,(vertical?100:w)*1.07,face,weight,'center',stroke);
               const color=lit?(light?'#aa3627':modern?'#fff':'#ffce4a'):upcoming?CoverColor.mix(fg,outline,light?.30:.24):fg;
+              if(mark){mark.color=color;mark.alpha=ctx.globalAlpha}
               if(vertical&&turns(ch)){
                 ctx.translate(0,side(ch)*(modern?21:25));ctx.rotate(PI/2);
                 // Preserve a gap to the next letter on both sides of a long vowel.
@@ -5335,7 +5346,7 @@ function makeRenderer(canvas,ground,details){
               ctx.restore()
             }
             if(options.ruby!==false)for(const span of spans){
-              if(!reveal||t>=span.onset)rubyMark(span,vertical,time,light,modern?92:101)
+              rubyMark(span,vertical,face,weight,outline,modern)
             }
           })
         })

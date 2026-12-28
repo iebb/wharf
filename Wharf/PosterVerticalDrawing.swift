@@ -150,7 +150,7 @@ extension PosterVertical {
                     let color = active ? mark : (done ? tone.sung : tone.waiting)
                     cg.setFillColor(color.uiColor.cgColor)
                     for letter in part.letters { glyph(cg, letter, heavy: active) }
-                    for note in part.notes { glyph(cg, note, heavy: false) }
+                    for note in part.notes { glyph(cg, note, heavy: active) }
                     if done && style == .front { sungRule(cg, frame: part.frame) }
                 }
                 if alpha < 1 { cg.restoreGState() }
