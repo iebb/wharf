@@ -14,7 +14,7 @@ enum KaraokeContent: Equatable {
         switch status {
         case .inactive: self = .unavailable
         case .opening: self = .waiting
-        case .ready, .buffering:
+        case .ready, .buffering, .interrupted:
             let state = offline ? (cached.map(LyricsLoadState.loaded) ?? .unavailable) : status.visibleLyrics(lyrics)
             switch state {
             case .loaded(let track) where track.hasKaraokeLyrics: self = .ready(track)

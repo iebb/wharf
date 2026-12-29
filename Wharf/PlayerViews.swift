@@ -261,7 +261,7 @@ struct PlaybackFailureView: View {
                     }
                     Button("Copy To…") { viewer.copy(file) }.wharfSecondaryButton()
                 }
-                if case .read = failure, playback.current != nil || playback.isOfflinePlayback {
+                if case .read(let code) = failure, code != "playlist_changed", playback.current != nil || playback.isOfflinePlayback {
                     Button("Try Again") { playback.retry() }.buttonStyle(.wharfPrimaryInline)
                 }
                 if playback.hasNext { Button("Skip to Next File") { playback.next() }.wharfSecondaryButton() }
@@ -467,6 +467,7 @@ struct PlaybackTimeRow: View {
     let total: Double
     let wait: String?
     let karaoke: Bool
+    var reconnection: PlaybackController.Reconnection? = nil
     @ScaledMetric(relativeTo: .footnote) private var karaokeSize: CGFloat = 14
 
     // Read the actual gap after both native clocks have taken their ideal widths.
@@ -489,9 +490,60 @@ struct PlaybackTimeRow: View {
     }
 
     var body: some View {
+        Group {
+            if let reconnection, let wait {
+                // Never elide an interruption or reduce the stopped state to
+                // a spinner. Try both complete phrases, then take our own line.
+                ViewThatFits(in: .horizontal) {
+                    inlineStatus(wait, spinning: reconnection.showsSpinner)
+                    if let short = reconnection.shorterWait {
+                        inlineStatus(short, spinning: true)
+                    }
+                    VStack(spacing: 2) {
+                        clocks(wait: nil)
+                        status(wait, spinning: reconnection.showsSpinner)
+                    }
+                }
+            } else {
+                clocks(wait: wait)
+            }
+        }
+        .font(karaoke ? .system(size: karaokeSize) : .footnote)
+        // The scrubber speaks position; the track summary speaks the complete wait.
+        .accessibilityElement(children: .ignore)
+        .accessibilityHidden(true)
+    }
+
+    private func inlineStatus(_ message: String, spinning: Bool) -> some View {
+        HStack(spacing: 8) {
+            elapsedClock.frame(maxWidth: .infinity, alignment: .leading)
+            status(message, spinning: spinning).fixedSize()
+            // No duration yet: reserve the same width on the right so the
+            // retry indicator stays centered before the first note, too.
+            Group {
+                if total > 0 && total.isFinite { remainingClock }
+                else { elapsedClock.hidden() }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .frame(minHeight: PlaybackWaitCue.box)
+    }
+
+    private func status(_ message: String, spinning: Bool) -> some View {
+        HStack(spacing: 6) {
+            if spinning {
+                PlaybackWaitCue().frame(width: PlaybackWaitCue.box, height: PlaybackWaitCue.box)
+            }
+            Text(verbatim: message).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func clocks(wait: String?) -> some View {
         let clearance: CGFloat = 8
         let gapWidth = wait == nil ? 4 : PlaybackWaitCue.box + 2 * clearance
-        ViewThatFits(in: .horizontal) {
+        return ViewThatFits(in: .horizontal) {
             HStack(spacing: 0) {
                 elapsedClock
                 Spacer(minLength: gapWidth)
@@ -522,19 +574,15 @@ struct PlaybackTimeRow: View {
                 remainingClock.frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
-        .font(karaoke ? .system(size: karaokeSize) : .footnote)
-        // The scrubber speaks position; the track summary speaks the complete wait.
-        .accessibilityElement(children: .ignore)
-        .accessibilityHidden(true)
     }
 }
 
 /// One drawing, not two competing progress controls or a second accessible label.
 private struct PlaybackWaitCue: View {
     static let box: CGFloat = 18
-    let message: String
-    let centeredWidth: CGFloat
-    let gapCenter: CGFloat
+    var message: String? = nil
+    var centeredWidth: CGFloat = 0
+    var gapCenter: CGFloat = 0
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -550,16 +598,19 @@ private struct PlaybackWaitCue: View {
         TimelineView(.animation(minimumInterval: 0.125, paused: still)) { tick in
             let step = still ? 0 : Int(tick.date.timeIntervalSinceReferenceDate * 8) % 8
             Canvas { context, size in
-                let label = context.resolve(Text(verbatim: message).font(.footnote))
-                let unconstrained = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-                let measured = label.measure(in: unconstrained)
                 let mid = CGPoint(x: size.width / 2, y: size.height / 2)
-                var x = centeredWidth >= box ? mid.x : gapCenter
-                // Keep the whole localized phrase or just the indicator, never a fragment.
-                if box + spacing + ceil(measured.width) <= centeredWidth, measured.height <= ceil(size.height) {
-                    let labelX = mid.x + sign * (box + spacing) / 2
-                    context.draw(label, at: CGPoint(x: labelX, y: mid.y), anchor: .center)
-                    x = mid.x - sign * (measured.width + spacing) / 2
+                var x = mid.x
+                if let message {
+                    let label = context.resolve(Text(verbatim: message).font(.footnote))
+                    let unconstrained = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                    let measured = label.measure(in: unconstrained)
+                    if centeredWidth < box { x = gapCenter }
+                    // Keep the whole localized phrase or just the indicator, never a fragment.
+                    if box + spacing + ceil(measured.width) <= centeredWidth, measured.height <= ceil(size.height) {
+                        let labelX = mid.x + sign * (box + spacing) / 2
+                        context.draw(label, at: CGPoint(x: labelX, y: mid.y), anchor: .center)
+                        x = mid.x - sign * (measured.width + spacing) / 2
+                    }
                 }
                 let rect = CGRect(x: -1, y: -radius, width: 2, height: radius * 0.56)
                 let spoke = Path(roundedRect: rect, cornerRadius: 1)
@@ -1168,7 +1219,8 @@ struct NowPlayingView: View {
                     LyricsReader(value: lyrics, sharesPlayerScroll: sharesPlayerScroll,
                                  covered: covered, openKaraoke: openKaraoke)
                 }
-            } else if sideways, playback.nowPlayingStatus.visibleLyrics(playback.lyrics.state) == .idle {
+            } else if sideways, playback.reconnection == nil,
+                      playback.nowPlayingStatus.visibleLyrics(playback.lyrics.state) == .idle {
                 // The authorized lookup starts only after the track opens. Keep
                 // its slot while the existing scrubber announces the track wait.
                 HStack(spacing: 8) {
@@ -1336,7 +1388,7 @@ struct NowPlayingView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: spoken))
-        .accessibilityValue(Text(verbatim: playback.nowPlayingStatus.wait ?? playback.playerStateLabel ?? ""))
+        .accessibilityValue(Text(verbatim: playback.trackStateLabel ?? ""))
     }
 
     private var compactSleeve: some View {
@@ -1409,7 +1461,7 @@ struct PlaybackScrubber: View {
         let id = playback.itemID
         let preview = scrubbing?.item == id ? scrubbing?.value : nil
         let value = max(0, min(preview ?? playback.elapsed, total > 0 ? total : .greatestFiniteMagnitude))
-        let adjustable = playback.phase == .ready && playback.seekable && total > 0
+        let adjustable = playback.canSeek && total > 0
         return VStack(spacing: 4) {
             if total > 0, total.isFinite {
                 PlaybackPositionSlider(item: id, elapsed: playback.elapsed, total: total, karaoke: karaoke, ink: ink,
@@ -1439,13 +1491,14 @@ struct PlaybackScrubber: View {
                     .accessibilityLabel("Playback Position")
                     .accessibilityValue(Text(verbatim: PlaybackText.time(value)))
             }
-            PlaybackTimeRow(elapsed: value, total: total, wait: playback.nowPlayingStatus.wait, karaoke: karaoke)
+            PlaybackTimeRow(elapsed: value, total: total, wait: playback.nowPlayingStatus.wait, karaoke: karaoke,
+                            reconnection: playback.reconnection)
                 .foregroundStyle(ink ?? (karaoke ? KaraokePalette.next : NowPlayingPalette.detail(colorScheme)))
                 // Keep the slider's full 44-point target; only the noninteractive
                 // clock labels move into the space beneath its visible track.
                 .padding(.top, compactTimes ? -8 : 0)
                 .allowsHitTesting(!compactTimes)
-            if playback.phase == .ready && !playback.seekable {
+            if playback.reconnection == nil && playback.phase == .ready && !playback.canSeek {
                 Text("Seeking isn't available for this file.").font(.footnote)
                     .foregroundStyle(ink ?? NowPlayingPalette.detail(colorScheme))
             }
@@ -1503,7 +1556,7 @@ struct PlaybackTransport: View {
     }
 
     private var previousControl: some View {
-        let target = PreviousTrackAction.resolve(canSeek: playback.phase == .ready && playback.seekable,
+        let target = PreviousTrackAction.resolve(canSeek: playback.canSeek,
                                                  elapsed: playback.elapsed, index: playback.index)
         return control("backward.fill", label: target == .restart ? Text("Restart Track") : Text("Previous"), size: 56) {
             playback.previous()
@@ -1511,11 +1564,11 @@ struct PlaybackTransport: View {
     }
 
     private var playControl: some View {
-        let label = tracksOnly ? (playback.isPlaying ? Text("Pause") : Text("Play")) : playback.playActionLabel
-        return control(playback.isPlaying ? "pause.circle.fill" : "play.circle.fill", label: label, size: 64) {
+        let label = tracksOnly ? (playback.showsPause ? Text("Pause") : Text("Play")) : playback.playActionLabel
+        return control(playback.showsPause ? "pause.circle.fill" : "play.circle.fill", label: label, size: 64) {
             playback.togglePlayPause()
         }
-        .disabled(playback.phase != .ready)
+        .disabled(!playback.canTogglePlayback)
     }
 
     private var nextControl: some View {
@@ -1525,12 +1578,12 @@ struct PlaybackTransport: View {
 
     private var backControl: some View {
         control("gobackward.15", label: Text("Back 15 Seconds"), size: 44) { playback.skip(by: -15) }
-            .disabled(!playback.seekable || playback.phase != .ready)
+            .disabled(!playback.canSeek)
     }
 
     private var forwardControl: some View {
         control("goforward.15", label: Text("Forward 15 Seconds"), size: 44) { playback.skip(by: 15) }
-            .disabled(!playback.seekable || playback.phase != .ready)
+            .disabled(!playback.canSeek)
     }
 
     private func control(_ symbol: String, label: Text, size: CGFloat, action: @escaping () -> Void) -> some View {
@@ -1676,7 +1729,20 @@ private struct MusicMiniBar: View {
                             .labelStyle(.titleAndIcon)
                             .font(.caption.weight(.medium))
                             .fixedSize(horizontal: false, vertical: true)
-                    } else if playback.phase == .loading || playback.isBuffering {
+                    } else if let recovery = playback.reconnection, let wait = recovery.wait {
+                        HStack(spacing: 4) {
+                            if recovery.showsSpinner { ProgressView().controlSize(.mini) }
+                            ViewThatFits(in: .horizontal) {
+                                if recovery.shorterWait != nil { Text(verbatim: wait).fixedSize() }
+                                Text(verbatim: recovery.shorterWait ?? wait)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .font(.caption)
+                            .multilineTextAlignment(.leading)
+                        }
+                        .foregroundStyle(WharfColor.mutedForeground)
+                        .accessibilityHidden(true)
+                    } else if playback.nowPlayingStatus == .opening || playback.nowPlayingStatus == .buffering {
                         HStack(spacing: 4) {
                             ProgressView().controlSize(.mini)
                             Text(playback.phase == .loading ? "Loading…" : "Buffering…").font(.caption).lineLimit(1)
@@ -1690,6 +1756,7 @@ private struct MusicMiniBar: View {
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.vertical, !type.isAccessibilitySize && playback.reconnection?.wait != nil ? 8 : 0)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1700,10 +1767,10 @@ private struct MusicMiniBar: View {
     @ViewBuilder private var buttons: some View {
         if playback.nowPlayingStatus != .inactive {
             Button { playback.togglePlayPause() } label: {
-                glyph(playback.isPlaying ? "pause.fill" : "play.fill")
+                glyph(playback.showsPause ? "pause.fill" : "play.fill")
             }
             .buttonStyle(.plain)
-            .disabled(playback.phase != .ready)
+            .disabled(!playback.canTogglePlayback)
             .accessibilityLabel(playback.playActionLabel)
         }
         Button { playback.next() } label: { glyph("forward.fill") }

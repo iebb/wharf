@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Wharf
 
@@ -213,6 +214,58 @@ struct PlayerSectionTests {
         for result in [words, .instrumental, .unavailable, .failed] {
             #expect(ready.visibleLyrics(result) == result)
             #expect(buffering.visibleLyrics(result) == result)
+        }
+    }
+
+    @Test func interruptedSongKeepsItsSectionsAndWordsUntilTheClockResumes() {
+        let track = TrackLyrics(contents: "[00:01.00]First line", source: "Song file")
+        let states: [PlaybackController.Reconnection] = [.reconnecting, .extended, .paused, .exhausted]
+        for state in states {
+            for phase in [PlaybackController.Phase.loading, .ready] {
+                for buffering in [false, true] {
+                    let status = NowPlayingStatus(phase: phase, buffering: buffering, reconnection: state)
+                    #expect(status == .interrupted(state))
+                    #expect(status.wait == state.wait)
+                    #expect(status.sections(video: false, email: false, offline: false, hasOfflineLyrics: false) == [.cover, .lyrics, .queue])
+                    #expect(status.visibleLyrics(.loading) == .idle)
+                    #expect(status.visibleLyrics(.loaded(track)) == .loaded(track))
+                    let content = KaraokeContent(status: status, offline: false, cached: nil, lyrics: .loaded(track))
+                    #expect(content == .ready(track))
+                    #expect(content.visualizerTrack(video: false, email: false) == track)
+                }
+            }
+            for phase in [PlaybackController.Phase.idle, .failed(.unsupported)] {
+                #expect(NowPlayingStatus(phase: phase, buffering: true, reconnection: state) == .inactive)
+            }
+        }
+    }
+
+    @Test func reconnectionOnlySpinsWhileRetryingAndSpeaksTheFullState() {
+        typealias Recovery = PlaybackController.Reconnection
+        #expect(Recovery.reconnecting.showsSpinner && Recovery.reconnecting.wait == "Reconnecting…")
+        #expect(Recovery.extended.showsSpinner && Recovery.extended.wait == "Still trying to reconnect…")
+        #expect(Recovery.extended.shorterWait == Recovery.reconnecting.wait)
+        #expect(Recovery.extended.spokenWait == Recovery.extended.wait)
+        #expect(!Recovery.paused.showsSpinner && Recovery.paused.wait == nil && Recovery.paused.spokenWait == nil)
+        #expect(!Recovery.exhausted.showsSpinner && Recovery.exhausted.wait == "Couldn’t reconnect")
+        #expect(Recovery.exhausted.spokenWait == "Couldn’t reconnect. Press Play to try again.")
+    }
+
+    @Test @MainActor func narrowInterruptionStatusHasRoomBelowMultiHourClocks() {
+        for karaoke in [false, true] {
+            func measure(_ state: PlaybackController.Reconnection, width: CGFloat) -> CGSize {
+                let row = PlaybackTimeRow(elapsed: 45_000, total: 90_000, wait: state.wait, karaoke: karaoke,
+                                          reconnection: state)
+                    .dynamicTypeSize(.accessibility1)
+                    .fixedSize(horizontal: false, vertical: true)
+                return UIHostingController(rootView: row).sizeThatFits(in: CGSize(width: width, height: 800))
+            }
+            let single = measure(.paused, width: 720)
+            for state in [PlaybackController.Reconnection.reconnecting, .extended, .exhausted] {
+                #expect(measure(state, width: 720).height == single.height)
+                let narrow = measure(state, width: 222)
+                #expect(narrow.width <= 222 && narrow.height > single.height)
+            }
         }
     }
 

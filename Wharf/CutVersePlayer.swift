@@ -206,6 +206,26 @@ struct CutVersePlayer: View {
         Group {
             if let track = content.visualizerTrack(video: playback.hasVideo || playback.isRoutedVideo, email: playback.isPlayingEmail) {
                 stage(track)
+            } else if content == .waiting, playback.reconnection != nil || (playback.phase == .loading && playback.canTogglePlayback) {
+                // A skip can interrupt the stream before the first lyric arrives.
+                // Keep the existing transport available without a second wait cue.
+                GeometryReader { bounds in
+                    let panes = CutVersePanes(size: bounds.size, division: bounds.lyricDivision)
+                    let deck = panes.deck ?? panes.film
+                    VStack(spacing: 0) {
+                        HStack {
+                            closeButton
+                            Text(verbatim: playback.title).font(.headline).lineLimit(1)
+                                .accessibilityValue(Text(verbatim: playback.trackStateLabel ?? ""))
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal)
+                        Spacer(minLength: 0)
+                        transport(wide: deck.width > 610 && deck.height < 420, size: deck.size)
+                    }
+                    .frame(width: deck.width, height: deck.height)
+                    .position(x: deck.midX, y: deck.midY)
+                }
             } else if content == .waiting {
                 ProgressView("Finding lyrics…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -260,7 +280,8 @@ struct CutVersePlayer: View {
                 : film
             let separate = panes.deck != nil
             let meter = playback.cutVerseEnergy
-            let show = separate || !hidden || voiceOver || failed || UIAccessibility.isSwitchControlRunning
+            let interrupted = playback.reconnection != nil
+            let show = separate || !hidden || interrupted || voiceOver || failed || UIAccessibility.isSwitchControlRunning
             let wide = deck.width > 610 && deck.height < 420
             let topPad: CGFloat = !separate && film.width > film.height ? max(0, 8 - inset.top) : 0
             let head = 44 + topPad
@@ -294,8 +315,10 @@ struct CutVersePlayer: View {
                                             lyricFrame: words, speed: Double(playback.rate), seekEpoch: playback.lyricSeekEpoch)
                                 .onChange(of: energy != nil, initial: true) { _, live in receivingEnergy = live }
                         }
-                        .onChange(of: phase == .active && !reduced, initial: true) { _, active in
-                            meter?.setActive(active)
+                        // The song and film stay mounted across a stream replacement,
+                        // but its new AVPlayerItem has a different analysis tap.
+                        .onChange(of: phase == .active && !reduced ? meter.map(ObjectIdentifier.init) : nil, initial: true) { _, active in
+                            meter?.setActive(active != nil)
                         }
                         .onDisappear { meter?.setActive(false) }
                         .id(playback.itemID)
@@ -394,11 +417,12 @@ struct CutVersePlayer: View {
                             .frame(width: film.width, height: height)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                guard !separate, !failed, !voiceOver, !UIAccessibility.isSwitchControlRunning else { return }
+                                guard !separate, !interrupted, !failed, !voiceOver, !UIAccessibility.isSwitchControlRunning else { return }
                                 withAnimation(reduced ? nil : .easeInOut(duration: 0.2)) { hidden.toggle() }
                             }
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(failed ? Text("Visualizer unavailable. \(failureDetail)") : label)
+                            .accessibilityValue(Text(verbatim: interrupted && !failed ? (playback.trackStateLabel ?? "") : ""))
                             .accessibilityIdentifier("nowPlaying.cutVerse.lyric")
                             .position(x: film.midX, y: film.minY + top + height / 2)
                         if !captions.next.isEmpty {

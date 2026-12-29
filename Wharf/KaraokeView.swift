@@ -262,7 +262,7 @@ struct KaraokeView: View {
             }
             // Placement adds 9 pt and the band adds 4: leave at least 16 pt.
             let bottom = upright && track != nil ? 58 - (poster ? lift : 0) : 0
-            let mayRest = poster && compact && inline && split == nil && playback.posterRunning &&
+            let mayRest = poster && compact && inline && split == nil && playback.reconnection == nil && playback.posterRunning &&
                 !voiceOver && !UIAccessibility.isSwitchControlRunning && scenePhase == .active && !touching && idle
             let hidden = mayRest && resting
             let controls = inline ? AnyLayout(HStackLayout(spacing: 24)) : AnyLayout(VStackLayout(spacing: 12))
@@ -303,7 +303,7 @@ struct KaraokeView: View {
                             } ?? false)) ? sides : 0)
                             .id(playback.itemID)
                     case .waiting:
-                        if playback.nowPlayingStatus.wait == nil { ProgressView("Finding lyrics…") }
+                        if playback.nowPlayingStatus == .ready { ProgressView("Finding lyrics…") }
                         else { Color.clear.accessibilityHidden(true) }
                     case .unavailable:
                         Color.clear.accessibilityHidden(true)
@@ -475,7 +475,7 @@ struct KaraokeView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: [playback.title, playback.artist].compactMap { $0 }.joined(separator: ", ")))
-        .accessibilityValue(Text(verbatim: playback.nowPlayingStatus.wait ?? playback.playerStateLabel ?? ""))
+        .accessibilityValue(Text(verbatim: playback.trackStateLabel ?? ""))
         .accessibilityAddTraits(.isHeader)
         .accessibilityShowsLargeContentViewer {
             Text(verbatim: [playback.title, playback.artist].compactMap { $0 }.joined(separator: "\n"))

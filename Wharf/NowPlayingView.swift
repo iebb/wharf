@@ -1001,7 +1001,7 @@ struct LoadedLyricsPanel: View {
     }
 
     private func seekTime(_ line: LyricLine) -> Double? {
-        guard value.isSynced, let time = line.time, playback.seekable, playback.phase == .ready,
+        guard value.isSynced, let time = line.time, playback.canSeek,
               time >= 0, time < Double(Int64.max), time <= (playback.duration ?? time) else { return nil }
         return time
     }

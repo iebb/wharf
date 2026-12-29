@@ -60,12 +60,33 @@ enum PlaybackText {
     static func failure(for error: Error, streamCode: String?) -> PlaybackFailure {
         if let engine = error as? EngineFailure { return .read(code: engine.code) }
         // The remote read failed: that's the cause, not the file's format.
-        if let streamCode, !streamCode.isEmpty { return .read(code: streamCode) }
-        if isFormatError(error) { return .unsupported }
-        return .read(code: readCode(error) ?? "other")
+        if let streamCode, !streamCode.isEmpty, streamCode != "other" { return .read(code: streamCode) }
+        // AVFoundation can wrap a transport failure as a parse error after a
+        // truncated response. Only use specific causes, never guess from Wi-Fi.
+        if let code = readCode(error) { return .read(code: code) }
+        if streamCode == "other" { return .read(code: "other") }
+        return isFormatError(error) ? .unsupported : .read(code: "other")
+    }
+
+    /// Some iOS policy denials use the same offline copy as a temporarily
+    /// lost stream. Keep their existing action, even inside an AV error or
+    /// when the provider also reports a network fault.
+    static func permitsReopen(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let failure = error as? EngineFailure {
+            return failure.code == "offline" || failure.code == "timeout"
+        }
+        let cause = error as NSError
+        if cause.domain == NSURLErrorDomain,
+           [NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff, NSURLErrorCancelled,
+            NSURLErrorUserCancelledAuthentication, NSURLErrorUserAuthenticationRequired,
+            NSURLErrorNoPermissionsToReadFile, NSURLErrorFileDoesNotExist].contains(cause.code) { return false }
+        guard let nested = cause.userInfo[NSUnderlyingErrorKey] as? Error else { return true }
+        return permitsReopen(nested)
     }
 
     private static func readCode(_ error: Error) -> String? {
+        if let engine = error as? EngineFailure { return engine.code }
         let error = error as NSError
         switch (error.domain, error.code) {
         case (NSURLErrorDomain, NSURLErrorNotConnectedToInternet), (NSURLErrorDomain, NSURLErrorNetworkConnectionLost),
@@ -408,6 +429,7 @@ final class PlaybackController: ObservableObject {
             // Up Next can contain Telegram tracks even while a local song is paused.
             if let self, !self.playlistQueue.isEmpty { self.objectWillChange.send() }
             guard let self, self.telegramLogin != nil else { return }
+            if self.recovery != nil && !self.mayReconnect { self.close(); return }
             if let music = self.cachedMusic, let file = self.current, let song = self.playlistQueue[file.id],
                !music.permits(song, in: self.model) { self.close(); return }
             self.updateReadings()
@@ -440,7 +462,7 @@ final class PlaybackController: ObservableObject {
                 }
                 self.samplePlaybackTime()
                 self.sampleHistory(checkpoint: status == .paused)
-                let playing = self.phase == .ready && status != .paused
+                let playing = self.phase == .ready && self.recovery == nil && status != .paused
                 self.updateVideoBackgroundPolicy()
                 if self.isPlaying != playing { self.isPlaying = playing }
                 let waiting = playing && status == .waitingToPlayAtSpecifiedRate
@@ -547,7 +569,9 @@ final class PlaybackController: ObservableObject {
     /// The queue may contain several copies of the same rendition. Remove
     /// invalidated entries even when another provider is currently playing.
     private func discardTelegramMusic(connection: UUID? = nil) {
-        if session?.openedAudio?.binding?.isCurrent() == false { close(); return }
+        if session?.openedAudio?.binding?.isCurrent() == false || recovery?.audio?.binding?.isCurrent() == false {
+            close(); return
+        }
         discardFiles { file in
             if let connection { return file.location == .connection(connection) }
             return file.audio?.binding?.isCurrent() == false
@@ -602,12 +626,16 @@ final class PlaybackController: ObservableObject {
     private var canGoNext: Bool { hasNext && mayAdvanceQueue }
     private var previousPosition: Int? { (index ?? rejectedPosition).flatMap { $0 > 0 ? $0 - 1 : nil } }
     private var canGoPrevious: Bool { mayAdvanceQueue && (canSeek || previousPosition != nil) }
-    private var canSeek: Bool { seekable && phase == .ready }
-    private var canPause: Bool { phase == .ready && player.timeControlStatus != .paused }
+    var canSeek: Bool { seekable && (phase == .ready || recovery?.duration != nil) }
+    private var canPause: Bool {
+        if recovery != nil || ((phase == .loading || failingItem == itemID) && remoteSong) { return transportIntent.playing }
+        return phase == .ready && player.timeControlStatus != .paused
+    }
     private var optedInToVideoAudio: Bool { isRoutedVideo && hasVideo && backgroundAudioEnabled }
 
     private func canStartPlayback(request: VideoBackgroundPlayback.StartRequest) -> Bool {
-        phase == .ready && VideoBackgroundPlayback.mayStart(
+        if recovery != nil { return !transportIntent.playing }
+        return phase == .ready && VideoBackgroundPlayback.mayStart(
             isVideo: isRoutedVideo, scene: scenePhase, pictureInPicture: isContinuingInPiP,
             optedIn: optedInToVideoAudio, request: request
         )
@@ -780,6 +808,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func retry() {
+        guard recovery == nil, phase != .failed(.read(code: "playlist_changed")) else { return }
         if let activeSource, isOfflinePlayback {
             guard cachedMusic?.retired != true else { close(); return }
             load(activeSource, at: nil, resumeAt: elapsed, startPlaying: transportIntent.playing,
@@ -810,12 +839,215 @@ final class PlaybackController: ObservableObject {
         }
     }
 
+    // MARK: Remote music recovery
+
+    enum Reconnection: Equatable { case reconnecting, extended, paused, exhausted }
+    @Published private(set) var reconnection: Reconnection? {
+        didSet {
+            guard oldValue != reconnection, let message = reconnection?.spokenWait,
+                  scenePhase == .active, UIAccessibility.isVoiceOverRunning else { return }
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
+    }
+
+    // The window belongs to a listen, not an AVPlayerItem. Replacing the
+    // stream, finishing a seek or briefly becoming ready cannot renew it.
+    private struct Recovery {
+        let size: Int64?
+        let audio: EngineAudioMetadata?
+        let duration: Double?
+        var target: Double
+        var deadline: ContinuousClock.Instant?
+        var attempts = 0
+        var waitingForPath = false
+    }
+    private var recovery: Recovery?
+    private var delayedOpen: Task<Void, Never>?
+    private var recoveryTimer: Task<Void, Never>?
+    private var networkReturn: AnyCancellable?
+    private var failingItem: UUID?
+    private var failureQueued = false
+    // An automatic reopen keeps the queue / reading / command identity. Only
+    // the transport token changes. Stale AV callbacks never own the next one.
+    private var transportID = UUID()
+    #if DEBUG && targetEnvironment(simulator)
+    var reconnectDelayOverride: Duration?
+    var reconnectExtendedOverride: Duration?
+    var reconnectWindowOverride: Duration?
+    var reconnectSeekOverride: (@MainActor (CMTime) async -> Bool)?
+    #endif
+
+    private var loadingSong: Bool { phase == .loading && remoteSong && transportIntent.playing }
+    private func rememberStream() {
+        if recovery == nil {
+            recovery = Recovery(size: session?.size ?? current?.size, audio: session?.openedAudio ?? current?.audio,
+                                duration: duration, target: elapsed)
+        }
+    }
+    var showsPause: Bool { recovery != nil || loadingSong ? transportIntent.playing : isPlaying }
+    var canTogglePlayback: Bool { phase == .ready || reconnection != nil || loadingSong }
+    private var remoteSong: Bool {
+        guard case .file = activeSource, let current, case .connection = current.location,
+              !isPlayingEmail, !hasVideo, ViewerRouter.route(for: current.name) == .audio else { return false }
+        if telegramLogin != nil {
+            // An old name or a message's generic "media" slot can point to a
+            // different attachment after an edit. Only reopen a pinned document.
+            guard current.telegramSource != nil, let media = try? TelegramRoute.decode(current.openPath)?.media,
+                  let document = Int64(media.attachment.dropFirst("document:".count)), document != 0,
+                  media.attachment == "document:\(document)" else { return false }
+        }
+        return true
+    }
+
+    private var mayReconnect: Bool {
+        guard remoteSong, let current, canQueue(current),
+              telegramLogin == model.telegramBrowseSession(current.location),
+              recovery?.audio?.binding?.isCurrent() != false,
+              playlistQueue[current.id]?.availability(in: model) != .unavailable else { return false }
+        return true
+    }
+
+    private func cancelRecoveryTimers() {
+        delayedOpen?.cancel()
+        delayedOpen = nil
+        recoveryTimer?.cancel()
+        recoveryTimer = nil
+        networkReturn = nil
+    }
+
+    private func finishRecovery() {
+        cancelRecoveryTimers()
+        recovery = nil
+        if reconnection != nil { reconnection = nil }
+    }
+
+    // Drop the transport, not the song. Rotate the callback token *before*
+    // cancelling the old open/seek. A late result cannot move the new item,
+    // even if the same file occurs twice or the queue has been rearranged.
+    private func parkStream() {
+        guard let recovery else { return }
+        phase = .loading
+        isPlaying = false
+        isBuffering = false
+        elapsed = recovery.target
+        clearReadings()
+        enrichmentTask?.cancel()
+        liveLyrics.stop()
+        detachStream()
+        updateCommands()
+        publishNowPlaying()
+    }
+
+    private func pauseRecovery(exhausted: Bool = true) {
+        cancelRecoveryTimers()
+        recovery?.deadline = nil
+        transportIntent.setPlaying(false)
+        reconnection = exhausted ? .exhausted : .paused
+        parkStream()
+    }
+
+    private func startRecoveryWindow(at start: ContinuousClock.Instant) {
+        var limit: Duration = .seconds(60)
+        var extended: Duration = .seconds(15)
+        #if DEBUG && targetEnvironment(simulator)
+        limit = reconnectWindowOverride ?? limit
+        extended = reconnectExtendedOverride ?? extended
+        #endif
+        let deadline = start + limit
+        recovery?.attempts = 0
+        recovery?.deadline = deadline
+        reconnection = .reconnecting
+        // ContinuousClock includes time spent suspended. Also check immediately
+        // before playing: the opener can return before this timer runs on wake.
+        recoveryTimer = Task { [weak self] in
+            do {
+                try await Task.sleep(until: min(start + extended, deadline), clock: .continuous)
+                guard self?.recovery?.deadline == deadline else { return }
+                if ContinuousClock.now < deadline {
+                    self?.reconnection = .extended
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                }
+                guard self?.recovery?.deadline == deadline else { return }
+                self?.pauseRecovery()
+            } catch { return }
+        }
+        networkReturn = model.$offline.removeDuplicates().dropFirst().sink { [weak self] offline in
+            // Published fires in willSet. Read the latest path on the next turn.
+            Task { @MainActor in
+                guard let self, self.recovery?.deadline == deadline, self.phase == .loading,
+                      self.recovery?.waitingForPath == true || self.delayedOpen != nil else { return }
+                if offline && self.model.offline {
+                    self.delayedOpen?.cancel()
+                    self.delayedOpen = nil
+                    self.recovery?.waitingForPath = true
+                } else if !self.model.offline && self.recovery?.waitingForPath == true {
+                    self.scheduleReopen(immediate: true)
+                }
+            }
+        }
+    }
+
+    private var withinWindow: Bool {
+        guard let deadline = recovery?.deadline else { return false }
+        return transportIntent.playing && ContinuousClock.now < deadline
+    }
+
+    private func scheduleReopen(immediate: Bool = false) {
+        guard mayReconnect else { close(); return }
+        guard withinWindow, let attempt = recovery?.attempts, attempt < 7 else { pauseRecovery(); return }
+        delayedOpen?.cancel()
+        delayedOpen = nil
+        recovery?.waitingForPath = model.offline
+        guard !model.offline else { return }
+        // A connected Wi-Fi path is not proof the server is reachable. Retry
+        // even when there is no path change. One timer, one open at a time.
+        var delay = Duration.seconds(min(1 << attempt, 15))
+        #if DEBUG && targetEnvironment(simulator)
+        delay = reconnectDelayOverride ?? delay
+        #endif
+        let id = itemID
+        delayedOpen = Task { [weak self] in
+            if !immediate {
+                do { try await Task.sleep(for: delay) } catch { return }
+            }
+            guard let self, !Task.isCancelled, self.itemID == id else { return }
+            self.delayedOpen = nil
+            guard self.mayReconnect, let file = self.current else { self.close(); return }
+            guard self.withinWindow else { self.pauseRecovery(); return }
+            if self.model.offline { self.recovery?.waitingForPath = true; return }
+            self.recovery?.attempts += 1
+            self.open(.file(file), id: id, resumeAt: self.elapsed, allowMusicRefill: false,
+                      previousVersion: nil, sequential: nil, reconnecting: true)
+        }
+    }
+
+    private func resumeStream(at position: Double, item: AVPlayerItem) async -> Bool {
+        guard seekable, duration.map({ position < $0 }) != false else { return false }
+        let target = CMTime(seconds: position, preferredTimescale: 1_000_000)
+        let reached: Bool
+        #if DEBUG && targetEnvironment(simulator)
+        if let reconnectSeekOverride { reached = await reconnectSeekOverride(target) }
+        else { reached = await player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) }
+        #else
+        reached = await player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        #endif
+        let actual = item.currentTime()
+        return reached && actual.isNumeric && actual.seconds > 0 && abs(actual.seconds - position) <= 0.05
+    }
+
     // MARK: Transport
 
     func play() { startPlayback(request: .ordinary) }
 
     private func startPlayback(request: VideoBackgroundPlayback.StartRequest) {
         guard canStartPlayback(request: request) else { return }
+        if recovery != nil {
+            transportIntent.setPlaying(true)
+            startRecoveryWindow(at: .now)
+            updateCommands()
+            scheduleReopen(immediate: true)
+            return
+        }
         if let music = cachedMusic {
             guard !music.retired || (!lyricsAtEnd && !isAtEnd) else { close(); return }
             guard (try? music.lease.validatedURL()) != nil else { close(); return }
@@ -836,7 +1068,7 @@ final class PlaybackController: ObservableObject {
                 switch entry.availability(in: model) {
                 case .available: break
                 case .offline:
-                    // Keep the authorized occurrence for Try Again or Next.
+                    // Keep the authorized occurrence while waiting for the network.
                     // No attempt to reopen or read the provider while offline.
                     transportIntent.setPlaying(true)
                     let id = itemID
@@ -862,6 +1094,15 @@ final class PlaybackController: ObservableObject {
     }
 
     func pause() {
+        // A real remote open can still be waiting for its first bytes. Never
+        // turn a pending cache acquisition into consent for a network open.
+        if loadingSong, recovery == nil, let current, playlistQueue[current.id] == nil {
+            rememberStream()
+        }
+        if recovery != nil {
+            if transportIntent.playing { pauseRecovery(exhausted: false) }
+            return
+        }
         capture?.disableRefill()
         transportIntent.setPlaying(false)
         player.pause()
@@ -880,13 +1121,21 @@ final class PlaybackController: ObservableObject {
     }
 
     func togglePlayPause() {
-        isPlaying ? pause() : play()
+        showsPause ? pause() : play()
     }
 
     func seek(to seconds: Double, exact: Bool = false) {
         guard canSeek, seconds.isFinite else { return }
         capture?.interruptRefill()
         let target = max(0, min(seconds, duration ?? seconds))
+        if recovery != nil {
+            // A scrub changes the bookmark, not consent to play. Do not let
+            // the old seek finish or renew the window while dragging.
+            recovery?.target = target
+            parkStream()
+            if transportIntent.playing { scheduleReopen() }
+            return
+        }
         let request = UUID()
         // Hold the actual last sampled word, not an older published tick,
         // while the player resolves a seek. A second pending seek reuses it.
@@ -923,7 +1172,7 @@ final class PlaybackController: ObservableObject {
         }
         rate = value
         player.defaultRate = value
-        if transportIntent.playing && canPause { player.rate = value }
+        if transportIntent.playing && phase == .ready && player.timeControlStatus != .paused { player.rate = value }
         samplePlaybackTime(force: true)
         publishNowPlaying()
     }
@@ -1025,11 +1274,6 @@ final class PlaybackController: ObservableObject {
         telegramLogin = current.flatMap { model.telegramBrowseSession($0.location) }
         telegramImageGeneration = telegramLogin == nil ? nil : model.telegramCache.musicImageGeneration
         let email = current.flatMap { emailPreview(for: $0) }
-        let replay = current.flatMap { historyQueue[$0.id] }
-        let playlist = current.flatMap { playlistQueue[$0.id] }
-        // Pin the choice, not the whole queue. A removal before the task runs
-        // must never turn a cached skip into an implicit provider open.
-        let candidate = offlineLease == nil ? playlist?.track.cachedEntry(in: model) : nil
         verifiedPlaylistTrack = nil
         if case .file(let file) = source, email == nil, HistoryFile.kind(file) != nil {
             history = model.mediaHistory
@@ -1052,10 +1296,28 @@ final class PlaybackController: ObservableObject {
         installCommands(for: id)
         updateVideoBackgroundPolicy()
         publishNowPlaying()
+        open(source, id: id, resumeAt: resumeAt, allowMusicRefill: allowMusicRefill,
+             previousVersion: previousVersion, sequential: sequential, reconnecting: false)
+    }
+
+    private func open(_ source: Source, id: UUID, resumeAt: Double, allowMusicRefill: Bool,
+                      previousVersion: LocalTransferVersion?, sequential: (step: Int, audioOnly: Bool)?,
+                      reconnecting: Bool) {
+        let email = current.flatMap { emailPreview(for: $0) }
+        let replay = current.flatMap { historyQueue[$0.id] }
+        let playlist = current.flatMap { playlistQueue[$0.id] }
+        // Pin the choice, not the whole queue. A removal before the task runs
+        // must never turn a cached skip into an implicit provider open.
+        let candidate = offlineLease == nil ? playlist?.track.cachedEntry(in: model) : nil
         loadTask = Task {
             do {
                 guard id == itemID, !Task.isCancelled else { return }
-                if case .file = source, let playlist, let hit = candidate ?? playlist.track.cachedEntry(in: model) {
+                if reconnecting {
+                    guard mayReconnect else { close(); return }
+                    guard withinWindow else { pauseRecovery(); return }
+                    if model.offline { recovery?.waitingForPath = true; return }
+                }
+                if !reconnecting, case .file = source, let playlist, let hit = candidate ?? playlist.track.cachedEntry(in: model) {
                     // Up Next, automatic advance and Previous enter here. The
                     // first playlist tap was already preflighted by the viewer.
                     do {
@@ -1098,6 +1360,9 @@ final class PlaybackController: ObservableObject {
                     folderSource = (file, EngineSpec(kind: "email"))
                 } else if case .file(let file) = source {
                     guard canQueue(file) else { close(); return }
+                    if model.offline && remoteSong {
+                        throw EngineFailure(code: "offline", message: "", data: nil)
+                    }
                     if let playlist {
                         switch playlist.availability(in: model) {
                         case .available: break
@@ -1167,6 +1432,16 @@ final class PlaybackController: ObservableObject {
                 guard id == itemID, !Task.isCancelled else { await opened?.close(); return }
                 session = opened
                 let verifiedAudio = opened?.openedAudio
+                if let recovery {
+                    guard mayReconnect else { close(); return }
+                    guard withinWindow else { pauseRecovery(); return }
+                    // The holder must still be authorized for the exact same
+                    // rendition. Some file servers only supply a byte length.
+                    if let size = recovery.size, opened?.size != size {
+                        throw EngineFailure(code: "playlist_changed", message: "", data: nil)
+                    }
+                    if let audio = recovery.audio, verifiedAudio != audio { close(); return }
+                }
                 @MainActor func verifiedLogin() -> Bool {
                     if let cachedMusic, let playlist {
                         return telegramLogin == playlist.login && cachedMusic.permits(playlist, in: model)
@@ -1194,7 +1469,11 @@ final class PlaybackController: ObservableObject {
                 let unprotected: Bool
                 if snapshot != nil { unprotected = !protected }
                 else if history != nil || playlist != nil || verifiedAudio?.allowsPlaylist == true {
-                    unprotected = (try? await asset.load(.hasProtectedContent)) == false
+                    do { unprotected = try await asset.load(.hasProtectedContent) == false }
+                    catch {
+                        if playlist?.login != nil { throw error }
+                        unprotected = false
+                    }
                 } else { unprotected = false }
                 let (playable, time) = try await asset.load(.isPlayable, .duration)
                 guard id == itemID, !Task.isCancelled else { return }
@@ -1203,7 +1482,12 @@ final class PlaybackController: ObservableObject {
                     await fail(NSError(domain: AVFoundationErrorDomain, code: AVError.Code.fileFormatNotRecognized.rawValue), id: id)
                     return
                 }
-                let visual = try? await asset.loadTracks(withMediaCharacteristic: .visual)
+                let visual: [AVAssetTrack]?
+                do { visual = try await asset.loadTracks(withMediaCharacteristic: .visual) }
+                catch {
+                    if playlist?.login != nil || reconnecting { throw error }
+                    visual = nil
+                }
                 let (metadata, picture) = await SongMetadata.prepare(from: asset)
                 guard id == itemID, !Task.isCancelled else { return }
                 let measureStream = opened != nil && visual?.isEmpty == true && !isRoutedVideo && email == nil
@@ -1222,11 +1506,20 @@ final class PlaybackController: ObservableObject {
                 if playlist != nil, !unprotected || visual?.isEmpty != true {
                     throw EngineFailure(code: "denied", message: "", data: nil)
                 }
+                if reconnecting && visual?.isEmpty != true {
+                    throw EngineFailure(code: "playlist_changed", message: "", data: nil)
+                }
                 hasVideo = visual?.isEmpty == false
                 if hasVideo { capture?.stop(); capture = nil; liveLyrics.stop() }
                 else { capture?.observe(metadata, awaitingArtwork: picture != nil) }
                 let assetDuration = time.isNumeric && time.seconds > 0 ? time.seconds : nil
                 guard verifiedLogin() else { close(); return }
+                if let original = recovery?.duration {
+                    guard let assetDuration else { pauseRecovery(); return }
+                    guard abs(original - assetDuration) <= 0.5 else {
+                        throw EngineFailure(code: "playlist_changed", message: "", data: nil)
+                    }
+                }
                 duration = assetDuration ?? verifiedAudio?.duration
                 if let file = current, let verifiedAudio, !hasVideo, !isRoutedVideo {
                     // Files can open a route before Music lists it. Pin the just-
@@ -1276,6 +1569,15 @@ final class PlaybackController: ObservableObject {
                     } else { elapsed = 0 }
                     history?.loaded(id: id, version: localVersion, unprotected: unprotected, title: title,
                                     artist: artist, duration: duration, seekable: seekable)
+                } else if reconnecting && resumeAt > 0 {
+                    let restored = await resumeStream(at: resumeAt, item: item)
+                    guard id == itemID, !Task.isCancelled, failingItem != id, player.currentItem === item else { return }
+                    guard verifiedLogin(), mayReconnect else { close(); return }
+                    if item.status == .failed {
+                        await fail(item.error ?? URLError(.unknown), id: id)
+                        return
+                    }
+                    guard restored else { pauseRecovery(); return }
                 } else if resumeAt > 0, seekable, folderSource?.file.location != .local {
                     player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600), completionHandler: { _ in })
                 }
@@ -1292,6 +1594,10 @@ final class PlaybackController: ObservableObject {
                                                                    title: title, artist: artist, duration: duration)
                     }
                 }
+                if reconnecting {
+                    guard verifiedLogin(), mayReconnect else { close(); return }
+                    guard withinWindow else { pauseRecovery(); return }
+                }
                 phase = .ready
                 readingItemID = id
                 if verifiedAudio != nil, unprotected, visual?.isEmpty == true, !isRoutedVideo {
@@ -1300,7 +1606,11 @@ final class PlaybackController: ObservableObject {
                 updateVideoBackgroundPolicy()
                 routeDetector.isRouteDetectionEnabled = true
                 multipleRoutes = routeDetector.multipleRoutesDetected
-                if transportIntent.playing { play() }
+                if reconnecting {
+                    activateSession()
+                    guard withinWindow else { pauseRecovery(); return }
+                    player.playImmediately(atRate: rate)
+                } else if transportIntent.playing { play() }
                 publishNowPlaying()
                 guard let (file, spec) = folderSource else {
                     if let lease = snapshot, id == itemID {
@@ -1326,7 +1636,7 @@ final class PlaybackController: ObservableObject {
                 if verifiedAudio != nil, let current { useAvailableMusicCover(for: current) }
                 // Read the single lazy value only here, after the transport
                 // decision. No early fallback pass or second asset open.
-                if !hasVideo || picture != nil {
+                if (!hasVideo || picture != nil) && (!reconnecting || artwork == nil) {
                     let webDAVFLAC = isVideo ? nil : opened.flatMap {
                         MusicArtwork.WebDAVFLAC.forPlayback(spec: spec, file: file, size: $0.size)
                     }
@@ -1402,6 +1712,12 @@ final class PlaybackController: ObservableObject {
                 // A movie container can have only an audio track. Its video
                 // viewer has no Lyrics pane and must not trigger a lookup.
                 if !isRoutedVideo && !hasVideo && email == nil {
+                    if reconnecting, lyrics.state != .idle {
+                        // The existing result (including an in-flight lookup)
+                        // belongs to this listen. Don't issue another search.
+                        lyricsChanged()
+                        return
+                    }
                     // Inspect only a verified local song, after starting playback.
                     // Playback-only playlist entries cannot grant a new path read.
                     var sync: LyricSyncSource?
@@ -1577,7 +1893,19 @@ final class PlaybackController: ObservableObject {
     }
 
     private func fail(_ error: Error, id: UUID) async {
-        guard id == itemID else { return }
+        guard id == itemID, failingItem != id, phase == .loading || phase == .ready else { return }
+        // AV status, failed-to-end and an asset/seek completion can all report
+        // the same loss. Only the first owns the stats read and the transition.
+        failingItem = id
+        let started = ContinuousClock.now
+        let transport = transportID
+        if remoteSong {
+            let sample = player.currentTime()
+            if recovery == nil, phase == .ready, lyricSeek == nil, sample.isNumeric, sample.seconds > 0 {
+                elapsed = sample.seconds
+            }
+            player.pause()
+        }
         capture?.stop()
         capture = nil
         // A failed session can suspend while fetching its error code.
@@ -1610,8 +1938,18 @@ final class PlaybackController: ObservableObject {
         } else {
             var streamCode: String?
             if !(error is EngineFailure) { streamCode = await session?.stats()?.code }
-            guard id == itemID else { return }
+            guard id == itemID, transport == transportID else { return }
             let cause = PlaybackText.failure(for: error, streamCode: streamCode)
+            if remoteSong, PlaybackText.permitsReopen(error),
+               cause == .read(code: "offline") || cause == .read(code: "timeout") {
+                rememberStream()
+                guard mayReconnect else { close(); return }
+                guard transportIntent.playing else { pauseRecovery(exhausted: false); return }
+                if recovery?.deadline == nil { startRecoveryWindow(at: started) }
+                parkStream()
+                scheduleReopen()
+                return
+            }
             if case .read(let code) = cause, ["auth", "protected", "denied", "playlist_changed"].contains(code),
                let file = current, let entry = playlistQueue[file.id], entry.login != nil, let position = index {
                 let entireLogin = code == "auth"
@@ -1638,6 +1976,7 @@ final class PlaybackController: ObservableObject {
                 failure = cause
             }
         }
+        finishRecovery()
         lyrics.cancel()
         clearEnrichment()
         let closeForPiP = videoPresentation?.shouldCloseOnPlaybackFailure == true
@@ -1650,15 +1989,20 @@ final class PlaybackController: ObservableObject {
     }
 
     private func observe(_ item: AVPlayerItem, id: UUID) {
+        let transport = transportID
         itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
-            let error = item.error ?? EngineFailure(code: "other", message: "", data: nil)
-            Task { @MainActor in await self?.fail(error, id: id) }
+            let error = item.error ?? URLError(.unknown)
+            Task { @MainActor in
+                guard self?.transportID == transport else { return }
+                await self?.fail(error, id: id)
+            }
         }
         let center = NotificationCenter.default
         itemTokens.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, id == self.itemID else { return }
+                guard let self, id == self.itemID, self.transportID == transport, self.failingItem != id,
+                      !self.failureQueued, self.player.currentItem?.status != .failed, self.phase == .ready else { return }
                 self.sampleHistory(ended: true)
                 // The system pauses at EOF. Preserve the user's intent, but
                 // don't advance from (or into) a movie or a paused item.
@@ -1676,8 +2020,17 @@ final class PlaybackController: ObservableObject {
             }
         })
         itemTokens.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] note in
-            let error = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error) ?? EngineFailure(code: "other", message: "", data: nil)
-            Task { @MainActor in await self?.fail(error, id: id) }
+            let error = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)
+                ?? (note.object as? AVPlayerItem)?.error ?? URLError(.unknown)
+            MainActor.assumeIsolated {
+                guard let self, self.transportID == transport, !self.failureQueued else { return }
+                // Suppress a same-turn EOF before the async stats check starts.
+                self.failureQueued = true
+                Task { @MainActor [weak self] in
+                    guard self?.transportID == transport else { return }
+                    await self?.fail(error, id: id)
+                }
+            }
         })
     }
 
@@ -1707,6 +2060,19 @@ final class PlaybackController: ObservableObject {
             artist = nil
         }
         telegramLogin = nil
+        finishRecovery()
+        removeCommands()
+        backgroundAudioResetForRetry = false
+        releaseVideoPresentation()
+        clearEnrichment()
+        activeSource = nil
+        detachStream()
+    }
+
+    private func detachStream() {
+        transportID = UUID()
+        failingItem = nil
+        failureQueued = false
         capture?.stop()
         capture = nil
         resetCueObservation()
@@ -1715,16 +2081,11 @@ final class PlaybackController: ObservableObject {
         liveLyrics.issue = nil
         loadTask?.cancel()
         loadTask = nil
-        removeCommands()
-        backgroundAudioResetForRetry = false
-        releaseVideoPresentation()
-        clearEnrichment()
         player.pause()
         player.currentItem?.cancelPendingSeeks()
         cutVerseEnergy?.setActive(false)
         cutVerseEnergy = nil
         player.replaceCurrentItem(with: nil)
-        activeSource = nil
         itemObservation = nil
         for token in itemTokens { NotificationCenter.default.removeObserver(token) }
         itemTokens = []
@@ -1753,7 +2114,7 @@ final class PlaybackController: ObservableObject {
             // The displayed song title only: never a server address or path.
             MPMediaItemPropertyTitle: title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
-            MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .playing ? Double(player.rate) : 0,
+            MPNowPlayingInfoPropertyPlaybackRate: recovery == nil && player.timeControlStatus == .playing ? Double(player.rate) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: (hasVideo ? MPNowPlayingInfoMediaType.video : .audio).rawValue,
             MPNowPlayingInfoPropertyPlaybackQueueCount: isOfflinePlayback ? 1 : queue.count,
@@ -1773,7 +2134,7 @@ final class PlaybackController: ObservableObject {
             nowPlayingArtworkScope = MusicScope()
         }
         return Self.nowPlayingArtwork(artwork, scope: nowPlayingArtworkScope ?? current?.musicScope,
-                                      binding: session?.openedAudio?.binding)
+                                      binding: session?.openedAudio?.binding ?? recovery?.audio?.binding)
     }
 
     /// MediaPlayer asks for the image off the main thread; a handler made in
@@ -1860,8 +2221,8 @@ final class PlaybackController: ObservableObject {
     }
 
     private func updateCommands() {
-        // Queue navigation is valid even while waiting for the item or after
-        // a failure; playback/seek still require a ready item.
+        // Queue navigation stays available while waiting. A recovering song
+        // has explicit transport intent independent of AVPlayer readiness.
         guard !commandTargets.isEmpty else { return }
         let enabled = Set(RemoteCommand.allCases.filter { canRunRemoteCommand($0) })
         let id = itemID
@@ -1878,7 +2239,7 @@ final class PlaybackController: ObservableObject {
 extension PlaybackController {
     /// Cover and Live Lyrics use original cues, never the reader's generated timings.
     var timedLyrics: TrackLyrics? {
-        guard phase == .ready, !hasVideo, !isRoutedVideo, !isPlayingEmail else { return nil }
+        guard phase == .ready || recovery != nil, !hasVideo, !isRoutedVideo, !isPlayingEmail else { return nil }
         let track = isOfflinePlayback ? offlineLyrics : originalLyrics
         return track?.isSynced == true ? track : nil
     }
@@ -2010,7 +2371,18 @@ extension PlaybackController {
     }
 
     private func samplePlaybackTime(force: Bool = false) {
-        guard phase == .ready else { return }
+        guard phase == .ready, failingItem != itemID else { return }
+        if let recovery {
+            guard withinWindow else { pauseRecovery(); return }
+            let position = player.currentTime()
+            guard player.timeControlStatus == .playing, position.isNumeric,
+                  position.seconds > recovery.target + 0.05 else { return }
+            finishRecovery()
+            isPlaying = true
+            isBuffering = false
+            updateCommands()
+            publishNowPlaying()
+        }
         if liveLyrics.showing, !sourceAllowsLiveLyrics { liveLyrics.stop() }
         guard lyricSeek == nil else { return }
         let time = player.currentTime()

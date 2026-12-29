@@ -42,15 +42,39 @@ enum PlayerSection: String, Hashable, CaseIterable {
     }
 }
 
-/// Full-player presentation only. A paused song can still be looking for lyrics.
-enum NowPlayingStatus {
-    case inactive, opening, buffering, ready
+extension PlaybackController.Reconnection {
+    var wait: String? {
+        switch self {
+        case .reconnecting: String(localized: "Reconnecting…")
+        case .extended: String(localized: "Still trying to reconnect…")
+        case .exhausted: String(localized: "Couldn’t reconnect")
+        case .paused: nil
+        }
+    }
 
-    init(phase: PlaybackController.Phase, buffering: Bool) {
+    var spokenWait: String? {
+        self == .exhausted ? String(localized: "Couldn’t reconnect. Press Play to try again.") : wait
+    }
+
+    var shorterWait: String? { self == .extended ? Self.reconnecting.wait : nil }
+
+    var showsSpinner: Bool { self == .reconnecting || self == .extended }
+}
+
+/// A new item opens without lyrics. A replacement stream still belongs to
+/// the same song, even when the user has paused the recovery.
+enum NowPlayingStatus: Equatable {
+    case inactive, opening, buffering, ready
+    case interrupted(PlaybackController.Reconnection)
+
+    init(phase: PlaybackController.Phase, buffering: Bool, reconnection: PlaybackController.Reconnection? = nil) {
         switch phase {
         case .idle, .failed: self = .inactive
-        case .loading: self = .opening
-        case .ready: self = buffering ? .buffering : .ready
+        // AVPlayerItem readiness does not prove the clock has resumed.
+        case .loading, .ready:
+            if let reconnection { self = .interrupted(reconnection) }
+            else if phase == .loading { self = .opening }
+            else { self = buffering ? .buffering : .ready }
         }
     }
 
@@ -58,6 +82,7 @@ enum NowPlayingStatus {
         switch self {
         case .opening: String(localized: "Loading track…")
         case .buffering: String(localized: "Buffering…")
+        case .interrupted(let recovery): recovery.wait
         case .inactive, .ready: nil
         }
     }
@@ -72,8 +97,8 @@ enum NowPlayingStatus {
     func visibleLyrics(_ state: LyricsLoadState) -> LyricsLoadState {
         switch self {
         case .ready: state
-        case .buffering where state != .loading: state
-        default: .idle
+        case .buffering, .interrupted: state == .loading ? .idle : state
+        case .inactive, .opening: .idle
         }
     }
 }
@@ -191,7 +216,7 @@ enum PreviousTrackAction: Equatable {
 
 extension PlaybackController {
     var nowPlayingStatus: NowPlayingStatus {
-        NowPlayingStatus(phase: phase, buffering: isBuffering)
+        NowPlayingStatus(phase: phase, buffering: isBuffering, reconnection: reconnection)
     }
 
     var playerSections: [PlayerSection] {
@@ -200,18 +225,23 @@ extension PlaybackController {
     }
 
     var playerStateLabel: String? {
-        switch phase {
-        case .loading: String(localized: "Loading…")
-        case .ready where isBuffering: String(localized: "Buffering…")
+        switch nowPlayingStatus {
+        case .inactive: phase == .idle ? nil : String(localized: "Can’t Play")
+        case .opening: String(localized: "Loading…")
+        case .buffering: String(localized: "Buffering…")
+        case .interrupted(let recovery): recovery.spokenWait ?? String(localized: "Paused")
         case .ready: isPlaying ? String(localized: "Playing") : String(localized: "Paused")
-        case .failed: String(localized: "Can’t Play")
-        case .idle: nil
         }
     }
 
+    var trackStateLabel: String? {
+        let status = nowPlayingStatus
+        return status == .opening ? status.wait : playerStateLabel
+    }
+
     var playActionLabel: Text {
-        if title.isEmpty { return isPlaying ? Text("Pause") : Text("Play") }
-        return isPlaying ? Text("Pause \(title)") : Text("Play \(title)")
+        if title.isEmpty { return showsPause ? Text("Pause") : Text("Play") }
+        return showsPause ? Text("Pause \(title)") : Text("Play \(title)")
     }
 
     var failureCloseNotice: Text? {
