@@ -97,3 +97,86 @@ struct LyricExcerptTests {
         }
     }
 }
+
+@Suite
+struct MixedExcerptTests {
+    private func check(_ lyrics: TrackLyrics, _ cases: [(Double, String?, String?, Double?)]) throws {
+        for (time, current, next, boundary) in cases {
+            let excerpt = try #require(LyricExcerpt(lyrics: lyrics, elapsed: time))
+            #expect(excerpt.current == current)
+            #expect(excerpt.next == next)
+            #expect(excerpt.nextBoundary == boundary)
+        }
+    }
+
+    @Test func localAndCachedExcerptsSkipPlainRowsEvenAfterSeekingBack() throws {
+        let raw = """
+        [ti:Sample]
+        Before the gate
+        [00:01]Red box
+        Plain note
+          [00:03]Blue box
+        [00:04]
+        [00:06]Glass case
+        """
+        for source in ["Song file", "Lyrics file"] {
+            let local = TrackLyrics(contents: raw, source: source)
+            let companion = CachedMusicCompanion(cover: nil, lyrics: raw, source: local.original.source)
+            let cached = try #require(TrackLyrics(companion: companion))
+            for display in [local.forReader, cached.forReader] {
+                #expect(display.lines.map(\.text) == ["Before the gate", "Red box", "Plain note", "Blue box", "", "Glass case"])
+                #expect(display.lines.map(\.time) == [nil, 1, nil, 3, 4, 6])
+            }
+            for track in [local, cached, local.forReader, cached.forReader] {
+                try check(track, [
+                    (0, nil, "Red box", 1), (1.2, "Red box", "Blue box", 3),
+                    (3, "Blue box", nil, 4), (4, nil, "Glass case", 6),
+                    (6, "Glass case", nil, nil), (2, "Red box", "Blue box", 3)
+                ])
+            }
+        }
+    }
+
+    @Test func wordEndsClearUntilTheNextTimedStartAndAfterTheLastLine() throws {
+        let lyrics = TrackLyrics(contents: """
+        [00:01]Red<00:02>
+        Note
+        [00:03]Blue<00:04>
+        [00:04]Green<00:05>
+        """, source: "Lyrics file")
+        try check(lyrics.forReader, [
+            (1.9, "Red", nil, 2), (2, nil, "Blue", 3), (3, "Blue", "Green", 4),
+            (4, "Green", nil, 5), (5, nil, nil, nil), (2.5, nil, "Blue", 3)
+        ])
+    }
+
+    @Test func plainRowsCannotMakeSupersededCuesEligible() {
+        let lyrics = TrackLyrics(contents: "[00:01]Hidden\nPlain note\n[00:01]", source: "Song file").forReader
+        #expect(LyricExcerpt(lyrics: lyrics, elapsed: 0) == nil)
+        #expect(LyricExcerpt(lyrics: lyrics, elapsed: 2) == nil)
+    }
+
+    @Test func savedClockCanMoveAnOccurrenceAcrossRowsWithSparseIDs() throws {
+        typealias Store = SyncedLyricsStore
+        // Decode in memory: older saves require unique IDs, not row offsets.
+        struct Snapshot: Encodable {
+            let format = 1
+            let key = "fixture"
+            let version = Store.Version.complete(size: 1, sha256: Data(repeating: 0, count: 32))
+            let producer = Store.Producer(modelVersion: "fixture", algorithmVersion: 1)
+            let original: Store.Original
+            let alignment: Store.Alignment
+            let useSyncedTiming = true
+        }
+        let original = Store.Original(source: .sidecar, text: "[00:01]Red\nNote\n[00:03]Blue", lines: [
+            .init(sequence: 17, text: "Red", time: 1), .init(sequence: 8, text: "Note", time: nil),
+            .init(sequence: Int.max, text: "Blue", time: 3)
+        ])
+        let red = Store.LineTiming(start: 5, end: 6, words: [.init(location: 0, length: 3, start: 5, end: 6)])
+        let snapshot = Snapshot(original: original, alignment: .init(duration: 8, lines: [red, nil, nil]))
+        let data = try JSONEncoder().encode(snapshot)
+        let selected = TrackLyrics(saved: try JSONDecoder().decode(Store.Saved.self, from: data))
+        try check(selected, [(1, nil, "Blue", 3), (3, "Blue", "Red", 5), (5, "Red", nil, 6), (6, nil, nil, nil)])
+        try check(selected.asOriginal, [(1, "Red", "Blue", 3), (3, "Blue", nil, nil)])
+    }
+}

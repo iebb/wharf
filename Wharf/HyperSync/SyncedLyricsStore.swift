@@ -97,6 +97,28 @@ actor SyncedLyricsStore {
         let alignment: Alignment
         fileprivate(set) var useSyncedTiming: Bool
 
+        /// A translation and vocal at one cue remain a single untouched
+        /// group. They are never candidates for a new word clock, but do not
+        /// veto unrelated rows. This is shared by the menu and atomic save.
+        func repairableSlots(restoredCues: [Double] = []) -> Set<Int> {
+            guard original.lines.count == alignment.lines.count else { return [] }
+            var previous = -Double.infinity
+            var reserved = Set(restoredCues)
+            for row in original.lines {
+                guard let t = row.time else { continue }
+                guard t >= previous else { return [] }
+                if t == previous { reserved.insert(t) }
+                previous = t
+            }
+            var slots = Set<Int>()
+            for (i, row) in original.lines.enumerated() {
+                guard alignment.lines[i] == nil, let t = row.time, t < alignment.duration,
+                      !reserved.contains(t), SyncedLyricsStore.isLyricRow(row.text) else { continue }
+                slots.insert(i)
+            }
+            return slots
+        }
+
         /// Stateless on seek. A skipped line retains its original cues but
         /// never invents a word time or keeps the last word lit over a gap.
         func highlight(at seconds: Double) -> Highlight? {
@@ -150,6 +172,82 @@ actor SyncedLyricsStore {
                           original: original, alignment: result, useSyncedTiming: true)
         try write(saved, for: recording)
         return saved
+    }
+
+    /// Compare and replace the entire enabled v1 save. A valid result that
+    /// does not strictly extend its clock leaves the record untouched.
+    func improve(_ recording: Recording, expected: Saved, producer: Producer, result: Alignment,
+                 currentOriginal: @Sendable () async -> Original?) async throws -> Saved? {
+        try Task.checkCancellation()
+        let key = try key(for: recording)
+        guard producer.valid, producer.algorithmVersion == 2 else { throw Failure.invalidSource }
+        guard expected.useSyncedTiming, expected.producer.algorithmVersion == 1,
+              expected.producer.modelVersion == producer.modelVersion, expected.key == key,
+              expected.version == recording.version else { throw Failure.stale }
+        guard pending.count < 8 || pending[key] != nil else { throw Failure.capacity }
+        try recording.verify()
+        guard try read(key) == expected else { throw Failure.stale }
+        guard result.duration == expected.alignment.duration else { throw Failure.invalidAlignment }
+        try validate(result, for: expected.original)
+        let better = addsTiming(result, to: expected)
+        try Task.checkCancellation()
+
+        let ticket = UUID()
+        pending[key] = (ticket, recording.version)
+        defer { if pending[key]?.ticket == ticket { pending[key] = nil } }
+        let current = await currentOriginal()
+        try Task.checkCancellation()
+        guard pending[key]?.ticket == ticket, current == expected.original else { throw Failure.stale }
+        // A removal, preference change or another save need not change the audio.
+        // No suspension between comparing the full record and atomic publication.
+        try recording.verify()
+        try Task.checkCancellation()
+        guard better else {
+            guard try read(key) == expected else { throw Failure.stale }
+            return nil
+        }
+        let saved = Saved(format: expected.format, producer: producer, key: key, version: recording.version,
+                          original: expected.original, alignment: result, useSyncedTiming: true)
+        try write(saved, for: recording, replacing: expected)
+        return saved
+    }
+
+    /// Both alignments have already passed structural validation. Compare by
+    /// occurrence, not spelling or sequence ID. A nil slot keeps its original
+    /// cue (even a blank); a half-open highlight may end but not start there.
+    private func addsTiming(_ result: Alignment, to expected: Saved) -> Bool {
+        var added = false
+        let eligible = expected.repairableSlots()
+        guard !eligible.isEmpty else { return false }
+        var unresolved = -Double.infinity, end = 0.0
+        for (i, line) in expected.original.lines.enumerated() {
+            let old = expected.alignment.lines[i]
+            if let old, result.lines[i] != old { return false }
+            if let timing = result.lines[i] {
+                guard timing.start > unresolved else { return false }
+                end = timing.end
+                if old == nil {
+                    guard eligible.contains(i) else { return false }
+                    added = true
+                }
+            } else if let cue = line.time {
+                guard end <= cue else { return false }
+                unresolved = cue
+            }
+        }
+        return added
+    }
+
+    nonisolated static func isLyricRow(_ text: String) -> Bool {
+        guard text.contains(where: { $0.isLetter || $0.isNumber }) else { return false }
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (line.first, line.last) {
+        case ("[", "]"), ("【", "】"), ("［", "］"), (_, ":"), (_, "："): return false
+        default: break
+        }
+        let credit = #/(?i)(?:lyrics|music|arranged|produced|composed|written|mixed|mastered)\s+by\b|(?:artist|title|lyrics|music|作詞|作词|作曲|編曲|编曲|歌|작사|작곡|편곡)\s*[:：]/#
+        let section = #/(?i)[(（]?\s*(?:verse|chorus|bridge|intro|outro|pre[- ]?chorus|hook|interlude|solo|instrumental|間奏|间奏|前奏|尾奏|副歌|主歌|桥段)(?:\s*\d+)?\s*[)）]?/#
+        return line.prefixMatch(of: credit) == nil && line.wholeMatch(of: section) == nil
     }
 
     /// Pass the current lyric revision when available. With no lyric source
@@ -496,7 +594,7 @@ actor SyncedLyricsStore {
         return data
     }
 
-    private func write(_ saved: Saved, for recording: Recording) throws {
+    private func write(_ saved: Saved, for recording: Recording, replacing expected: Saved? = nil) throws {
         let data = try encode(saved)
         let manager = FileManager.default
         var root = directory
@@ -512,6 +610,9 @@ actor SyncedLyricsStore {
 
         try checkCapacity(data.count, key: saved.key, replacing: replacing)
         try recording.verify()
+        // Capacity inspection and source verification can perform substantial
+        // I/O. A repair is allowed to publish only over its exact baseline.
+        if let expected, try read(saved.key) != expected { throw Failure.stale }
         try publish(data, to: destination)
     }
 

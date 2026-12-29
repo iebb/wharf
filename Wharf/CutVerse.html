@@ -4547,11 +4547,11 @@ function makeRenderer(canvas,ground,details){
   // Landscape and open displays use their own plate and balanced type measure.
   // Keep the drawing units square. W is the live width in a 720-unit high stage.
   let W=720,H=1280,wide=false,lastWidth=-1,lastHeight=-1;
-  function viewport(){
-    if(canvas.width===lastWidth&&canvas.height===lastHeight)return;
-    lastWidth=canvas.width;lastHeight=canvas.height;textLayout=undefined;
-    wide=canvas.width/canvas.height>=.77;
-    W=wide?720*canvas.width/canvas.height:720;H=wide?720:720*canvas.height/canvas.width;
+  function viewport(height){
+    if(canvas.width===lastWidth&&height===lastHeight)return;
+    lastWidth=canvas.width;lastHeight=height;textLayout=undefined;
+    wide=canvas.width/height>=.77;
+    W=wide?720*canvas.width/height:720;H=wide?720:720*height/canvas.width;
     still=undefined;layoutKey='';
   }
   function panorama(op,base,alt,flip,num,style){
@@ -4808,12 +4808,15 @@ function makeRenderer(canvas,ground,details){
       }
     }
   }
-  function lettering(c,op,a){
+  function inkFace(look,scene,modern,op){
+    return look==='Typewriter'?writer:look==='Pixel'?arcade:
+      modern?(look==='Signal'||scene?.font==='sans'?display:mincho):(op==='Vertical'||op==='Orbit'?mincho:display)
+  }
+  function lettering(c,op,a,stage){
     const {look,modern}=a;
     const chars=LyricWords.clusters(c.text),n=chars.length;
-    const vertical=look!=='Typewriter'&&look!=='Pixel'&&(op==='Vertical'||look==='Atlas'&&a.variant%2===0)&&/[\u3000-\u9fff]/.test(c.text)&&!/[A-Za-z]{3,}/.test(c.text)&&n<=28;
-    const face=look==='Typewriter'?writer:look==='Pixel'?arcade:
-      modern?(look==='Signal'||a.scene?.font==='sans'?display:mincho):(op==='Vertical'||op==='Orbit'?mincho:display);
+    const vertical=!stage.peers?.length&&look!=='Typewriter'&&look!=='Pixel'&&(op==='Vertical'||look==='Atlas'&&a.variant%2===0)&&/[\u3000-\u9fff]/.test(c.text)&&!/[A-Za-z]{3,}/.test(c.text)&&n<=28;
+    const face=inkFace(look,a.scene,modern,op);
     const hasRuby=!!c.ruby?.length;
     for(const ch of chars){
       // Poster has an extra shadow stroke; keep its parentheses off the adjacent ink.
@@ -4826,7 +4829,7 @@ function makeRenderer(canvas,ground,details){
     }
     if(look==='Typewriter')for(let j=0;j<chars.length;j++)chars[j].next=chars[j+1]?.strike;
     const available=W*(modern?.84:op==='Slash'?.737:.797);
-    const tall=wide?modern?465:op==='Slash'?340:415:H*.58;
+    const tall=wide?(modern?465:op==='Slash'?340:415):H*.58;
     const units=chars.reduce((x,y)=>x+y.w,0);
     const desired=vertical?Math.ceil(n/(wide?4:8)):Math.max(!modern&&op==='Stack'&&n>6?2:1,
       Math.round(Math.sqrt(units/100*tall/available*(modern?.52:.83))));
@@ -4944,7 +4947,7 @@ function makeRenderer(canvas,ground,details){
   // All font measurement, segmentation, ruby layout and palette mixing happen
   // once per cue. Keep overlapping sung words and ruby bases in one transform.
   let textLayout;
-  function typeset(score,c,index,o){
+  function typeset(score,c,index,o,stage){
     const a=direction(score,c||score.cues[0]||{},index,o);
     const mode=o.typography==='Auto'?(typeForLook[a.look]||(a.scene?.font==='serif'?'Drift':'Outline')):o.typography;
     const cols=mode==='Columns',light=mode==='Drift'||mode==='Cascade'||cols;
@@ -4960,7 +4963,7 @@ function makeRenderer(canvas,ground,details){
       paper:light||mode==='Typewriter'?'#fff4de':'#f8fbff',rows:[]};
     if(!c?.text)return layout;
     const chars=LyricWords.clusters(c.text);
-    const vertical=cols&&/[\u3000-\u9fff]/.test(c.text)&&!/[A-Za-z]{3,}/.test(c.text);
+    const vertical=!stage.peers?.length&&cols&&/[\u3000-\u9fff]/.test(c.text)&&!/[A-Za-z]{3,}/.test(c.text);
     const tracking=mode==='Drift'?19:mode==='Slam'?2:mode==='Cascade'?8:mode==='Neon'?14:6;
     ctx.font=font;
     let total=0;
@@ -4976,7 +4979,7 @@ function makeRenderer(canvas,ground,details){
     const gap=(ruby?175:133)+(mode==='Echo'?20:0);
     const width=W*(mode==='Slam'?.78:.85),height=H*(wide?.72:.63);
     const desired=vertical?Math.ceil(chars.length/(wide?5:8)):
-      Math.max(cols?3:mode==='Slam'&&chars.length>7?2:1,Math.round(Math.sqrt(total/100*height/width*.59)));
+      Math.max(cols&&!stage.peers?.length?3:mode==='Slam'&&chars.length>7?2:1,Math.round(Math.sqrt(total/100*height/width*.59)));
     const ranges=LyricWords.partition(c,desired,chars);
     let longest=0;
     for(const [first,end] of ranges){
@@ -5085,18 +5088,285 @@ function makeRenderer(canvas,ground,details){
     return front
   }
 
-  function typographyFrame(score,c,index,time,o){
+  // A companion and a preview are stationary ink. The preview occupies a
+  // song-wide band, even between windows; only a real group can borrow it.
+  const captionSongs=new WeakMap(),captionLines=new WeakMap(),captionStages=new WeakMap();
+  const captionReading=size=>Math.max(11,size*.5);
+  const captionPitch=(size,ruby)=>1.18*size+(ruby?captionReading(size)+2:0);
+  function captionBand(rows,size,ruby){
+    return rows?rows*captionPitch(size,ruby)+(rows-1)*4:0
+  }
+  // A bounded survey in ems, not a typesetting pass over a whole track.
+  // Long tracks get the full envelope; actual runs are shaped only on use.
+  function captionSurvey(groups){
+    let song=captionSongs.get(groups);
+    if(song?.revision===fontRevision)return song;
+    song={revision:fontRevision,width:0,read:0,ruby:false,hints:new WeakMap()};
+    captionSongs.set(groups,song);
+    if(groups.length>256){song.width=Infinity;song.ruby=true;return song}
+    ctx.save();ctx.font='900 100px '+display;
+    let budget=4096,runs=384;
+    for(const group of groups){
+      const line=group.primary?.[0];
+      if(!line)continue;
+      budget-=line.text.length;
+      runs-=1+2*(line.ruby?.length||0);
+      if(budget<0||runs<0){song.width=Infinity;song.ruby=true;break}
+      const width=ctx.measureText(line.text).width/100;
+      song.width=Math.max(song.width,width);
+      if(line.ruby?.length){
+        song.ruby=true;
+        const chars=Array.from(line.text);
+        let read=width;
+        for(const r of line.ruby){
+          const base=ctx.measureText(chars.slice(r.start,r.end).join('')).width;
+          read+=Math.max(0,ctx.measureText(r.reading).width*.55-base)/100
+        }
+        song.read=Math.max(song.read,read)
+      }
+    }
+    ctx.restore();return song
+  }
+  function captionSpace(song,peers,width,height,o){
+    const ruby=o.ruby!==false,plain=textOnly(o.typography),side=width>=1.6*height;
+    const key=[width,height,ruby,plain,!!o.previewEarly].join('/');
+    const cache=peers?.length?song.hints.get(peers):song.solo;
+    if(cache?.key===key)return cache;
+    const shorter=Math.min(width,height),available=Math.max(1,width-(side?0:48));
+    const target=side&&shorter<500?20:Math.max(22,Math.min(34,shorter*.04));
+    const readings=ruby&&song.ruby,below=side?6:12,clear=side?10:20;
+    const longest=Math.max(song.width,readings?song.read:0);
+    let rows=o.previewEarly?(!side&&longest*target*1.08>available?2:1):0;
+    const band=()=>rows?below+clear+captionBand(rows,target,readings):0;
+    const count=peers?.length||0;
+    let size=side?22:26;
+    // Actual lyrics get first claim on height. Leave space for the main
+    // compositor's 28pt em at its tighter height fit, including ruby/tilt.
+    const main=28*(readings?1.88:1.33)/(side ? .47 : .58);
+    // In landscape the main stage already includes generous top/bottom
+    // clearance. Do not reserve a *second* full-width tilt for each edge:
+    // that would hide even a short preview below two still, level rows.
+    const tilt=plain?0:Math.min(width*(side ? .067 : .11),height*.18);
+    const guard=side?Math.min(5,Math.max(0,tilt-main*.18)):Math.max(0,tilt-main*.14);
+    const gap=count?(side?7:14)+guard:0;
+    const slots=[];
+    if(count){
+      ctx.save();ctx.font='900 100px '+display;
+      for(const line of peers){
+        const read=ruby&&!!line.ruby?.length;
+        const wrap=!side&&ctx.measureText(line.text).width*size/100>available;
+        slots.push({read,rows:wrap?2:1})
+      }
+      ctx.restore()
+    }
+    const block=()=>slots.reduce((h,s)=>h+captionBand(s.rows,size,s.read)+4,0)-(count?4:0);
+    const bottom=()=>rows?band()+guard:0;
+    const fits=()=>block()+gap+main+bottom()<=height;
+    if(rows===2&&(count>=3||!fits()))rows=1;
+    if(side&&rows&&count&&size>18&&!fits()){
+      // Keep the companion legible, yielding the preview rather than the
+      // last readable line if three simultaneous occurrences still won't fit.
+      const initial=size;
+      while(size>18&&!fits())size--;
+      if(!fits())size=initial
+    }
+    if(rows&&!fits())rows=0;
+    while(count&&size>17&&!fits())size--;
+    if(!fits())for(const slot of slots)slot.rows=1;
+    // Arbitrarily many simultaneous lines cannot all fit at 17pt. Compress
+    // their common block only as a last resort; never discard an occurrence.
+    const natural=block(),room=Math.max(0,height-Math.min(main,height*.58)-gap);
+    const used=Math.min(natural,room),top=count?Math.min(height*.85,used+gap):0;
+    const extent=height-top-bottom();
+    const plan={key,top,bottom:bottom(),slots,size,available,scale:natural?used/natural:1,
+      peerY:Math.max(0,extent*.14+guard-tilt),rows,target,readings,previewY:height-band()+clear};
+    if(count)song.hints.set(peers,plan);else song.solo=plan;
+    return plan
+  }
+  function lanes(score,time,c,o){
+    const groups=score.groups||[],j=findAt(groups,time,cueStart),next=groups[j+1];
+    const peers=c&&time<c.end?groups[j]?.peers:null;
+    const ratio=canvas.width/canvas.height;
+    const width=o.inkWidth||(ratio>1?640:360),height=o.inkHeight||width/ratio;
+    if(!groups.length||(!o.previewEarly&&!peers?.length)){
+      return {width,height,top:0,bottom:0,peers,preview:null,offset:0,extent:canvas.height}
+    }
+    const plan=captionSpace(captionSurvey(groups),peers,width,height,o);
+    const {top,bottom}=plan;
+    const preview=plan.rows&&next&&next.t-time<=2*(o.speed||1)?next:null;
+    const stage={width,height,top,bottom,peers,preview,offset:canvas.height*top/height,
+      extent:canvas.height*(1-(top+bottom)/height)};
+    captionStages.set(stage,plan);return stage
+  }
+  // Measure complete text runs at the main renderer's 100px design size.
+  // Breaks are grapheme boundaries outside the entire authored ruby base;
+  // the annotation itself may cover only a subrange of that base.
+  function captionShape(line,font,ruby){
+    let shape=captionLines.get(line);
+    if(shape?.font===font&&shape.revision===fontRevision&&shape.ruby===ruby)return shape;
+    const chars=LyricWords.clusters(line.text),n=chars.length,marks=line.ruby||[];
+    const cuts=[],preferred=[],spans=[];
+    let m=0;
+    for(let i=1;i<n;i++){
+      const {ix,ch}=chars[i],prev=chars[i-1].ch;
+      while(m<marks.length&&(marks[m].baseEnd??marks[m].end)<=ix)m++;
+      if(m<marks.length&&(marks[m].baseStart??marks[m].start)<ix)continue;
+      cuts.push(i);
+      if(/\s/u.test(prev)||!/[\p{Script=Latin}\p{Number}'’-]/u.test(prev+ch)&&
+        !/[「『（(【]/u.test(prev)&&!/[、。！？）」』】,.!?]/u.test(ch))preferred.push(i)
+    }
+    if(ruby){
+      let i=0;
+      for(const mark of marks){
+        while(i<n&&chars[i].end<=mark.start)i++;
+        const a=i;
+        while(i<n&&chars[i].ix<mark.end)i++;
+        if(i>a)spans.push({a,b:i,reading:mark.reading})
+      }
+    }
+    const metrics=new Map();
+    function measure(text){
+      if(!metrics.has(text)){
+        const x=ctx.measureText(text);
+        const width=Math.max(x.width,2*(x.actualBoundingBoxLeft||0),2*(x.actualBoundingBoxRight||0));
+        metrics.set(text,{text,width:width/100,up:(x.actualBoundingBoxAscent??88)/100,
+          down:(x.actualBoundingBoxDescent??22)/100})
+      }
+      return metrics.get(text)
+    }
+    function row(a,b,dots=false){
+      while(a<b&&/^\s+$/u.test(chars[a].ch))a++;
+      while(a<b&&/^\s+$/u.test(chars[b-1].ch))b--;
+      const pieces=[];
+      function add(lo,hi,reading){
+        if(lo<hi)pieces.push({base:measure(chars.slice(lo,hi).map(g=>g.ch).join('')),
+          note:reading?measure(reading):null})
+      }
+      for(const span of spans){
+        if(span.a>=b)break;
+        if(span.a<a||span.b>b)continue;
+        add(a,span.a);add(span.a,span.b,span.reading);a=span.b
+      }
+      add(a,b);
+      if(dots)pieces.push({base:measure('…')});
+      return pieces
+    }
+    shape={font,revision:fontRevision,ruby,cuts,preferred,n,row};
+    captionLines.set(line,shape);return shape
+  }
+  function captionWidth(piece,size){
+    return Math.max(piece.base.width*size,piece.note?piece.note.width*captionReading(size)+1:0)
+  }
+  function captionLayout(line,style,ruby,width,target,limit,preview){
+    const shape=captionShape(line,style.font,ruby);
+    const key=[width,target,limit,preview,!!style.outline].join('/');
+    if(shape.layout?.key===key)return shape.layout;
+    const {cuts,preferred,n,row}=shape;
+    const edge=style.outline ? .26 : 0;
+    const span=(pieces,s)=>pieces.reduce((w,p)=>w+captionWidth(p,s),edge*s);
+    const whole=row(0,n);
+    let size=target,rows=[whole];
+    const fits=s=>rows.every(r=>span(r,s)<=width);
+    // The wider of the two rows is minimized at the crossing of their
+    // measured widths. Prefer a word boundary if both rows remain legible.
+    function balance(points,s){
+      let lo=0,hi=points.length-1,best=Infinity,pair=[whole];
+      while(lo<=hi){
+        const mid=(lo+hi)>>1,cut=points[mid],a=row(0,cut),b=row(cut,n);
+        const left=span(a,s),right=span(b,s);
+        if(a.length&&b.length&&Math.max(left,right)<best){best=Math.max(left,right);pair=[a,b]}
+        if(left<right)lo=mid+1;else hi=mid-1
+      }
+      return pair
+    }
+    if(!fits(size)&&limit>1&&cuts.length){
+      rows=balance(preferred.length?preferred:cuts,size);
+      if(!fits(17))rows=balance(cuts,17)
+    }
+    while(size>17&&!fits(size))size=Math.max(17,size-.5);
+    if(preview&&!fits(size)){
+      // Fill the first row before eliding the last. A single oversized ruby
+      // base can be omitted, never sliced or shown with a partial reading.
+      function prefix(a,dots){
+        let lo=0,hi=cuts.length-1,end=a;
+        while(lo<=hi){
+          const mid=(lo+hi)>>1,b=cuts[mid];
+          if(b<=a)lo=mid+1;
+          else if(span(row(a,b,dots),size)<=width){end=b;lo=mid+1}
+          else hi=mid-1
+        }
+        return end
+      }
+      const a=limit>1?prefix(0,false):0;
+      rows=a?[row(0,a)]:[];
+      rows.push(row(a,prefix(a,true),true))
+    }
+    const lines=rows.map(pieces=>{
+      const ink=span(pieces,size);
+      return {pieces,width:ink-edge*size,scale:Math.min(1,width/Math.max(1,ink)),
+        ascent:pieces.reduce((a,p)=>Math.max(a,p.base.up),0)}
+    });
+    return shape.layout={key,size,lines}
+  }
+  function supporting(stage,o,style){
+    const plan=captionStages.get(stage),future=stage.preview?.primary?.[0];
+    if(!future&&!stage.peers?.length)return;
+    ctx.save();ctx.setTransform(canvas.width/stage.width,0,0,canvas.height/stage.height,0,0);
+    ctx.translate(stage.width*.5,0);ctx.font=style.font;ctx.textBaseline='alphabetic';
+    ctx.textAlign='center';ctx.lineJoin='round';ctx.fillStyle=style.paper;
+    if(style.outline){ctx.strokeStyle=style.outline;ctx.lineWidth=26}
+    function paint(line,top,target,limit,read,preview){
+      const {lines,size}=captionLayout(line,style,o.ruby!==false,plan.available,target,limit,preview);
+      const pitch=captionPitch(target,read),small=captionReading(size);
+      // Anchor the first baseline to the slot, not this cue's size or ruby.
+      const baseline=top+pitch-.28*target;
+      ctx.globalAlpha=style.outline ? 1 : preview ? .66 : .92;
+      for(const [i,row] of lines.entries()){
+        ctx.save();ctx.translate(0,baseline+i*(pitch+4));ctx.scale(row.scale,1);
+        // Stroke the complete row underneath its fills, including readings.
+        for(let pass=style.outline?0:1;pass<=1;pass++){
+          let x=-row.width/2;
+          function draw(text,center,y,em){
+            ctx.save();ctx.translate(center,y);ctx.scale(em/100,em/100);
+            if(pass)ctx.fillText(text,0,0);else ctx.strokeText(text,0,0);
+            ctx.restore()
+          }
+          for(const piece of row.pieces){
+            const w=captionWidth(piece,size),center=x+w/2;
+            draw(piece.base.text,center,0,size);
+            if(piece.note)draw(piece.note.text,center,-row.ascent*size-2-piece.note.down*small,small);
+            x+=w
+          }
+        }
+        ctx.restore()
+      }
+    }
+    if(stage.peers?.length){
+      ctx.save();ctx.translate(0,plan.peerY);ctx.scale(1,plan.scale);
+      let top=0;
+      for(const [i,line] of stage.peers.entries()){
+        const {read,rows}=plan.slots[i];
+        paint(line,top,plan.size,rows,read,false);
+        top+=captionBand(rows,plan.size,read)+4
+      }
+      ctx.restore()
+    }
+    if(future)paint(future,plan.previewY,plan.target,plan.rows,plan.readings,true);
+    ctx.restore()
+  }
+  function typographyFrame(score,c,index,time,o,stage){
     let l=textLayout;
     if(!l||l.c!==c||l.score!==score||l.view!==score.themePlan||l.revision!==fontRevision||
        l.art!==score.colors||l.cover!==o.cover||l.palette!==o.palette||l.request!==o.typography||
        l.look!==o.look||l.variant!==o.variant||l.prop!==o.prop||l.seed!==(o.seed??score.seed)||
        l.variety!==o.variety||l.randomness!==o.randomness){
-      l=textLayout=typeset(score,c,index,o)
+      l=textLayout=typeset(score,c,index,o,stage)
     }
     const a=l.a,mode=l.mode;
     frame.typography=mode;frame.look=a.look;frame.variant=a.scene?a.k:-1;frame.prop=a.scene?a.prop:-1;
     ctx.setTransform(1,0,0,1,0,0);ctx.globalAlpha=1;ctx.fillStyle='#000';
     ctx.fillRect(0,0,canvas.width,canvas.height);
+    supporting(stage,o,{font:l.font,paper:l.paper});
     if(!c||time>=c.end||!l.rows.length)return -1;
     const age=time-c.t,span=Math.max(.001,c.end-c.t),q=clamp(age/span);
     const enabled=o.calm?0:(o.motion??1);
@@ -5108,7 +5378,7 @@ function makeRenderer(canvas,ground,details){
     const entry=gain*(1-smooth(age/Math.min(.28,span*.45)));
     const tail=gain*(1-smooth((c.end-time)/Math.min(.115,span*.15)));
     const vertical=l.vertical,cols=mode==='Columns',typing=mode==='Typewriter';
-    ctx.save();ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);
+    ctx.save();ctx.setTransform(canvas.width/W,0,0,stage.extent/H,0,stage.offset);
     ctx.translate(W/2,H/2+(c.ruby?.length&&!vertical?18*l.scale:0));
     ctx.textBaseline='middle';ctx.textAlign='center';ctx.lineJoin='round';ctx.font=l.font;
     for(let row=0;row<l.rows.length;row++){
@@ -5183,10 +5453,31 @@ function makeRenderer(canvas,ground,details){
     ctx.restore();
     return index
   }
+  const wholeCues=new WeakMap();
   function frame(score,time,options={}){
-    viewport();
     const {cues,hits}=score;
-    const i=findAt(cues,time,cueStart),c=cues[i];
+    const i=findAt(cues,time,cueStart),cut=cues[i];
+    const stage=lanes(score,time,cut,options);
+    // Keep the original sections, shots, movement plan and time array intact.
+    // Only change the text layout of long, unmarked, automatically split cues.
+    let c=cut;
+    if(options.previewEarly&&cut&&time<cut.end){
+      const source=score.groups?.[findAt(score.groups,time,cueStart)];
+      if(source?.split){
+        const text=source.primary[0].text;
+        const room=Math.max(1,Math.floor((stage.height-stage.top-stage.bottom)*.57/39));
+        if(Engine.width(text)*28<=room*stage.width*.68){
+          // Unmarked segments have no timed words or readings. A stationary
+          // full occurrence avoids typing or re-playing a hidden second half.
+          c=wholeCues.get(cut);
+          if(!c){
+            c={...cut,text,t:source.t,end:source.end,at:new Array(text.length).fill(0)};
+            wholeCues.set(cut,c)
+          }
+        }else if(time<source.split)stage.preview=null
+      }
+    }
+    viewport(stage.extent);
     // The words occupy an inset canvas. Black out the area behind that canvas
     // too, without replacing the scene or the user's chosen object on return.
     if(textOnly(options.typography)){
@@ -5196,7 +5487,7 @@ function makeRenderer(canvas,ground,details){
         if(canvas.isConnected)document.body.style.backgroundColor='#000';
         still=undefined
       }
-      return typographyFrame(score,c,i,time,options)
+      return typographyFrame(score,c,i,time,options,stage)
     }
     if(frame.typography&&frame.typography!=='Scenic'){
       // Resizing a hidden canvas clears its pixels. Two rotations can leave
@@ -5223,7 +5514,8 @@ function makeRenderer(canvas,ground,details){
     const reveal=locked.look==='Typewriter'&&motionLevel>0;
     // Keep sampling the real clock in still mode; only repaint when the
     // current cue, word, font or appearance actually changes.
-    const revision=[backdrop.key,fontRevision,options.ruby,options.variety].join('/');
+    const revision=[backdrop.key,fontRevision,options.ruby,options.variety,stage.top,stage.bottom,
+      stage.width,stage.height,stage.preview?.t].join('/');
     if(rest||(!amount&&!reveal)){
       if(still&&still.revision===revision&&still.score===score&&still.c===c&&still.rest===rest&&time>=still.from&&time<still.to)return rest?-1:i;
       let from=-Infinity,to=Infinity;
@@ -5235,6 +5527,12 @@ function makeRenderer(canvas,ground,details){
       still={score,c,rest,from,to,revision}
     }else still=undefined;
     ctx.resetTransform();ctx.clearRect(0,0,canvas.width,canvas.height);
+    const lamp=locked.scene?.light??(locked.look==='Atlas'||locked.look==='Ink');
+    const face=inkFace(locked.look,locked.scene,locked.modern,c?.op);
+    const normal=locked.modern&&locked.colors.length?CoverColor.mix(locked.colors[2],lamp?'#120e18':'#fffef1',.86):
+      lamp?'#372619':!locked.modern?PAPER:locked.look==='Signal'?'#edfbff':locked.variant%2?'#ffe6a0':'#fff6da';
+    supporting(stage,options,{font:(face===writer||face===arcade?'400':'900')+' 100px '+face,
+      paper:normal,outline:lamp?'#fcefd5':'#0d0e22'});
     if(rest)return -1;
     const {motion,v}=direction(score,c,i,options);
     const op=c.op,a={...locked,motion,v},{flip,look,modern}=a;
@@ -5242,7 +5540,7 @@ function makeRenderer(canvas,ground,details){
     const light=a.scene?.light??(look==='Atlas'||look==='Ink');
     const layoutID=[i,op,look,a.variant,fontRevision,c.text].join('/');
     if(!rest&&(layoutKey!==layoutID||layoutCue!==c)){
-      lines=lettering(c,op,a);layoutKey=layoutID;layoutCue=c
+      lines=lettering(c,op,a,stage);layoutKey=layoutID;layoutCue=c
     }
     const t=time-c.t,d=Math.max(.001,c.end-c.t),q=clamp(t/d);
     const emphasis=c.section==='Chorus'?1.12:c.section==='Bridge'?.78:1;
@@ -5250,7 +5548,7 @@ function makeRenderer(canvas,ground,details){
     beat*=gain;
     const pose=j=>move?sample(move.knots,q,j)*gain:0;
     const dx=pose(0)*42,dy=pose(1)*62,z=pose(2),rot=pose(3)*.065,pulse=pose(4);
-    ctx.scale(canvas.width/W,canvas.height/H);ctx.lineJoin='round';
+    ctx.setTransform(canvas.width/W,0,0,stage.extent/H,0,stage.offset);ctx.lineJoin='round';
     // Use the model entrance curve on glyphs, not on a frozen preceding frame.
     const enter=move?.span?1-smooth(sample(move.curve,t/move.span)):1-smooth(t/.28);
     {
@@ -5935,23 +6233,31 @@ function compile(input,model,moves){
   if(!Number.isFinite(duration)||duration<=0||duration>14400||!Array.isArray(rows)||rows.length>3000)
     throw Error('Unsupported duration or line count');
   const timed=rows.filter(r=>Number.isFinite(r.t)&&r.t>=0&&r.t<duration).sort((a,b)=>a.t-b.t);
-  const cues=[];
+  // Keep the source clock separate from the director's layout cuts. The last
+  // occurrence at each timestamp owns the clock (including an explicit rest).
+  // Earlier visible rows are companions, never extra beats or word ranges.
+  const cues=[],groups=[];
+  let peers=[];
   for(const [i,row] of timed.entries()){
     const t=row.t,next=timed[i+1]?.t??duration;
     const {text,ruby,index}=LyricWords.prepare(row);
-    if(next<=t||!text.trim())continue;
     if(text.length>512)throw Error('Line too long');
+    if(next===t){if(text.trim())peers.push({text,ruby});continue}
+    if(!text.trim()){peers=[];continue}
+    const group={t,peers,primary:[{text,ruby}]};
+    groups.push(group);peers=[];
     const end=Math.min(next,row.end>t?row.end:t+Math.max(4,Math.min(12,1.6+Engine.width(text)*.4)));
     const words=(row.words||[]).map(([j,time,len,until],k,list)=>({
       start:index(j),end:index(len?j+len:list[k+1]?.[0]??row.text.length),t:time,until:Math.min(end,until??list[k+1]?.[1]??end)
     })).filter(w=>w.start<w.end&&w.t>=t&&w.t<w.until);
     const marks=words.map(({start,t})=>({start,t}));
-    if(!marks.length&&!ruby.length&&end-t>=6.3&&text.length>=14){
+    if(!group.peers.length&&!marks.length&&!ruby.length&&end-t>=6.3&&text.length>=14){
       const parts=LyricWords.clusters(text),ranges=LyricWords.partition({text},2,parts);
       if(ranges.length===2){
         const [left,right]=ranges.map(([a,b])=>parts.slice(a,b).map(p=>p.ch).join('').trim());
         if(left&&right){
           const split=t+(end-t)*Engine.width(left)/(Engine.width(left)+Engine.width(right));
+          group.split=split;group.end=end;
           cues.push({t,end:split,text:left,marks:[],voice:''},{t:split,end,text:right,marks:[],voice:''});
           continue
         }
@@ -5974,7 +6280,9 @@ function compile(input,model,moves){
   const score=Engine.compose({cues,mode:'Player',skip:0},a,model,seed,input.randomness);
   score.title=title;score.clock=input.analysis?"audio":"lyrics";
   score.colors=input.colors||[];
-  return moves.apply(score,a,style,seed,input.themePlan)
+  const staged=moves.apply(score,a,style,seed,input.themePlan);
+  staged.groups=groups;
+  return staged
 }
 root.CueStage={compile};
 })(globalThis);
@@ -5984,8 +6292,9 @@ const MODEL={"ops":["Impact","Vertical","Slash","Echo","Orbit","Stack"],"mean":[
 const surface=document.getElementById('lyrics'),ground=document.getElementById('artwork');
 const details=document.getElementById('details');
 const paint=CutVerseRender.makeRenderer(surface,ground,details);
-let opts={},score,indefinite=false,raf,active=-2,position=0,when=0,rate=0,calm=false;
-function current(now){return position+rate*(now-when)*.001}
+let opts={},score,indefinite=false,raf,active=-2,position=0,when=0,rate=0,calm=false,seekEpoch;
+let sourceRate=0,heldTime=0;
+function current(now){return Math.max(heldTime,position+rate*(now-when)*.001)}
 // Absolute media times prevent decode-ahead from firing accents early. Only
 // the short energy envelope changes. XL cue positions and word/ruby maps persist.
 let live=null,historyEnd=-1,trend=0;
@@ -6103,19 +6412,25 @@ function present(clock,doc){
       indefinite=doc.indefinite;
       opts={style:doc.style,seed:doc.seed,randomness:doc.randomness}
     }
-    Object.assign(opts,{look:doc.look,typography:doc.typography,variant:doc.variant,prop:doc.prop,cover:doc.useCover,variety:doc.variety,motion:doc.motion,ruby:doc.ruby});
+    Object.assign(opts,{look:doc.look,typography:doc.typography,variant:doc.variant,prop:doc.prop,cover:doc.useCover,variety:doc.variety,motion:doc.motion,ruby:doc.ruby,previewEarly:doc.previewEarly});
     active=-2
   }
   updateEnergy(clock.energy,clock.time);
   if(!clock.calm&&clock.rate)refine(clock.time);
-  const error=clock.time-current(now);
-  // A seek or pause replaces the clock. Filter ordinary delivery jitter.
-  position=doc||clock.calm||!clock.rate||rate!==clock.rate||Math.abs(error)>.09
-    ?clock.time:current(now)+error*.33;
+  // Only native samples carry a seek epoch. Explicit render times stand alone.
+  const continuing=clock.seekEpoch!=null&&clock.seekEpoch===seekEpoch&&
+    (!doc||doc.appearanceOnly)&&clock.rate>0&&clock.rate===sourceRate;
+  // Compare raw player samples, never the extrapolated frame, to detect
+  // corrections and stalls. A late but advancing sample holds the visible
+  // time only until the new native anchor catches up, without adding drift.
+  const stalled=continuing&&clock.time===position&&(now>when||!rate);
+  heldTime=continuing&&!stalled&&clock.time>=position?current(now):0;
+  position=clock.time;sourceRate=clock.rate;seekEpoch=clock.seekEpoch;
   // The advance rate drops to zero on pause. Retain the selected speed so
   // pausing, scrubbing or turning the phone cannot change a rapid line's pose.
   opts.speed=clock.speed||clock.rate||1;
-  rate=clock.rate;when=now;calm=clock.calm;
+  if(inkFrame)[,,opts.inkWidth,opts.inkHeight]=inkFrame.split(',').map(Number);
+  rate=stalled?0:clock.rate;when=now;calm=clock.calm;
   frame()
 }
 CutVerseRender.fonts.then(()=>{if(score)frame()});

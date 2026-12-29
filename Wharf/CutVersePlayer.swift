@@ -100,6 +100,7 @@ struct CutVerseSettings: Equatable {
     var motion = 0.84
     var ruby = true
     var useCover = true
+    var previewEarly = false
 }
 
 /// Shuffle the concrete looks, keeping the genre, motion seed and playhead.
@@ -149,6 +150,13 @@ struct CutVersePlayer: View {
     @State private var measuredItem: UUID?
     @State private var receivingEnergy = false
     @State private var visuals = CutVerseSettings()
+    @AppStorage("cutVerse.showNextLineEarly") private var showNextLineEarly = false
+
+    private var animationSettings: CutVerseSettings {
+        var settings = visuals
+        settings.previewEarly = showNextLineEarly
+        return settings
+    }
     @State private var tuning = false
     @State private var hidden = false
     @State private var failed = false
@@ -263,28 +271,27 @@ struct CutVersePlayer: View {
             let words = CGRect(x: film.minX - art.minX, y: film.minY - art.minY + (reserved ? head : 0),
                                width: film.width, height: max(1, film.height - (reserved ? head : 0) - bottom))
             let suggestions = playback.readings.suggestions(itemID: playback.itemID, lyrics: track)
-            let cue = KaraokeCue(track, at: playback.lyricPosition, ended: playback.lyricsAtEnd)
+            let cue = KaraokeCue(track, at: playback.posterTime, ended: playback.lyricsAtEnd)
             let current = cue.current
             let line = current.map {
                 LyricWordText($0.text, showsReadings: true, suggestions: suggestions[$0.id] ?? [])
             }
-            let label = line?.accessibilityLabel ?? Text(verbatim: playback.title)
             ZStack(alignment: .topLeading) {
                 Group {
                     if failed {
                         ContentUnavailableView("Visualizer unavailable", systemImage: "film", description: failureDetail)
                     } else {
                         TimelineView(.periodic(from: .now, by: meter == nil ? 0.25 : 0.1)) { _ in
-                            let time = playback.posterTime
+                            let time = playback.lyricsAtEnd ? (playback.duration ?? 14_401) : playback.posterTime
                             let energy = meter?.window(at: time)
                             // A stream's cover can finish preparing even while paused.
                             let document = CutVerseDocument(track: track, duration: playback.duration, style: style,
-                                                            suggestions: suggestions, visuals: visuals,
+                                                            suggestions: suggestions, visuals: animationSettings,
                                                             bands: measuredItem == playback.itemID ? bands : nil, palette: palette)
                             CutVerseSurface(document: document, time: time,
                                             rate: playback.posterRunning && phase == .active ? Double(playback.player.rate) : 0,
                                             calm: reduced, failed: $failed, visibleLook: $visibleLook, energy: energy,
-                                            lyricFrame: words, speed: Double(playback.rate))
+                                            lyricFrame: words, speed: Double(playback.rate), seekEpoch: playback.lyricSeekEpoch)
                                 .onChange(of: energy != nil, initial: true) { _, live in receivingEnergy = live }
                         }
                         .onChange(of: phase == .active && !reduced, initial: true) { _, active in
@@ -303,7 +310,8 @@ struct CutVersePlayer: View {
                         .position(x: deck.minX + 30, y: deck.minY + 22)
                 } else if show {
                     if !separate {
-                        let fade: CGFloat = wide ? 40 : 80
+                        let fade: CGFloat = wide ? (showNextLineEarly ? 12 : 40) : 80
+                        let lowerFade: CGFloat = showNextLineEarly ? (wide ? 12 : 24) : fade
                         let above = max(0, film.minY - art.minY) + head
                         let below = max(0, art.maxY - film.maxY) + bottom
                         ZStack {
@@ -312,9 +320,9 @@ struct CutVersePlayer: View {
                                                    .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
                                 .frame(height: above + fade).frame(maxHeight: .infinity, alignment: .top)
                             LinearGradient(stops: [.init(color: .black.opacity(0.64), location: 0),
-                                                   .init(color: .black.opacity(0.64), location: below / (below + fade)),
+                                                   .init(color: .black.opacity(0.64), location: below / (below + lowerFade)),
                                                    .init(color: .clear, location: 1)], startPoint: .bottom, endPoint: .top)
-                                .frame(height: below + fade).frame(maxHeight: .infinity, alignment: .bottom)
+                                .frame(height: below + lowerFade).frame(maxHeight: .infinity, alignment: .bottom)
                         }
                         .frame(width: art.width, height: art.height).clipped()
                         .position(x: art.midX, y: art.midY)
@@ -373,17 +381,39 @@ struct CutVersePlayer: View {
                 // from intercepting a center tap, without covering a button.
                 let top = show && !separate ? head : 0
                 let height = max(1, film.height - top - (show ? bottom : 0))
-                Color.clear
-                    .frame(width: film.width, height: height)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        guard !separate, !failed, !voiceOver, !UIAccessibility.isSwitchControlRunning else { return }
-                        withAnimation(reduced ? nil : .easeInOut(duration: 0.2)) { hidden.toggle() }
+                // Read the same media clock as the film, not the 0.5 s progress
+                // counter. These are static elements, not live announcements.
+                TimelineView(.periodic(from: .now, by: voiceOver ? 0.05 : 0.25)) { _ in
+                    let captions = CutVerseCaptions(track: track, time: playback.posterTime,
+                        ended: playback.lyricsAtEnd, speed: Double(playback.rate), duration: playback.duration,
+                        preview: showNextLineEarly && !failed)
+                    let label = captions.current.isEmpty ? Text(verbatim: playback.title) :
+                        CutVerseCaptions.label(captions.current, suggestions: suggestions)
+                    ZStack {
+                        Color.clear
+                            .frame(width: film.width, height: height)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard !separate, !failed, !voiceOver, !UIAccessibility.isSwitchControlRunning else { return }
+                                withAnimation(reduced ? nil : .easeInOut(duration: 0.2)) { hidden.toggle() }
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(failed ? Text("Visualizer unavailable. \(failureDetail)") : label)
+                            .accessibilityIdentifier("nowPlaying.cutVerse.lyric")
+                            .position(x: film.midX, y: film.minY + top + height / 2)
+                        if !captions.next.isEmpty {
+                            let words = CutVerseCaptions.label(captions.next, suggestions: suggestions)
+                            Color.clear.frame(width: film.width, height: min(44, height))
+                                .allowsHitTesting(false)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(Text("Next line: \(words)"))
+                                .accessibilityAddTraits(.isStaticText)
+                                .accessibilityIdentifier("nowPlaying.cutVerse.nextLine")
+                                .position(x: film.midX, y: film.minY + top + height - min(22, height / 2))
+                        }
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(failed ? Text("Visualizer unavailable. \(failureDetail)") : label)
-                    .accessibilityIdentifier("nowPlaying.cutVerse.lyric")
-                    .position(x: film.midX, y: film.minY + top + height / 2)
+                }
+
             }
         }
         .task(id: playback.itemID) {
@@ -435,6 +465,9 @@ struct CutVersePlayer: View {
                     }
                     Toggle("Use cover colors", isOn: $visuals.useCover).disabled(palette == nil)
                     Toggle("Show ruby", isOn: $visuals.ruby)
+                    Toggle("Show next line early", isOn: $showNextLineEarly)
+                        .accessibilityHint("Shows the next line up to two seconds early without highlighting it.")
+                        .accessibilityIdentifier("nowPlaying.cutVerse.early")
                     if JapaneseReaderModel.shared.isAvailable {
                         Menu("Japanese readings") { TrackReadingMenuItems(readings: playback.readings) }
                             .trackReadingPresentation(readings: playback.readings)
@@ -442,10 +475,11 @@ struct CutVersePlayer: View {
                     }
                     if !playback.isOfflinePlayback, lyrics.state == .loaded(track),
                        lyrics.canSync || track.savedSync != nil {
-                        LyricSyncRow(lyrics: lyrics, value: track)
+                        LyricSyncRow(lyrics: lyrics, value: track, allowsRepair: false)
                     }
                     Button("Reset") {
                         visuals = CutVerseSettings()
+                        showNextLineEarly = false
                         style = "Auto"
                         styles = CutVerseStyleDeck()
                     }
@@ -497,6 +531,31 @@ struct CutVersePlayer: View {
     }
 }
 
+struct CutVerseCaptions {
+    let current: [LyricLine]
+    let next: [LyricLine]
+
+    init(track: TrackLyrics, time: Double, ended: Bool, speed: Double, duration: Double?, preview: Bool) {
+        let limit = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? .infinity
+        let cue = KaraokeCue(track, at: time, ended: ended || time >= limit)
+        func group(_ line: LyricLine?) -> [LyricLine] {
+            guard let start = line?.time else { return [] }
+            return track.lines.filter { $0.time == start && !$0.text.isEmpty }
+        }
+        current = group(cue.current)
+        if preview, let candidate = cue.next, let t = candidate.time, t < limit, t > time, t - time <= 2 * speed {
+            next = [candidate]
+        } else { next = [] }
+    }
+
+    @MainActor static func label(_ lines: [LyricLine], suggestions: [Int: [LyricWordText.Ruby]]) -> Text {
+        let labels = lines.map {
+            LyricWordText($0.text, showsReadings: true, suggestions: suggestions[$0.id] ?? []).spoken
+        }
+        return Text(verbatim: labels.joined(separator: "\n"))
+    }
+}
+
 struct CutVerseDocument: Equatable {
     let track: TrackLyrics
     let duration: Double?
@@ -517,7 +576,7 @@ struct CutVerseDocument: Equatable {
         return ["typography": scenic ? "Scenic" : visuals.treatment, "look": scenic ? visuals.look : "Auto",
                 "variant": scenic ? visuals.variant : -1, "prop": scenic ? visuals.prop : -1,
                 "colors": colors, "variety": visuals.variety, "motion": visuals.motion,
-                "ruby": visuals.ruby, "useCover": visuals.useCover]
+                "ruby": visuals.ruby, "useCover": visuals.useCover, "previewEarly": visuals.previewEarly]
     }
 
     // Appearance changes can reuse the existing XL predictions and cue timeline.
@@ -585,6 +644,17 @@ struct CutVerseSurface: UIViewRepresentable {
     var energy: CutVerseEnergy.Window? = nil
     var lyricFrame: CGRect? = nil
     var speed: Double = 1
+    var seekEpoch: UInt64 = 0
+
+    var clock: [String: Any] {
+        // posterRunning stops the clock during pauses, buffering and pending seeks.
+        // The epoch also catches a seek that finished between two running samples.
+        var payload: [String: Any] = ["time": time, "rate": rate, "calm": calm, "seekEpoch": seekEpoch,
+                                      "speed": rate > 0 ? rate : speed]
+        payload["energy"] = energy?.payload
+        if let f = lyricFrame { payload["ink"] = [f.minX, f.minY, f.width, f.height] }
+        return payload
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -623,7 +693,7 @@ struct CutVerseSurface: UIViewRepresentable {
         private var ready = false
         private var sending = false
         private var pending = false
-        private var paused: (time: Double, calm: Bool, frame: CGRect?, speed: Double)?
+        private var paused: (time: Double, calm: Bool, frame: CGRect?, speed: Double, seekEpoch: UInt64)?
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             ready = true
@@ -639,14 +709,11 @@ struct CutVerseSurface: UIViewRepresentable {
             guard !sending else { pending = true; return }
             // Avoid painting the same paused frame on every heartbeat. A fresh
             // document, late palette, seek or Reduce Motion change still wins.
-            if input.rate == 0, let paused, paused.time == input.time, paused.calm == input.calm, paused.frame == input.lyricFrame,
-               paused.speed == input.speed, input.visibleLook.wrappedValue != nil, input.document == sent { return }
-            paused = input.rate == 0 ? (input.time, input.calm, input.lyricFrame, input.speed) : nil
-            var clock: [String: Any] = ["time": input.time, "rate": input.rate, "calm": input.calm,
-                                        "speed": input.rate > 0 ? input.rate : input.speed]
-            clock["energy"] = input.energy?.payload
-            if let f = input.lyricFrame { clock["ink"] = [f.minX, f.minY, f.width, f.height] }
-            var args: [String: Any] = ["clock": clock, "doc": NSNull()]
+            let still = (input.time, input.calm, input.lyricFrame, input.speed, input.seekEpoch)
+            if input.rate == 0, let paused, paused == still,
+               input.visibleLook.wrappedValue != nil, input.document == sent { return }
+            paused = input.rate == 0 ? still : nil
+            var args: [String: Any] = ["clock": input.clock, "doc": NSNull()]
             if input.document != sent {
                 guard let payload = input.document.payload(after: sent) else {
                     DispatchQueue.main.async { input.failed = true }

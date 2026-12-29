@@ -33,8 +33,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 import Foundation
 import Synchronization
 
-// The parser and the saved original share the same immutable display lines.
-// Only applying a sync needs a second array, with different seek times.
+// The parser and saved original share immutable source occurrences. A reader
+// can show additional text without creating another sync or recording.
 typealias LyricLine = SyncedLyricsStore.Line
 
 extension SyncedLyricsStore.Line: Identifiable {
@@ -69,31 +69,81 @@ private extension SyncedLyricsStore.Original.Source {
 
 struct TrackLyrics: Equatable, Sendable {
     let source: String
-    let lines: [LyricLine]
-    let isSynced: Bool
     let original: SyncedLyricsStore.Original
     private(set) var savedSync: SyncedLyricsStore.Saved? = nil
 
-    // The selected clock, indexed by display row, not sequence number. Inline
-    // intervals are display-only and never become part of the stored original.
-    private let timings: [SyncedLyricsStore.LineTiming?]
-    var hasWordTiming: Bool { timings.contains { $0?.words.isEmpty == false } }
-
-    func timing(at index: Int) -> SyncedLyricsStore.LineTiming? {
-        timings.indices.contains(index) ? timings[index] : nil
+    // Only the reader gets the additional plain words. The cover, Karaoke
+    // and CutVerse get all explicit cues, including those after indentation.
+    private var score: Rows
+    private var reading: Rows?
+    var forReader: TrackLyrics {
+        guard let reading else { return self }
+        var copy = self
+        copy.score = reading
+        copy.reading = nil
+        return copy
     }
 
-    // Plain rows may be interspersed with timed ones after alignment. Index
-    // only the cues, never reorder the reader or treat sequence IDs as offsets.
-    private var cueIndices: [Int]?
+    var lines: [LyricLine] { score.lines }
+    var isSynced: Bool { score.isSynced }
+    var hasWordTiming: Bool { score.timings.contains { $0?.words.isEmpty == false } }
+
+    func timing(at index: Int) -> SyncedLyricsStore.LineTiming? {
+        score.timings.indices.contains(index) ? score.timings[index] : nil
+    }
+
+    /// An occurrence in the saved original, not its sequence ID. Inserted
+    /// rows have no parent and cannot borrow a neighbour's alignment slot.
+    func originalIndex(at index: Int) -> Int? {
+        guard lines.indices.contains(index) else { return nil }
+        if let parents = score.parents { return parents[index] }
+        return index
+    }
+
+    var restoredCues: [Double] {
+        guard let parents = score.parents else { return [] }
+        return lines.indices.compactMap { parents[$0] == nil ? lines[$0].time : nil }
+    }
+
+    fileprivate struct Rows: Equatable, Sendable {
+        let lines: [LyricLine]
+        let timings: [SyncedLyricsStore.LineTiming?]
+        let parents: [Int?]?
+        let isSynced: Bool
+        var cueIndices: [Int]?
+
+        // Plain rows may be interspersed with timed ones after alignment. Index
+        // only the cues, never reorder the reader or use sequence IDs as offsets.
+        init(lines: [LyricLine], timings: [SyncedLyricsStore.LineTiming?], parents: [Int?]? = nil,
+             sortedAndTimed: Bool = false) {
+            self.lines = lines
+            self.timings = timings
+            self.parents = parents
+            if sortedAndTimed { isSynced = true; return }
+            let cues = lines.indices.filter { lines[$0].time != nil }.sorted {
+                (lines[$0].time ?? .infinity) < (lines[$1].time ?? .infinity)
+            }
+            isSynced = !cues.isEmpty
+            if isSynced, !cues.elementsEqual(lines.indices) { cueIndices = cues }
+        }
+
+        func applying(_ alignment: [SyncedLyricsStore.LineTiming?]) -> Rows {
+            // A withheld slot keeps its original line cue but no word clock.
+            let clock = parents?.map { parent in parent.flatMap { alignment[$0] } } ?? alignment
+            let selected = zip(lines, clock).map { line, timing in
+                guard let timing else { return line }
+                return LyricLine(sequence: line.sequence, time: timing.start, text: line.text)
+            }
+            return Rows(lines: selected, timings: clock, parents: parents)
+        }
+    }
 
     init(contents: String, source: String) {
         let parsed = LRCParser.parse(contents)
         self.source = source
-        lines = parsed.lines
-        isSynced = parsed.isSynced
-        timings = parsed.timings
-        original = .init(source: .init(displayName: source), text: contents, lines: parsed.lines)
+        score = parsed.score
+        reading = parsed.reading
+        original = .init(source: .init(displayName: source), text: contents, lines: parsed.original)
     }
 
     init?(companion: CachedMusicCompanion?) {
@@ -114,30 +164,20 @@ struct TrackLyrics: Equatable, Sendable {
         self.original = original
         self.savedSync = savedSync
         source = original.source.displayName
-        if let savedSync, savedSync.useSyncedTiming {
-            // A withheld slot keeps its original line cue but no word clock.
-            timings = savedSync.alignment.lines
-            lines = zip(original.lines, timings).map { line, timing in
-                guard let timing else { return line }
-                return LyricLine(sequence: line.sequence, time: timing.start, text: line.text)
-            }
+        // A verified offline save can be the only copy. Recover additional
+        // rows only when every source occurrence still round-trips exactly.
+        let aligned = savedSync?.useSyncedTiming == true
+        let parsed = LRCParser.parse(original.text, includingWords: !aligned)
+        if parsed.original == original.lines {
+            score = parsed.score
+            reading = parsed.reading
         } else {
-            lines = original.lines
-            // A verified offline save may be the only copy of this source.
-            // Never project new ranges onto a different parse of its rows.
-            if original.text.contains("<") {
-                let parsed = LRCParser.parse(original.text)
-                timings = parsed.lines == original.lines ? parsed.timings : []
-            } else {
-                timings = []
-            }
+            score = Rows(lines: original.lines, timings: [])
         }
-        let display = lines
-        let cues = display.indices.filter { display[$0].time != nil }.sorted {
-            (display[$0].time ?? .infinity) < (display[$1].time ?? .infinity)
+        if let savedSync, aligned, savedSync.alignment.lines.count == original.lines.count {
+            score = score.applying(savedSync.alignment.lines)
+            reading = reading?.applying(savedSync.alignment.lines)
         }
-        isSynced = !cues.isEmpty
-        if isSynced, !cues.elementsEqual(display.indices) { cueIndices = cues }
     }
 
     /// The last timestamp at or before the actual playhead. An empty timed
@@ -146,6 +186,7 @@ struct TrackLyrics: Equatable, Sendable {
     func activeLine(at elapsed: TimeInterval) -> LyricLine? {
         guard isSynced, elapsed.isFinite else { return nil }
         var start = 0
+        let cueIndices = score.cueIndices
         var end = cueIndices?.count ?? lines.count
         while start < end {
             let middle = start + (end - start) / 2
@@ -187,20 +228,23 @@ struct LyricsMetadata: Equatable, Sendable {
 
 enum LRCParser {
     static func lines(from value: String) -> (lines: [LyricLine], isSynced: Bool) {
-        let parsed = parse(value, includingWords: false)
-        return (parsed.lines, parsed.isSynced)
+        // Canonical occurrence list for source matching and reading boundaries.
+        let score = parse(value, includingWords: false, legacy: true).score
+        return (score.lines, score.isSynced)
     }
 
-    fileprivate static func parse(_ value: String, includingWords: Bool = true)
-        -> (lines: [LyricLine], isSynced: Bool, timings: [SyncedLyricsStore.LineTiming?]) {
+    fileprivate static func parse(_ value: String, includingWords: Bool = true, legacy: Bool = false)
+        -> (original: [LyricLine], score: TrackLyrics.Rows, reading: TrackLyrics.Rows?) {
         let rawLines = value.replacingOccurrences(of: "\u{FEFF}", with: "").components(separatedBy: .newlines)
         let offset = rawLines.compactMap(metadataOffset).last ?? 0
         var timed: [(time: TimeInterval, order: Int, text: String, shift: Double, segments: [Segment])] = []
+        var after = [Int: [Int]]()
+        var indented = Set<Int>()
         // A short input can repeat a long inline phrase thousands of times.
         var remaining = 16_384
 
         for (order, raw) in rawLines.enumerated() {
-            var remainder = raw[...]
+            var remainder = legacy ? raw[...] : raw.drop(while: \.isWhitespace)
             var timestamps: [TimeInterval] = []
             while remainder.first == "[", let close = remainder.firstIndex(of: "]") {
                 let token = remainder[remainder.index(after: remainder.startIndex)..<close]
@@ -209,7 +253,15 @@ enum LRCParser {
                 remainder = remainder[remainder.index(after: close)...]
             }
 
-            guard let origin = timestamps.first else { continue }
+            guard let origin = timestamps.first else {
+                // Source neighbours, not word equality or estimated onsets. A
+                // translation following repeated tags is still a single row.
+                if !legacy, !remainder.isEmpty, remainder.first != "[" {
+                    after[timed.last?.order ?? -1, default: []].append(order)
+                }
+                continue
+            }
+            if raw.first?.isWhitespace == true { indented.insert(order) }
             let body = String(remainder)
             let stripped = stripEnhancedTimestamps(body)
             let text = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -232,6 +284,12 @@ enum LRCParser {
                 if $0.time != $1.time { return $0.time < $1.time }
                 return $0.order < $1.order
             }
+            // Keep the exact saved occurrence list, even if an older parser
+            // omitted a real cue after leading spaces. Removing those newly
+            // recognized rows restores the old sorted order, including ties.
+            let prior = indented.isEmpty ? nil : parse(value, includingWords: false, legacy: true).original
+            var sourceIndices = [Int?]()
+            var nextParent = 0
             var timings: [SyncedLyricsStore.LineTiming?] = []
             let lines = timed.enumerated().map { index, row in
                 if !row.segments.isEmpty {
@@ -241,11 +299,47 @@ enum LRCParser {
                         timings[index] = timing
                     }
                 }
-                return LyricLine(sequence: index, time: row.time, text: row.text)
+                guard let prior else { return LyricLine(sequence: index, time: row.time, text: row.text) }
+                guard prior.first?.time != nil, !indented.contains(row.order) else {
+                    sourceIndices.append(nil)
+                    return LyricLine(sequence: prior.count + index, time: row.time, text: row.text)
+                }
+                let parent = nextParent
+                sourceIndices.append(parent)
+                nextParent += 1
+                return prior[parent]
             }
-            return (lines, true, timings)
+            let original = prior ?? lines
+            let score = TrackLyrics.Rows(lines: lines, timings: timings, parents: prior == nil ? nil : sourceIndices,
+                                         sortedAndTimed: true)
+            guard !after.isEmpty else { return (original, score, nil) }
+
+            var display = [LyricLine]()
+            var parents = [Int?]()
+            var clock = [SyncedLyricsStore.LineTiming?]()
+            func insertPlain(afterOrder order: Int) {
+                guard let orders = after.removeValue(forKey: order) else { return }
+                for offset in orders {
+                    let text = stripEnhancedTimestamps(rawLines[offset]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty, text.first != "[", text.first != "<" else { continue }
+                    // Preserve a distinct identity even for identical translations.
+                    display.append(.init(sequence: -offset - 1, time: nil, text: text))
+                    parents.append(nil)
+                    if !timings.isEmpty { clock.append(nil) }
+                }
+            }
+            insertPlain(afterOrder: -1)
+            for (index, row) in timed.enumerated() {
+                display.append(lines[index])
+                parents.append(prior == nil ? index : sourceIndices[index])
+                if !timings.isEmpty { clock.append(timings[index]) }
+                insertPlain(afterOrder: row.order)
+            }
+            guard display.count != lines.count else { return (original, score, nil) }
+            return (original, score, TrackLyrics.Rows(lines: display, timings: clock, parents: parents))
         }
 
+        if !indented.isEmpty { return parse(value, includingWords: includingWords, legacy: true) }
         // Empty markers alone aren't lyrics, but they must not hide local
         // plain words and accidentally invite an online fallback.
         let markers = Set(timed.map(\.order))
@@ -257,10 +351,8 @@ enum LRCParser {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return text.isEmpty ? nil : text
         }
-        return (
-            plain.enumerated().map { LyricLine(sequence: $0.offset, time: nil, text: $0.element) },
-            false, []
-        )
+        let lines = plain.enumerated().map { LyricLine(sequence: $0.offset, time: nil, text: $0.element) }
+        return (lines, TrackLyrics.Rows(lines: lines, timings: []), nil)
     }
 
     private static func timestamp(_ token: String) -> TimeInterval? {

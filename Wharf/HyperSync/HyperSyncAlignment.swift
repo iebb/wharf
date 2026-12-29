@@ -6,7 +6,8 @@ nonisolated enum HyperSyncAlignment: Sendable {
     private typealias Store = SyncedLyricsStore
     private typealias Failure = HyperSyncRuntime.Failure
 
-    static func align(audio: URL, model: URL, original: SyncedLyricsStore.Original) throws -> SyncedLyricsStore.Alignment {
+    static func align(audio: URL, model: URL, original: SyncedLyricsStore.Original,
+                      restoredCues: [Double] = []) throws -> SyncedLyricsStore.Alignment {
         try Task.checkCancellation()
         guard !Thread.isMainThread, audio.isFileURL, (audio.host ?? "").isEmpty,
               model.isFileURL, (model.host ?? "").isEmpty else { throw Failure.invalidInput }
@@ -21,14 +22,15 @@ nonisolated enum HyperSyncAlignment: Sendable {
         let scores = try HyperSyncRuntime.compute(pcm, input, model: model)
         guard scores.vocalLogit.count == pcm.frameCount10ms else { throw Failure.invalidOutput }
         let path = try HyperSyncDecoder.decode(scores, lineUnitSpans: input.lines, lineMetaPrior: input.priors)
-        return try reconstruct(original: original, tokens: t, path: path, scores: scores, duration: pcm.durationSeconds)
+        return try reconstruct(original: original, tokens: t, path: path, scores: scores,
+                               duration: pcm.durationSeconds, restoredCues: restoredCues)
     }
 
     /// Separate from I/O and inference so checks can supply a decoded path. Row
     /// numbers, source line indices and persistent line sequences are distinct.
     static func reconstruct(original: SyncedLyricsStore.Original, tokens t: HyperSyncTokens.Input,
                             path: HyperSyncDecoder.Alignment, scores: HyperSyncDecoder.Scores,
-                            duration: Double) throws -> SyncedLyricsStore.Alignment {
+                            duration: Double, restoredCues: [Double] = []) throws -> SyncedLyricsStore.Alignment {
         try Task.checkCancellation()
         let source = original.lines
         guard duration.isFinite, duration > 0, source.count == t.sourceLines.count,
@@ -47,6 +49,11 @@ nonisolated enum HyperSyncAlignment: Sendable {
         // The decoder is blind. Original cues sanity-check an onset within its
         // fine-search radius (120 frames); they never replace or shift a model
         // boundary. Even withheld lines and timed blanks fence adjacent rows.
+        guard duration.isFinite, duration > 0,
+              restoredCues.allSatisfy({ $0.isFinite && $0 >= 0 }) else { throw Store.Failure.invalidLyrics }
+        // An indented LRC tag can be absent from an older record. It has no
+        // slot of its own to replace, so it always remains a hard boundary.
+        let fixed = restoredCues.sorted()
         var next = duration
         var upper = [Double](repeating: duration, count: source.count)
         for i in source.indices.reversed() {
@@ -70,8 +77,19 @@ nonisolated enum HyperSyncAlignment: Sendable {
             guard let row = rows[i], !unsafe.contains(i), let occurrences = words[i],
                   t.lineMetaPrior[row] < 0.5, !isLabel(source[i].text),
                   let start = path.lines[row].startSec, let end = path.lines[row].endSec,
-                  start >= previousCue, end <= upper[i] else { continue }
-            if let cue, !(previousCue < cue && cue < upper[i] && abs(start - cue) <= 1.2) { continue }
+                  start >= 0, end <= duration else { continue }
+            if let cue {
+                guard previousCue < cue, cue < upper[i], abs(start - cue) <= 1.2 else { continue }
+                if !fixed.isEmpty {
+                    var lo = 0, j = fixed.count
+                    while lo < j {
+                        let middle = (lo + j) / 2
+                        if fixed[middle] < cue { lo = middle + 1 } else { j = middle }
+                    }
+                    guard (j == 0 || fixed[j - 1] < start),
+                          j == fixed.count || (cue < fixed[j] && end <= fixed[j]) else { continue }
+                }
+            } else if !fixed.isEmpty { continue }
             guard let timing = timing(for: path.lines[row], words: occurrences, path: path, scores: scores) else { continue }
             // Adjacent frames can still overlap after subframe corrections.
             // Neither line owns the disputed interval; don't invent a cut.
@@ -82,6 +100,31 @@ nonisolated enum HyperSyncAlignment: Sendable {
             }
             previousLine = (i, end)
         }
+        // A confirmed replacement supersedes only its own old timestamp. A
+        // rejection restores that boundary and can invalidate another row in
+        // either direction. Each pass only removes candidates; no measured
+        // onset, end or word is shifted. Stop at the first stable clock.
+        var changed: Bool
+        repeat {
+            try Task.checkCancellation()
+            changed = false
+            var fence = duration
+            for i in source.indices.reversed() {
+                if let line = result[i], line.end > fence {
+                    result[i] = nil
+                    changed = true
+                }
+                if result[i] == nil, let time = source[i].time { fence = min(fence, time) }
+            }
+            fence = -.infinity
+            for i in source.indices {
+                if let line = result[i], line.start <= fence {
+                    result[i] = nil
+                    changed = true
+                }
+                if result[i] == nil, let time = source[i].time { fence = max(fence, time) }
+            }
+        } while changed
         try Task.checkCancellation()
         guard result.contains(where: { $0 != nil }) else { throw Failure.noReliableMatch }
         return .init(duration: duration, lines: result)

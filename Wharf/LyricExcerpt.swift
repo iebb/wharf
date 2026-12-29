@@ -7,29 +7,40 @@ struct LyricExcerpt: Equatable, Sendable {
     let nextBoundary: TimeInterval?
 
     init?(lyrics: TrackLyrics, elapsed: TimeInterval) {
+        guard lyrics.isSynced, elapsed.isFinite else { return nil }
         let lines = lyrics.lines
-        guard lyrics.isSynced, elapsed.isFinite, lines.first?.time?.isFinite == true else { return nil }
 
-        // LRCParser assigns sequence numbers after sorting. Start immediately
-        // after the binary search result, even when the active cue is blank.
-        let active = lyrics.activeLine(at: elapsed)
-        let start = active.map { $0.sequence + 1 } ?? 0
-        let future = lines[start...]
-        func visible(_ line: LyricLine) -> Bool {
-            let following = line.sequence + 1
-            return !line.text.isEmpty && (following == lines.count || lines[following].time != line.time)
+        // Bracket the playhead on the selected clock. A partial alignment can
+        // move a cue across other rows. The last row wins each timestamp tie.
+        var latest: (index: Int, time: TimeInterval)?
+        var upcoming: (index: Int, time: TimeInterval)?
+        for index in lines.indices {
+            guard let time = lines[index].time, time.isFinite else { continue }
+            if time <= elapsed {
+                if time >= (latest?.time ?? -.infinity) { latest = (index, time) }
+            } else if time <= (upcoming?.time ?? .infinity) {
+                upcoming = (index, time)
+            }
         }
 
-        current = active.flatMap { $0.text.isEmpty ? nil : $0.text }
-        nextBoundary = future.first?.time
-        // Do not reach through a blank boundary. A view may label the next
-        // actual cue as upcoming during a gap, but never as the active line.
-        next = nextBoundary.flatMap { lyrics.activeLine(at: $0) }.flatMap { $0.text.isEmpty ? nil : $0.text }
+        func text(at index: Int) -> String? { lines[index].text.isEmpty ? nil : lines[index].text }
+        let end = latest.flatMap { lyrics.timing(at: $0.index)?.end } ?? .infinity
+        current = elapsed < end ? latest.flatMap { text(at: $0.index) } : nil
+        // A word-timed release before the next start clears the display just
+        // like a blank cue. After the release, only a future start can follow.
+        if elapsed < end, end < (upcoming?.time ?? .infinity) {
+            nextBoundary = end
+            next = nil
+        } else {
+            nextBoundary = upcoming?.time
+            next = upcoming.flatMap { text(at: $0.index) }
+        }
 
-        // Distinguish a trailing gap from a track whose every lyric was
-        // superseded by a blank at the same timestamp.
-        guard current != nil || next != nil || future.contains(where: visible)
-                || lines[..<start].last(where: visible) != nil else { return nil }
+        // A gap is eligible only if some timed text wins its timestamp.
+        guard current != nil || next != nil || lines.contains(where: { line in
+            guard let time = line.time, !line.text.isEmpty else { return false }
+            return lyrics.activeLine(at: time)?.id == line.id
+        }) else { return nil }
     }
 
     /// Only for external display. Keep the original text in the excerpt.

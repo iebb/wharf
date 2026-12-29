@@ -529,3 +529,113 @@ struct LyricsTests {
     }
 
 }
+
+@Suite struct MixedLyricsTests {
+    @Test @MainActor func mixedReaderKeepsPlainRowsOnceAndOnlyExplicitCuesReachPlayback() throws {
+        let raw = ["\u{FEFF}[ar:Fixture]", "[offset:+250]", "  Preface  ",
+                   "[00:02][00:08]<00:02>｜風《かぜ》<00:02.5>", "  Middle　row  ", "Middle　row",
+                   "   ", "[00:90]invalid", "[00:04", "[lang:ja]", "[by:me]", "<00:02.8>",
+                   "  [00:03]<00:03>Blue <00:03.5>box<00:04>", "<00:04>Plain<00:05>",
+                   "[00:05]", "At rest", "[00:06]End"].joined(separator: "\r\n")
+        let track = TrackLyrics(contents: raw, source: "Lyrics file")
+        let reader = track.forReader
+        #expect(track.original.text.utf8.elementsEqual(raw.utf8))
+        #expect(track.original.lines.map(\.text) == ["｜風《かぜ》", "", "End", "｜風《かぜ》"])
+        #expect(reader.original == track.original)
+        #expect(reader.lines.map(\.text) == ["Preface", "｜風《かぜ》", "Middle　row", "Middle　row",
+                                             "Blue box", "Plain", "", "At rest", "End", "｜風《かぜ》"])
+        #expect(Set(reader.lines.map(\.id)).count == reader.lines.count)
+        #expect(reader.lines.indices.map { reader.originalIndex(at: $0) } == [nil, 0, nil, nil, nil, nil, 1, nil, 2, 3])
+        #expect(reader.originalIndex(at: -1) == nil && reader.originalIndex(at: reader.lines.count) == nil)
+        #expect(reader.lines.filter { $0.time != nil } == track.lines)
+        #expect(track.lines.map(\.time) == [2.25, 3.25, 5.25, 6.25, 8.25])
+        for (index, line) in reader.lines.enumerated() where line.time == nil {
+            #expect(reader.timing(at: index) == nil)
+        }
+        #expect(reader.timing(at: 1)?.words.first?.location == 1)
+        #expect(reader.timing(at: 4)?.words.map(\.start) == [3.25, 3.75])
+        #expect(reader.timing(at: 9)?.end == 8.75)
+        for time in [0.0, 2.75, 3.24, 4.25, 4.99, 8.75, 2.75] {
+            #expect(reader.activeLine(at: time) == nil && track.activeLine(at: time) == nil)
+        }
+        #expect(reader.activeLine(at: 5.25)?.text == "")
+        #expect(LyricExcerpt(lyrics: track, elapsed: 3.25)?.current == "Blue box")
+        #expect(KaraokeCue(track, at: 2.9, ended: false).next?.text == "Blue box")
+        let document = CutVerseDocument(track: track, duration: 10, style: "Auto")
+        let rows = try #require(document.payload()?["rows"] as? [[String: Any]])
+        #expect(rows.compactMap { $0["text"] as? String } == track.lines.map(\.text))
+        #expect(rows.compactMap { $0["t"] as? Double } == [2.25, 3.25, 5.25, 6.25, 8.25])
+    }
+
+    @Test func indentationAloneCanSupplyRealCuesWithoutPromotingPlainWords() {
+        let raw = "[offset:-500]\n  [00:01][00:04]A\nTranslation\n\t[00:02]\n  [00:03]B"
+        let track = TrackLyrics(contents: raw, source: "Song file")
+        #expect(track.isSynced && track.lines.map(\.text) == ["A", "", "B", "A"])
+        #expect(track.lines.map(\.time) == [0.5, 1.5, 2.5, 3.5])
+        #expect(track.forReader.lines.map(\.text) == ["A", "Translation", "", "B", "A"])
+        #expect(track.forReader.lines[1].time == nil && track.forReader.timing(at: 1) == nil)
+        #expect(track.forReader.activeLine(at: 1.5)?.text == "")
+    }
+
+    @Test func mixedReaderPreservesSourceNeighboursAcrossSortingTiesAndRepeatedTags() {
+        let raw = "[00:05]Later\nA\n[00:01][00:09]Again\nB\n[00:01]Winner\nC\n[00:03]\nD"
+        let reader = TrackLyrics(contents: raw, source: "Song file").forReader
+        #expect(reader.lines.map(\.text) == ["Again", "B", "Winner", "C", "", "D", "Later", "A", "Again"])
+        #expect(reader.lines.compactMap(\.time) == [1, 1, 3, 5, 9])
+        #expect(reader.lines.indices.compactMap { reader.originalIndex(at: $0) } == [0, 1, 2, 3, 4])
+        #expect(reader.activeLine(at: 1)?.id == 1)
+        #expect(reader.activeLine(at: 3.5)?.text == "")
+        #expect(reader.activeLine(at: 9)?.id == 4)
+        #expect(reader.activeLine(at: 5)?.id == 3)
+    }
+
+    @Test @MainActor func mixedLegacySaveMatchesSidecarAndReopensWithoutItOnEitherClock() async throws {
+        typealias Store = SyncedLyricsStore
+        let raw = "[offset:-500]\r\n[00:01]<00:01>go<00:01.25>\r\nEcho\r\n  [00:03]Blue box\r\n[00:04]\r\nEcho\r\n[00:05]<00:05>go<00:06>\r\nTail"
+        // Hand-built pre-change occurrences, not a snapshot made by the new parser.
+        let legacy = Store.Original(source: .sidecar, text: raw, lines: [
+            .init(sequence: 0, text: "go", time: 0.5), .init(sequence: 1, text: "", time: 3.5),
+            .init(sequence: 2, text: "go", time: 4.5)
+        ])
+        let first = Store.LineTiming(start: 1, end: 1.75, words: [.init(location: 0, length: 2, start: 1, end: 1.75)])
+        let last = Store.LineTiming(start: 6, end: 6.5, words: [.init(location: 0, length: 2, start: 6, end: 6.5)])
+        let alignment = Store.Alignment(duration: 8, lines: [first, nil, last])
+        let version = Store.Version.complete(size: 1, sha256: Data(repeating: 7, count: 32))
+        let recording = Store.Recording(scope: "fixture", id: "mixed", version: version, currentVersion: { version })
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = Store(applicationSupport: root)
+        let saved = try await writer.synchronize(recording, original: legacy,
+            producer: .init(modelVersion: "fixture", algorithmVersion: 1), currentOriginal: { legacy }, align: { alignment })
+        let fresh = TrackLyrics(contents: raw, source: "Lyrics file")
+        #expect(fresh.original == legacy)
+        #expect(TrackLyrics(companion: .init(cover: nil, lyrics: raw, source: .sidecar)) == fresh)
+        let store = Store(applicationSupport: root)
+        let matched = try await store.load(recording, matching: fresh.original)
+        #expect(matched == saved)
+        let revised = TrackLyrics(contents: raw.replacingOccurrences(of: "Echo", with: "ECHO"), source: "Lyrics file")
+        #expect(try await store.load(recording, matching: revised.original) == nil)
+        let offline = try #require(try await store.load(recording))
+        let synced = TrackLyrics(saved: offline)
+        let restored = try await store.setUseSyncedTiming(false, for: recording, matching: fresh.original)
+        let original = TrackLyrics(saved: restored)
+        #expect(synced.asOriginal == fresh && original.asOriginal == fresh)
+        for track in [fresh, synced, original, synced.asOriginal] {
+            let reader = track.forReader
+            #expect(reader.original == legacy && reader.lines.map(\.id) == fresh.forReader.lines.map(\.id))
+            #expect(reader.lines.map(\.text) == ["go", "Echo", "Blue box", "", "Echo", "go", "Tail"])
+            #expect(reader.lines.indices.map { reader.originalIndex(at: $0) } == [0, nil, nil, 1, nil, 2, nil])
+            #expect(reader.activeLine(at: 2) == nil)
+            #expect(reader.activeLine(at: 2.5)?.text == "Blue box" && track.activeLine(at: 2.5)?.text == "Blue box")
+            #expect(reader.activeLine(at: 4)?.text == "")
+            #expect(reader.timing(at: 1) == nil && reader.timing(at: 4) == nil && reader.timing(at: 6) == nil)
+        }
+        #expect(synced.savedSync?.alignment == alignment)
+        #expect(synced.forReader.timing(at: 0) == first && synced.forReader.timing(at: 5) == last)
+        #expect(synced.forReader.activeLine(at: 6)?.id == 2 && synced.forReader.activeLine(at: 6.5) == nil)
+        #expect(original.forReader.timing(at: 5)?.start == 4.5 && original.forReader.activeLine(at: 5.5) == nil)
+        let document = CutVerseDocument(track: synced, duration: 8, style: "Auto")
+        let rows = try #require(document.payload()?["rows"] as? [[String: Any]])
+        #expect(rows.compactMap { $0["t"] as? Double } == [1, 2.5, 3.5, 6])
+    }
+}

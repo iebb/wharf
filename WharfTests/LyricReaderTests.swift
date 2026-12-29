@@ -104,3 +104,76 @@ import UIKit
         }
     }
 }
+
+@Suite struct PartialTimingTests {
+    private typealias Store = SyncedLyricsStore
+
+    // Give only the first occurrence of “Go” a word clock. Check both the
+    // validated save and the same record reopened with that clock disabled.
+    private func saves(_ original: Store.Original) async throws -> [Store.Saved] {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = Store(applicationSupport: root)
+        let version = Store.Version.complete(size: 1, sha256: Data(repeating: 0, count: 32))
+        let recording = Store.Recording(scope: "fixture", id: "partial", version: version, currentVersion: { version })
+        let go = Store.LineTiming(start: 1, end: 2, words: [.init(location: 0, length: 2, start: 1, end: 2)])
+        let slots: [Store.LineTiming?] = original.lines.indices.map { $0 == 0 ? go : nil }
+        let saved = try await store.synchronize(recording, original: original,
+            producer: .init(modelVersion: "fixture", algorithmVersion: 1), currentOriginal: { original }) {
+            .init(duration: 30, lines: slots)
+        }
+        try await store.setUseSyncedTiming(false, for: recording, matching: original)
+        let loaded = try await Store(applicationSupport: root).load(recording, matching: original)
+        let reopened = try #require(loaded)
+        #expect(saved.useSyncedTiming && !reopened.useSyncedTiming)
+        return [saved, reopened]
+    }
+
+    @Test func blanksLabelsAndReaderOnlyTranslationsDoNotMakeASavePartial() async throws {
+        let words = TrackLyrics(contents: """
+        [00:01]Go
+        Plain translation
+        [00:03]
+        [00:04]  [Chorus]
+        [00:05]【Verse 2】
+        [00:06]［Bridge］
+        [00:07](Pre-Chorus)
+        [00:08]Instrumental
+        [00:09]間奏
+        [00:10]Singer:
+        [00:11]… — ♪
+        [00:12]Lyrics by Example
+        [00:13]作曲：例
+        """, source: "Lyrics file")
+        for saved in try await saves(words.original) {
+            #expect(saved.partialTiming == nil)
+        }
+    }
+
+    @Test func savedSlotWinsEvenIfTheOriginalHasInlineWordsForTheRepeat() async throws {
+        let words = TrackLyrics(contents: "[00:01]Go\nPlain translation\n[00:03]Go<00:04>", source: "Lyrics file")
+        for saved in try await saves(words.original) {
+            let playback = TrackLyrics(saved: saved)
+            #expect((playback.timing(at: 1) == nil) == saved.useSyncedTiming)
+            #expect(saved.partialTiming == .lineStarts)
+        }
+    }
+
+    @Test(arguments: ["(Go)", "あ", "42", "空（ルビ: そら）"])
+    func missingPlainWordsHaveNoTiming(_ line: String) async throws {
+        let words = TrackLyrics(contents: "Go\n[Chorus]\n\(line)", source: "Song file")
+        for saved in try await saves(words.original) {
+            #expect(saved.partialTiming == .untimed)
+        }
+    }
+
+    @Test func mixedSavedOccurrencesUseSlotOrderNotTextOrSequenceIDs() async throws {
+        let original = Store.Original(source: .sidecar, text: "[00:01]Go\nGo\n[00:03]Go", lines: [
+            .init(sequence: 30, text: "Go", time: 1), .init(sequence: 17, text: "Go", time: nil),
+            .init(sequence: 8, text: "Go", time: 3)
+        ])
+        for saved in try await saves(original) {
+            #expect(saved.partialTiming == .mixed)
+        }
+    }
+}

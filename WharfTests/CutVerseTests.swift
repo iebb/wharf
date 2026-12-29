@@ -195,6 +195,306 @@ struct CutVerseTests {
         #expect(restored.allSatisfy { $0["words"] == nil })
     }
 
+    private var gateTrack: TrackLyrics {
+        TrackLyrics(contents: """
+        [00:01]North gate
+        [00:01]<00:01>Blue <00:01.5>gate<00:02>
+        [00:02.20]South gate
+        [00:02.38]North gate
+        [00:03]
+        [00:12]Last gate
+        """, source: "Fixture")
+    }
+
+    private var passageTrack: TrackLyrics {
+        TrackLyrics(contents: """
+        [00:04]Lost
+        [00:04]
+        [00:08]
+        [00:08]｜空《そら》
+        [00:08]<00:08>｜海《うみ》<00:08.5>灯<00:09>
+        [00:16]Open circles around the harbor
+        [00:24]End
+        """, source: "Fixture")
+    }
+
+    @Test func previewCaptionsFollowSourceOccurrences() {
+        let gates = gateTrack, passage = passageTrack
+        func check(_ track: TrackLyrics, _ time: Double, _ current: [Int], _ next: [Int],
+                   speed: Double = 1, preview: Bool = true, ended: Bool = false) {
+            let labels = CutVerseCaptions(track: track, time: time, ended: ended, speed: speed,
+                                          duration: 14, preview: preview)
+            #expect(labels.current.map(\.id) == current, "current at \(time)")
+            #expect(labels.next.map(\.id) == next, "next at \(time), speed \(speed)")
+        }
+        check(gates, 0.999, [], [1])
+        check(gates, 1, [0, 1], [2])
+        check(gates, 1.5, [0, 1], [], preview: false)
+        check(gates, 2, [], [2])
+        check(gates, 2.2, [2], [3])
+        check(gates, 2.38, [3], [])
+        check(gates, 3, [], [])
+        for speed in [1.0, 2.0] {
+            let edge = 12 - 2 * speed
+            check(gates, edge - 0.001, [], [], speed: speed)
+            check(gates, edge, [], [5], speed: speed)
+            check(gates, edge + 0.001, [], [5], speed: speed)
+        }
+        check(gates, 12, [5], [])
+        check(gates, 14, [], [])
+        check(gates, 1, [], [], ended: true)
+        check(passage, 3, [], []) // Last row at 4 is blank; first row at 8 is blank.
+        check(passage, 6, [], [4])
+        check(passage, 8, [3, 4], [])
+        check(passage, 13, [], [], speed: 2) // Next occurrence is beyond the duration.
+    }
+
+    private func previewSurface() async throws -> (WKWebView, UIWindow) {
+        let file = try #require(Bundle.main.url(forResource: "CutVerse", withExtension: "html"))
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 760))
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = UIWindow(windowScene: try #require(scenes.first))
+        let root = UIViewController()
+        window.rootViewController = root
+        root.view.addSubview(web)
+        window.isHidden = false
+        web.loadFileURL(file, allowingReadAccessTo: file)
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(75))
+            let ready = try? await web.evaluateJavaScript("typeof present === 'function' && !document.hidden")
+            if ready as? Bool == true { break }
+        }
+        return (web, window)
+    }
+
+    @Test func delayedDoubleSpeedClockDiagnostic() async throws {
+        let track = TrackLyrics(contents: """
+        [00:10]<00:10>A<00:10.24>
+        [00:10.26]<00:10.26>B<00:10.48>
+        [00:10.50]C
+        """, source: "Fixture")
+        var poster = CutVerseDocument(track: track, duration: 11, style: "Rap")
+        poster.visuals.look = "Poster"
+        poster.visuals.previewEarly = true
+        let doc = try #require(poster.payload())
+        func clock(_ time: Double, seek: UInt64, rate: Double = 2) -> [String: Any] {
+            CutVerseSurface(document: poster, time: time, rate: rate, calm: false,
+                            failed: .constant(false), speed: 2, seekEpoch: seek).clock
+        }
+        let (web, window) = try await previewSurface()
+        defer { window.isHidden = true }
+        let failures = try await web.callAsyncJavaScript("""
+            await CutVerseRender.fonts;
+            const ctx=surface.getContext('2d'), {clearRect,fillText}=ctx, errors=[];
+            const {requestAnimationFrame,cancelAnimationFrame}=window;
+            ctx.save(); ctx.fillStyle='#ffce4a'; const accent=ctx.fillStyle; ctx.restore(); // Poster
+            let now=0, next, lit='', preview='';
+            const tick=ms=>{now+=ms; const fn=next; next=null; fn?.(now)};
+            const check=(label,time,word,upcoming)=>{
+                const t=+current(now).toFixed(3), cue=score.cues[active]?.text??'';
+                if(t!==time||cue!==word||lit!==word||preview!==upcoming)
+                    errors.push(`${label}: ${t} cue=${cue} lit=${lit} preview=${preview}, expected ${time} ${word}/${upcoming}`)
+            };
+            try {
+                performance.now=()=>now;
+                window.requestAnimationFrame=fn=>{next=fn;return 1};
+                window.cancelAnimationFrame=()=>{next=null};
+                ctx.clearRect=(...a)=>{lit=preview='';clearRect.apply(ctx,a)};
+                ctx.fillText=(s,...a)=>{
+                    if(ctx.globalAlpha>0){if(ctx.fillStyle===accent)lit+=s;else preview+=s}
+                    fillText.call(ctx,s,...a)
+                };
+                present({...running,time:10},doc);
+                tick(100); check('sampled',10.2,'A','B');
+                tick(100); check('before 100 ms delivery',10.4,'B','C');
+                present(running,null); check('100 ms late',10.4,'B','C');
+                tick(20); present({...running,time:10.44},null); check('timely update',10.44,'B','C');
+
+                present({...running,time:10},null);
+                tick(100); check('sampled again',10.2,'A','B');
+                tick(60); check('before delivery',10.32,'B','C');
+                present(running,null); check('60 ms late',10.32,'B','C');
+
+                // Identical timestamp and rate; the seek completed between pushes.
+                present(rewind,null); check('120 ms rewind',10.2,'A','B');
+                tick(60); check('after rewind',10.32,'B','C');
+                present(hold,null); tick(500); check('pending seek',10.32,'B','C');
+                present(landed,null); check('seek completed',10.2,'A','B');
+                tick(60); check('before stall',10.32,'B','C');
+                present(landed,null); tick(500); check('stalled at source',10.2,'A','B');
+                present(landed,null); tick(500); check('still stalled',10.2,'A','B');
+                present({...landed,time:10.22},null); tick(50); check('unstalled',10.32,'B','C');
+
+                present({...landed,rate:0},null); tick(500); check('paused',10.2,'A','B');
+                present(landed,null); tick(60); check('resumed',10.32,'B','C');
+                present(hold,null); tick(500); check('buffering',10.32,'B','C');
+                present({...hold,rate:2},null); tick(20); check('buffered',10.36,'B','C');
+                present({...landed,calm:true},null); tick(80); check('reduced motion',10.36,'B','C');
+                present({...landed,time:10.24,calm:true},null); check('reduced motion delay',10.36,'B','C');
+                tick(80); check('still running after delay',10.4,'B','C');
+                present({...landed,time:10.4},null);
+                present({...landed,time:10.32},null); check('raw regression',10.32,'B','C');
+                present({...landed,time:10},null); check('large correction',10,'A','B');
+                tick(160); check('before replacement',10.32,'B','C');
+                const rows=doc.rows.map((row,i)=>({...row,text:'XYZ'[i]}));
+                present(landed,{...doc,rows}); check('replacement',10.2,'X','Y');
+                present({...landed,time:11,rate:0},null); tick(500); check('end',11,'','');
+                return errors
+            } finally {
+                delete ctx.clearRect; delete ctx.fillText; delete performance.now;
+                Object.assign(window,{requestAnimationFrame,cancelAnimationFrame})
+            }
+            """, arguments: ["doc": doc, "running": clock(10.2, seek: 0), "rewind": clock(10.2, seek: 1),
+                              "hold": clock(10.32, seek: 2, rate: 0), "landed": clock(10.2, seek: 2)],
+            in: nil, contentWorld: .page)
+        #expect(failures as? [String] == [])
+    }
+
+    @Test func previewAndPeersKeepTheDrawnWordClock() async throws {
+        var poster = CutVerseDocument(track: gateTrack, duration: 14, style: "Rap")
+        poster.visuals.look = "Poster"
+        poster.palette = LyricMVPalette(base: .paper, swatches: [.paper, .paper, .paper])
+        var enabled = poster
+        enabled.visuals.previewEarly = true
+        let base = try #require(poster.payload())
+        let on = try #require(enabled.payload(after: poster))
+        let off = try #require(poster.payload(after: enabled))
+        #expect(base["previewEarly"] as? Bool == false)
+        #expect(on["previewEarly"] as? Bool == true && off["previewEarly"] as? Bool == false)
+        for patch in [on, off] {
+            #expect(patch["appearanceOnly"] as? Bool == true && patch["rows"] == nil && patch["levels"] == nil)
+        }
+        var writer = CutVerseDocument(track: passageTrack, duration: 26, style: "Rap")
+        writer.visuals.previewEarly = true
+        writer.visuals.typographyOnly = true
+        writer.visuals.treatment = "Typewriter"
+        var columns = writer
+        columns.visuals.treatment = "Columns"
+        var plain = columns
+        plain.visuals.ruby = false
+        let replacement = try #require(writer.payload(after: enabled))
+        let vertical = try #require(columns.payload(after: writer))
+        let bare = try #require(plain.payload(after: columns))
+
+        let (web, window) = try await previewSurface()
+        defer { window.isHidden = true }
+        let failures = try await web.callAsyncJavaScript("""
+            await CutVerseRender.fonts;
+            const ctx=surface.getContext('2d'), {clearRect,fillRect,fillText}=ctx, errors=[];
+            let marks=[], speed=1, calm=true, ink=[20,44,760,300];
+            // Cached stills keep their ink. Only a clear or a full type-only repaint replaces it.
+            ctx.clearRect=(...a)=>{marks=[];clearRect.apply(ctx,a)};
+            ctx.fillRect=(x,y,w,h)=>{
+                if(!x&&!y&&w===surface.width&&h===surface.height)marks=[];
+                fillRect.call(ctx,x,y,w,h)
+            };
+            const tight=s=>s.replace(/\\s/g,'');
+            ctx.fillText=(s,x,y,...args)=>{
+                const p=ctx.getTransform().transformPoint({x,y});
+                if(ctx.globalAlpha>0&&p.x>=0&&p.x<=surface.width&&p.y>=0&&p.y<=surface.height)
+                    for(const ch of tight(s))marks.push({ch,ink:ctx.fillStyle,alpha:ctx.globalAlpha,x:p.x,y:p.y});
+                fillText.call(ctx,s,x,y,...args)
+            };
+            const text=()=>marks.map(m=>m.ch).join('');
+            const at=(time,main,visible,doc=null)=>{
+                present({time,rate:0,speed,calm,ink},doc);
+                const actual=text(), cue=score.cues[active]?.text??'';
+                // Match complete phrases once each, independent of which layer painted first.
+                const extra=visible.reduce((s,part)=>s.replace(tight(part),''),actual);
+                if(cue!==main||(!main&&active!==-1)||extra||actual.length!==tight(visible.join('')).length)
+                    errors.push(`${paint.typography} ${speed}x at ${time}: ${cue}/${actual}, expected ${main}/${visible}`)
+            };
+            const blue=()=>{
+                const i=text().indexOf('Bluegate');
+                return [marks[i]?.ink,marks[i+4]?.ink]
+            };
+            try {
+                const pair=['North gate','Blue gate'], live=[...pair,'South gate'];
+                at(1.25,'Blue gate',pair,base);
+                if(paint.look!=='Poster'||!score.colors.length)errors.push('missing bright Poster');
+                const cues=score.cues, groups=score.groups, original=blue();
+                at(1.25,'Blue gate',live,on);
+                const first=blue();
+                at(1.5,'Blue gate',live);
+                const second=blue();
+                at(1.25,'Blue gate',pair,off);
+                if(opts.previewEarly||score.cues!==cues||score.groups!==groups||
+                   first.join()!==original.join()||blue().join()!==first.join())errors.push('toggle changed active ink or timing');
+                at(.999,'',[]);
+                at(.999,'',['Blue gate'],on);
+                const early=blue();
+                if(!opts.previewEarly||!first[0]||first[0]!==second[1]||second[0]===first[0]||
+                   first[1]===first[0]||early.includes(first[0]))errors.push('early or missing word accent');
+                at(1,'Blue gate',live);
+                at(2,'',['South gate']);
+                at(2.2,'South gate',['South gate','North gate']);
+                at(2.379,'South gate',['South gate','North gate']);
+                at(2.38,'North gate',['North gate']);
+                at(3,'',[]);
+                for(speed of [1,2]){
+                    const edge=12-2*speed;
+                    at(edge-.001,'',[]);
+                    at(edge,'',['Last gate']);
+                    at(edge+.001,'',['Last gate']);
+                    at(12,'Last gate',['Last gate']);
+                    at(14,'',[]);
+                    at(edge,'',['Last gate']);
+                    at(edge-.001,'',[])
+                }
+                calm=false; speed=2; ink=[10,44,780,200];
+                at(1.25,'Blue gate',live,{...on,motion:0});
+                at(8,'',['Last gate']);
+                speed=1;
+                at(8,'',[]);
+                at(10,'',['Last gate']);
+
+                // Replace the track mid-preview. A trailing blank vetoes Lost, a leading one doesn't veto the pair.
+                ink=[190,44,420,640];
+                const upcoming=['海','うみ','灯'], ruby=['空','そら',...upcoming];
+                at(10,'',[],replacement);
+                if(paint.typography!=='Typewriter')errors.push('missing Typewriter');
+                at(0,'',[]);
+                at(3,'',[]);
+                at(4,'',[]);
+                for(speed of [1,2]){
+                    const edge=8-2*speed;
+                    at(edge-.001,'',[]);
+                    at(edge,'',upcoming);
+                    const quiet=JSON.stringify(marks);
+                    at(edge+.001,'',upcoming);
+                    at(7.999,'',upcoming);
+                    if(JSON.stringify(marks)!==quiet)errors.push('intro ran the word animation');
+                    at(8,'海灯',ruby.slice(0,-1));
+                    at(8.5,'海灯',ruby);
+                    at(9,'',[])
+                }
+                speed=1;
+                at(7,'',upcoming,vertical);
+                if(paint.typography!=='Columns')errors.push('missing Columns');
+                at(8,'海灯',ruby);
+                at(8,'海灯',['空','海','灯'],bare);
+                at(7,'',['海','灯']);
+
+                // Keep the director's two active shots, but show the complete source line across the cut.
+                ink=[20,44,760,640];
+                const whole='Open circles around the harbor';
+                at(14,'',[whole]);
+                const cuts=score.cues.filter(c=>c.t>=16&&c.t<24);
+                if(cuts.length!==2||score.groups.length!==3||cuts.map(c=>c.text).join(' ')!==whole)
+                    errors.push('missing split or extra occurrence');
+                else {
+                    const [left,right]=cuts.map(c=>c.text);
+                    at(cuts[1].t-.001,left,[whole]);
+                    at(cuts[1].t,right,[whole]);
+                    at(22,right,[whole,'End'])
+                }
+            } finally {delete ctx.clearRect;delete ctx.fillRect;delete ctx.fillText}
+            return errors
+            """, arguments: ["base": base, "on": on, "off": off, "replacement": replacement,
+                              "vertical": vertical, "bare": bare], in: nil, contentWorld: .page)
+        #expect(failures as? [String] == [])
+    }
+
     @Test func playerUsesTimedLinesAndKeepsMarkupAsData() async throws {
         let source = "[00:00.00]Start\n[00:02.00]🪩 </script>\n[00:04.00]\n[00:06.00]終了"
         let track = TrackLyrics(contents: source, source: "Lyrics file")

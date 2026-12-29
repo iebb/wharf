@@ -220,7 +220,7 @@ struct LyricsReader: View {
             }
             // Only the remaining space is a viewport. In compact layouts both
             // the row and the lyrics belong to the existing player document.
-            LoadedLyricsPanel(value: value, sharesPlayerScroll: sharesPlayerScroll, topInset: 8, covered: covered)
+            LoadedLyricsPanel(value: value.forReader, sharesPlayerScroll: sharesPlayerScroll, topInset: 8, covered: covered)
                 .accessibilityHidden(covered)
         }
     }
@@ -901,9 +901,10 @@ struct LoadedLyricsPanel: View {
             && following && !userScrolling && !manualReveal && contrast != .increased
             && !dynamicTypeSize.isAccessibilitySize && height > 240
         // The scroll edge may soften distant rows, but never the upcoming words.
-        let nextReaderLine = karaoke == nil && fadeEdges ? value.lines.first {
-            $0.id > (active?.id ?? -1) && !$0.text.isEmpty
-        }?.id : nil
+        let nextReaderLine = karaoke == nil && fadeEdges ? value.lines.drop(while: { line in
+            guard let time = line.time else { return true }
+            return time <= (active?.time ?? -.infinity)
+        }).first { $0.time != nil && !$0.text.isEmpty }?.id : nil
         // Wrap every row from its own complete occurrence map, including
         // before it becomes current. Only the ink follows the playhead.
         ForEach(value.lines.enumerated(), id: \.element.id) { index, line in
@@ -984,14 +985,14 @@ struct LoadedLyricsPanel: View {
 
     private func emphasis(for line: LyricLine, active: LyricLine?, timing: SyncedLyricsStore.LineTiming?,
                           at position: Double) -> Emphasis {
-        guard value.isSynced else { return .future }
+        guard value.isSynced, let start = line.time else { return .future }
         if playback.lyricsAtEnd { return .past }
         if let karaoke, line.id != karaoke.current?.id {
             return (line.time ?? .infinity) <= position ? .past : .future
         }
         guard let active else { return .future }
         guard line.id == active.id, !line.text.isEmpty else {
-            return line.id < active.id ? .past : .future
+            return start <= (active.time ?? -.infinity) ? .past : .future
         }
         guard let timing else { return .current }
         if position < timing.start { return .future }

@@ -161,4 +161,184 @@ final class LyricRubyAlignmentTests: XCTestCase {
         XCTAssertEqual(input.unsafeSpans.map(\.lineIndex), Array(lines.indices))
         XCTAssertTrue(input.unsafeSpans.allSatisfy { $0.reason == .ambiguousParentheses })
     }
+
+    // MARK: - Measured neighbours and retained original cues
+
+    private var originalCues: Store.Original {
+        TrackLyrics(contents: "[00:01.00]甲\r\n[00:02.00]乙\r\n[00:03.00]丙\r\n", source: "Fixture").original
+    }
+
+    /// Inclusive 10 ms frames, with optional subframe corrections in milliseconds.
+    private func unit(_ frames: ClosedRange<Int>, onMS: Int = 0, offMS: Int = 0,
+                      confidence: Float = 12) -> HyperSyncDecoder.Unit {
+        .init(onFrame: frames.lowerBound, offFrame: frames.upperBound,
+              startSec: Double(frames.lowerBound * 10 - 5 + onMS) / 1000,
+              endSec: Double(frames.upperBound * 10 + 5 + offMS) / 1000, confidence: confidence)
+    }
+
+    private var lateUnits: [HyperSyncDecoder.Unit] {
+        [unit(121...209), unit(221...309), unit(321...409)]
+    }
+
+    private func singleWord(_ start: Double, _ end: Double) -> Store.LineTiming {
+        .init(start: start, end: end, words: [.init(location: 0, length: 1, start: start, end: end)])
+    }
+
+    private func reconstruct(_ original: Store.Original, _ units: [HyperSyncDecoder.Unit],
+                             duration: Double = 5, voicedThrough: Int = .max, restored: [Double] = []) throws -> Store.Alignment {
+        let input = try tokenizer().encode(lines: original.lines.map(\.text))
+        XCTAssertEqual(input.spans.count, units.count)
+        let lines = input.lineUnitSpans.map { span in
+            let row = units.dropFirst(span.lowerBound).prefix(span.count)
+            return HyperSyncDecoder.Line(unitSpan: span, startSec: row.first?.startSec, endSec: row.last?.endSec)
+        }
+        let centers = units.map { ($0.onFrame + $0.offFrame) / 16 }
+        let path = HyperSyncDecoder.Alignment(centers80: centers, units: units, lines: lines)
+        var vocal = [Float](repeating: -1, count: Int(duration * 100) + 1)
+        for unit in units {
+            for frame in unit.onFrame...unit.offFrame where frame <= voicedThrough { vocal[frame] = 1 }
+        }
+        let scores = HyperSyncDecoder.Scores(mOn: [], mSus: [], mOff: [], bndOnLogit: [], bndOffLogit: [],
+                                             vocalLogit: vocal, vgScore: [], deltaOn: [], deltaOff: [],
+                                             m80ms: [], vocal80Logit: [])
+        // Even rejection cases must get past whole-path consensus to test the row gates.
+        XCTAssertTrue(HyperSyncRuntime.supported(path, scores: scores))
+        return try HyperSyncAlignment.reconstruct(original: original, tokens: input, path: path,
+                                                  scores: scores, duration: duration, restoredCues: restored)
+    }
+
+    private func assertNoReliableMatch(_ result: @autoclosure () throws -> Store.Alignment,
+                                       file: StaticString = #filePath, line: UInt = #line) {
+        do {
+            let alignment = try result()
+            XCTFail("Unexpected timing: \(alignment.lines)", file: file, line: line)
+        } catch HyperSyncRuntime.Failure.noReliableMatch { }
+        catch { XCTFail("Unexpected failure: \(error)", file: file, line: line) }
+    }
+
+    @MainActor func testLateMeasuredTailsAndRestsSurviveReloadAndOriginalTimingSwitch() async throws {
+        let original = originalCues
+        let alignment = try reconstruct(original, lateUnits)
+        XCTAssertEqual(alignment.lines, [singleWord(1.205, 2.095), singleWord(2.205, 3.095), singleWord(3.205, 4.095)])
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = Store(applicationSupport: directory)
+        let saved = try await store.synchronize(recording, original: original, producer: producer,
+                                                currentOriginal: { original }, align: { alignment })
+        let offline = Store(applicationSupport: directory)
+        let loaded = try await offline.load(recording)
+        let restored = try XCTUnwrap(loaded)
+        XCTAssertEqual(restored, saved)
+        XCTAssertEqual(restored.original, original)
+        let track = TrackLyrics(saved: restored)
+        for (index, tail) in [2.05, 3.05, 4.05].enumerated() {
+            let cue = KaraokeCue(track, at: tail, ended: false)
+            XCTAssertEqual(cue.current?.id, original.lines[index].sequence)
+            XCTAssertEqual(cue.highlight?.sequence, original.lines[index].sequence)
+            XCTAssertEqual(cue.highlight, restored.highlight(at: tail))
+        }
+        for time in [2.095, 2.15] {
+            let gap = KaraokeCue(track, at: time, ended: false)
+            XCTAssertNil(gap.current)
+            XCTAssertNil(gap.highlight)
+            XCTAssertNil(restored.highlight(at: time))
+            XCTAssertEqual(gap.next?.text, "乙")
+        }
+        let disabled = try await offline.setUseSyncedTiming(false, for: recording, matching: original)
+        let literal = TrackLyrics(saved: disabled)
+        XCTAssertEqual(literal.lines, original.lines)
+        let cue = KaraokeCue(literal, at: 2.05, ended: false)
+        XCTAssertEqual(cue.current?.text, "乙")
+        XCTAssertNil(cue.highlight)
+        let enabled = try await offline.setUseSyncedTiming(true, for: recording, matching: original)
+        XCTAssertEqual(enabled, saved)
+    }
+
+    func testEarlyMeasurementsKeepRepeatedOccurrencesDistinctAndExactCuesStayExact() throws {
+        let repeated = TrackLyrics(contents: "[00:02][00:03][00:04]甲", source: "Fixture").original
+        let early = try reconstruct(repeated, [unit(91...179), unit(191...279), unit(291...379)])
+        XCTAssertEqual(early.lines, [singleWord(0.905, 1.795), singleWord(1.905, 2.795), singleWord(2.905, 3.795)])
+        // Restoring the first cue at 2 s now blocks the second, then the third.
+        let weakFirst = [unit(91...179, confidence: 9), unit(191...279), unit(291...379)]
+        assertNoReliableMatch(try reconstruct(repeated, weakFirst))
+
+        let exact = try reconstruct(originalCues, [unit(100...189, onMS: 5), unit(200...289, onMS: 5),
+                                                   unit(300...389, onMS: 5)])
+        XCTAssertEqual(exact.lines, [singleWord(1, 1.895), singleWord(2, 2.895), singleWord(3, 3.895)])
+    }
+
+    func testRecoveredIndentStillFencesAlignmentWithoutTakingASlot() throws {
+        let track = TrackLyrics(contents: "[00:01]甲\n  [00:01.99]\n[00:02]乙\n[00:03]丙", source: "Lyrics file")
+        XCTAssertEqual(track.restoredCues, [1.99])
+        let result = try reconstruct(track.original, lateUnits, restored: track.restoredCues)
+        XCTAssertEqual(result.lines, [nil, singleWord(2.205, 3.095), singleWord(3.205, 4.095)])
+        let tie = try reconstruct(track.original, lateUnits, restored: [2])
+        XCTAssertEqual(tie.lines, [nil, nil, singleWord(3.205, 4.095)])
+    }
+
+    func testTimedBlankStillFencesThePrecedingTail() throws {
+        let raw = "[00:01]甲\n[00:02]\n[00:02.20]乙\n[00:03]丙"
+        let original = TrackLyrics(contents: raw, source: "Fixture").original
+        let result = try reconstruct(original, lateUnits)
+        XCTAssertEqual(result.lines, [nil, nil, singleWord(2.205, 3.095), singleWord(3.205, 4.095)])
+    }
+
+    func testDuplicateAndReversedOriginalCuesCannotReleaseEachOther() throws {
+        // Supply display order directly: the LRC parser would sort the inversion away.
+        for second in [2.0, 2.05] {
+            let original = Store.Original(source: .embedded, text: "甲\n乙\n丙\n丁", lines: [
+                .init(sequence: 81, text: "甲", time: 1), .init(sequence: 17, text: "乙", time: second),
+                .init(sequence: 42, text: "丙", time: 2), .init(sequence: 3, text: "丁", time: 3)
+            ])
+            let result = try reconstruct(original, [unit(121...209), unit(221...259), unit(271...299), unit(321...409)])
+            XCTAssertEqual(result.lines, [nil, nil, nil, singleWord(3.205, 4.095)], "Second cue: \(second)")
+        }
+    }
+
+    func testWithheldLastCueRestoresFencesBackThroughBothNeighbours() throws {
+        // 9 clears the unit floor but not the line's strong-unit threshold. In
+        // the next case only 44 of the final 89 inclusive frames are voiced.
+        let weak = [unit(121...209), unit(221...309), unit(321...409, confidence: 9)]
+        assertNoReliableMatch(try reconstruct(originalCues, weak))
+        assertNoReliableMatch(try reconstruct(originalCues, lateUnits, voicedThrough: 364))
+
+        // One strong word out of two passes the line threshold, but the last
+        // unit is below 7. Four units keep that outlier below the global quartile.
+        let low = TrackLyrics(contents: "[00:01]甲\n[00:02]乙\n[00:03]丙丁", source: "Fixture").original
+        let lowUnit = [unit(121...209), unit(221...309), unit(321...359), unit(361...409, confidence: 6)]
+        assertNoReliableMatch(try reconstruct(low, lowUnit))
+
+        // The ambiguous last line has no model row. Keep three real units so
+        // rejection can't be attributed to the runtime's minimum path size.
+        let unsafe = TrackLyrics(contents: "[00:01]甲乙\n[00:02]丙\n[00:03]夜（ああ）", source: "Fixture").original
+        assertNoReliableMatch(try reconstruct(unsafe, [unit(121...159), unit(161...209), unit(221...309)]))
+
+        let independent = try reconstruct(originalCues, [unit(121...199), weak[1], weak[2]])
+        XCTAssertEqual(independent.lines, [singleWord(1.205, 1.995), nil, nil])
+    }
+
+    func testOnlyTinySharedFrameCrossingShortensAnEnd() throws {
+        let second = unit(210...309, onMS: -1)
+        let tiny = try reconstruct(originalCues, [unit(121...209, offMS: 1), second, unit(321...409)])
+        XCTAssertEqual(tiny.lines, [singleWord(1.205, 2.094), singleWord(2.094, 3.095), singleWord(3.205, 4.095)])
+        let overlap = try reconstruct(originalCues, [unit(121...209, offMS: 2), second, unit(321...409)])
+        XCTAssertEqual(overlap.lines, [nil, nil, singleWord(3.205, 4.095)])
+    }
+
+    func testOwnOnsetRadiusAndRecordingEndRemainHardLimits() throws {
+        // 1.205 s in either direction is outside the decoder's 1.2 s search radius.
+        let late = TrackLyrics(contents: "[00:00]甲\n[00:01]乙\n[00:02]丙", source: "Fixture").original
+        let early = TrackLyrics(contents: "[00:02.41]甲\n[00:03.41]乙\n[00:04.41]丙", source: "Fixture").original
+        assertNoReliableMatch(try reconstruct(late, lateUnits))
+        assertNoReliableMatch(try reconstruct(early, lateUnits))
+        // Frame 409 exists even if its refined end falls beyond the recording.
+        assertNoReliableMatch(try reconstruct(originalCues, lateUnits, duration: 4.09))
+        let exactEnd = try reconstruct(originalCues, lateUnits, duration: 4.095)
+        XCTAssertEqual(exactEnd.lines.last ?? nil, singleWord(3.205, 4.095))
+
+        let atEnd = TrackLyrics(contents: "[00:01]甲\n[00:02]乙\n[00:04.10]丙", source: "Fixture").original
+        let result = try reconstruct(atEnd, lateUnits, duration: 4.10)
+        XCTAssertEqual(result.lines, [singleWord(1.205, 2.095), singleWord(2.205, 3.095), nil])
+    }
 }
