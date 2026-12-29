@@ -4841,6 +4841,8 @@ function makeRenderer(canvas,ground,details){
     if(look==='Typewriter')for(let j=0;j<chars.length;j++)chars[j].next=chars[j+1]?.strike;
     const available=W*(modern?.84:op==='Slash'?.737:.797);
     const tall=wide?(modern?465:op==='Slash'?340:415):H*.58;
+    // Grow within the reserved space, not by adding another row to the original cut.
+    const rowHeight=stage.upright&&!vertical?tall*1.18:tall;
     const units=chars.reduce((x,y)=>x+y.w,0);
     const desired=vertical?Math.ceil(n/(wide?4:8)):Math.max(!modern&&op==='Stack'&&n>6?2:1,
       Math.round(Math.sqrt(units/100*tall/available*(modern?.52:.83))));
@@ -4865,7 +4867,7 @@ function makeRenderer(canvas,ground,details){
       });
       return {glyphs,row,vertical,face,width,spans}
     });
-    const scale=Math.min(cap,(vertical?available:tall)/(data.length*gap),
+    const scale=Math.min(cap,(vertical?available:rowHeight)/(data.length*gap),
       ...data.map(l=>(vertical?H*(wide?.86:.71):available)/(l.width+padding)));
     for(const l of data){l.scale=scale;l.shift=(l.row-(data.length-1)*.5)*scale*gap}
     return data
@@ -5192,7 +5194,7 @@ function makeRenderer(canvas,ground,details){
     const natural=block(),room=Math.max(0,height-Math.min(main,height*.58)-gap);
     const used=Math.min(natural,room),top=count?Math.min(height*.85,used+gap):0;
     const extent=height-top-bottom();
-    const plan={key,top,bottom:bottom(),slots,size,available,scale:natural?used/natural:1,
+    const plan={key,top,bottom:bottom(),slots,size,available,peerHeight:used,scale:natural?used/natural:1,
       peerY:Math.max(0,extent*.14+guard-tilt),rows,target,readings,previewY:height-band()+clear};
     if(count)song.hints.set(peers,plan);else song.solo=plan;
     return plan
@@ -5208,7 +5210,8 @@ function makeRenderer(canvas,ground,details){
     const plan=captionSpace(captionSurvey(groups),peers,width,height,o);
     const {top,bottom}=plan;
     const preview=plan.rows&&next&&next.t-time<=2*(o.speed||1)?next:null;
-    const stage={width,height,top,bottom,peers,preview,offset:canvas.height*top/height,
+    const upright=(top>0||bottom>0)&&width<1.6*height;
+    const stage={width,height,top,bottom,peers,preview,upright,offset:canvas.height*top/height,
       extent:canvas.height*(1-(top+bottom)/height)};
     captionStages.set(stage,plan);return stage
   }
@@ -5225,9 +5228,10 @@ function makeRenderer(canvas,ground,details){
       const {ix,ch}=chars[i],prev=chars[i-1].ch;
       while(m<marks.length&&(marks[m].baseEnd??marks[m].end)<=ix)m++;
       if(m<marks.length&&(marks[m].baseStart??marks[m].start)<ix)continue;
+      // Keep all safe cuts for kana-only lines or when a word break will not fit.
       cuts.push(i);
       if(/\s/u.test(prev)||!/[\p{Script=Latin}\p{Number}'’-]/u.test(prev+ch)&&
-        !/[「『（(【]/u.test(prev)&&!/[、。！？）」』】,.!?]/u.test(ch))preferred.push(i)
+        !/[「『（(【]/u.test(prev)&&!/[、。！？）」』】,.!?ぁ-ゟー]/u.test(ch))preferred.push(i)
     }
     if(ruby){
       let i=0;
@@ -5322,6 +5326,18 @@ function makeRenderer(canvas,ground,details){
     });
     return shape.layout={key,size,lines}
   }
+  // Center the simultaneous and sung lines together above the reserved preview.
+  // Estimate the upper and lower ink and tilt from the layout, not from the
+  // animated position of a live word. Leave very crowded groups in their slots.
+  function centerPair(stage,up,down,rise){
+    const {peerHeight}=captionStages.get(stage);
+    const room=stage.height-stage.bottom,extent=room-stage.top,unit=extent/H;
+    const gap=14+rise*unit+4; // line gap, slope and outline
+    const at=(room-peerHeight-gap-(up+down)*unit)*.5;
+    if(at<0)return;
+    stage.peerY=at;
+    stage.offset=canvas.height*(at+peerHeight+gap+up*unit-extent*.5)/stage.height
+  }
   function supporting(stage,o,style){
     const plan=captionStages.get(stage),future=stage.preview?.primary?.[0];
     if(!future&&!stage.peers?.length)return;
@@ -5356,7 +5372,7 @@ function makeRenderer(canvas,ground,details){
       }
     }
     if(stage.peers?.length){
-      ctx.save();ctx.translate(0,plan.peerY);ctx.scale(1,plan.scale);
+      ctx.save();ctx.translate(0,stage.peerY??plan.peerY);ctx.scale(1,plan.scale);
       let top=0;
       for(const [i,line] of stage.peers.entries()){
         const {read,rows}=plan.slots[i];
@@ -5380,6 +5396,11 @@ function makeRenderer(canvas,ground,details){
     frame.typography=mode;frame.look=a.look;frame.variant=a.scene?a.k:-1;frame.prop=a.scene?a.prop:-1;
     ctx.setTransform(1,0,0,1,0,0);ctx.globalAlpha=1;ctx.fillStyle='#000';
     ctx.fillRect(0,0,canvas.width,canvas.height);
+    if(stage.upright&&stage.peers?.length&&l.rows.length){
+      const edge=(l.rows.length-1)*.5*l.gap,ruby=!!c.ruby?.length;
+      centerPair(stage,(edge+(ruby?84:56))*l.scale,(edge+(ruby?76:56))*l.scale,
+        l.longest*.5*l.scale*(mode==='Slam'?.046:0))
+    }
     supporting(stage,o,{font:l.font,paper:l.paper});
     if(!c||time>=c.end||!l.rows.length)return -1;
     const age=time-c.t,span=Math.max(.001,c.end-c.t),q=clamp(age/span);
@@ -5545,17 +5566,27 @@ function makeRenderer(canvas,ground,details){
     const face=inkFace(locked.look,locked.scene,locked.modern,c?.op);
     const normal=locked.modern&&locked.colors.length?CoverColor.mix(locked.colors[2],lamp?'#120e18':'#fffef1',.86):
       lamp?'#372619':!locked.modern?PAPER:locked.look==='Signal'?'#edfbff':locked.variant%2?'#ffe6a0':'#fff6da';
-    supporting(stage,options,{font:(face===writer||face===arcade?'400':'900')+' 100px '+face,
+    const captions=()=>supporting(stage,options,{font:(face===writer||face===arcade?'400':'900')+' 100px '+face,
       paper:normal,outline:lamp?'#fcefd5':'#0d0e22'});
-    if(rest)return -1;
+    if(rest){captions();return -1}
     const {motion,v}=direction(score,c,i,options);
     const op=c.op,a={...locked,motion,v},{flip,look,modern}=a;
     const typing=look==='Typewriter',pixel=look==='Pixel';
     const light=a.scene?.light??(look==='Atlas'||look==='Ink');
-    const layoutID=[i,op,look,a.variant,fontRevision,widePreview(stage),c.text].join('/');
+    const layoutID=[i,op,look,a.variant,fontRevision,widePreview(stage),stage.upright,c.text].join('/');
     if(!rest&&(layoutKey!==layoutID||layoutCue!==c)){
       lines=lettering(c,op,a,stage);layoutKey=layoutID;layoutCue=c
     }
+    const bold=['Graffiti','Clash','Embers'].includes(look);
+    const roll=modern?(bold?-.066:look==='Signal'?-.04*flip:0):score.style==='Ballad'?c.angle*.22:op==='Vertical'?.025:op==='Slash'?(wide?-.145:-.245):op==='Echo'?.09:c.angle*(wide?.45:.74);
+    const longest=Math.max(...lines.map(l=>l.width));
+    if(stage.upright&&stage.peers?.length&&lines.length){
+      const {scale,shift}=lines[0],readings=lines.some(l=>l.spans.length);
+      const lean=Math.abs(roll)+(!modern&&op==='Stack'?.046:0);
+      centerPair(stage,(readings?108:62)*scale-shift,lines.at(-1).shift+74*scale,
+        Math.min(180*W/stage.width,longest*scale*.5)*lean)
+    }
+    captions();
     const t=time-c.t,d=Math.max(.001,c.end-c.t),q=clamp(t/d);
     const emphasis=c.section==='Chorus'?1.12:c.section==='Bridge'?.78:1;
     const move=c.move,gain=amount*(move?.gain??.65)*emphasis*(options.liveGain??1);
@@ -5566,13 +5597,10 @@ function makeRenderer(canvas,ground,details){
     // Use the model entrance curve on glyphs, not on a frozen preceding frame.
     const enter=move?.span?1-smooth(sample(move.curve,t/move.span)):1-smooth(t/.28);
     {
-      const bold=['Graffiti','Clash','Embers'].includes(look);
-      const roll=modern?(bold?-.066:look==='Signal'?-.04*flip:0):score.style==='Ballad'?c.angle*.22:op==='Vertical'?.025:op==='Slash'?(wide?-.145:-.245):op==='Echo'?.09:c.angle*(wide?.45:.74);
       const pan=enter*flip*gain;
       const drift=typing||pixel?0:1;
       group(W/2+(13*pan+dx*.43)*drift,H/2-4+(6*Math.sin(q*PI)*amount+dy*.42)*drift,
         roll+(pan*.036+rot*.48)*drift,1+(beat*.015+z*.035+pulse*.018)*drift,()=>{
-        const longest=Math.max(...lines.map(l=>l.width));
         lines.forEach(({glyphs,width,scale,shift,face,row,vertical,spans})=>{
           let r=row%2?-1:1;
           const x=vertical?-shift:modern?0:op==='Slash'?r*19:op==='Stack'?r*21:0;

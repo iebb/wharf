@@ -546,6 +546,51 @@ struct CutVerseTests {
         #expect(failures as? [String] == [])
     }
 
+    @Test func uprightPreviewKeepsJapanesePhrasesTogetherWithoutLosingKana() async throws {
+        func poster(_ next: String) throws -> [String: Any] {
+            let track = TrackLyrics(contents: """
+            [00:00]Let’s go home together
+            [00:00]<00:00>｜一緒《いっしょ》に<00:00.7>｜帰《かえ》ろう<00:01.6>
+            [00:01.60]\(next)
+            """, source: "Fixture")
+            let settings = CutVerseSettings(look: "Poster", motion: 0, previewEarly: true)
+            return try #require(CutVerseDocument(track: track, duration: 6, style: "Auto", visuals: settings).payload())
+        }
+        let long = "｜古《ふる》い｜灯台《とうだい》の｜下《した》で｜君《きみ》が｜手《て》を｜振《ふ》るまで｜歌《うた》い｜続《つづ》ける"
+        let kana = "あさのひかりがみなとのまどをそめてゆく"
+        let docs = try [poster(long), poster(kana)]
+        let (web, window) = try await previewSurface()
+        defer { window.isHidden = true }
+        web.frame.size = CGSize(width: 375, height: 667)
+        let result = try await web.callAsyncJavaScript("""
+            await CutVerseRender.fonts;
+            const ctx=surface.getContext('2d'), {fillText}=ctx, rows=new Map();
+            ctx.fillText=(s,x,y,...args)=>{
+                fillText.call(ctx,s,x,y,...args);
+                if(!s||!ctx.globalAlpha||ctx.textBaseline!=='alphabetic')return;
+                const m=ctx.getTransform(), p=m.transformPoint({x,y}), box=ctx.measureText(s);
+                if(p.y<surface.height/2||p.y+m.d*box.actualBoundingBoxDescent>surface.height||
+                   p.x-m.a*box.width/2<0||p.x+m.a*box.width/2>surface.width)return;
+                const baseline=Math.round(p.y);
+                if(!rows.has(baseline))rows.set(baseline,[]);
+                rows.get(baseline).push({s,x:p.x})
+            };
+            try {
+                return docs.map((doc,i)=>{
+                    rows.clear(); present({time:0,rate:0,calm:true,ink:[0,44,375,486]},doc);
+                    // Only the first fixture has separate kana readings above its base rows.
+                    return [...rows].sort(([a],[b])=>a-b)
+                        .map(([,runs])=>runs.sort((a,b)=>a.x-b.x).map(g=>g.s).join(''))
+                        .filter(text=>i===1||/[古君手振]/.test(text))
+                })
+            } finally {delete ctx.fillText}
+            """, arguments: ["docs": docs], in: nil, contentWorld: .page)
+        let rows = try #require(result as? [[String]])
+        #expect(rows.first == ["古い灯台の下で君が", "手を振るまで歌い続ける"])
+        #expect(rows.last?.count == 2)
+        #expect(rows.last?.joined(separator: "") == kana)
+    }
+
     @Test func playerUsesTimedLinesAndKeepsMarkupAsData() async throws {
         let source = "[00:00.00]Start\n[00:02.00]🪩 </script>\n[00:04.00]\n[00:06.00]終了"
         let track = TrackLyrics(contents: source, source: "Lyrics file")
