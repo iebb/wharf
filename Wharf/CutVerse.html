@@ -4812,6 +4812,17 @@ function makeRenderer(canvas,ground,details){
     return look==='Typewriter'?writer:look==='Pixel'?arcade:
       modern?(look==='Signal'||scene?.font==='sans'?display:mincho):(op==='Vertical'||op==='Orbit'?mincho:display)
   }
+  // The preview band stays reserved between cues. Only use this fit when
+  // that band exists, never in response to the preview fading in or out.
+  const widePreview=stage=>stage.bottom>0&&stage.width>=1.6*stage.height;
+  function rowCount(stage,vertical,desired,units,width,height,pitch,padding,ceiling){
+    if(vertical||desired<2||!widePreview(stage))return desired;
+    // A forced stack can halve the size of the sung words and their ruby.
+    // A single row is safe when its measured fit beats even the height
+    // limit for two rows. Otherwise keep the original phrase-aware breaks.
+    const single=Math.min(ceiling,width/(units+padding),height/pitch);
+    return single>height/(2*pitch)?1:desired
+  }
   function lettering(c,op,a,stage){
     const {look,modern}=a;
     const chars=LyricWords.clusters(c.text),n=chars.length;
@@ -4834,7 +4845,9 @@ function makeRenderer(canvas,ground,details){
     const desired=vertical?Math.ceil(n/(wide?4:8)):Math.max(!modern&&op==='Stack'&&n>6?2:1,
       Math.round(Math.sqrt(units/100*tall/available*(modern?.52:.83))));
     // Never leave one letter alone in a row or column.
-    let count=desired,cuts=LyricWords.partition(c,count,chars);
+    const gap=hasRuby?188:132,padding=modern?16:50,cap=modern?1.63:2.55;
+    let count=rowCount(stage,vertical,desired,units,available,tall,gap,padding,cap);
+    let cuts=LyricWords.partition(c,count,chars);
     while(count>1&&cuts.some(([i,j])=>chars.slice(i,j).filter(g=>/\S/.test(g.ch)).length<2))cuts=LyricWords.partition(c,--count,chars);
     const data=cuts.map(([i,j],row)=>{
       const glyphs=chars.slice(i,j),width=glyphs.reduce((s,g)=>s+g.w,0);
@@ -4852,9 +4865,8 @@ function makeRenderer(canvas,ground,details){
       });
       return {glyphs,row,vertical,face,width,spans}
     });
-    const gap=hasRuby?188:132;
-    const scale=Math.min(modern?1.63:2.55,(vertical?available:tall)/(data.length*gap),
-      ...data.map(l=>(vertical?H*(wide?.86:.71):available)/(l.width+(modern?16:50))));
+    const scale=Math.min(cap,(vertical?available:tall)/(data.length*gap),
+      ...data.map(l=>(vertical?H*(wide?.86:.71):available)/(l.width+padding)));
     for(const l of data){l.scale=scale;l.shift=(l.row-(data.length-1)*.5)*scale*gap}
     return data
   }
@@ -4960,7 +4972,7 @@ function makeRenderer(canvas,ground,details){
     const layout={score,c,view:score.themePlan,art:score.colors,seed:o.seed??score.seed,
       request:o.typography,look:o.look,variant:o.variant,prop:o.prop,cover:o.cover,palette:o.palette,
       variety:o.variety,randomness:o.randomness,revision:fontRevision,a,mode,font,x,y,
-      paper:light||mode==='Typewriter'?'#fff4de':'#f8fbff',rows:[]};
+      widePreview:widePreview(stage),paper:light||mode==='Typewriter'?'#fff4de':'#f8fbff',rows:[]};
     if(!c?.text)return layout;
     const chars=LyricWords.clusters(c.text);
     const vertical=!stage.peers?.length&&cols&&/[\u3000-\u9fff]/.test(c.text)&&!/[A-Za-z]{3,}/.test(c.text);
@@ -4980,7 +4992,9 @@ function makeRenderer(canvas,ground,details){
     const width=W*(mode==='Slam'?.78:.85),height=H*(wide?.72:.63);
     const desired=vertical?Math.ceil(chars.length/(wide?5:8)):
       Math.max(cols&&!stage.peers?.length?3:mode==='Slam'&&chars.length>7?2:1,Math.round(Math.sqrt(total/100*height/width*.59)));
-    const ranges=LyricWords.partition(c,desired,chars);
+    const cap=mode==='Slam'?2.6:2.1;
+    const count=rowCount(stage,vertical,desired,total,width,height,gap,30,cap);
+    const ranges=LyricWords.partition(c,count,chars);
     let longest=0;
     for(const [first,end] of ranges){
       const groups=[];
@@ -5016,7 +5030,7 @@ function makeRenderer(canvas,ground,details){
       layout.rows.push({groups,width})
     }
     layout.vertical=vertical;layout.chars=chars;layout.longest=longest;layout.gap=gap;
-    layout.scale=Math.min(mode==='Slam'?2.6:2.1,(vertical?width:height)/(ranges.length*gap),
+    layout.scale=Math.min(cap,(vertical?width:height)/(ranges.length*gap),
       (vertical?height:width)/(longest+30));
     return layout
   }
@@ -5356,7 +5370,7 @@ function makeRenderer(canvas,ground,details){
   }
   function typographyFrame(score,c,index,time,o,stage){
     let l=textLayout;
-    if(!l||l.c!==c||l.score!==score||l.view!==score.themePlan||l.revision!==fontRevision||
+    if(!l||l.c!==c||l.score!==score||l.view!==score.themePlan||l.revision!==fontRevision||l.widePreview!==widePreview(stage)||
        l.art!==score.colors||l.cover!==o.cover||l.palette!==o.palette||l.request!==o.typography||
        l.look!==o.look||l.variant!==o.variant||l.prop!==o.prop||l.seed!==(o.seed??score.seed)||
        l.variety!==o.variety||l.randomness!==o.randomness){
@@ -5538,7 +5552,7 @@ function makeRenderer(canvas,ground,details){
     const op=c.op,a={...locked,motion,v},{flip,look,modern}=a;
     const typing=look==='Typewriter',pixel=look==='Pixel';
     const light=a.scene?.light??(look==='Atlas'||look==='Ink');
-    const layoutID=[i,op,look,a.variant,fontRevision,c.text].join('/');
+    const layoutID=[i,op,look,a.variant,fontRevision,widePreview(stage),c.text].join('/');
     if(!rest&&(layoutKey!==layoutID||layoutCue!==c)){
       lines=lettering(c,op,a,stage);layoutKey=layoutID;layoutCue=c
     }

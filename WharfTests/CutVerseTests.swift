@@ -495,6 +495,57 @@ struct CutVerseTests {
         #expect(failures as? [String] == [])
     }
 
+    @Test func landscapePreviewKeepsTheMainLyricReadableBetweenCaptions() async throws {
+        let track = TrackLyrics(contents: """
+        [00:00]｜潮風《しおかぜ》に｜白《しろ》い｜帆《ほ》がひらく
+        [00:00]<00:00>｜朝日《あさひ》<00:00.27>の<00:00.42>｜港《みなと》<00:00.60>を<00:00.76>｜小舟《こぶね》<00:01.03>が<00:01.17>｜渡《わた》<00:01.35>る<00:01.60>
+        [00:01.60]<00:01.60>｜群青《ぐんじょう》<00:02.10>の<00:02.30>｜水平線《すいへいせん》<00:02.90>の<00:03.10>｜向《む》<00:03.50>こうへ<00:04>
+        """, source: "Fixture")
+        let poster = CutVerseDocument(track: track, duration: 4, style: "Auto", visuals: .init(look: "Poster", motion: 0))
+        var enabled = poster
+        enabled.visuals.previewEarly = true
+        let base = try #require(poster.payload())
+        let on = try #require(enabled.payload(after: poster))
+        let (web, window) = try await previewSurface()
+        defer { window.isHidden = true }
+        web.frame.size = CGSize(width: 667, height: 375)
+        let failures = try await web.callAsyncJavaScript("""
+            await CutVerseRender.fonts;
+            const ctx=surface.getContext('2d'), {fillText}=ctx, marks=[], errors=[];
+            const clock={time:0,rate:0,calm:true,ink:[0,52,667,248]};
+            ctx.fillText=(s,x,y,...args)=>{
+                const m=ctx.getTransform(), p=m.transformPoint({x,y}), box=ctx.measureText(s);
+                const unit=surface.clientHeight/surface.height, scale=Math.hypot(m.a,m.b)*unit;
+                const size=parseFloat(ctx.font.match(/[\\d.]+px/)[0])*scale, tilt=Math.abs(m.b)*box.width/2;
+                if(ctx.globalAlpha>0)marks.push({s,size,ink:ctx.fillStyle,x:p.x*surface.clientWidth/surface.width,
+                    y:p.y*unit,half:box.width*scale/2,top:(p.y-m.d*box.actualBoundingBoxAscent-tilt)*unit,
+                    bottom:(p.y+m.d*box.actualBoundingBoxDescent+tilt)*unit});
+                fillText.call(ctx,s,x,y,...args)
+            };
+            // The captions share の and が with the larger main line.
+            const find=s=>marks.filter(g=>g.s.includes(s)).sort((a,b)=>b.size-a.size)[0];
+            let marker;
+            try {
+                present(clock,base); marker=find('朝')?.ink;
+                marks.length=0; present(clock,on)
+            } finally {delete ctx.fillText}
+            const peer=find('潮'), preview=find('群'), note=find('ぐんじょう');
+            const main=[...'朝日の港を小舟が渡る'].map(find), ruby=['あさひ','みなと','こぶね','わた'].map(find);
+            const line=[...main,...ruby];
+            if(![peer,preview,note,...line].every(Boolean))return [`missing ink: ${marks.map(g=>g.s)}`];
+            const size=Math.min(...main.map(g=>g.size)), ys=main.map(g=>g.y);
+            if(Math.abs(preview.size-20)>.25||size<30||size<1.45*preview.size||ruby[0].size<11)
+                errors.push(`main ${size}, ruby ${ruby[0].size}, preview ${preview.size}`);
+            if(!marker||main[0].ink!==marker||main[1].ink!==marker||main[3].ink===marker)errors.push('word accent');
+            if(Math.max(...ys)-Math.min(...ys)>1.5*size||main.some((g,i)=>i&&g.x<=main[i-1].x))errors.push('wrapped lyric');
+            const top=Math.max(0,peer.bottom), bottom=Math.min(surface.clientHeight,note.top);
+            for(const g of line)if(g.x<g.half||g.x+g.half>surface.clientWidth||g.top<top||g.bottom>bottom)
+                errors.push(`${g.s} outside main lane: ${g.x}, ${g.top}–${g.bottom} in ${top}–${bottom}`);
+            return errors
+            """, arguments: ["base": base, "on": on], in: nil, contentWorld: .page)
+        #expect(failures as? [String] == [])
+    }
+
     @Test func playerUsesTimedLinesAndKeepsMarkupAsData() async throws {
         let source = "[00:00.00]Start\n[00:02.00]🪩 </script>\n[00:04.00]\n[00:06.00]終了"
         let track = TrackLyrics(contents: source, source: "Lyrics file")
