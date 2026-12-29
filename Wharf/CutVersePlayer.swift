@@ -163,6 +163,10 @@ struct CutVersePlayer: View {
     @State private var measuredDeck: CGSize = .zero
     @State private var transportHeight: CGFloat = 0
 
+    private var controlFade: Animation? {
+        reduced ? nil : .easeInOut(duration: 0.2)
+    }
+
     private var failureDetail: Text {
         fromNowPlaying ? Text("Close the visualizer to return to Now Playing.")
                        : Text("Close the visualizer to return to Karaoke.")
@@ -418,7 +422,7 @@ struct CutVersePlayer: View {
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 guard !separate, !interrupted, !failed, !voiceOver, !UIAccessibility.isSwitchControlRunning else { return }
-                                withAnimation(reduced ? nil : .easeInOut(duration: 0.2)) { hidden.toggle() }
+                                withAnimation(controlFade) { hidden.toggle() }
                             }
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(failed ? Text("Visualizer unavailable. \(failureDetail)") : label)
@@ -439,6 +443,9 @@ struct CutVersePlayer: View {
                 }
 
             }
+            // Only animate a forced reveal/return, never each retry or time tick.
+            // The film and lyrics remain mounted and keep their reserved space.
+            .animation(controlFade, value: hidden && interrupted)
         }
         .task(id: playback.itemID) {
             let id = playback.itemID
@@ -690,6 +697,12 @@ struct CutVerseSurface: UIViewRepresentable {
         web.isUserInteractionEnabled = false
         web.scrollView.isScrollEnabled = false
         web.scrollView.contentInsetAdjustmentBehavior = .never
+        // This is a fixed canvas, not scrolling content. Only our control
+        // gradients should dim it; system edge blur can cover the held lyric.
+        web.scrollView.topEdgeEffect.isHidden = true
+        web.scrollView.bottomEdgeEffect.isHidden = true
+        web.scrollView.leftEdgeEffect.isHidden = true
+        web.scrollView.rightEdgeEffect.isHidden = true
         web.navigationDelegate = context.coordinator
         context.coordinator.latest = self
         guard let file = Bundle.main.url(forResource: "CutVerse", withExtension: "html") else {
