@@ -1,10 +1,142 @@
 // Transport adapted from Telisten (BSD 3-Clause, Copyright (c) 2026 Kitta Ltd).
 // See LICENSE-Telisten.
 import Foundation
+import Network
+import Synchronization
 import TelegramAPI
 import MTProtoClientKit
 import NIOMTProtoEncryption
 import TLCoding
+
+/// One automatic music export, never a change to the service's playback policy.
+/// Keep all verification and export reads in this task, not detached tasks.
+public enum TelegramMusicWiFi {
+    @TaskLocal static var current: MusicWiFiScope?
+    static var isActive: Bool { current != nil }
+
+    @MainActor public static func perform<T: Sendable>(_ operation: @MainActor () async throws -> T) async throws -> T {
+        guard !isActive else { throw TelegramError.network }
+        let scope = MusicWiFiScope()
+        return try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                let value = try await $current.withValue(scope) { try await operation() }
+                // Once an atomic publication won the race, a route change
+                // during connection teardown can't undo the on-disk copy.
+                if !scope.publishing {
+                    try Task.checkCancellation()
+                    guard scope.active else { throw TelegramError.network }
+                }
+                await scope.finish()
+                return value
+            } catch {
+                scope.cancel()
+                await scope.finish()
+                throw error
+            }
+        } onCancel: { scope.cancel() }
+    }
+
+    /// Call inside the rendition's exclusive commit, just before the final
+    /// synchronous store write. No networking or further awaits are allowed.
+    public static func beginPublication() throws {
+        guard let current else { throw TelegramError.network }
+        try current.beginPublication()
+    }
+
+    static func parameters() -> NWParameters {
+        let parameters = NWParameters.tcp
+        let privacy = NWParameters.PrivacyContext(description: "Music export")
+        privacy.disableLogging()
+        parameters.setPrivacyContext(privacy)
+        parameters.requiredInterfaceType = .wifi
+        parameters.prohibitedInterfaceTypes = [.cellular, .loopback, .wiredEthernet, .other]
+        parameters.prohibitExpensivePaths = true
+        parameters.prohibitConstrainedPaths = true
+        if #available(iOS 26, macOS 26, *) { parameters.allowUltraConstrainedPaths = false }
+        parameters.multipathServiceType = .disabled
+        parameters.serviceClass = .background
+        return parameters
+    }
+
+    static func connection(to endpoint: NWEndpoint) -> NWConnection {
+        NWConnection(to: endpoint, using: parameters())
+    }
+
+    static func allows(status: NWPath.Status?, wifi: Bool, cellular: Bool, expensive: Bool,
+                       constrained: Bool, ultraConstrained: Bool = false) -> Bool {
+        status == .satisfied && wifi && !cellular && !expensive && !constrained && !ultraConstrained
+    }
+}
+
+/// Owned by the task, not the reusable connection pool. Also seals inherited
+/// task-local values if a child outlives its export. Never call Network under the lock.
+final class MusicWiFiScope: Sendable {
+    private struct State: Sendable {
+        var active = true
+        var finishing = false
+        var publishing = false
+        var login: UUID?
+        var wires: [Int32: MusicWiFiWire] = [:]
+        var verified: Set<Int32> = []
+    }
+    private let state = Mutex(State())
+    var active: Bool { state.withLock { $0.active } }
+    var acceptingRequests: Bool { state.withLock { $0.active && !$0.finishing } }
+    var publishing: Bool { state.withLock { $0.publishing } }
+
+    func beginPublication() throws {
+        try state.withLock { value in
+            try Task.checkCancellation()
+            guard value.active, !value.finishing else { throw TelegramError.network }
+            value.finishing = true
+            value.publishing = true
+        }
+    }
+
+    func verifiedWire(_ dc: Int32, login: UUID) throws -> MusicWiFiWire? {
+        try state.withLock { value in
+            guard value.active, !value.finishing, value.login == nil || value.login == login else { throw TelegramError.network }
+            value.login = login
+            guard let wire = value.wires[dc] else { return nil }
+            guard value.verified.contains(dc) else { throw TelegramError.network }
+            return wire
+        }
+    }
+
+    func register(_ wire: MusicWiFiWire, dc: Int32) throws {
+        try state.withLock { value in
+            guard value.active, !value.finishing, value.wires[dc] == nil else { throw TelegramError.network }
+            value.wires[dc] = wire
+        }
+    }
+
+    func markVerified(_ dc: Int32) throws {
+        try state.withLock { value in
+            guard value.active, !value.finishing else { throw TelegramError.network }
+            value.verified.insert(dc)
+        }
+    }
+
+    func cancel(ifUsing dc: Int32? = nil) {
+        let wires = state.withLock { value -> [MusicWiFiWire] in
+            guard value.active, dc.map({ value.wires[$0] != nil }) ?? true else { return [] }
+            value.active = false
+            return Array(value.wires.values)
+        }
+        for wire in wires { wire.abort() }
+    }
+
+    func finish() async {
+        let wires = state.withLock { value in
+            value.finishing = true
+            return Array(value.wires.values)
+        }
+        for wire in wires where active { await wire.prepareDisconnect() }
+        state.withLock { $0.active = false; $0.wires.removeAll() }
+        for wire in wires { await wire.disconnect() }
+    }
+}
 
 public actor TelegramService {
     static let layer: Int32 = 225
@@ -75,10 +207,15 @@ public actor TelegramService {
                                        peerID: peer.id, messageID: messageID, session: chatLists.session))
     }
 
+    // A login change must also terminate an in-flight automatic read.
+    private weak var musicWiFi: MusicWiFiScope?
     let keychain: SessionKeychain
     var credentials: TelegramAPICredentials?
     var state: SessionKeychain.Snapshot {
-        didSet { if oldValue.account?.userID != state.account?.userID { invalidateChatLists(); invalidateMusic() } }
+        didSet {
+            if oldValue.primaryDC != state.primaryDC { musicWiFi?.cancel() }
+            if oldValue.account?.userID != state.account?.userID { invalidateChatLists(); invalidateMusic() }
+        }
     }
     var generation: UInt64 = 0 {
         didSet { if oldValue != generation { invalidateChatLists(); invalidateMusic() } }
@@ -106,6 +243,7 @@ public actor TelegramService {
     var chatLists = ChatListCache()
 
     private func invalidateChatLists() {
+        musicWiFi?.cancel()
         chatLists.cancelRequests()
         chatLists = ChatListCache()
         chatCache.removeAll()
@@ -136,7 +274,14 @@ public actor TelegramService {
     public func restoreSession() async throws -> TelegramAccount {
         try await perform {
             let epoch = self.generation
-            guard self.state.account != nil else { throw TelegramError.notSignedIn }
+            guard let current = self.state.account else { throw TelegramError.notSignedIn }
+            if let scope = TelegramMusicWiFi.current {
+                // Every new Wi-Fi wire verifies inputUserSelf before use. Do
+                // not replace or persist the regular account in this scope.
+                let owner = UploadOwner(accountID: current.userID, generation: epoch)
+                _ = try await self.musicAPI(self.state.primaryDC, owner: owner, scope: scope)
+                return current
+            }
             let api = try await self.primary()
             let users = try await api.users.getUsers(id: [.inputUserSelf(TL.InputUserSelf())])
             try self.check(epoch)
@@ -166,6 +311,7 @@ public actor TelegramService {
         do {
             let result = try await operation()
             if checkAfter { try check(epoch) }
+            if TelegramMusicWiFi.current?.active == false { throw TelegramError.network }
             return result
         } catch {
             // Even a failed await can resume under another account. Never
@@ -174,7 +320,15 @@ public actor TelegramService {
                 throw TelegramUploadFailure.accountNotVerified
             }
             let mapped = TelegramError.map(error)
-            if mapped as? TelegramError == .notSignedIn, epoch == generation {
+            if let scope = TelegramMusicWiFi.current {
+                scope.cancel()
+                // A rejected secondary session isn't evidence of a playback
+                // logout. Don't signal one to the app or clear the Keychain.
+                if mapped as? TelegramError == .notSignedIn || (error as? MTProtoRPCError)?.code == 401 {
+                    throw TelegramError.network
+                }
+                if mapped as? TelegramError != .protectedContent { try Task.checkCancellation() }
+            } else if mapped as? TelegramError == .notSignedIn, epoch == generation {
                 try? await forgetSession(revoked: true)
             }
             throw mapped
@@ -207,6 +361,9 @@ public actor TelegramService {
     }
 
     func primary(uploadOwner: UploadOwner? = nil) async throws -> TLClient {
+        if let scope = TelegramMusicWiFi.current {
+            return try await musicAPI(state.primaryDC, owner: uploadOwner, scope: scope)
+        }
         if let uploadOwner { try checkUpload(uploadOwner) }
         guard state.account != nil else { throw TelegramError.notSignedIn }
         let epoch = generation
@@ -217,6 +374,8 @@ public actor TelegramService {
     }
 
     func connection(_ dc: Int32, uploadOwner: UploadOwner? = nil) async throws -> Connection {
+        // No direct login or pooled transport from an automatic export.
+        guard !TelegramMusicWiFi.isActive else { throw TelegramError.network }
         if let uploadOwner { try checkUpload(uploadOwner) }
         if let cached = connections[dc] { return cached }
         if let pending = connecting[dc] { return try await pending.value }
@@ -286,7 +445,54 @@ public actor TelegramService {
         }
     }
 
+    /// Resume only a DC that this exact login already uses. No pooled RPC,
+    /// auth export/import, endpoint retry, or persistence from the Wi-Fi wire.
+    private func musicAPI(_ dc: Int32, owner: UploadOwner?, scope: MusicWiFiScope) async throws -> TLClient {
+        guard let owner else { throw TelegramError.network }
+        try checkUpload(owner)
+        if let other = musicWiFi, other !== scope, other.active { throw TelegramError.network }
+        guard connections[dc] != nil, dc == state.primaryDC || authorized.contains(dc) else { throw TelegramError.network }
+        let login = chatLists.session
+        if let wire = try scope.verifiedWire(dc, login: login) { return TLClient(transport: wire) }
+
+        let snapshot = keychain.snapshot()
+        guard snapshot.account?.userID == owner.accountID, snapshot.primaryDC == state.primaryDC,
+              let resume = keychain.session(dc), resume.expiresAt == 0,
+              let apiID = credentials?.apiID, let seed = Self.seeds[dc],
+              let rsa = RSAPublicKey(modulusHex: Self.rsaModuli[0], publicExponentHex: "010001") else {
+            throw TelegramError.network
+        }
+        let endpoint = endpoints[dc]?.first ?? seed
+        guard let address = IPv4Address(endpoint.host), !address.isLoopback,
+              let number = UInt16(exactly: endpoint.port), number > 0,
+              let port = NWEndpoint.Port(rawValue: number) else { throw TelegramError.network }
+        let wire = try MusicWiFiWire(address: address, port: port, scope: scope,
+            configuration: MTProtoClientConfiguration(rsaPublicKey: rsa, dcID: dc, resumeSession: resume,
+                pingInterval: nil, requestTimeout: .seconds(30), connectTimeout: .seconds(15)))
+        musicWiFi = scope
+        try scope.register(wire, dc: dc)
+        try await wire.open()
+        try checkUpload(owner)
+
+        // Verify this DC's own user *before* sending any peer, message or
+        // document reference. Never adopt the result as a different account.
+        let api = TLClient(transport: wire)
+        let language = Locale.current.language.languageCode?.identifier ?? "en"
+        let users = try await api.invoke(TL.InvokeWithLayer(layer: Self.layer, query: TL.InitConnection(
+            apiId: apiID, deviceModel: "Wharf", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            appVersion: "1.0", systemLangCode: language, langPack: "", langCode: language,
+            query: TL.Users.GetUsers(id: [.inputUserSelf(TL.InputUserSelf())]))))
+        try checkUpload(owner)
+        guard login == chatLists.session, users.count == 1, case let .user(user) = users[0],
+              user.self_, !user.min, !user.deleted, user.id == owner.accountID else { throw TelegramError.network }
+        try scope.markVerified(dc)
+        return api
+    }
+
     func fileConnection(_ dc: Int32, owner: UploadOwner? = nil) async throws -> TLClient {
+        if let scope = TelegramMusicWiFi.current {
+            return try await musicAPI(dc, owner: owner, scope: scope)
+        }
         let epoch = generation
         let target = try await connection(dc, uploadOwner: owner)
         if let owner { try checkUpload(owner) }
@@ -304,6 +510,8 @@ public actor TelegramService {
     }
 
     func invalidateConnection(_ dc: Int32) async {
+        guard !TelegramMusicWiFi.isActive else { return }
+        musicWiFi?.cancel(ifUsing: dc)
         let old = connections.removeValue(forKey: dc)
         authorized.remove(dc)
         try? await old?.disconnect()
@@ -319,6 +527,7 @@ public actor TelegramService {
     /// Removes this connection's session locally even if Telegram is offline.
     /// Throws if Keychain deletion failed; callers must not show sign-out success.
     public func logOut() async throws {
+        guard !TelegramMusicWiFi.isActive else { throw TelegramError.network }
         if state.account != nil, let api = try? await primary() { _ = try? await api.auth.logOut() }
         try await forgetSession()
     }

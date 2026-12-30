@@ -12,6 +12,7 @@ struct OfflinePlaybackStoreTests {
         let revision = String(repeating: "a", count: 64)
         var now = Date(timeIntervalSince1970: 1_000)
         var free: Int64? = 1_000
+        var onCapacityCheck: (@MainActor () -> Void)?
         var root: URL { directory.appendingPathComponent("OfflinePlayback", isDirectory: true) }
 
         init() throws {
@@ -22,7 +23,10 @@ struct OfflinePlaybackStoreTests {
         }
 
         func store() -> OfflinePlaybackStore {
-            OfflinePlaybackStore(root: root, defaults: defaults, clock: { self.now }, capacity: { _ in self.free })
+            OfflinePlaybackStore(root: root, defaults: defaults, clock: { self.now }, capacity: { _ in
+                self.onCapacityCheck?()
+                return self.free
+            })
         }
 
         func begin(_ store: OfflinePlaybackStore, _ scope: String, _ bytes: Int64?, name: String = "same.m4a") throws -> OfflinePlaybackReservation {
@@ -37,10 +41,208 @@ struct OfflinePlaybackStoreTests {
             return try store.finish(reservation.id, verifiedBytes: Int64(count))
         }
 
+        func telegramStage(_ store: OfflinePlaybackStore, _ scope: String, _ bytes: Int64 = 4,
+                           automatic: Bool = true) throws -> OfflinePlaybackReservation {
+            try store.begin(name: "Song.m4a", mediaKind: .audio, scope: PlayedMusicPolicy.scopePrefix + scope,
+                            revision: String(repeating: "b", count: 64), expectedBytes: bytes,
+                            stageExtension: "m4a", automaticTelegram: automatic)
+        }
+
+        func publish(_ store: OfflinePlaybackStore, _ stage: OfflinePlaybackReservation) throws -> OfflinePlaybackEntry {
+            now += 1
+            try Data(repeating: 31, count: Int(stage.allowance)).write(to: stage.file)
+            return try store.finish(stage.id, verifiedBytes: stage.allowance, contentDigest: revision)
+        }
+
         func cleanUp() {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
+    }
+
+    @Test func automaticPreferencePersistsIndependentlyOfExistingLimitAndSavedCopies() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        f.defaults.set(0, forKey: "offlinePlaybackCacheLimitBytes") // Upgrade with the whole cache Off.
+        let store = f.store()
+        #expect(store.limitBytes == 0)
+        #expect(store.automaticallyCacheTelegramMusic)
+        let initial = store.automaticGeneration
+        let captures = store.captureGeneration
+        store.setAutomaticallyCacheTelegramMusic(true)
+        #expect(store.automaticGeneration == initial)
+        store.setAutomaticallyCacheTelegramMusic(false)
+        let disabled = store.automaticGeneration
+        #expect(disabled != initial)
+        #expect(store.captureGeneration == captures)
+        let reopened = f.store()
+        #expect(!reopened.automaticallyCacheTelegramMusic)
+        reopened.setAutomaticallyCacheTelegramMusic(true)
+        #expect(reopened.limitBytes == 0)
+        #expect(throws: OfflinePlaybackStoreError.disabled) { try f.telegramStage(reopened, "off") }
+        reopened.setLimit(12)
+        let saved = try f.publish(reopened, f.telegramStage(reopened, "saved"))
+        let manual = try f.telegramStage(reopened, "manual", automatic: false)
+        reopened.setAutomaticallyCacheTelegramMusic(false)
+        #expect(reopened.isAdmitted(manual.id))
+        let explicit = try f.publish(reopened, manual)
+        #expect(!explicit.isAutomaticTelegram)
+        #expect(throws: OfflinePlaybackStoreError.disabled) { try f.telegramStage(reopened, "blocked") }
+        let cold = f.store()
+        #expect(!cold.automaticallyCacheTelegramMusic)
+        #expect(cold.limitBytes == 12)
+        #expect(cold.entries == [explicit, saved])
+        #expect(cold.entries.last?.isAutomaticTelegram == true)
+    }
+
+    @Test func clearDuringAutomaticCapacityCheckFencesThePendingReservation() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        f.onCapacityCheck = { [weak store] in store?.clear() }
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try f.telegramStage(store, "stale") }
+        #expect(!store.hasAdmittedWriter && !store.pendingRemoval)
+    }
+
+    @Test func automaticAdmissionProtectsLegacyDeliberateAndPinnedCopies() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let original = f.store()
+        original.setLimit(12)
+        let legacy = try f.publish(original, f.telegramStage(original, "legacy"))
+        let index = f.root.appending(path: "entries/\(legacy.id.uuidString)/entry.json")
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: index))
+        var fields = try #require(json as? [String: Any])
+        let marker = fields.removeValue(forKey: "automaticTelegram") as? Bool
+        #expect(marker == true)
+        try JSONSerialization.data(withJSONObject: fields).write(to: index)
+        let store = f.store()
+        let restored = try #require(store.entries.first)
+        #expect(restored.id == legacy.id && !restored.isAutomaticTelegram)
+        let manual = try f.publish(store, f.telegramStage(store, "manual", automatic: false))
+        // Provisional capture revisions must not supersede an intentional save even below the cap.
+        #expect(throws: OfflinePlaybackStoreError.duplicate) { try f.telegramStage(store, "manual") }
+        let auto = try f.publish(store, f.telegramStage(store, "auto"))
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try f.telegramStage(store, "large", 5) }
+        let lease = try store.acquire(auto.id)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try f.telegramStage(store, "pinned") }
+        #expect(!store.hasAdmittedWriter)
+        #expect(store.entries == [auto, manual, restored])
+        #expect(try Data(contentsOf: lease.validatedURL()).count == 4)
+        lease.release()
+        let replacement = try f.publish(store, f.telegramStage(store, "replacement"))
+        #expect(f.store().entries == [replacement, manual, restored])
+    }
+
+    @Test func publicationReplansAutomaticLRUAndNormalTrimsPreferAutomaticCopies() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(12)
+        let old = try f.save(store, "deliberate", 4)
+        let first = try f.publish(store, f.telegramStage(store, "first"))
+        let second = try f.publish(store, f.telegramStage(store, "second"))
+        let incoming = try f.telegramStage(store, "third")
+        f.now += 1
+        store.markPlayed(first.id)
+        #expect(store.entries.map(\.id) == [first.id, second.id, old.id])
+        let third = try f.publish(store, incoming)
+        #expect(store.entries.map(\.id) == [third.id, first.id, old.id])
+        let deliberate = try f.save(store, "another", 4)
+        #expect(store.entries == [deliberate, third, old])
+        store.setLimit(8)
+        #expect(f.store().entries == [deliberate, old])
+    }
+
+    @Test func latePinOrPromotionDeniesAutomaticPublicationWithoutPartialEviction() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(12)
+        let saved = try f.save(store, "saved", 4)
+        let auto = try f.publish(store, f.telegramStage(store, "auto"))
+        let other = try f.publish(store, f.telegramStage(store, "other"))
+        let first = try f.telegramStage(store, "first", 8)
+        let lease = try store.acquire(auto.id)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try f.publish(store, first) }
+        #expect(store.entries == [other, auto, saved])
+        #expect(!FileManager.default.fileExists(atPath: first.directory.path))
+        lease.release()
+        let second = try f.telegramStage(store, "second", 8)
+        let playing = try store.acquire(auto.id)
+        try store.promoteTelegramCopy(auto.id)
+        try store.promoteTelegramCopy(auto.id)
+        #expect(try playing.validatedURL() == playing.url)
+        playing.release() // The promotion alone must now protect the entry.
+        let promoted = try #require(store.entries.first { $0.id == auto.id })
+        #expect(!promoted.isAutomaticTelegram && promoted.hasSamePayload(as: auto))
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try f.publish(store, second) }
+        #expect(store.usedBytes == 12)
+        #expect(!store.pendingRemoval && !store.loadFailed)
+        let cold = f.store()
+        #expect(cold.entries == [other, promoted, saved])
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try f.telegramStage(cold, "large", 5) }
+        cold.remove(auto.id)
+        #expect(throws: OfflinePlaybackStoreError.notCached) { try cold.promoteTelegramCopy(auto.id) }
+    }
+
+    @Test func deliberateClaimKeepsTheWriterAndPublishesWithoutTheAutomaticFlag() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        let ticket = try f.telegramStage(store, "shared")
+        let dispatched = ticket.dispatch.claimDispatch(cancel: {})
+        #expect(dispatched)
+        try Data([1, 2, 3, 4]).write(to: ticket.file)
+        store.reportWritten(4, for: ticket.id)
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try store.claimTelegramWriter(UUID()) }
+        try store.claimTelegramWriter(ticket.id)
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try store.claimTelegramWriter(ticket.id) }
+        store.setAutomaticallyCacheTelegramMusic(false)
+        #expect(store.isAdmitted(ticket.id))
+        #expect(ticket.dispatch.allowsWorkerDispatch)
+        let result = try store.finish(ticket.id, verifiedBytes: 4, contentDigest: f.revision)
+        #expect(!result.isAutomaticTelegram)
+        #expect(f.store().entries == [result])
+    }
+
+    enum AutomaticFence: CaseIterable, Sendable { case preference, clear, shrink, remove, disable }
+
+    @Test(arguments: AutomaticFence.allCases)
+    func staleAutomaticWorkCannotBeClaimedOrPublished(_ fence: AutomaticFence) throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(12)
+        let existing = try f.publish(store, f.telegramStage(store, "existing"))
+        let lease = try store.acquire(existing.id)
+        let generation = store.automaticGeneration
+        let ticket = try f.telegramStage(store, "pending")
+        let cancels = DispatchSemaphore(value: 0)
+        #expect(ticket.dispatch.claimDispatch { cancels.signal() })
+        switch fence {
+        case .preference:
+            store.setAutomaticallyCacheTelegramMusic(false)
+            store.setAutomaticallyCacheTelegramMusic(true)
+            #expect(store.automaticGeneration != generation)
+        case .clear: store.clear()
+        case .shrink: store.setLimit(10)
+        case .remove: store.remove(existing.id)
+        case .disable: store.setLimit(0)
+        }
+        store.setLimit(12)
+        if fence != .preference { #expect(store.automaticGeneration == generation) }
+        #expect(cancels.wait(timeout: .now()) == .success)
+        #expect(!store.isAdmitted(ticket.id))
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try store.claimTelegramWriter(ticket.id) }
+        #expect(throws: OfflinePlaybackStoreError.cancelled) { try f.publish(store, ticket) }
+        #expect(!FileManager.default.fileExists(atPath: ticket.directory.path))
+        #expect(try Data(contentsOf: lease.validatedURL()).count == 4)
+        let retained = fence == .preference || fence == .shrink
+        #expect(store.usedBytes == 4)
+        lease.release()
+        #expect(store.usedBytes == (retained ? 4 : 0))
+        #expect(f.store().entries == (retained ? [existing] : []))
     }
 
     @Test func clearFencesDispatchAndRejectsLateVerifiedPayload() throws {

@@ -430,6 +430,27 @@
     "Search by title or artist" : {
       "comment" : "Cached Music: search the tracks on this device."
     },
+    "Cache as You Play" : {
+      "comment" : "Music Cache switch for automatic caching during Telegram playback only."
+    },
+    "Wharf can cache Telegram songs as you play them. Any extra download for this uses Wi-Fi. Turning this off won’t clear cached songs." : {
+      "comment" : "Explanation below Cache as You Play. Wi-Fi applies only to extra data for automatic copies."
+    },
+    "Choose a limit to cache Telegram songs." : {
+      "comment" : "Shown in place of Cache as You Play while Music Cache Limit is Off."
+    },
+    "Wharf caches eligible Telegram songs you add to local playlists. Wharf or your device may remove cached songs to free up space. To keep a file, choose Download… in the original track’s menu." : {
+      "comment" : "Music Cache footer. Playlist caching is separate from playback caching. Match the Download… action title."
+    },
+    "This also cancels current and queued cache transfers." : {
+      "comment" : "Cache confirmation when a play-triggered transfer is active alongside queued playlist transfers."
+    },
+    "Play a song from Telegram. If Wharf can cache it, it’ll appear here for offline listening." : {
+      "comment" : "Empty Cached Music list when Cache as You Play is on."
+    },
+    "Add a Telegram track to a local playlist or choose Cache for Offline Playback in the track’s menu." : {
+      "comment" : "Empty Cached Music list when Cache as You Play is off but caching is available."
+    },
     "No Videos" : {
       "comment" : "Empty state when Videos was chosen by hand and the folder has no videos."
     },

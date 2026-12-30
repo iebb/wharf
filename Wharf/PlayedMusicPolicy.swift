@@ -6,8 +6,8 @@ import UIKit
 import WharfTelegram
 
 enum PlayedMusicPolicy {
-    /// Local playback, storage controls and deliberate saves do not opt in
-    /// to any automatic writer. The fixture pilot has its own library.
+    /// The fixture pilot has its own library. Production Telegram saves
+    /// share a separate, permission-checked exporter, not the WebDAV pilot.
     static var manualAvailable: Bool { !OfflinePlaybackPilot.enabled }
 
     /// Experimental WebDAV stream capture only. Keep out of distribution.
@@ -270,6 +270,7 @@ extension AppModel {
     }
 
     private func revokeTelegramMusic(_ id: UUID, matching prefix: String) {
+        automaticTelegramWriter?.revoke(id, matching: prefix)
         localPlaylists.musicCache.revoke(id, matching: prefix)
         if let stage = telegramMusicStage, stage.scope.hasPrefix(prefix) {
             offlinePlayback.cancel(stage.id)
@@ -282,6 +283,7 @@ extension AppModel {
     func invalidateCachedMusic(_ id: UUID) throws {
         // The connection may already have changed or be masked. Revoke by
         // ID, then prune unowned scopes rather than resolving the new login.
+        automaticTelegramWriter?.revoke(id)
         localPlaylists.musicCache.revoke(id)
         if musicCapture?.connection == id { musicCapture?.stop() }
         musicViewer?.revokeMusicOwner(id)

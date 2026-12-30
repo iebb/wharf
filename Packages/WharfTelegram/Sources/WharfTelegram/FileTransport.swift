@@ -1,8 +1,143 @@
 // Ranged transport adapted from Telisten (BSD-3-Clause). See LICENSE-Telisten.
 import Foundation
+import Network
+import Synchronization
 import CryptoKit
 import TelegramAPI
 import MTProtoClientKit
+
+/// TCP intermediate framing only. The pinned client actor owns all MTProto
+/// session processing. Never start it without an existing stored session.
+final class MusicWiFiWire: TLClientTransport {
+    private static let frameLimit = 4 << 20
+    private let socket: NWConnection
+    private let client: MTProtoClientConnection
+    private let scope: MusicWiFiScope
+    private let route = Mutex<NWPath?>(nil)
+
+    init(address: IPv4Address, port: NWEndpoint.Port, scope: MusicWiFiScope,
+         configuration: MTProtoClientConfiguration) throws {
+        guard configuration.resumeSession != nil else { throw TelegramError.network }
+        self.scope = scope
+        client = MTProtoClientConnection(configuration: configuration)
+        socket = TelegramMusicWiFi.connection(to: .hostPort(host: .ipv4(address), port: port))
+        socket.pathUpdateHandler = { [weak self] path in
+            guard let self, !self.accepts(path) else { return }
+            self.scope.cancel()
+        }
+        socket.viabilityUpdateHandler = { [weak self] viable in
+            if !viable { self?.scope.cancel() }
+        }
+        socket.stateUpdateHandler = { [weak self] state in self?.changed(state) }
+    }
+
+    private func accepts(_ path: NWPath?, starting: Bool = false) -> Bool {
+        guard let path, scope.active else { return false }
+        var ultra = false
+        if #available(iOS 26, macOS 26, *) { ultra = path.isUltraConstrained }
+        guard TelegramMusicWiFi.allows(status: path.status, wifi: path.usesInterfaceType(.wifi),
+                                       cellular: path.usesInterfaceType(.cellular), expensive: path.isExpensive,
+                                       constrained: path.isConstrained, ultraConstrained: ultra) else { return false }
+        return route.withLock { first in
+            if let first { return !starting && first == path }
+            if starting { first = path }
+            return true
+        }
+    }
+
+    private var usable: Bool { socket.state == .ready && accepts(socket.currentPath) }
+
+    func open() async throws {
+        try Task.checkCancellation()
+        guard scope.acceptingRequests else { throw TelegramError.network }
+        socket.start(queue: DispatchQueue(label: "WharfTelegram.MusicWiFi", qos: .utility))
+        try await client.waitUntilReady(timeout: .seconds(15))
+    }
+
+    private func changed(_ state: NWConnection.State) {
+        switch state {
+        case .setup, .preparing:
+            if route.withLock({ $0 != nil }) { scope.cancel() }
+        case .ready:
+            guard accepts(socket.currentPath, starting: true) else { return scope.cancel() }
+            write(Data(repeating: 0xee, count: 4))
+            Task { [self] in
+                guard usable else { return scope.cancel() }
+                await client.channelActive(write: { [weak self] payload in self?.writeFrame(payload) },
+                                           close: { [weak self] in self?.scope.cancel() })
+                receive()
+            }
+        case .waiting, .failed, .cancelled: scope.cancel()
+        @unknown default: scope.cancel()
+        }
+    }
+
+    func send(_ body: Data) async throws -> Data {
+        try Task.checkCancellation()
+        guard scope.acceptingRequests, usable else { throw TelegramError.network }
+        // The library may re-arm its request timeout during salt recovery.
+        // Keep an absolute bound, including that protocol-level processing.
+        let deadline = Task { [scope] in
+            try await Task.sleep(for: .seconds(35))
+            scope.cancel()
+        }
+        defer { deadline.cancel() }
+        // Deliver already received replies even on cancellation: the service
+        // fences positive restrictions for the matching login before failing.
+        return try await client.invoke(body)
+    }
+
+    private func writeFrame(_ payload: Data) {
+        guard (4...Self.frameLimit).contains(payload.count) else { return scope.cancel() }
+        var frame = withUnsafeBytes(of: UInt32(payload.count).littleEndian) { Data($0) }
+        frame.append(payload)
+        write(frame)
+    }
+
+    private func write(_ data: Data) {
+        guard usable else { return scope.cancel() }
+        socket.send(content: data, completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.scope.cancel() }
+        })
+    }
+
+    /// One exact read at a time: first the length, then the payload. Do not
+    /// read ahead or dispatch the next frame until the actor consumes this one.
+    private func receive(bodyLength: Int? = nil) {
+        guard usable else { return scope.cancel() }
+        let count = bodyLength ?? 4
+        socket.receive(minimumIncompleteLength: count, maximumLength: count) { [weak self] bytes, _, eof, error in
+            guard let self else { return }
+            guard error == nil, !eof, let bytes, bytes.count == count, self.usable else { return self.scope.cancel() }
+            if bodyLength == nil {
+                let word = bytes.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+                let length = Int(UInt32(littleEndian: word) & 0x7fff_ffff)
+                guard (4...Self.frameLimit).contains(length), length.isMultiple(of: 4) else { return self.scope.cancel() }
+                self.receive(bodyLength: length)
+            } else {
+                Task { [self] in
+                    await client.handleInbound(bytes)
+                    receive()
+                }
+            }
+        }
+    }
+
+    func abort() {
+        socket.forceCancel()
+        // waitUntilReady and invoke park continuations, not cancellable tasks.
+        Task { [client] in await client.channelInactive() }
+    }
+
+    func prepareDisconnect() async {
+        if usable { await client.prepareDisconnect() }
+    }
+
+    func disconnect() async {
+        socket.cancel()
+        await client.channelInactive()
+    }
+}
 
 extension TelegramService {
     /// Metadata-only check for a deliberate save, including the final check
@@ -40,6 +175,11 @@ extension TelegramService {
                      expectedAccountID: Int64? = nil, expectedAudioRevision: String? = nil,
                      rendition: TelegramAudioRendition? = nil) async throws -> Data {
         try await performRead(accountID: expectedAccountID ?? rendition?.accountID, media: id) { owner in
+            if TelegramMusicWiFi.isActive {
+                guard purpose == .export, expectedAccountID != nil, rendition?.canExport == true else {
+                    throw TelegramError.mediaUnavailable
+                }
+            }
             try self.checkRendition(rendition, for: id)
             guard offset >= 0, length >= 0, length <= 64 * 1024 * 1024 else { throw TelegramError.mediaUnavailable }
             var reference: MediaReference
@@ -67,7 +207,7 @@ extension TelegramService {
                 do {
                     bytes = try await self.fileChunk(reference.location, dc: reference.dc, offset: aligned,
                                                      owner: owner, rendition: rendition)
-                } catch let error as MTProtoRPCError where Self.expiredReference(error.message) && !refreshed {
+                } catch let error as MTProtoRPCError where !TelegramMusicWiFi.isActive && Self.expiredReference(error.message) && !refreshed {
                     try self.checkRendition(rendition, for: id)
                     if purpose == .export, let rendition {
                         reference = try await self.musicExportReference(id, owner: owner, expected: expectedAudioRevision, token: rendition)
@@ -84,7 +224,9 @@ extension TelegramService {
                 try self.checkRendition(rendition, for: id)
                 let start = Int(position - aligned)
                 // Fewer bytes than the file has is a failed read, not a missing file.
-                guard bytes.count > start else { throw TelegramError.telegram("FILE_READ_INCOMPLETE") }
+                guard bytes.count > start, !TelegramMusicWiFi.isActive || bytes.count >= min(524_288, Int(end - aligned)) else {
+                    throw TelegramError.telegram("FILE_READ_INCOMPLETE")
+                }
                 let amount = min(bytes.count - start, Int(end - position))
                 output.append(bytes.subdata(in: start..<(start + amount)))
                 position += Int64(amount)
@@ -117,6 +259,15 @@ extension TelegramService {
 
     func fileChunk(_ location: TL.InputFileLocationType, dc: Int32, offset: Int64,
                    owner: UploadOwner? = nil, rendition: TelegramAudioRendition? = nil) async throws -> Data {
+        if TelegramMusicWiFi.isActive {
+            // One attempt on the document's own DC. No migration, reconnect,
+            // or invalidation of the ordinary playback channel on failure.
+            guard let owner, let rendition, rendition.isCurrent, rendition.canExport else { throw CancellationError() }
+            let api = try await fileConnection(dc, owner: owner)
+            try checkUpload(owner)
+            guard rendition.isCurrent else { throw CancellationError() }
+            return try await Self.getFile(location, using: api, offset: offset, limit: 524_288)
+        }
         var activeDC = dc
         var migrations = 0
         for attempt in 0..<4 {
@@ -154,7 +305,7 @@ extension TelegramService {
     /// Music browsing is cache-only for message/file references. A missing or
     /// expired reference is a placeholder, not a reason to refresh the message.
     public func musicArtwork(_ id: TelegramMediaID, matching tokenID: UUID, account: Int64, allowsRemote: Bool) async throws -> Data? {
-        guard credentials != nil, account > 0, state.account?.userID == account,
+        guard !TelegramMusicWiFi.isActive, credentials != nil, account > 0, state.account?.userID == account,
               let audio = mediaCache[id]?.item.audio, let key = audio.artworkKey,
               let token = audio.rendition, token.id == tokenID, token.accountID == account else { return nil }
         return try await loadMusicArtwork(id, matching: key, allowsRemote: allowsRemote) { location, dc, limit in
@@ -273,6 +424,7 @@ extension TelegramService {
     /// in flight its outcome may be unknown, and no automatic resend is made.
     public func upload(_ fileURL: URL, fileName: String, mimeType: String, to folder: TelegramFolder,
                        expectedAccountID: Int64, progress: @Sendable (TelegramUploadProgress) -> Void) async throws -> TelegramMediaItem {
+        guard !TelegramMusicWiFi.isActive else { throw TelegramUploadFailure.accountNotVerified }
         let owner = UploadOwner(accountID: expectedAccountID, generation: generation)
         var dispatched = false
         var rejection: MTProtoRPCError?

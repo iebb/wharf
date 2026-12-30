@@ -24,7 +24,15 @@ import WharfTelegram
     func start(_ song: TelegramMusicSave, in model: AppModel, protected: @escaping @MainActor () -> Void) {
         guard job == nil, song.isCurrent(in: model) else { return }
         reset()
-        guard !song.isCached(in: model) else { return }
+        do {
+            if try song.keepCachedCopy(in: model) {
+                AccessibilityNotification.Announcement(String(localized: "Ready to Play Offline")).post()
+                return
+            }
+        } catch {
+            fail(error, in: model, bytes: song.file.size)
+            return
+        }
         guard model.offlinePlayback.limitBytes > 0 else { fail(OfflinePlaybackStoreError.disabled, in: model); return }
         guard !model.offline else { fail(TelegramError.network, in: model); return }
         let id = UUID()

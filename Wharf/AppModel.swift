@@ -624,7 +624,8 @@ final class AppModel: ObservableObject {
     private(set) var musicOwnerRestoreDeferred = false
     lazy var musicOwners = MusicCacheOwners(parent: publishesSharedPlaces ? .cachesDirectory : support, revocations: support)
     weak var musicCapture: PlayedMusicCapture?
-    // The single admitted manual writer can be fenced even when no version
+    weak var automaticTelegramWriter: TelegramPlayCapture?
+    // The single admitted Telegram writer can be fenced even when no version
     // of this message has been published yet. Never persist the reservation.
     var telegramMusicStage: (id: UUID, scope: String)?
     weak var musicViewer: ViewerCenter?

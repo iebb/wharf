@@ -20,6 +20,10 @@ struct OfflinePlaybackEntry: Codable, Identifiable, Equatable, Sendable {
     // still be present after a crash, even with identical digests and dates.
     fileprivate(set) var supersededIDs: [UUID]?
     fileprivate(set) var musicInfo: CachedMusicInfo?
+    // Only a positive marker makes a copy disposable. Pre-upgrade indexes
+    // lack this field and must keep the same protection as deliberate saves.
+    fileprivate(set) var automaticTelegram: Bool?
+    var isAutomaticTelegram: Bool { automaticTelegram == true }
 
     fileprivate var isCachedMusic: Bool { mediaKind == .audio && scope.hasPrefix(PlayedMusicPolicy.scopePrefix) }
 
@@ -151,6 +155,9 @@ final class OfflinePlaybackStore {
     private(set) var entries: [OfflinePlaybackEntry] = []
     // Fence captures awaiting a reservation, independently of the active writer.
     private(set) var captureGeneration = UUID()
+    // This switch fences only play-triggered exports, not deliberate saves.
+    private(set) var automaticallyCacheTelegramMusic: Bool
+    private(set) var automaticGeneration = UUID()
     // Retained payload limit; usedBytes also includes the current stage's reported bytes.
     private(set) var limitBytes: Int64
     private(set) var loadFailed = false
@@ -187,6 +194,8 @@ final class OfflinePlaybackStore {
         let diskHeadroom: Int64
         let isCapture: Bool
         let onUnclaimedFence: ((UUID) -> Void)?
+        // A deliberate save can take ownership of the same live transfer.
+        var automaticGeneration: UUID?
         var admitted = true
         var written: Int64 = 0
         var progressInvalid = false
@@ -200,6 +209,7 @@ final class OfflinePlaybackStore {
 
     private static let maximumLimit: Int64 = 8_000_000_000
     private static let limitKey = "offlinePlaybackCacheLimitBytes"
+    private static let automaticKey = "automaticallyCacheTelegramMusic"
     private let root: URL
     private let ownedParent: URL?
     private let cachesAnchor: URL?
@@ -244,7 +254,16 @@ final class OfflinePlaybackStore {
         self.clock = clock
         self.capacity = capacity
         limitBytes = Self.clampedLimit((defaults.object(forKey: Self.limitKey) as? NSNumber)?.int64Value ?? Self.defaultLimit)
+        automaticallyCacheTelegramMusic = defaults.object(forKey: Self.automaticKey) as? Bool ?? true
         reconcile()
+    }
+
+    func setAutomaticallyCacheTelegramMusic(_ enabled: Bool) {
+        guard enabled != automaticallyCacheTelegramMusic else { return }
+        automaticallyCacheTelegramMusic = enabled
+        automaticGeneration = UUID()
+        if !enabled, active?.automaticGeneration != nil { fenceWriter() }
+        defaults.set(enabled, forKey: Self.automaticKey)
     }
 
     func setLimit(_ bytes: Int64) {
@@ -276,8 +295,12 @@ final class OfflinePlaybackStore {
         // requests. Don't discard other logins' jobs and retry handles too.
         if !afterLoginRevocation { captureGeneration = UUID() }
         let retired = entries.filter { ids.contains($0.id) }
+        if let writer = active {
+            let automatic = writer.automaticGeneration != nil
+            let removesCapture = (writer.isCapture || automatic) && retired.contains { $0.scope == writer.scope }
+            if removesCapture || (automatic && !afterLoginRevocation) { fenceWriter() }
+        }
         guard !retired.isEmpty || !ids.isDisjoint(with: deleting) else { return }
-        if let writer = active, writer.isCapture, retired.contains(where: { $0.scope == writer.scope }) { fenceWriter() }
         deleting.formUnion(retired.map(\.id))
         reconcile()
     }
@@ -292,7 +315,34 @@ final class OfflinePlaybackStore {
             && (try? regularSize(at: payload(in: directory, name: entry.name))) == entry.byteCount
     }
 
-    func isAdmitted(_ id: UUID) -> Bool { active?.reservation.id == id && active?.admitted == true }
+    func isAdmitted(_ id: UUID) -> Bool {
+        guard let writer = active, writer.reservation.id == id, writer.admitted else { return false }
+        guard let generation = writer.automaticGeneration else { return true }
+        return automaticallyCacheTelegramMusic && generation == automaticGeneration
+    }
+
+    /// The caller matched the exact recording. Transfer ownership without
+    /// reopening the stage or allowing a cancelled attempt to come back.
+    func claimTelegramWriter(_ id: UUID) throws {
+        guard isAdmitted(id), active?.automaticGeneration != nil else { throw OfflinePlaybackStoreError.cancelled }
+        active?.automaticGeneration = nil
+    }
+
+    /// A deliberate save of a completed automatic copy only changes the index.
+    /// Keep its identity, recency, companion and any live leases intact.
+    func promoteTelegramCopy(_ id: UUID) throws {
+        refresh(trim: false)
+        guard !loadFailed else { throw OfflinePlaybackStoreError.storageUnavailable }
+        guard let position = entries.firstIndex(where: { $0.id == id }) else { throw OfflinePlaybackStoreError.notCached }
+        var entry = entries[position]
+        guard entry.isAutomaticTelegram else { return }
+        entry.automaticTelegram = nil
+        guard let current = try snapshot(of: entry), let file = CachedMusicCompanionFile(in: entryDirectory(id)) else {
+            throw OfflinePlaybackStoreError.notCached
+        }
+        try file.replaceIndex(indexData(entry), replacing: current.index)
+        entries[position] = entry
+    }
 
     /// Fence immediately, but leave the stage alone until the worker is terminal.
     func cancel(_ id: UUID) {
@@ -323,11 +373,24 @@ final class OfflinePlaybackStore {
         active?.written = bytes
     }
 
+    // A capture's provisional revision isn't proof the old file is intact.
+    // But a Telegram scope already identifies a rendition: playback must not
+    // take the same-scope repair path and supersede a saved or pinned copy.
+    private func checkDuplicate(scope: String, revision: String?, automaticTelegram: Bool) throws {
+        guard automaticTelegram || revision != nil else { return }
+        if entries.contains(where: { $0.scope == scope && (automaticTelegram || $0.revision == revision) }) {
+            throw OfflinePlaybackStoreError.duplicate
+        }
+    }
+
     func begin(name: String, mediaKind: OfflinePlaybackMediaKind, scope: String, revision: String,
-               expectedBytes: Int64?, diskHeadroom: Int64 = 0, stageExtension: String? = nil, onUnclaimedFence: ((UUID) -> Void)? = nil) throws -> OfflinePlaybackReservation {
+               expectedBytes: Int64?, diskHeadroom: Int64 = 0, stageExtension: String? = nil,
+               onUnclaimedFence: ((UUID) -> Void)? = nil, automaticTelegram: Bool = false) throws -> OfflinePlaybackReservation {
         guard active == nil else { throw OfflinePlaybackStoreError.busy }
-        guard limitBytes > 0 else { throw OfflinePlaybackStoreError.disabled }
-        guard diskHeadroom >= 0,
+        guard limitBytes > 0, !automaticTelegram || automaticallyCacheTelegramMusic else { throw OfflinePlaybackStoreError.disabled }
+        let generation = automaticTelegram ? automaticGeneration : nil
+        let capture = captureGeneration
+        guard diskHeadroom >= 0, !automaticTelegram || (mediaKind == .audio && expectedBytes != nil),
               stageExtension.map({ ["flac", "m4a", "mp3"].contains($0) }) ?? true,
               Self.validName(name), Self.validScope(scope), Self.validRevision(revision),
               expectedBytes.map({ $0 > 0 }) ?? true else { throw OfflinePlaybackStoreError.invalidRequest }
@@ -338,16 +401,13 @@ final class OfflinePlaybackStore {
         guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
         // Do not fund staging from bytes that a failed limit trim has yet to reclaim.
         guard used <= limitBytes else { throw OfflinePlaybackStoreError.insufficientRoom }
-        // A capture's provisional revision isn't proof that the old file is intact.
-        if stageExtension == nil, entries.contains(where: { $0.scope == scope && $0.revision == revision }) {
-            throw OfflinePlaybackStoreError.duplicate
-        }
+        try checkDuplicate(scope: scope, revision: stageExtension == nil ? revision : nil, automaticTelegram: automaticTelegram)
         let allowance: Int64
         if let expectedBytes {
             // One known stage may sit alongside the retained cache. Its entire allowance
             // is bounded by the retained limit at admission and must fit on disk right now.
             // The plan only checks feasibility; no entry is retired until verified publication.
-            _ = try evictionPlan(used: used, incoming: expectedBytes, allowEviction: true)
+            _ = try evictionPlan(used: used, incoming: expectedBytes, allowEviction: true, automaticOnly: automaticTelegram)
             guard let free = capacity(staging), free >= diskHeadroom, expectedBytes <= free - diskHeadroom else { throw OfflinePlaybackStoreError.insufficientSpace }
             allowance = expectedBytes
         } else {
@@ -358,6 +418,10 @@ final class OfflinePlaybackStore {
             allowance = min(free, headroom)
         }
 
+        // No active writer existed for a fence during the capacity check.
+        if let generation, generation != automaticGeneration || capture != captureGeneration || !automaticallyCacheTelegramMusic {
+            throw OfflinePlaybackStoreError.cancelled
+        }
         let id = UUID()
         let directory = stageDirectory(id)
         let reservation = OfflinePlaybackReservation(id: id, directory: directory,
@@ -380,14 +444,15 @@ final class OfflinePlaybackStore {
         }
         active = Writer(reservation: reservation, stageIdentity: stageIdentity, name: name, mediaKind: mediaKind,
                         scope: scope, revision: revision, expectedBytes: expectedBytes,
-                        diskHeadroom: diskHeadroom, isCapture: stageExtension != nil, onUnclaimedFence: onUnclaimedFence)
+                        diskHeadroom: diskHeadroom, isCapture: stageExtension != nil, onUnclaimedFence: onUnclaimedFence,
+                        automaticGeneration: generation)
         return reservation
     }
 
     /// Descriptor handoff only. A bridge call cannot choose a destination or
     /// reopen an untrusted path, and an existing file is never overwritten.
     func openCaptureFile(_ reservation: OfflinePlaybackReservation) throws -> Int32 {
-        guard let writer = active, writer.admitted, writer.reservation.id == reservation.id,
+        guard let writer = active, isAdmitted(reservation.id),
               writer.reservation.file == reservation.file else { throw OfflinePlaybackStoreError.cancelled }
         try requireLayout()
         let dir = Darwin.open(writer.reservation.directory.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)
@@ -407,7 +472,7 @@ final class OfflinePlaybackStore {
                 musicInfo: CachedMusicInfo? = nil, companion: CachedMusicCompanion? = nil) throws -> OfflinePlaybackEntry {
         guard let writer = active, writer.reservation.id == id else { throw OfflinePlaybackStoreError.cancelled }
         defer { abort(id) } // No-op once the reservation has been consumed by publication.
-        guard writer.admitted else { throw OfflinePlaybackStoreError.cancelled }
+        guard isAdmitted(id) else { throw OfflinePlaybackStoreError.cancelled }
         guard verifiedBytes > 0, verifiedBytes <= writer.reservation.allowance,
               verifiedBytes >= writer.written,
               writer.expectedBytes.map({ $0 == verifiedBytes }) ?? true else {
@@ -434,9 +499,9 @@ final class OfflinePlaybackStore {
             refresh(trim: false)
             guard !loadFailed, let used = completedBytes else { throw OfflinePlaybackStoreError.storageUnavailable }
             guard isAdmitted(id) else { throw OfflinePlaybackStoreError.cancelled }
-            if contentDigest == nil, entries.contains(where: { $0.scope == writer.scope && $0.revision == revision }) {
-                throw OfflinePlaybackStoreError.duplicate
-            }
+            if active?.automaticGeneration != nil { entry.automaticTelegram = true }
+            try checkDuplicate(scope: writer.scope, revision: contentDigest == nil ? revision : nil,
+                               automaticTelegram: entry.isAutomaticTelegram)
             guard let stage = try node(at: source), stage.isPrivateDirectory, stage.identity == writer.stageIdentity,
                   try regularSize(at: writer.reservation.file) == verifiedBytes,
                   try children(of: source).map(\.lastPathComponent) == [writer.reservation.file.lastPathComponent] else {
@@ -444,7 +509,8 @@ final class OfflinePlaybackStore {
             }
             let prior = contentDigest == nil ? [] : entries.filter { $0.scope == writer.scope }
             victims = try evictionPlan(used: used, incoming: verifiedBytes,
-                                       allowEviction: writer.expectedBytes != nil, replacing: prior)
+                                       allowEviction: writer.expectedBytes != nil, automaticOnly: entry.isAutomaticTelegram,
+                                       replacing: prior)
             if !prior.isEmpty { entry.supersededIDs = prior.map(\.id) }
             retainedBytes = victims.reduce(used) { $0 - retainedSize(of: $1) } + verifiedBytes
             try moveExclusively(writer.reservation.file, to: payload(in: source, name: writer.name))
@@ -699,17 +765,28 @@ final class OfflinePlaybackStore {
 
     private func sortEntries() { entries.sort(by: Self.moreRecent) }
 
+    /// Preserve recency order in the library, but spend automatic copies first
+    /// within each eviction pass. The caller handles pins and pending removals.
+    private static func evictionOrder(_ recentFirst: [OfflinePlaybackEntry], automaticOnly: Bool = false) -> [OfflinePlaybackEntry] {
+        let oldestFirst = recentFirst.reversed()
+        var candidates = oldestFirst.filter(\.isAutomaticTelegram)
+        if !automaticOnly { candidates.append(contentsOf: oldestFirst.lazy.filter { !$0.isAutomaticTelegram }) }
+        return candidates
+    }
+
     /// Retire prior captures first, even below the cap. A pin may lose its index
     /// but not its payload, so neither it nor pending removals can fund a fill.
-    private func evictionPlan(used: Int64, incoming: Int64, allowEviction: Bool,
+    private func evictionPlan(used: Int64, incoming: Int64, allowEviction: Bool, automaticOnly: Bool = false,
                               replacing prior: [OfflinePlaybackEntry] = [], limit: Int64? = nil) throws -> [OfflinePlaybackEntry] {
         let availableForOld = (limit ?? limitBytes) - incoming
         var remaining = used
         var victims = prior
         for entry in prior where !isPinned(entry.id) { remaining -= retainedSize(of: entry) }
-        if allowEviction {
+        if allowEviction && remaining > availableForOld {
             let replaced = Set(prior.map(\.id))
-            for entry in entries.reversed() where remaining > availableForOld && !replaced.contains(entry.id) && !isPinned(entry.id) {
+            for entry in Self.evictionOrder(entries, automaticOnly: automaticOnly) {
+                if remaining <= availableForOld { break }
+                if replaced.contains(entry.id) || isPinned(entry.id) { continue }
                 victims.append(entry)
                 remaining -= retainedSize(of: entry)
             }
@@ -780,16 +857,17 @@ final class OfflinePlaybackStore {
             visible.sort(by: Self.moreRecent)
             total = retiredBytes
             for entry in visible { try add(retainedSize(of: entry), to: &total) }
-            if trim && !failed {
+            if trim && !failed && total - retiredBytes > limitBytes {
                 // Pending bytes still count for admission and display, but will be reclaimed
                 // without evicting additional files. Trim what can go now before deferring pins.
                 var eventualTotal = total - retiredBytes
+                let ordered = Self.evictionOrder(visible)
                 // The store never publishes extras above the retained cap. An
                 // unexpected overage (e.g. an enlarged file found on relaunch)
                 // must not cost a playable song. Explicit limit reductions
                 // still trim whole entries in the usual LRU order.
-                if !shrinking, eventualTotal > limitBytes {
-                    for entry in visible.reversed() where eventualTotal > limitBytes && !isPinned(entry.id) {
+                if !shrinking {
+                    for entry in ordered where eventualTotal > limitBytes && !isPinned(entry.id) {
                         guard let size = companionSizes[entry.id] else { continue }
                         let url = entryDirectory(entry.id).appendingPathComponent(CachedMusicCompanionFile.name)
                         try removeIfPresent(url)
@@ -799,7 +877,7 @@ final class OfflinePlaybackStore {
                     }
                 }
                 for pinned in [false, true] {
-                    for entry in visible.reversed() where eventualTotal > limitBytes && isPinned(entry.id) == pinned {
+                    for entry in ordered where eventualTotal > limitBytes && isPinned(entry.id) == pinned {
                         evicted.insert(entry.id)
                         let size = retainedSize(of: entry)
                         let remaining = try discard(entry.id)

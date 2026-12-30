@@ -66,6 +66,12 @@ struct MusicHomeContent {
     let hasHistory: Bool
     let hasSinglePlay: Bool
 
+    // Filter before choosing the fallback or distinguishing duplicate titles.
+    // Only a deliberate visit to Cached Music should reveal automatic copies.
+    @MainActor static func cachedEntries(in model: AppModel) -> [OfflinePlaybackEntry] {
+        model.cachedMusicEntries.filter { !$0.isAutomaticTelegram }
+    }
+
     @MainActor init(model: AppModel, query: String) {
         let history = model.mediaHistory
         // Both layouts have a single section with no separately featured
@@ -79,7 +85,7 @@ struct MusicHomeContent {
         playlistsFailed = local.loadFailed
         let cacheSupported = PlayedMusicPolicy.manualAvailable
         let failed = cacheSupported && model.offlinePlayback.loadFailed
-        let cached = cacheSupported && !failed && !hasHistory ? model.cachedMusicEntries : []
+        let cached = cacheSupported && !failed && !hasHistory ? Self.cachedEntries(in: model) : []
         cacheFailed = failed || (cacheSupported && (model.musicOwnerRestoreDeferred ||
             !model.musicOwners.unavailable.isDisjoint(with: model.connections.map(\.id))))
         if hasHistory {

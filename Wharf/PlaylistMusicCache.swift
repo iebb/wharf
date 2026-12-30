@@ -40,6 +40,7 @@ final class PlaylistMusicCache {
         let intent: Intent
         let scope: String
         let joinsManualSave: Bool
+        let claimedWriter: UUID?
         let id = UUID()
     }
 
@@ -102,12 +103,13 @@ final class PlaylistMusicCache {
     func prepare(_ track: LocalPlaylistTrack) -> Intent? {
         guard let model, let key = track.cacheKey, var request = track.cacheRequest(in: model),
               !jobs.contains(where: { $0.intent.key == key && $0.intent.generation == model.offlinePlayback.captureGeneration }),
-              !request.isCached(in: model) else { return nil }
+              !request.isCached(in: model) || request.existingRecording(in: model)?.isAutomaticTelegram == true else { return nil }
         request.capturePresentation(in: model)
         return Intent(key: key, request: request, generation: model.offlinePlayback.captureGeneration,
                       revocation: revocations[request.session.connection],
                       canStart: !model.offline && model.offlinePlayback.limitBytes > 0,
-                      manualScope: model.offlinePlayback.hasAdmittedWriter ? model.telegramMusicStage?.scope : nil)
+                      manualScope: model.offlinePlayback.hasAdmittedWriter && model.automaticTelegramWriter?.claimed != false
+                        ? model.telegramMusicStage?.scope : nil)
     }
 
     /// Only called for a successful atomic playlist write or explicit retry.
@@ -116,8 +118,12 @@ final class PlaylistMusicCache {
         let request = intent.request, id = request.session.connection
         guard let model, request.isCurrent(in: model),
               model.offlinePlayback.captureGeneration == intent.generation, revocations[id] == intent.revocation,
-              !jobs.contains(where: { $0.intent.key == intent.key && $0.intent.generation == intent.generation }),
-              !request.isCached(in: model) else { return }
+              !jobs.contains(where: { $0.intent.key == intent.key && $0.intent.generation == intent.generation }) else { return }
+        // Do not protect an automatic copy until the playlist edit is durable.
+        if request.isCached(in: model) {
+            _ = try? request.keepCachedCopy(in: model)
+            return
+        }
         observeGeneration(model.offlinePlayback)
         remember(intent)
         guard intent.canStart, !model.offline, model.offlinePlayback.limitBytes > 0 else { return }
@@ -126,9 +132,21 @@ final class PlaylistMusicCache {
             return
         }
         failures[intent.key] = nil
-        let joinsManualSave = intent.manualScope == scope || (model.offlinePlayback.hasAdmittedWriter && model.telegramMusicStage?.scope == scope)
+        // An unclaimed automatic writer can be fenced by a playback event
+        // before this edit reaches disk. Don't mistake it for a manual save.
+        let joinsManualSave = intent.manualScope == scope || (model.offlinePlayback.hasAdmittedWriter &&
+            model.automaticTelegramWriter?.claimed != false && model.telegramMusicStage?.scope == scope)
+        var claimedWriter: UUID?
+        if let writer = model.automaticTelegramWriter, !writer.claimed {
+            if (try? writer.claim(request, in: model)) == true {
+                claimedWriter = model.telegramMusicStage?.id
+            } else {
+                writer.stop()
+            }
+        }
         model.offlinePlayback.playlistQueue = self
-        jobs.append(Job(intent: intent, scope: scope, joinsManualSave: joinsManualSave))
+        jobs.append(Job(intent: intent, scope: scope, joinsManualSave: joinsManualSave || claimedWriter != nil,
+                        claimedWriter: claimedWriter))
         startNext()
     }
 
@@ -218,6 +236,9 @@ final class PlaylistMusicCache {
     }
 
     private func stop(where matches: (Job) -> Bool) {
+        for job in jobs where matches(job) {
+            if let ticket = job.claimedWriter { model?.automaticTelegramWriter?.cancelIfOwned(by: ticket) }
+        }
         if let first = jobs.first, matches(first) {
             run?.cancel()
             if active == first.id, let model, let stage = model.telegramMusicStage, stage.scope == first.scope {
@@ -255,7 +276,7 @@ final class PlaylistMusicCache {
                           store.captureGeneration == intent.generation, store.limitBytes > 0,
                           let owner = model.musicOwner(request.session.connection), job.scope.hasPrefix(owner),
                           request.isCurrent(in: model) else { return }
-                    if request.isCached(in: model) {
+                    if try request.keepCachedCopy(in: model) {
                         self.retrySources.removeAll { $0.key == intent.key && $0.generation == intent.generation }
                         return
                     }

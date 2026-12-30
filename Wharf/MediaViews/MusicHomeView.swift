@@ -119,7 +119,7 @@ struct MusicHomeView: View {
                 if content.hasHistory, let first = content.songs.first { proxy.scrollTo(first.id) }
             }
             .sheet(item: $removing, onDismiss: { afterRemoval(using: proxy) }) { request in
-                CachedMusicRemoval(request: request, selection: $removing)
+                CachedMusicRemoval(request: request, selection: $removing, fromMusicHome: true)
             }
             .task(id: viewer.surface == nil && content.scope != .loading) {
                 guard viewer.surface == nil, content.scope != .loading, let id = playerReturn else { return }
@@ -233,7 +233,7 @@ struct MusicHomeView: View {
     private func remove(_ song: MusicHomeSong, in content: MusicHomeContent) {
         guard phase == .active, !busy else { return }
         if let entry = song.history { model.mediaHistory.remove(entry.id) }
-        else if removing == nil, model.cachedMusicEntries.contains(where: { $0.id == song.id }) {
+        else if removing == nil, MusicHomeContent.cachedEntries(in: model).contains(where: { $0.id == song.id }) {
             removalReturn = CachedMusicReturnAnchor(target: song.id, in: content.songs.map(\.id))
             removing = CachedMusicRequest(track: song.id)
         }
@@ -242,7 +242,7 @@ struct MusicHomeView: View {
     private func afterRemoval(using proxy: ScrollViewProxy) {
         defer { removalReturn = nil }
         guard phase == .active, UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning else { return }
-        let id = removalReturn?.resolve(in: model.cachedMusicEntries.map(\.id)) ?? CachedMusicSection.anchor
+        let id = removalReturn?.resolve(in: MusicHomeContent.cachedEntries(in: model).map(\.id)) ?? CachedMusicSection.anchor
         proxy.scrollTo(id)
         Task { @MainActor in
             await Task.yield()

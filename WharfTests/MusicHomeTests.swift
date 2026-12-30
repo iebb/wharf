@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Testing
+import WharfTelegram
 @testable import Wharf
 
 @MainActor
@@ -96,6 +97,74 @@ struct MusicHomeTests {
         #expect(model.mediaHistory.entries.isEmpty)
         model.connections = []
         #expect(MusicHomeContent(model: model, query: "").songs.isEmpty)
+    }
+
+    @Test func automaticTelegramCopiesAreVisibleOnlyInsideCachedMusic() async throws {
+        guard PlayedMusicPolicy.manualAvailable else { return }
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        let root = URL.temporaryDirectory.appending(path: name)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let model = AppModel(isolatedRoot: root)
+        let store = OfflinePlaybackStore(root: root.appending(path: "Store"), defaults: defaults, capacity: { _ in 1_000_000_000 })
+        model.offlinePlayback = store
+        let account = Connection(id: UUID(), name: "Fixture", service: .telegram, address: "Listener", port: nil,
+                                 user: "7001", share: "", startFolder: "", guest: false, usesPrivateKey: false,
+                                 hostKey: "", fingerprint: "")
+        model.connections = [account]
+        let owner = try #require(model.musicOwner(account.id, create: true))
+        await model.mediaHistory.waitForPersistence()
+        await model.localPlaylists.waitForPersistence()
+        func page() -> MusicHomeContent { MusicHomeContent(model: model, query: "") }
+        func index(_ message: Int32, title: String, automatic: Bool) throws -> UUID {
+            let folder = TelegramFolder(peer: TelegramPeer(kind: .basicGroup, id: 42))
+            let media = TelegramMediaID(folder: folder, messageID: message, attachment: "document:\(message)")
+            let scope = PlayedMusicPolicy.telegramScope(owner: owner, media: media, revision: "fixture")
+            let digest = PlayedMusicPolicy.fingerprint([scope])
+            let ticket = try store.begin(name: "Recording.m4a", mediaKind: .audio, scope: scope, revision: digest,
+                                         expectedBytes: 4, stageExtension: "m4a", automaticTelegram: automatic)
+            defer { store.abort(ticket.id) }
+            try Data([1, 2, 3, 4]).write(to: ticket.file)
+            let info = CachedMusicInfo(title: title, artist: nil, duration: nil, thumbnail: automatic ? Data([1]) : nil)
+            return try store.finish(ticket.id, verifiedBytes: 4, contentDigest: digest, musicInfo: info).id
+        }
+
+        let hidden = try index(1, title: "Private recording", automatic: true)
+        let duplicate = try index(2, title: "Harbor", automatic: true)
+        let empty = page()
+        #expect(empty.scope == .empty && empty.songs.isEmpty && empty.playlists.isEmpty)
+        #expect(!empty.hasHistory && empty.batch == nil)
+        store.setAutomaticallyCacheTelegramMusic(false)
+        #expect(page().scope == .empty)
+        let direct = CachedMusicTrack.rows(from: model.cachedMusicSnapshot.entries)
+        #expect(Set(direct.map(\.id)) == [hidden, duplicate])
+        #expect(CachedMusicTrack.matching("private", in: direct).map(\.id) == [hidden])
+
+        // A hidden duplicate must not add a spoken date or copy number to a chosen song.
+        let chosen = try index(3, title: "Harbor", automatic: false)
+        let fallback = page()
+        #expect(fallback.scope == .cache && fallback.songs.map(\.id) == [chosen])
+        let song = try #require(fallback.songs.first)
+        #expect(song.title == "Harbor" && song.thumbnail == nil && song.spokenDetail.isEmpty)
+        #expect(fallback.anchor(visible: [hidden, duplicate], atTop: false) == nil)
+        store.remove(chosen)
+        #expect(page().scope == .empty)
+        let playlist = try await model.localPlaylists.create(name: "Local list")
+        #expect(page().scope == .playlists && page().playlists.map(\.id) == [playlist])
+        #expect(page().songs.isEmpty && model.cachedMusicEntries.count == 2)
+
+        // Choosing an existing automatic copy makes that exact copy eligible for the fallback.
+        try store.promoteTelegramCopy(duplicate)
+        let promoted = page()
+        #expect(promoted.scope == .cache && promoted.songs.map(\.id) == [duplicate])
+    }
+
+    @Test func automaticWriterAlongsidePlaylistJobsDoesNotImplyTheSongIsInAPlaylist() {
+        let warning = CachedMusicConfirmation.transferWarning(current: true, queued: true, automaticCurrent: true)
+        #expect(warning == String(localized: "This also cancels current and queued cache transfers."))
     }
 
     @Test func aNewThumbnailIsVisibleWithoutChangingTheRowIdentity() {

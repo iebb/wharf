@@ -452,8 +452,10 @@ private struct CachedMusicContents: View {
                 .buttonStyle(.wharfPrimaryInline)
             }
         } else {
-            WharfEmptyState("No Cached Music", systemImage: "headphones",
-                            description: Text("Add a Telegram track to a local playlist or choose Cache for Offline Playback in the track’s menu."))
+            let guidance = model.offlinePlayback.automaticallyCacheTelegramMusic
+                ? Text("Play a song from Telegram. If Wharf can cache it, it’ll appear here for offline listening.")
+                : Text("Add a Telegram track to a local playlist or choose Cache for Offline Playback in the track’s menu.")
+            WharfEmptyState("No Cached Music", systemImage: "headphones", description: guidance)
         }
     }
 
@@ -584,6 +586,7 @@ struct CachedMusicRow: View {
 struct CachedMusicRemoval: View {
     let request: CachedMusicRequest
     @Binding var selection: CachedMusicRequest?
+    var fromMusicHome = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var viewer: ViewerCenter
     @Environment(\.scenePhase) private var scenePhase
@@ -591,7 +594,8 @@ struct CachedMusicRemoval: View {
 
     private var liveTrack: CachedMusicTrack? {
         guard scenePhase == .active, !model.offlinePlayback.loadFailed else { return nil }
-        return request.resolve(in: CachedMusicTrack.rows(from: model.cachedMusicEntries), current: selection)
+        let entries = fromMusicHome ? MusicHomeContent.cachedEntries(in: model) : model.cachedMusicEntries
+        return request.resolve(in: CachedMusicTrack.rows(from: entries), current: selection)
     }
 
     var body: some View {
@@ -613,8 +617,10 @@ struct CachedMusicRemoval: View {
                         .accessibilityAddTraits(.isHeader)
                         Text("This removes the temporary copy. The original and any downloaded copy stay where they are.")
                             .foregroundStyle(WharfColor.mutedForeground)
-                        if let warning = CachedMusicConfirmation.transferWarning(current: model.offlinePlayback.hasAdmittedWriter,
-                                                                                 queued: model.offlinePlayback.hasQueuedTransfers) {
+                        if let warning = CachedMusicConfirmation.transferWarning(
+                            current: model.offlinePlayback.hasAdmittedWriter, queued: model.offlinePlayback.hasQueuedTransfers,
+                            automaticCurrent: model.automaticTelegramWriter?.claimed == false
+                        ) {
                             Text(verbatim: warning).foregroundStyle(WharfColor.mutedForeground)
                         }
                         if viewer.playback.offlineEntryID == track.id && viewer.playback.isPlaying {

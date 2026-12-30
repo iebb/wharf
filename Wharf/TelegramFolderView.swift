@@ -852,7 +852,7 @@ struct TelegramFolderView: View {
                     if musicSave.busy, musicSave.matches(file, in: model) {
                         Button("Cancel Transfer", systemImage: "xmark.circle") { musicSave.cancel() }
                             .accessibilityLabel("Cancel Transfer for \(MusicTitle.display(metadata: file.audio?.title, filename: file.name))")
-                    } else if song.isCached(in: model) {
+                    } else if song.isCached(in: model), song.existingRecording(in: model)?.isAutomaticTelegram != true {
                         Button(action: {}) {
                             Label("Ready to Play Offline", systemImage: "checkmark")
                             Text("Music → Cached Music")
@@ -872,7 +872,8 @@ struct TelegramFolderView: View {
                         .accessibilityIdentifier("telegram-music-cache")
                         .accessibilityLabel("Cache for Offline Playback")
                         .accessibilityHint("Saves a temporary copy you can play offline from Music. \(TelegramCacheAction.foregroundWarning)")
-                        .disabled(musicSave.busy || model.offlinePlayback.hasAdmittedWriter)
+                        .disabled(musicSave.busy || (model.offlinePlayback.hasAdmittedWriter &&
+                            model.automaticTelegramWriter?.claimed != false && !song.isCached(in: model)))
                     }
                     Button { beginDownload([row]) } label: {
                         Label("Download…", systemImage: "arrow.down.to.line")

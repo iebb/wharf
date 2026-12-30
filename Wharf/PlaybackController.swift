@@ -397,6 +397,7 @@ final class PlaybackController: ObservableObject {
     private let telegramOpen: TelegramOpen
     private let telegramCoverFetch: AppModel.TelegramMusicFetch
     private let telegramNetwork: MediaNetwork
+    private var telegramCapture: TelegramPlayCapture?
     private var telegramLogin: TelegramBrowseSession?
     private var telegramImageGeneration: UUID?
     private var usingTelegramThumbnail = false
@@ -647,6 +648,7 @@ final class PlaybackController: ObservableObject {
 
     func updateScenePhase(_ phase: ScenePhase) {
         if phase != .active, phase != scenePhase {
+            telegramCapture?.stop()
             capture?.disableRefill()
             sampleHistory(checkpoint: true)
         }
@@ -1094,6 +1096,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func pause() {
+        telegramCapture?.interrupt()
         // A real remote open can still be waiting for its first bytes. Never
         // turn a pending cache acquisition into consent for a network open.
         if loadingSong, recovery == nil, let current, playlistQueue[current.id] == nil {
@@ -1126,6 +1129,7 @@ final class PlaybackController: ObservableObject {
 
     func seek(to seconds: Double, exact: Bool = false) {
         guard canSeek, seconds.isFinite else { return }
+        telegramCapture?.interrupt()
         capture?.interruptRefill()
         let target = max(0, min(seconds, duration ?? seconds))
         if recovery != nil {
@@ -1168,6 +1172,7 @@ final class PlaybackController: ObservableObject {
         // Even two speed changes between polls invalidate the listening span.
         if value != rate {
             posterRateEpoch &+= 1
+            telegramCapture?.interrupt()
             capture?.interruptRefill()
         }
         rate = value
@@ -1273,6 +1278,12 @@ final class PlaybackController: ObservableObject {
         index = position
         telegramLogin = current.flatMap { model.telegramBrowseSession($0.location) }
         telegramImageGeneration = telegramLogin == nil ? nil : model.telegramCache.musicImageGeneration
+        // Bind the preference and clear generation before opening the stream.
+        // A reconnect or retry is not a new request to fill a cleared cache.
+        if telegramLogin?.ownerID != nil, allowMusicRefill, scenePhase == .active,
+           case .file = source, let current, current.telegramSource != nil {
+            telegramCapture = TelegramPlayCapture(model: model, network: telegramNetwork)
+        }
         let email = current.flatMap { emailPreview(for: $0) }
         verifiedPlaylistTrack = nil
         if case .file(let file) = source, email == nil, HistoryFile.kind(file) != nil {
@@ -1602,6 +1613,17 @@ final class PlaybackController: ObservableObject {
                 readingItemID = id
                 if verifiedAudio != nil, unprotected, visual?.isEmpty == true, !isRoutedVideo {
                     model.musicMetadataPlayer = self
+                    if let recording = metadataRecording, !reconnecting, verifiedAudio == recording.file.audio {
+                        telegramCapture?.arm(recording, player: player) { [weak self, weak item] in
+                            guard let self, let item, self.itemID == id, self.player.currentItem === item,
+                                  self.phase == .ready, item.status == .readyToPlay, self.recovery == nil,
+                                  self.failingItem == nil, self.scenePhase == .active, !self.isOfflinePlayback,
+                                  self.transportIntent.playing, self.player.timeControlStatus == .playing,
+                                  self.lyricSeek == nil, self.session?.openedAudio == recording.file.audio,
+                                  self.model.musicMetadataPlayer === self else { return nil }
+                            return (self.player.currentTime().seconds, Double(self.player.rate))
+                        }
+                    }
                 }
                 updateVideoBackgroundPolicy()
                 routeDetector.isRouteDetectionEnabled = true
@@ -2070,6 +2092,8 @@ final class PlaybackController: ObservableObject {
     }
 
     private func detachStream() {
+        telegramCapture?.stop()
+        telegramCapture = nil
         transportID = UUID()
         failingItem = nil
         failureQueued = false

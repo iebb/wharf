@@ -1,4 +1,5 @@
 import Foundation
+import MTProtoClientKit
 import TelegramAPI
 
 extension TelegramService {
@@ -45,6 +46,7 @@ extension TelegramService {
                 isArchived: chatCache[p.key]?.isArchived ?? false, isForum: u.botForumView,
                 isProtected: false, canSendMedia: !u.deleted, lastMessageDate: chatCache[p.key]?.lastMessageDate,
                 photo: isSelf ? nil : Self.photo(u.photo), isContact: u.contact))
+            chatCache[p.key]?.protectionKnown = !u.min
         }
         for raw in chats {
             switch raw {
@@ -95,9 +97,30 @@ extension TelegramService {
     /// already received for this login still fences exports. Live replies take
     /// the normal cachePeers/refreshedReference path instead, never both.
     private func checkReply(_ owner: UploadOwner?, session: UUID, peer: TelegramPeer, messageID: Int32? = nil,
-                            chats: [TL.ChatType], messages: [TL.MessageType]) throws {
+                            chats: [TL.ChatType], messages: [TL.MessageType], users: [TL.UserType] = [],
+                            musicExport: Bool = false) throws {
         if let owner, !isCurrent(owner) { throw TelegramUploadFailure.accountNotVerified }
         guard session == chatLists.session else { throw CancellationError() }
+        if musicExport {
+            // Validate before cachePeers: a contradictory reply must neither
+            // authorize this save nor revoke a still-playing preview.
+            let peerKnown: Bool
+            do {
+                try Self.checkMusicExportPeer(peer, chats: chats, users: users, required: messageID == nil)
+                peerKnown = true
+            } catch TelegramError.protectedContent {
+                restrictExports(peer)
+                throw TelegramError.protectedContent
+            } catch { peerKnown = false }
+            if let messageID {
+                guard messages.count == 1, case let .message(m) = messages[0],
+                      m.id == messageID, peer.matches(m.peerId) else { throw TelegramError.mediaUnavailable }
+                // A minimal peer does not negate an explicit restriction on
+                // the exact message, even if this transfer was just cancelled.
+                try checkMusicProtection(m, peer: peer)
+            }
+            guard peerKnown else { throw TelegramError.mediaUnavailable }
+        }
         guard Task.isCancelled else { return }
         let protected = chats.contains { raw in
             switch raw {
@@ -110,7 +133,8 @@ extension TelegramService {
             restrictExports(peer)
         } else {
             var seen = Set<Int32>()
-            for case let .message(m) in messages where m.noforwards && peer.matches(m.peerId) {
+            for case let .message(m) in messages where peer.matches(m.peerId) &&
+                (m.noforwards || (musicExport && Self.restrictedHere(m.restrictionReason))) {
                 guard messageID == nil || messageID == m.id, seen.insert(m.id).inserted else { continue }
                 restrictExports(peer, messageID: m.id)
             }
@@ -178,40 +202,89 @@ extension TelegramService {
             if let uploadOwner, isCurrent(uploadOwner), session == chatLists.session { restrictExports(peer) }
             throw TelegramError.protectedContent
         }
-        try checkReply(uploadOwner, session: session, peer: peer, chats: result.chats, messages: result.messages)
+        catch {
+            noteChannelLoss(error, peer: peer, owner: uploadOwner, session: session)
+            throw error
+        }
+        // An explicit save may first call chat(expectedAccountID:), before
+        // entering the music-specific file checks. A forbidden target on that
+        // lookup is also a loss; unrelated peers do not belong to this scope.
+        let forbidden = result.chats.contains { raw in
+            switch raw {
+            case let .chatForbidden(c): peer.kind == .basicGroup && c.id == peer.id
+            case let .channelForbidden(c): peer.kind == .channel && c.id == peer.id
+            default: false
+            }
+        }
+        try checkReply(uploadOwner, session: session, peer: peer, chats: result.chats, messages: result.messages,
+                       users: result.users, musicExport: musicExport || TelegramMusicWiFi.isActive || forbidden)
         cachePeers(chats: result.chats, users: result.users, messages: result.messages)
-        // A cached entry can survive an omitted or minimal peer response. It
-        // is enough to label a row, not fresh permission to save a recording.
-        if musicExport { try Self.checkMusicExportPeer(peer, chats: result.chats, users: result.users) }
         guard let chat = chatCache[peer.key], !chat.isProtected || chat.protectionKnown else { throw TelegramError.mediaUnavailable }
         return chat
     }
 
-    /// An incomplete reply blocks this save but is not a known revocation.
-    /// Only an affirmative restriction should retire a previously allowed copy.
-    static func checkMusicExportPeer(_ peer: TelegramPeer, chats: [TL.ChatType], users: [TL.UserType]) throws {
-        var found = false
-        switch peer.kind {
-        case .user:
-            for case let .user(user) in users where user.id == peer.id {
-                guard !found, !user.min, !user.deleted else { throw TelegramError.mediaUnavailable }
-                found = true
+    // Only a single-channel lookup identifies the affected peer. Do not
+    // generalize a private-channel error to other peers or to sign-out.
+    private func noteChannelLoss(_ error: Error, peer: TelegramPeer, owner: UploadOwner?, session: UUID) {
+        guard peer.kind == .channel, let rpc = error as? MTProtoRPCError, rpc.message == "CHANNEL_PRIVATE",
+              rpc.code == 400 || rpc.code == 403,
+              let owner, isCurrent(owner), session == chatLists.session else { return }
+        restrictExports(peer)
+    }
+
+    private static func restrictedHere(_ reasons: [TL.RestrictionReason]?) -> Bool {
+        reasons?.contains { $0.platform == "all" || $0.platform == "ios" } == true
+    }
+
+    private func checkMusicProtection(_ message: TL.Message, peer: TelegramPeer) throws {
+        if message.noforwards || Self.restrictedHere(message.restrictionReason) {
+            restrictExports(peer, messageID: message.id)
+            throw TelegramError.protectedContent
+        }
+    }
+
+    /// getPeerDialogs must prove permission; getMessages need not repeat the
+    /// peer, but cannot contradict it. An empty/minimal or ambiguous record
+    /// blocks the save without proving a loss of access on this device.
+    static func checkMusicExportPeer(_ peer: TelegramPeer, chats: [TL.ChatType], users: [TL.UserType],
+                                     required: Bool = true) throws {
+        if peer.kind == .user {
+            let matches = users.filter {
+                switch $0 {
+                case let .user(u): u.id == peer.id
+                case let .userEmpty(u): u.id == peer.id
+                }
             }
-        case .basicGroup:
-            for case let .chat(chat) in chats where chat.id == peer.id {
-                guard !chat.noforwards else { throw TelegramError.protectedContent }
-                guard !found, !chat.left, !chat.deactivated, chat.migratedTo == nil else { throw TelegramError.mediaUnavailable }
-                found = true
-            }
-        case .channel:
-            for case let .channel(chat) in chats where chat.id == peer.id {
-                guard !chat.min else { throw TelegramError.mediaUnavailable }
-                guard !chat.noforwards else { throw TelegramError.protectedContent }
-                guard !found, !chat.left else { throw TelegramError.mediaUnavailable }
-                found = true
+            if matches.isEmpty && !required { return }
+            guard matches.count == 1, case let .user(u) = matches[0], !u.min else { throw TelegramError.mediaUnavailable }
+            guard !restrictedHere(u.restrictionReason) else { throw TelegramError.protectedContent }
+            guard !u.deleted, !u.restricted, u.restrictionReason == nil else { throw TelegramError.mediaUnavailable }
+            return
+        }
+        let matches = chats.filter {
+            switch $0 {
+            case let .chat(c): peer.kind == .basicGroup && c.id == peer.id
+            case let .chatEmpty(c): peer.kind == .basicGroup && c.id == peer.id
+            case let .chatForbidden(c): peer.kind == .basicGroup && c.id == peer.id
+            case let .channel(c): peer.kind == .channel && c.id == peer.id
+            case let .channelForbidden(c): peer.kind == .channel && c.id == peer.id
             }
         }
-        guard found else { throw TelegramError.mediaUnavailable }
+        if matches.isEmpty && !required { return }
+        guard matches.count == 1 else { throw TelegramError.mediaUnavailable }
+        switch matches[0] {
+        case .chatEmpty: throw TelegramError.mediaUnavailable
+        case .chatForbidden, .channelForbidden: throw TelegramError.protectedContent
+        case let .chat(c):
+            guard !c.noforwards else { throw TelegramError.protectedContent }
+            guard !c.left, !c.deactivated, c.migratedTo == nil else { throw TelegramError.mediaUnavailable }
+        case let .channel(c):
+            guard !c.min else { throw TelegramError.mediaUnavailable }
+            guard !c.noforwards, !restrictedHere(c.restrictionReason) else { throw TelegramError.protectedContent }
+            if let ban = c.bannedRights, ban.viewMessages,
+               ban.untilDate == 0 || Double(ban.untilDate) > Date().timeIntervalSince1970 { throw TelegramError.protectedContent }
+            guard !c.left, !c.restricted, c.restrictionReason == nil else { throw TelegramError.mediaUnavailable }
+        }
     }
 
     public func topics(in peer: TelegramPeer, after: TelegramPageCursor? = nil) async throws -> TelegramPage<TelegramTopic> {
@@ -306,30 +379,63 @@ extension TelegramService {
 
     func refreshReference(_ id: TelegramMediaID, owner: UploadOwner? = nil, musicExport: Bool = false) async throws -> MediaReference {
         let session = chatLists.session
+        let lease = musicExport ? musicRenditions[musicKey(id)]?.value : nil
         let api = try await primary(uploadOwner: owner)
         if let owner { try checkUpload(owner) }
         let ids: [TL.InputMessageType] = [.inputMessageID(TL.InputMessageID(id: id.messageID))]
         let response: TL.Messages.MessagesType
-        if id.folder.peer.kind == .channel { response = try await api.channels.getMessages(channel: id.folder.peer.channel, id: ids) }
-        else { response = try await api.messages.getMessages(id: ids) }
+        if id.folder.peer.kind == .channel {
+            do { response = try await api.channels.getMessages(channel: id.folder.peer.channel, id: ids) }
+            catch {
+                noteChannelLoss(error, peer: id.folder.peer, owner: owner, session: session)
+                throw error
+            }
+        } else { response = try await api.messages.getMessages(id: ids) }
         let result = Self.messages(response)
         try checkReply(owner, session: session, peer: id.folder.peer, messageID: id.messageID,
-                       chats: result.chats, messages: result.messages)
+                       chats: result.chats, messages: result.messages, users: result.users, musicExport: musicExport)
+        if musicExport {
+            guard let lease, lease.isCurrent, musicRenditions[musicKey(id)]?.value === lease else { throw CancellationError() }
+            guard chatCache[id.folder.peer.key]?.protectionKnown == true else { throw TelegramError.mediaUnavailable }
+        }
         cachePeers(chats: result.chats, users: result.users)
         return try refreshedReference(id, from: result.messages, musicExport: musicExport)
     }
 
+    // The normal mapper also supports many preview-only files. A song must
+    // not be a voice/video wrapper or contain conflicting document attributes.
+    private static func checkMusicDocument(_ message: TL.Message) throws {
+        guard message.restrictionReason == nil, !message.videoProcessingPending,
+              case let .messageMediaDocument(media)? = message.media, !media.voice, !media.round, !media.video,
+              !media.spoiler, !media.nopremium, media.videoCover == nil, media.videoTimestamp == nil, media.altDocuments == nil,
+              case let .document(doc)? = media.document, doc.id != 0, doc.accessHash != 0, doc.dcId > 0, doc.size > 0,
+              doc.videoThumbs == nil, !doc.fileReference.isEmpty else { throw TelegramError.mediaUnavailable }
+        var audio = false, filename = false
+        for attr in doc.attributes {
+            switch attr {
+            case let .documentAttributeAudio(a) where !a.voice && !audio: audio = true
+            case .documentAttributeFilename where !filename: filename = true
+            default: throw TelegramError.mediaUnavailable
+            }
+        }
+    }
+
     func refreshedReference(_ id: TelegramMediaID, from messages: [TL.MessageType], musicExport: Bool = false) throws -> MediaReference {
-        guard let raw = messages.first(where: { Self.matches($0, peer: id.folder.peer, id: id.messageID) }),
+        guard !musicExport || messages.count == 1,
+              let raw = messages.first(where: { Self.matches($0, peer: id.folder.peer, id: id.messageID) }),
               case let .message(message) = raw else {
-            forgetMusic(id)
+            if !musicExport { forgetMusic(id) }
             throw TelegramError.mediaUnavailable
         }
-        noteProtectedMessage(message)
         let chat = chatCache[id.folder.peer.key]
-        if musicExport, !message.noforwards, chat?.protectionKnown == false { throw TelegramError.mediaUnavailable }
-        guard let reference = Self.mapMedia(message, folder: id.folder, protected: chat?.isProtected ?? true) else {
-            forgetMusic(id)
+        if musicExport {
+            try checkMusicProtection(message, peer: id.folder.peer)
+            if chat?.protectionKnown == false { throw TelegramError.mediaUnavailable }
+            try Self.checkMusicDocument(message)
+        } else { noteProtectedMessage(message) }
+        guard let reference = Self.mapMedia(message, folder: id.folder, protected: chat?.isProtected ?? true),
+              !musicExport || reference.item.audio != nil else {
+            if !musicExport { forgetMusic(id) }
             throw TelegramError.mediaUnavailable
         }
         // getMessages takes no topic parameter. mapMedia projects the passed
@@ -342,8 +448,19 @@ extension TelegramService {
         // Edits can replace media without changing the message. Only legacy
         // message-only routes lack an attachment ID; pin them on first lookup.
         guard id.attachment == "media" || reference.item.id == id else {
-            if musicRenditions[musicKey(id)]?.value?.revision != reference.item.audio?.revisionKey { forgetMusic(id) }
+            if !musicExport, musicRenditions[musicKey(id)]?.value?.revision != reference.item.audio?.revisionKey { forgetMusic(id) }
             throw TelegramError.mediaUnavailable
+        }
+        // Missing tags or artwork can still map to audio. A pre-existing
+        // editDate isn't enough to make that partial reply authoritative.
+        // Only a demonstrably new edit may replace a playing revision here.
+        if musicExport, let current = musicRenditions[musicKey(id)]?.value, current.revision != reference.item.audio?.revisionKey {
+            guard message.editDate != nil else { throw TelegramError.mediaUnavailable }
+            var original = message
+            original.editDate = nil
+            guard Self.mapMedia(original, folder: id.folder, protected: false)?.item.audio?.revisionKey == current.revision else {
+                throw TelegramError.mediaUnavailable
+            }
         }
         _ = remember(reference)
         return mediaCache[reference.item.id] ?? reference

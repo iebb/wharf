@@ -40,7 +40,21 @@ struct MediaNetwork: Sendable {
     /// nil until the first path update; false once a path is known to disallow reads.
     let unmeteredPath: @Sendable () -> Bool?
 
-    static let system = MediaNetwork { PathWatcher.shared.unmetered }
+    // The playback exporter also binds the actual outbound Telegram socket.
+    // This early gate prevents requesting the extra copy on an unsuitable default route.
+    let musicWiFi: @Sendable () -> Bool
+
+    init(unmeteredPath: @escaping @Sendable () -> Bool?) {
+        self.unmeteredPath = unmeteredPath
+        self.musicWiFi = { unmeteredPath() == true }
+    }
+
+    private init() {
+        unmeteredPath = { PathWatcher.shared.unmetered }
+        musicWiFi = { PathWatcher.shared.musicWiFi }
+    }
+
+    static let system = MediaNetwork()
     static let unmetered = MediaNetwork { true }
     static let metered = MediaNetwork { false }
 
@@ -66,17 +80,19 @@ struct MediaNetwork: Sendable {
     private final class PathWatcher: @unchecked Sendable {
         static let shared = PathWatcher()
         private let monitor = NWPathMonitor()
-        private let state = Mutex<Bool?>(nil)
+        private let state = Mutex<(unmetered: Bool?, wifi: Bool)>((nil, false))
 
         private init() {
             monitor.pathUpdateHandler = { [weak self] path in
                 let unmetered = path.status == .satisfied && !path.isExpensive && !path.isConstrained
-                self?.state.withLock { $0 = unmetered }
+                let wifi = unmetered && path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.cellular) && !path.isUltraConstrained
+                self?.state.withLock { $0 = (unmetered, wifi) }
             }
             monitor.start(queue: DispatchQueue(label: "ad.neko.wharf.media-network"))
         }
 
-        var unmetered: Bool? { state.withLock { $0 } }
+        var unmetered: Bool? { state.withLock { $0.unmetered } }
+        var musicWiFi: Bool { state.withLock { $0.wifi } }
     }
 }
 

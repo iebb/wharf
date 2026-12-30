@@ -336,12 +336,18 @@ struct TelegramMusicOwnerTests {
         }
         try #require(player.phase == .ready && player.player.timeControlStatus == .playing)
         let retained = try #require(player.artworkForNowPlaying())
+        // Confirm a real cover is delivered first. Clearing its cache entry
+        // then retires artwork and lyrics; only the audio lease may survive.
+        try #require(retained.image(at: CGSize(width: 96, height: 96))?.cgImage != nil)
         if event == "message" { player.pause() }
         viewer.surface = nil
         app.offlinePlayback.clear()
         await #expect(throws: OfflinePlaybackStoreError.notCached) { try await viewer.openCachedMusic(saved.id) }
         #expect(player.offlineEntryID == saved.id)
-        #expect(retained.image(at: CGSize(width: 64, height: 64))?.cgImage != nil)
+        let retireBy = ContinuousClock.now + .seconds(1)
+        while player.artwork != nil && .now < retireBy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(player.artwork == nil && player.offlineLyrics == nil && player.artworkForNowPlaying() == nil)
+        #expect(retained.image(at: CGSize(width: 64, height: 64))?.cgImage == nil)
         switch event {
         case "end":
             let item = try #require(player.player.currentItem)

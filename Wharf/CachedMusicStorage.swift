@@ -39,8 +39,9 @@ enum CachedMusicConfirmation: Equatable {
         }
     }
 
-    static func transferWarning(current: Bool, queued: Bool) -> String? {
+    static func transferWarning(current: Bool, queued: Bool, automaticCurrent: Bool = false) -> String? {
         switch (current, queued) {
+        case (true, true) where automaticCurrent: String(localized: "This also cancels current and queued cache transfers.")
         case (true, true): String(localized: "This also cancels current and queued cache transfers. The tracks will stay in your playlists.")
         case (false, true): String(localized: "This also cancels queued cache transfers. The tracks will stay in your playlists.")
         case (true, false): String(localized: "This also stops the current cache transfer.")
@@ -48,7 +49,7 @@ enum CachedMusicConfirmation: Equatable {
         }
     }
 
-    func message(playing: Bool, stopsTransfer: Bool, queued: Bool = false) -> String {
+    func message(playing: Bool, stopsTransfer: Bool, queued: Bool = false, automaticCurrent: Bool = false) -> String {
         let message: String = switch self {
         case .turnOff:
             String(localized: "Wharf will clear cached music. Your downloads, original files, history and playlists won’t change.")
@@ -60,7 +61,9 @@ enum CachedMusicConfirmation: Equatable {
             String(localized: "This removes cached tracks, covers and lyrics. Your playlists, downloaded files and saved synced lyrics won’t change.")
         }
         var sentences = [message]
-        if let warning = Self.transferWarning(current: stopsTransfer, queued: queued) { sentences.append(warning) }
+        if let warning = Self.transferWarning(current: stopsTransfer, queued: queued, automaticCurrent: automaticCurrent) {
+            sentences.append(warning)
+        }
         if playing { sentences.append(String(localized: "The current track will keep playing.")) }
         return sentences.joined(separator: " ")
     }
@@ -84,7 +87,20 @@ struct CachedMusicStorage: View {
             if placement != .list {
                 settingsHeader("Music Cache")
                 limitPicker
-                footnote("Wharf caches eligible Telegram tracks when you add them to a local playlist. It keeps the cover and lyrics when available.")
+                if store.limitBytes > 0 {
+                    settingsSeparator()
+                    Toggle(isOn: cacheAsYouPlay) {
+                        Text("Cache as You Play").font(.body).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .toggleStyle(SettingsSwitchStyle())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("cache-as-you-play")
+                    footnote("Wharf can cache Telegram songs as you play them. Any extra download for this uses Wi-Fi. Turning this off won’t clear cached songs.")
+                } else {
+                    footnote("Choose a limit to cache Telegram songs.")
+                }
                 settingsSeparator()
             }
             usage
@@ -96,7 +112,8 @@ struct CachedMusicStorage: View {
             } else if store.pendingRemoval {
                 if let id = viewer.playback.offlineEntryID, !store.entries.contains(where: { $0.id == id }) {
                     footnote("Wharf will free the space when the track is no longer in use.")
-                } else {
+                } else if model.automaticTelegramWriter?.claimed != false {
+                    // Discarding an unfinished automatic transfer does not clear cached songs.
                     footnote("Clearing cached music…")
                 }
             }
@@ -133,8 +150,8 @@ struct CachedMusicStorage: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("clear-music-cache")
             }
-            if placement != .list {
-                footnote("Wharf or your device may remove cached tracks to free up space. To keep a file, choose Download… in the original track’s menu.")
+            if placement != .list && store.limitBytes > 0 {
+                footnote("Wharf caches eligible Telegram songs you add to local playlists. Wharf or your device may remove cached songs to free up space. To keep a file, choose Download… in the original track’s menu.")
             }
         }
         .onAppear {
@@ -147,7 +164,8 @@ struct CachedMusicStorage: View {
         } message: { request in
             let playback = viewer.playback
             let playing = playback.offlineEntryID != nil && !playback.isRoutedVideo && playback.player.timeControlStatus == .playing
-            Text(verbatim: request.message(playing: playing, stopsTransfer: store.hasAdmittedWriter, queued: store.hasQueuedTransfers))
+            Text(verbatim: request.message(playing: playing, stopsTransfer: store.hasAdmittedWriter,
+                                           queued: store.hasQueuedTransfers, automaticCurrent: model.automaticTelegramWriter?.claimed == false))
         }
     }
 
@@ -245,6 +263,10 @@ struct CachedMusicStorage: View {
         }
         let size = Measurement(value: Double(bytes), unit: UnitInformationStorage.bytes).converted(to: unit)
         return size.formatted(.measurement(width: .wide, usage: .asProvided, numberFormatStyle: .number.precision(.fractionLength(0...2))))
+    }
+
+    private var cacheAsYouPlay: Binding<Bool> {
+        Binding(get: { store.automaticallyCacheTelegramMusic }, set: { store.setAutomaticallyCacheTelegramMusic($0) })
     }
 
     private var limit: Binding<Int64> {

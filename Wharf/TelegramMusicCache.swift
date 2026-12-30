@@ -1,4 +1,6 @@
 import AVFoundation
+import Combine
+import Observation
 import CryptoKit
 import Foundation
 import UIKit
@@ -17,7 +19,7 @@ protocol TelegramMusicExportService: Sendable {
 
 extension TelegramService: TelegramMusicExportService {}
 
-/// Only a deliberate export can write audio. A matching player may donate
+/// Only a permission-checked export can write audio. A matching player may donate
 /// already-displayed metadata, never a stream, a path, or a preview buffer.
 @MainActor
 struct TelegramMusicSave {
@@ -31,7 +33,7 @@ struct TelegramMusicSave {
     private let placeRevision: UUID?
     private let generation: UUID
 
-    /// Only a pending, explicitly requested transfer may retain what is on screen.
+    /// Only a pending transfer may retain what is on screen.
     /// Never copied into playlist rows, retry handles, or history.
     private struct Presentation {
         let original: SyncedLyricsStore.Original?
@@ -80,7 +82,8 @@ struct TelegramMusicSave {
     }
 
     private static func permitted(_ chat: TelegramChat?, in folder: TelegramFolder) -> Bool {
-        guard let chat, !chat.isProtected, chat.peer.kind == folder.peer.kind, chat.peer.id == folder.peer.id else { return false }
+        guard let chat, chat.protectionKnown, !chat.isProtected, chat.peer.kind == folder.peer.kind,
+              chat.peer.id == folder.peer.id else { return false }
         return folder.topicID == nil || chat.isForum
     }
 
@@ -119,6 +122,21 @@ struct TelegramMusicSave {
         }
     }
 
+    func matches(_ other: Self) -> Bool {
+        session == other.session && media.messageID == other.media.messageID && media.attachment == other.media.attachment
+            && media.folder.peer.kind == other.media.folder.peer.kind && media.folder.peer.id == other.media.folder.peer.id
+            && binding.revision == other.binding.revision
+            && binding.token == other.binding.token && size == other.size
+    }
+
+    /// A positive user choice protects a previously automatic entry without
+    /// opening the provider again. Old entries are deliberate by default.
+    @discardableResult func keepCachedCopy(in model: AppModel) throws -> Bool {
+        guard generation == model.offlinePlayback.captureGeneration, isCached(in: model), let entry = existingRecording(in: model) else { return false }
+        if entry.isAutomaticTelegram { try model.offlinePlayback.promoteTelegramCopy(entry.id) }
+        return true
+    }
+
     func isCached(in model: AppModel) -> Bool {
         guard isCurrent(in: model), let owner = model.musicOwner(session.connection) else { return false }
         let store = model.offlinePlayback
@@ -141,9 +159,19 @@ struct TelegramMusicSave {
     }
 
     func save(in model: AppModel, resolve: @MainActor () async throws -> any TelegramMusicExportService,
-              progress: @escaping @MainActor (Int64, Int64) -> Void) async throws -> OfflinePlaybackEntry {
+              automatic: TelegramPlayCapture? = nil, progress: @escaping @MainActor (Int64, Int64) -> Void) async throws -> OfflinePlaybackEntry {
         do {
-            return try await export(in: model, resolve: resolve, progress: progress)
+            try Task.checkCancellation()
+            guard generation == model.offlinePlayback.captureGeneration else { throw OfflinePlaybackStoreError.cancelled }
+            if automatic == nil, let writer = model.automaticTelegramWriter, !writer.claimed, isCurrent(in: model) {
+                if (try? writer.claim(self, in: model)) == true {
+                    return try await writer.result(progress: progress)
+                }
+                // Another recording, or an automatic writer that was already
+                // fenced by Pause or Skip. Drain it before the user's own save.
+                await writer.yieldToUser()
+            }
+            return try await export(in: model, resolve: resolve, automatic: automatic, progress: progress)
         } catch TelegramError.protectedContent {
             // The fresh lookup or any export chunk can discover a restriction.
             // The service may already have invalidated the rendition by now.
@@ -155,14 +183,21 @@ struct TelegramMusicSave {
     }
 
     private func export(in model: AppModel, resolve: @MainActor () async throws -> any TelegramMusicExportService,
-                        progress: @escaping @MainActor (Int64, Int64) -> Void) async throws -> OfflinePlaybackEntry {
+                        automatic: TelegramPlayCapture?, progress: @escaping @MainActor (Int64, Int64) -> Void) async throws -> OfflinePlaybackEntry {
         try Task.checkCancellation()
         let store = model.offlinePlayback
+        try automatic?.check()
         guard store.limitBytes > 0 else { throw OfflinePlaybackStoreError.disabled }
         guard isCurrent(in: model) else { throw TelegramError.mediaUnavailable }
         guard !model.offline else { throw TelegramError.network }
         guard let owner = model.musicOwner(session.connection, create: true, refresh: true) else { throw TelegramError.notSignedIn }
-        guard !isCached(in: model) else { throw OfflinePlaybackStoreError.duplicate }
+        if isCached(in: model) {
+            if automatic == nil, let hit = existingRecording(in: model), hit.isAutomaticTelegram {
+                try store.promoteTelegramCopy(hit.id)
+                return existingRecording(in: model) ?? hit
+            }
+            throw OfflinePlaybackStoreError.duplicate
+        }
         let scope = PlayedMusicPolicy.telegramScope(owner: owner, media: media, revision: binding.revision)
         // Telegram appends the raw message ID to generated and disambiguated
         // labels. Never store those labels. Prefer tags and the original name.
@@ -173,9 +208,11 @@ struct TelegramMusicSave {
         if selection.presentation == nil { selection.capturePresentation(in: model) }
         let ticket = try store.begin(name: name, mediaKind: .audio, scope: scope,
                                      revision: PlayedMusicPolicy.fingerprint([scope]), expectedBytes: size,
-                                     diskHeadroom: PlayedMusicPolicy.headroom, stageExtension: suffix)
+                                     diskHeadroom: PlayedMusicPolicy.headroom, stageExtension: suffix, automaticTelegram: automatic != nil)
         model.telegramMusicStage = (ticket.id, scope)
+        automatic?.admitted(ticket.id, in: model)
         defer {
+            if automatic != nil { model.automaticTelegramWriter = nil }
             model.telegramMusicStage = nil
             store.abort(ticket.id)
         }
@@ -185,12 +222,14 @@ struct TelegramMusicSave {
 
         @MainActor func check() throws {
             try Task.checkCancellation()
+            try automatic?.check()
             guard model.offlinePlayback === store, store.captureGeneration == generation,
                   store.isAdmitted(ticket.id) else { throw OfflinePlaybackStoreError.cancelled }
             guard isCurrent(in: model), model.musicOwner(session.connection) == owner else { throw TelegramError.mediaUnavailable }
             guard !model.offline else { throw TelegramError.network }
         }
 
+        try check()
         let service = try await resolve()
         try check()
         let item = try await verify(service, in: model, check: check)
@@ -247,6 +286,7 @@ struct TelegramMusicSave {
         try check()
         var published: OfflinePlaybackEntry?
         try rendition.commitExportIfCurrent {
+            if automatic != nil { try TelegramMusicWiFi.beginPublication() }
             published = try store.finish(ticket.id, verifiedBytes: size, contentDigest: digest,
                                          musicInfo: keepCover ? prepared.info : info, companion: companion)
         }
@@ -374,5 +414,175 @@ private enum TelegramMusicStage {
             if (error as? CocoaError)?.code == .fileWriteOutOfSpace { throw OfflinePlaybackStoreError.insufficientSpace }
             throw error
         }
+    }
+}
+
+/// Lives for one real playback occurrence. It has no queue, retry state or
+/// history. The job uses the existing export checks, never the player bytes.
+@MainActor final class TelegramPlayCapture {
+    private weak var model: AppModel?
+    private let generation: UUID
+    private let preference: UUID
+    private let network: MediaNetwork
+    private let epoch = MusicPlaybackEpoch()
+    private var observation: NSKeyValueObservation?
+    private var connectivity: AnyCancellable?
+    private var window: UUID?
+    private var sampling: Task<Void, Never>?
+    private var attempt: Task<OfflinePlaybackEntry, Error>?
+    private var request: TelegramMusicSave?
+    private var ticket: UUID?
+    private var sample: (@MainActor () -> (Double, Double)?)?
+    private var progress: (@MainActor (Int64, Int64) -> Void)?
+    private(set) var claimed = false
+
+    init?(model: AppModel, network: MediaNetwork) {
+        let store = model.offlinePlayback
+        guard store.limitBytes > 0, store.automaticallyCacheTelegramMusic, !store.loadFailed, !model.offline else { return nil }
+        self.model = model
+        self.network = network
+        self.generation = store.captureGeneration
+        self.preference = store.automaticGeneration
+        _ = network.musicWiFi() // Start the route monitor before the first note.
+    }
+
+    private func enabled(in model: AppModel) -> Bool {
+        let store = model.offlinePlayback
+        return generation == store.captureGeneration && store.limitBytes > 0 && !model.offline &&
+            (claimed || (preference == store.automaticGeneration && store.automaticallyCacheTelegramMusic))
+    }
+
+    func arm(_ request: TelegramMusicSave, player: AVPlayer, sample: @escaping @MainActor () -> (Double, Double)?) {
+        guard let model, enabled(in: model), self.request == nil, request.isCurrent(in: model) else { return }
+        self.request = request
+        self.sample = sample
+        observation = player.observe(\.timeControlStatus, options: [.new]) { [weak self, epoch] _, change in
+            guard change.newValue != .playing else { return }
+            epoch.interrupt()
+            Task { @MainActor [weak self] in self?.stopIfInterrupted() }
+        }
+        connectivity = model.$offline.removeDuplicates().sink { [weak self] offline in
+            if offline { self?.cancel() }
+        }
+        sampling = Task { @MainActor [weak self, epoch] in
+            var clock = MusicRefillClock()
+            var span = epoch.current
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, let model = self.model, self.enabled(in: model) else { return }
+                if span != epoch.current { span = epoch.current; clock.reset() }
+                guard let (elapsed, rate) = self.sample?() else { clock.reset(); continue }
+                guard clock.sample(uptime: ProcessInfo.processInfo.systemUptime, elapsed: elapsed, rate: rate) else { continue }
+                guard epoch.current == span, !Task.isCancelled, request.isCurrent(in: model) else { return }
+                if request.isCached(in: model), let entry = request.existingRecording(in: model) {
+                    model.offlinePlayback.markPlayed(entry.id)
+                    return
+                }
+                guard self.network.musicWiFi(), !model.offlinePlayback.hasAdmittedWriter,
+                      model.offlinePlayback.playlistQueue?.hasPendingWork != true else { return }
+                self.window = span
+                self.start(request, in: model)
+                return
+            }
+        }
+    }
+
+    private func start(_ request: TelegramMusicSave, in model: AppModel) {
+        attempt = Task(priority: .utility) { @MainActor [weak self] in
+            guard let self else { throw CancellationError() }
+            defer {
+                self.observation = nil
+                self.connectivity = nil
+                self.sample = nil
+                self.progress = nil
+                self.attempt = nil
+            }
+            try self.check()
+            return try await TelegramMusicWiFi.perform {
+                try await request.save(in: model, resolve: {
+                    #if DEBUG
+                    if model.isolatedPlaylistOwner != nil {
+                        guard let service = model.localPlaylists.musicCache.exportService else { throw TelegramError.notConfigured }
+                        return service
+                    }
+                    #endif
+                    return try await model.telegramService(request.session.connection)
+                }, automatic: self) { [weak self] written, total in self?.progress?(written, total) }
+            }
+        }
+    }
+
+    func check() throws {
+        try Task.checkCancellation()
+        guard let model, enabled(in: model), network.musicWiFi(),
+              claimed || (window == epoch.current && sample?() != nil) else { throw CancellationError() }
+    }
+
+    func admitted(_ id: UUID, in model: AppModel) {
+        ticket = id
+        model.automaticTelegramWriter = self
+        withObservationTracking {
+            _ = model.offlinePlayback.automaticGeneration
+            _ = model.offlinePlayback.captureGeneration
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model, !self.enabled(in: model) else { return }
+                self.cancel()
+            }
+        }
+    }
+
+    func interrupt() {
+        epoch.interrupt()
+        stopIfInterrupted()
+    }
+
+    private func stopIfInterrupted() {
+        if let window, window != epoch.current, !claimed { cancel() }
+    }
+
+    func stop() {
+        if !claimed { cancel() }
+    }
+
+    private func cancel() {
+        sampling?.cancel()
+        attempt?.cancel()
+        if let ticket { model?.offlinePlayback.cancel(ticket) }
+    }
+
+    func revoke(_ connection: UUID, matching prefix: String? = nil) {
+        guard request?.session.connection == connection else { return }
+        if let prefix, model?.telegramMusicStage?.scope.hasPrefix(prefix) != true { return }
+        cancel()
+    }
+
+    /// Promote the one writer in place. Playback events (including Next and
+    /// disabling automatic saves) no longer own this explicit transfer.
+    func claim(_ song: TelegramMusicSave, in model: AppModel) throws -> Bool {
+        guard !claimed, model === self.model, let request, request.matches(song),
+              song.isCurrent(in: model), request.isCurrent(in: model), let ticket else { return false }
+        try check()
+        try model.offlinePlayback.claimTelegramWriter(ticket)
+        claimed = true
+        observation = nil
+        sample = nil
+        return true
+    }
+
+    func result(progress: @escaping @MainActor (Int64, Int64) -> Void) async throws -> OfflinePlaybackEntry {
+        guard let attempt, claimed else { throw CancellationError() }
+        self.progress = progress
+        return try await withTaskCancellationHandler { try await attempt.value } onCancel: { attempt.cancel() }
+    }
+
+    func cancelIfOwned(by id: UUID) {
+        if claimed, id == ticket { cancel() }
+    }
+
+    func yieldToUser() async {
+        guard !claimed else { return }
+        cancel()
+        _ = await attempt?.result
     }
 }
