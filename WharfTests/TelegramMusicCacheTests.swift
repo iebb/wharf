@@ -441,6 +441,56 @@ struct TelegramMusicCacheTests {
         }
     }
 
+    @Test func leavingActiveFencesAutomaticExportWithoutPausingOrRestartingOnReturn() async throws {
+        defer { clean() }
+        var admissions = 0
+        let model = try model { admissions += 1 }
+        let store = model.offlinePlayback
+        let bytes = try await song(seconds: 16), source = track(bytes.count)
+        let played = try file(source, in: model)
+        let gate = HeldRead(), opens = Opens()
+        let probe = MusicExportProbe(source, chat: chat, bytes: bytes, requireWiFi: true) { await gate.hold() }
+        model.localPlaylists.musicCache.exportService = probe
+        let playback = try mutedPlayer(played, in: model, bytes: bytes, opens: opens)
+        defer { gate.release(); playback.close() }
+        try #require(playback.start([played], at: 0))
+        try await waitForProgress(playback, on: played, past: 0.3)
+        let player = playback.player
+        let item = try #require(player.currentItem)
+        try await waitFor { gate.waiting }
+        let ticket = try #require(model.telegramMusicStage?.id)
+        try #require(store.isAdmitted(ticket) && model.automaticTelegramWriter?.claimed == false)
+        let paused = OSAllocatedUnfairLock(initialState: false)
+        let observation = player.observe(\.timeControlStatus, options: [.new]) { _, change in
+            if change.newValue == .paused { paused.withLock { $0 = true } }
+        }
+        defer { observation.invalidate() }
+
+        // Fence on the first transition, before the outstanding read can return.
+        playback.updateScenePhase(.inactive)
+        #expect(!store.isAdmitted(ticket) && !store.hasAdmittedWriter && gate.waiting)
+        #expect(player.currentItem === item && player.timeControlStatus == .playing)
+        playback.updateScenePhase(.background)
+        let backgroundStart = player.currentTime().seconds
+        gate.release()
+        try await waitFor { model.telegramMusicStage == nil }
+        try await waitForProgress(playback, on: played, past: backgroundStart + 1)
+        #expect(player.currentItem === item && model.automaticTelegramWriter == nil)
+        #expect(await probe.bytesRead == bytes.count)
+        try expectEmptyCache(in: model)
+
+        playback.updateScenePhase(.active)
+        try await waitForProgress(playback, on: played, past: player.currentTime().seconds + 4)
+        let didPause = paused.withLock { $0 }
+        #expect(!didPause && player.currentItem === item && playback.reconnection == nil)
+        #expect(await opens.handles == [played.openPath])
+        #expect(admissions == 1 && model.automaticTelegramWriter == nil)
+        #expect(await probe.authorizations == 2)
+        #expect(await probe.lookups == 1)
+        #expect(await probe.offsets == [0])
+        try expectEmptyCache(in: model)
+    }
+
     enum Interruption: CaseIterable { case pause, next, clear, optOut, metered, reconnect }
 
     @Test(arguments: Interruption.allCases)

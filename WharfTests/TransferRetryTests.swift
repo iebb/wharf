@@ -596,7 +596,8 @@ struct TransferRetryTests {
         #expect(model.transfers.first?.state == "canceled")
     }
 
-    @Test func clearFinishedSettlesConfirmedInboxEntriesEvenInMixedHandoffs() async throws {
+    @Test(arguments: [true, false])
+    func clearFinishedSettlesConfirmedInboxEntriesEvenInMixedHandoffs(provenNotSent: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(isolatedRoot: root)
         let inbox = root.appendingPathComponent("ShareInbox", isDirectory: true)
@@ -611,6 +612,9 @@ struct TransferRetryTests {
             for file in names {
                 try Data(file.utf8).write(to: record.folder(in: inbox).appendingPathComponent(file))
                 var row = job(file == "Sent.txt" ? "completed" : "failed")
+                // A failed row is only a known stop with proof that it was not sent.
+                // Older ambiguous outcomes still need exactly one warning after Clear.
+                row.destinationExists = file == "Sent.txt" ? true : (provenNotSent ? false : nil)
                 row.name = file
                 row.source = .shareInbox
                 row.sourcePath = record.id.uuidString + "/" + file
@@ -623,11 +627,22 @@ struct TransferRetryTests {
         model.saveTransfers()
         model.clearFinished()
         let relaunched = AppModel(isolatedRoot: root)
+        relaunched.transferStart = { _ in Issue.record("Clear restarted a send"); return EngineResponse(ok: false) }
         await ShareInbox.process(relaunched, inbox: inbox)
         await ShareInbox.process(relaunched, inbox: inbox)
         let records = ShareHandoff.records(in: inbox)
         #expect(records.flatMap(\.entries).map(\.file) == ["Failed.txt"])
-        #expect(relaunched.transfers.map(\.name) == ["Failed.txt"])
+        let failed = try #require(records.first?.entries.first)
+        if provenNotSent {
+            #expect(relaunched.transfers.isEmpty)
+            #expect(failed.stopCode == "send-preparation-failed" && failed.stopCleared == true)
+        } else {
+            #expect(relaunched.transfers.map(\.name) == ["Failed.txt"])
+            let warning = try #require(relaunched.transfers.first)
+            #expect(warning.code == "unconfirmed" && warning.destinationExists == nil)
+            #expect(!relaunched.canRetry(warning) && relaunched.retry(warning) == nil)
+            #expect(failed.stopCode == nil && failed.stopCleared != true)
+        }
         let remaining = try #require(records.first { $0.entries.contains { $0.file == "Failed.txt" } })
         #expect(try Data(contentsOf: remaining.folder(in: inbox).appendingPathComponent("Failed.txt")) == Data("Failed.txt".utf8))
     }
