@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wharf Privacy Policy</title>
-<meta name="description" content="How Wharf, the file explorer for iPhone and iPad, handles your files, passwords, Telegram sign-in and lyrics lookups.">
+<meta name="description" content="How Wharf, the file explorer for iPhone and iPad, handles your files, passwords, Telegram sign-in, music cache, lyrics lookups and optional models.">
 <link rel="canonical" href="https://wharf.ieb.app/privacy/">
 <link rel="icon" type="image/png" href="/assets/favicon-64.png">
 <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
@@ -15,11 +15,11 @@
 <header class="top"><div class="wrap"><a class="brand" href="/"><img src="/assets/icon-256.png" alt="" width="32" height="32">Wharf</a><nav aria-label="Main"><a href="/support/">Support</a><a href="/privacy/" aria-current="page">Privacy</a></nav></div></header>
 <main id="main" class="doc"><div class="wrap">
 <h1>Wharf Privacy Policy</h1>
-<p class="meta">Effective 27 December 2026, for Wharf 1.0</p>
+<p class="meta">Effective EFFECTIVE_DATE, for Wharf 1.0.3 and later</p>
 <p class="lede">Wharf is a file explorer for iPhone and iPad, published by Kitta Ltd. This policy explains how Wharf handles information when you use the app and its Save to Wharf share extension.</p>
 
 <div class="summary">
-<p>Kitta Ltd does not collect or receive your files, passwords or usage data. Wharf has no accounts of its own, no analytics, no advertising and no tracking. Wharf talks to the servers and services you add. On its own it contacts only LRCLIB, to look up song lyrics, and only if you turn that on.</p>
+<p>Kitta Ltd does not collect or receive your files, passwords or usage data. Wharf has no accounts of its own, no analytics, no advertising and no tracking. Wharf talks to the servers and services you add. If you turn on online lyrics, Wharf can ask a lyrics service, LRCLIB by default, for lyrics. If you choose to download either optional model, Wharf gets its files from GitHub. Wharf contacts no one else on its own.</p>
 </div>
 
 <h2>What Wharf collects</h2>
@@ -45,8 +45,29 @@
 <p>Your Telegram session is stored in the Keychain on your device and doesn't sync. Wharf keeps your account name, user ID and username with the connection, and stores chat names, chat photos and your folder list on your device so the app opens quickly. Sign Out deletes the session, the saved chat list with its chat photos, and your folder list from your device, and asks Telegram to end the session. If you're offline, Wharf can't confirm that Telegram has ended it; you can end it from the list of active sessions in another Telegram app. Remove Connection also deletes the account name and ID saved with the connection. Your Telegram user ID and chat titles can still stay on your device in the recent destinations of Save to Wharf and with any send to Telegram that hasn't finished. Transfers can keep chat titles and a code Wharf uses to check the account when you retry. Telegram handles your account under the <a href="https://telegram.org/privacy">Telegram Privacy Policy</a>. Wharf is an independent app and is not affiliated with Telegram.</p>
 
 <h2>Lyrics</h2>
-<p>If you've turned on online lyrics and play a song, Wharf first looks for lyrics in the song file and in a lyrics file with the same name in the same folder. If neither has any, Wharf sends the song's title, artist and album, as written in the file, and its length to LRCLIB (lrclib.net), a free lyrics service. It never sends the file name, its location, your servers or your accounts. LRCLIB and its hosting providers can see your device's IP address and that the request came from Wharf. Lyrics aren't saved on your device.</p>
-<p>This lookup is off unless you turn it on, in Settings › Music › Look Up Lyrics Online. Before it turns on, Wharf shows what will be sent and asks you to confirm. If you turn it off again, Wharf stops sending lookups straight away. LRCLIB handles requests under its own practices.</p>
+<p>If you've turned on online lyrics and play a song, Wharf first looks for lyrics in the song file and in a lyrics file with the same name in the same folder. If neither has any, Wharf sends the lyrics service shown when you turn this on (by default LRCLIB, lrclib.net, a free lyrics service) the song's details that are available: its title, artist and album, as written in the file, and its length. If there's no exact match, Wharf may search again using the title and artist. It never sends the file name, its location, your servers or your accounts. The lyrics service and its hosting providers can see your device's IP address and that the request came from Wharf.</p>
+<p>Wharf keeps lyrics found this way only with a track in Music Cache or with lyrics you sync, as described under Music and lyrics on your device. If a cached track gets lyrics later, Wharf adds them to its cached copy. If you choose Copy, the text goes to the system clipboard.</p>
+<p>This lookup is off unless you turn it on, in Settings › Music › Look Up Lyrics Online. Before it turns on, Wharf shows what will be sent and asks you to confirm. If you turn it off again, Wharf stops sending lookups straight away. It doesn't remove lyrics already kept with Music Cache tracks or synced lyrics. LRCLIB handles requests under its own practices.</p>
+
+<h2>Optional models</h2>
+<p>In Settings › Music you can download two optional models. Wharf shows each one's size and asks you to confirm first.</p>
+<ul>
+<li><strong>Lyric Sync Model (HyperSync)</strong>, about 395 MB, matches a song's lyrics to its vocals.</li>
+<li><strong>Japanese Readings</strong>, about 47 MB, suggests readings for Japanese words in lyrics. Download Model only installs it. Download and Turn On also turns on Suggest Japanese Readings.</li>
+</ul>
+<p>Both models come from GitHub (github.com and its file host). The request asks only for the model file. GitHub can see your device's IP address and that the request came from Wharf. The models run on your device. Neither sends your audio or lyrics anywhere for processing.</p>
+<p>Turning off Suggest Japanese Readings hides suggested readings for all songs. It doesn't remove the installed model or change readings written in the lyrics. Suggested readings aren't saved. To delete a model, choose Remove Model under it.</p>
+
+<h2>Music and lyrics on your device</h2>
+<p><strong>Music Cache.</strong> Music Cache is on unless you set its limit to Off. With Cache as You Play, which is also on unless you turn it off, Wharf caches Telegram songs as you play them. After a few seconds of playback, Wharf can download a separate copy of an eligible Telegram song that isn't already cached. This extra download uses Wi-Fi only. Playing a song that's already cached doesn't download it again. Cache as You Play caches only MP3, M4A and FLAC songs that Telegram allows saving, and skips voice messages and protected content. If you leave Wharf or lock your device, Wharf cancels an unfinished automatic copy without stopping playback.</p>
+<p>You can also choose Cache for Offline Playback on a Telegram track, and adding a Telegram track to a playlist makes Wharf try to cache it. Songs cached as you play appear in Cached Music, not on Music's opening screen, and they aren't added to your playlists or history. A cached copy includes the track's file name, title, artist, length, cover and lyrics when available, and when it was added and last played. Wharf or iOS may remove cached tracks to free space.</p>
+<p>To make room for an automatic copy, Wharf can replace older automatic copies that aren't playing and that you haven't saved yourself or added to a playlist, starting with the one played longest ago.</p>
+<p>In Settings › Storage › Music Cache you can set the limit, turn off Cache as You Play, use Clear Music Cache, or turn caching off. To remove one track, open Cached Music and choose Remove from Cache. A track that's playing is removed once playback lets go of it. Turning off Cache as You Play stops new and unfinished automatic copies and keeps songs already cached. Setting the limit to Off clears the cache and stops all caching. These don't change your playlists, separate downloads or synced lyrics.</p>
+<p><strong>Telegram sign-out.</strong> When you sign out of Telegram or remove the connection, Wharf removes that account's tracks from your playlists and its cached copies. If Wharf can't check access at that moment, for example while your device is locked, it hides those copies and retries cleanup later.</p>
+<p><strong>Synced lyrics.</strong> Sync Lyrics works on songs in On My iPhone or On My iPad. Wharf saves the words and their timing inside the app. It doesn't change your music or lyrics files, or write to your servers. Remove Saved Lyrics deletes the saved words and timing for that recording. Lyrics in the song or a separate lyrics file will still show. When you delete a song stored in Wharf, Wharf also tries to remove its saved lyrics.</p>
+<p><strong>Playlists.</strong> A playlist stores its name and each track's name, artist and length, with links to the files or Telegram messages they play. Delete Playlist and Remove from Playlist change only the playlist. Cached copies and the current queue stay as they are.</p>
+<p><strong>History.</strong> Wharf keeps lists of recent songs and videos you play from On My iPhone or On My iPad, with where you stopped, so videos can resume. You can remove one item with Remove from History, or clear the list.</p>
+<p><strong>On other screens.</strong> While a track plays, iOS media controls can show its title, artist, artwork and progress. If you choose Show Lyrics Outside Wharf, a Live Activity may show part or all of the current and next timed lines on your Lock Screen, in the Dynamic Island or on connected displays, such as a Mac or a car display. Other people may see them. Choose Hide Lyrics Outside Wharf to stop without stopping playback.</p>
 
 <h2>Stored on your device</h2>
 <ul>
@@ -55,7 +76,7 @@
 <li><strong>Transfer history</strong>, including file, source and destination names, so you can see, cancel and retry transfers.</li>
 <li><strong>Preferences</strong>, such as appearance, the view you chose for each folder, editor settings and recent Save to Wharf destinations.</li>
 </ul>
-<p>Music and video you play from a server are streamed as needed rather than saved. To send files to Telegram, Wharf makes temporary copies on your device and tries to remove each one once Telegram confirms the send. A copy from a send that stopped, or that Wharf couldn't confirm, can stay on your device, even after Clear Finished.</p><p>Your files in On My iPhone or On My iPad, your connection details (without passwords and keys) and your preferences can be included in your device backup, as with other apps.</p>
+<p>Music and video you play from a server are streamed as needed rather than saved, except Telegram songs in Music Cache, including ones cached as you play, described above. To send files to Telegram, Wharf makes temporary copies on your device and tries to remove each one once Telegram confirms the send. A copy from a send that stopped, or that Wharf couldn't confirm, can stay on your device, even after Clear Finished.</p><p>Your files in On My iPhone or On My iPad, including songs you download there, your connection details (without passwords and keys) and your preferences can be included in your device backup, as with other apps. Wharf leaves Music Cache, synced lyrics, downloaded models and its playlist and history lists out of backups.</p>
 
 <h2>Permissions</h2>
 <ul>
@@ -64,22 +85,23 @@
 </ul>
 
 <h2>How information is used</h2>
-<p>Everything above is used only to provide Wharf's features: browsing, playing, editing and moving your files, showing lyrics and keeping the app quick. None of it is used for advertising, profiling or analytics.</p>
+<p>Everything above is used only to provide Wharf's features: browsing, playing, editing and moving your files, showing and syncing lyrics, caching music for offline listening and keeping the app quick. None of it is used for advertising, profiling or analytics.</p>
 
 <h2>Third parties</h2>
 <p>Kitta Ltd doesn't share or sell your data, because we don't receive it. Wharf sends data only to:</p>
 <ul>
 <li>the servers and storage services you add, which handle it under their owners' practices;</li>
 <li>Telegram, if you add a Telegram connection;</li>
-<li>LRCLIB, for lyrics lookups, only if you turn them on.</li>
+<li>LRCLIB, or the lyrics service shown when you turn lookups on, only if you turn them on;</li>
+<li>GitHub, to download an optional model, only when you choose to.</li>
 </ul>
 <p>Wharf includes open-source components, such as rclone for file connections and Runestone for the code editor. They run on your device and have no analytics, advertising or tracking in Wharf. Links you tap, such as Made with AirBuild, open in your browser, and the site you visit handles the request.</p>
 
 <h2>Retention and deletion</h2>
-<p>Data stays on your device until you delete it. You can remove a connection, which deletes its details and saved passwords and keys; sign out of Telegram; clear thumbnails in Settings › Storage; and delete files in Wharf. Deleting Wharf removes its files and data from your device. iOS may keep Keychain items after an app is deleted; reinstalled, Wharf can't use them, and they are removed if you erase your device. Kitta Ltd holds no copy of your data, so there is nothing held by us to delete. Telegram, LRCLIB and your own servers keep data under their own policies.</p>
+<p>Most data stays on your device until you delete it. Music Cache copies are temporary and may be removed sooner. You can remove a connection, which deletes its details and saved passwords and keys; sign out of Telegram; clear thumbnails and Music Cache in Settings › Storage; remove either model in Settings › Music; remove saved lyrics for a song; delete playlists; clear history; and delete files in Wharf. Some removals finish once a file is no longer playing, and Wharf retries cleanup it couldn't finish. Deleting Wharf removes its files and data from your device. iOS may keep Keychain items after an app is deleted; reinstalled, Wharf can't use them, and they are removed if you erase your device. Kitta Ltd holds no copy of your data, so there is nothing held by us to delete. Telegram, LRCLIB, GitHub and your own servers keep data under their own policies.</p>
 
 <h2>Your choices</h2>
-<p>You can turn off Look Up Lyrics Online, sign out of Telegram, remove any connection, and turn off Local Network access at any time.</p>
+<p>You can turn off Look Up Lyrics Online, Suggest Japanese Readings and Cache as You Play, hide lyrics outside Wharf, sign out of Telegram, remove any connection, and turn off Local Network access at any time. Removing stored data is described under Retention and deletion.</p>
 
 <h2>Children</h2>
 <p>Wharf does not knowingly collect personal data from children or anyone else.</p>
