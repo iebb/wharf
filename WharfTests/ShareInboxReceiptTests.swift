@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 import WharfTelegram
@@ -212,13 +213,30 @@ struct ShareInboxReceiptTests {
         try Data("unrelated".utf8).write(to: child)
         try fm.removeItem(at: link)
         try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        // The URL was first constructed while `link` was a regular file.
+        // Read the directory entry itself rather than cached URL metadata.
+        func inspectLink() throws -> stat {
+            var entry = stat()
+            let status = Darwin.lstat(link.path, &entry)
+            try #require(status == 0)
+            #expect(entry.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK))
+            #expect(try fm.destinationOfSymbolicLink(atPath: link.path) == target.path)
+            #expect(try Data(contentsOf: target) == Data("link".utf8))
+            return entry
+        }
+        let initial = try inspectLink()
         await model.refreshTransfers()
         model.clearFinished()
         #expect(!fm.fileExists(atPath: folder.appendingPathComponent("sent").path))
         #expect(try Data(contentsOf: swap) == Data("next".utf8))
         #expect(try Data(contentsOf: child) == Data("unrelated".utf8))
-        #expect(try link.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true)
-        #expect(try Data(contentsOf: target) == Data("link".utf8))
+        let kept = try inspectLink()
+        #expect(kept.st_dev == initial.st_dev && kept.st_ino == initial.st_ino)
+        #expect(kept.st_ctimespec.tv_sec == initial.st_ctimespec.tv_sec)
+        #expect(kept.st_ctimespec.tv_nsec == initial.st_ctimespec.tv_nsec)
+        #expect(try Data(contentsOf: link) == Data("link".utf8))
+        let fresh = URL(fileURLWithPath: link.path, isDirectory: false)
+        #expect(try fresh.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true)
     }
 
     @Test func completionCannotFollowARedirectedHandoffFolder() async throws {
