@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
 
-// Use the wire format so this entire regression also runs against the old
-// bridge. Only its explicit "unknown operation" gets the old ctime-only proof.
+// Capture the same identity and in-process proof that Swift sends at confirmation.
 func folderDeleteJSON(t *testing.T, location spec, folder string) string {
 	t.Helper()
 	var st unix.Stat_t
@@ -34,7 +32,7 @@ func folderDeleteJSON(t *testing.T, location spec, folder string) string {
 			t.Fatal("missing folder stamp")
 		}
 		id["directoryStamp"] = stamp
-	} else if !strings.Contains(raw, `"error":"unknown operation"`) {
+	} else {
 		t.Fatal("could not snapshot local folder")
 	}
 	return encode("delete")

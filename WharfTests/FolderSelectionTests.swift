@@ -58,6 +58,26 @@ struct FolderSelectionTests {
         }
     }
 
+    @MainActor @Test func remoteDeleteMenuRequiresTheOriginalListingAndBinding() throws {
+        let source = FolderView.Source(route: FolderRoute(location: .connection(UUID()), path: "Here"), revision: UUID())
+        let request = UUID()
+        let original = FolderView.Listing(request: request, source: source, items: [a, b], lyricsLinks: MusicLyricsLinks())
+        let menu = try #require(FolderView.Deletion([a], in: original, directory: nil))
+        let selection = FolderSelection()
+        #expect(menu.matches(original, request: request, directory: nil, selection: selection))
+        var relinked = source
+        relinked.revision = UUID()
+        var namesake = a
+        namesake.path = "different-id"
+        for stale in [
+            FolderView.Listing(request: UUID(), source: source, items: [a, b], lyricsLinks: MusicLyricsLinks()),
+            FolderView.Listing(request: request, source: relinked, items: [a, b], lyricsLinks: MusicLyricsLinks()),
+            FolderView.Listing(request: request, source: source, items: [namesake, b], lyricsLinks: MusicLyricsLinks())
+        ] {
+            #expect(!menu.matches(stale, request: request, directory: nil, selection: selection))
+        }
+    }
+
     @Test func aSameSizeLocalReplacementCannotInheritASelectionOrConfirmation() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

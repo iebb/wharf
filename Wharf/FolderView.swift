@@ -14,11 +14,37 @@ struct FolderView: View {
         var revision: UUID?
     }
 
-    private struct Deletion {
+    /// Keep the selection that built the menu. A new snapshot on the Delete
+    /// tap could identify an entirely different occupant of the same row.
+    struct Deletion {
         let source: Source
+        let originalRequest: UUID
         let targets: [EngineItem]
         let batch: Bool
         var snapshot: FolderSelection
+
+        init?(_ targets: [EngineItem], in listing: Listing, directory: URL?, selection: FolderSelection? = nil) {
+            guard let request = listing.request, !targets.isEmpty, selection != nil || targets.count == 1,
+                  targets.allSatisfy({ DownloadDestination.isComponent($0.name) }) else { return nil }
+            let local = listing.source.route.location.usesLocalTransferEngine
+            guard local == (directory != nil) else { return nil }
+            source = listing.source
+            originalRequest = request
+            self.targets = targets
+            batch = selection != nil
+            snapshot = selection ?? FolderSelection()
+            if !batch { snapshot.toggle(targets, directory: directory) }
+            if local, !targets.allSatisfy({ snapshot.localIdentity(of: $0) != nil }) { return nil }
+        }
+
+        func matches(_ listing: Listing?, request: UUID, directory: URL?,
+                     selection: FolderSelection, hideLinkedLyrics: Bool = false) -> Bool {
+            guard let listing, listing.request == request, listing.source == source,
+                  !batch || targets.allSatisfy(selection.contains),
+                  targets.allSatisfy({ $0.musicScope?.isCurrent != false }) else { return false }
+            let presented = hideLinkedLyrics ? listing.lyricsLinks.visibleItems(in: listing.items) : listing.items
+            return snapshot.validates(targets, in: presented, directory: directory)
+        }
 
         var title: String {
             targets.count == 1 ? "Delete “\(targets[0].name)”?" : "Delete \(targets.count) Items?"
@@ -265,8 +291,7 @@ struct FolderView: View {
                     Menu {
                         Button("Move To…") { planSelection(action: "move") }.disabled(!canAct || selectedFiles.isEmpty)
                         if !selectedItems.isEmpty {
-                            Button("Delete", role: .destructive) { prepareDeletion(selectedItems, batch: true) }
-                                .disabled(!canAct)
+                            deleteButton(selectedItems, selection: selection)
                         }
                     } label: {
                         Text("More").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
@@ -708,7 +733,7 @@ struct FolderView: View {
             }
             .disabled(menuRequest == nil)
             Button("Get Info") { infoItem = item }
-            Button("Delete", role: .destructive) { prepareDeletion([item], batch: false) }.disabled(!canAct)
+            deleteButton([item])
         }
     }
 
@@ -746,11 +771,26 @@ struct FolderView: View {
         }
     }
 
-    private func prepareDeletion(_ targets: [EngineItem], batch: Bool) {
-        guard canAct, !targets.isEmpty else { return }
-        var snapshot = batch ? selection : FolderSelection()
-        if !batch { snapshot.toggle(targets, directory: selectionDirectory) }
-        deleting = Deletion(source: source, targets: targets, batch: batch, snapshot: snapshot)
+    private func deleteButton(_ targets: [EngineItem], selection snapshot: FolderSelection? = nil) -> some View {
+        let pending = actionListing.flatMap { Deletion(targets, in: $0, directory: selectionDirectory, selection: snapshot) }
+        return Button("Delete", role: .destructive) {
+            guard let pending, pending.matches(actionListing, request: pending.originalRequest, directory: selectionDirectory,
+                                               selection: selection, hideLinkedLyrics: musicLyricsLinks != nil) else {
+                deletionVerificationFailed(targets)
+                return
+            }
+            deleting = pending
+        }
+        .disabled(pending == nil)
+    }
+
+    private var unverifiedDeletion: String {
+        String(localized: "Wharf couldn’t verify the selected items. Check the folder and try again.")
+    }
+
+    private func deletionVerificationFailed(_ targets: [EngineItem]) {
+        let change = FileText.Change.deleteFailure(targets.map(\.name)) ?? .deleteItems(targets.count)
+        operationError = OperationProblem(change, unverifiedDeletion)
     }
 
     @ViewBuilder
@@ -940,19 +980,21 @@ struct FolderView: View {
 
     private func delete(_ request: Deletion) async {
         guard !deletingBatch, request.source == source else { return }
+        let targets = request.targets
+        guard actionListing?.request == request.originalRequest else {
+            deletionVerificationFailed(targets)
+            return
+        }
         deletingBatch = true
         defer { deletingBatch = false }
-        // Never let confirmation authorize a new occupant of an old path.
-        // Re-list after confirmation; a failed or superseded check is not proof.
-        let check = UUID()
-        await reload(request: check)
-        let targets = request.targets
-        let unverified = String(localized: "Wharf couldn’t verify the selected items. Check the folder and try again.")
-        guard !Task.isCancelled, reloadID == check, failure == nil, currentListing?.source == request.source,
-              !request.batch || targets.allSatisfy(selection.contains),
-              request.snapshot.validates(targets, in: presentedItems, directory: selectionDirectory) else {
-            let change = FileText.Change.deleteFailure(targets.map(\.name)) ?? .deleteItems(targets.count)
-            operationError = OperationProblem(change, unverified)
+        // Only local Delete requires a fresh filesystem check. Never probe a
+        // server just to confirm a selection. Failed or superseded lists cannot authorize it.
+        let check = local ? UUID() : request.originalRequest
+        if local { await reload(request: check) }
+        guard !Task.isCancelled, reloadID == check, !loading, failure == nil,
+              request.matches(currentListing, request: check, directory: selectionDirectory,
+                              selection: selection, hideLinkedLyrics: musicLyricsLinks != nil) else {
+            deletionVerificationFailed(targets)
             return
         }
         var failed: [EngineItem] = []
@@ -962,6 +1004,7 @@ struct FolderView: View {
         for item in targets {
             guard !Task.isCancelled, request.source == source, reloadID == check,
                   request.snapshot.isCurrent(item, directory: selectionDirectory) else {
+                changed = true
                 failed.append(item)
                 continue
             }
@@ -973,7 +1016,7 @@ struct FolderView: View {
             } catch {
                 if (error as? EngineFailure)?.code == "changed" { changed = true }
                 if !request.batch {
-                    let reason = changed ? unverified : FileText.change(error, fallback: "The item couldn't be deleted. Check your access to this location.")
+                    let reason = changed ? unverifiedDeletion : FileText.change(error, fallback: "The item couldn't be deleted. Check your access to this location.")
                     operationError = OperationProblem(.delete(item.name), reason)
                     return
                 }
@@ -990,7 +1033,7 @@ struct FolderView: View {
         }
         if !failed.isEmpty {
             let names = failed.map(\.name)
-            let reason = changed ? unverified : (denied ? FileText.readOnlyLocation : "Check your access and try again.")
+            let reason = changed ? unverifiedDeletion : (denied ? FileText.readOnlyLocation : "Check your access and try again.")
             let change = FileText.Change.deleteFailure(names) ?? .deleteItems(names.count)
             let retained = failed.allSatisfy(selection.contains) ? " These items remain selected." : ""
             operationError = OperationProblem(change, "Couldn't delete: \(names.joined(separator: ", ")).\(retained) \(reason)")

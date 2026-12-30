@@ -129,7 +129,10 @@ struct TelegramSendTarget: Sendable {
 
     init(request: EngineRequest, folder: TelegramFolder,
          resolve: @Sendable () async throws -> any TelegramSendService) async throws {
-        guard let expected = request.expectedTelegramAccountID, expected > 0 else {
+        guard let expected = request.expectedTelegramAccountID, expected > 0,
+              let destination = request.dst, destination.kind == "telegram",
+              (try? TelegramRoute.decode(destination.root)) == TelegramRoute.folder(folder),
+              folder.peer.id > 0, folder.topicID.map({ $0 > 0 }) ?? true else {
             throw TelegramUploadFailure.accountNotVerified
         }
         owner = expected
@@ -140,13 +143,20 @@ struct TelegramSendTarget: Sendable {
         try await verifyOwner()
         let chat = try await service.chat(folder.peer, expectedAccountID: owner)
         try await verifyOwner()
+        // A refreshed access hash is not a new chat. Check the stable peer
+        // identity, not its display name or the fact that it is writable.
+        guard chat.peer.kind == folder.peer.kind, chat.peer.id == folder.peer.id,
+              folder.topicID == nil || chat.isForum else { throw TelegramUploadFailure.accountNotVerified }
         guard chat.canSendMedia else { throw TelegramError.sendMediaForbidden }
     }
 
+    private func ownerMatches() async -> Bool {
+        guard case .signedIn(let actual) = await service.authorizationState() else { return false }
+        return actual.userID == owner
+    }
+
     private func verifyOwner() async throws {
-        guard case .signedIn(let actual) = await service.authorizationState(), actual.userID == owner else {
-            throw TelegramUploadFailure.accountNotVerified
-        }
+        guard await ownerMatches() else { throw TelegramUploadFailure.accountNotVerified }
         try Task.checkCancellation()
     }
 
@@ -155,8 +165,26 @@ struct TelegramSendTarget: Sendable {
         // Staging can take minutes. The service also verifies inside its actor
         // on entry, before each new part attempt, and at message dispatch.
         try await verifyOwner()
-        return try await service.upload(file, fileName: name, mimeType: mimeType, to: folder,
-                                        expectedAccountID: owner, progress: progress)
+        guard let staged = DownloadDestination.version(at: file), staged.size > 0 else {
+            throw EngineFailure(code: "send-preparation-failed", message: "", data: nil)
+        }
+        let sent: TelegramMediaItem
+        do {
+            sent = try await service.upload(file, fileName: name, mimeType: mimeType, to: folder,
+                                            expectedAccountID: owner, progress: progress)
+        } catch let failure as TelegramUploadFailure {
+            throw failure
+        } catch {
+            // Only the service knows whether sendMedia was dispatched. Even
+            // cancellation here isn't proof that the message wasn't posted.
+            throw TelegramUploadFailure.unconfirmed
+        }
+        // After dispatch, a mismatched reply is not evidence of refusal. A
+        // duplicate display name can be disambiguated; the original cannot.
+        guard sent.id.folder == folder, sent.id.messageID > 0, sent.size == staged.size,
+              (sent.originalName ?? sent.fileName).utf8.elementsEqual(name.utf8),
+              await ownerMatches() else { throw TelegramUploadFailure.unconfirmed }
+        return sent
     }
 }
 
@@ -190,7 +218,11 @@ actor TelegramEngineAdapter {
         if environment["WHARF_SAMPLE_SONG"] != nil || environment["WHARF_SAMPLE_PLAYLIST"] != nil { throw notFound }
         #endif
         do { return try await dispatch(request) }
-        catch { throw Self.failure(error) }
+        catch {
+            // A refused admission never started the upload worker.
+            if request.op == "transferStart", request.dst?.kind == "telegram" { throw Self.sendFailure(error) }
+            throw Self.failure(error)
+        }
     }
 
     private func dispatch(_ request: EngineRequest) async throws -> EngineResponse {
@@ -490,6 +522,9 @@ actor TelegramEngineAdapter {
         guard request.action == "copy", !(dst.kind == "telegram" && request.replace == true) else {
             throw EngineFailure(code: "unsupported", message: "Telegram supports copies only. Your original file will be retained.", data: nil)
         }
+        if dst.kind == "telegram", (request.expectedTelegramAccountID ?? 0) <= 0 {
+            throw TelegramUploadFailure.accountNotVerified
+        }
         if let login = request.telegramBrowseSession {
             guard login.ownerID != nil, src.kind == "telegram", src.user == login.connection.uuidString,
                   dst.kind == "local", request.replace == false else { throw notFound }
@@ -512,6 +547,14 @@ actor TelegramEngineAdapter {
         // An explicit destination is the name chosen for the collision decision,
         // not a Telegram route, even when it looks like one.
         explicitPath ?? originalName
+    }
+
+    // The source proof predates chat lookup. Carry it across the Go queue;
+    // the earlier stat only established the size, not the file to upload.
+    nonisolated static func uploadStagingRequest(_ request: EngineRequest, into local: EngineSpec) -> EngineRequest {
+        EngineRequest(op: "transferStart", action: "copy", src: request.src, dst: local,
+                      srcPath: request.srcPath ?? "", dstPath: "payload", replace: false,
+                      expectedCopyFile: request.expectedCopyFile)
     }
 
     private func runTransfer(_ request: EngineRequest, id: String) async {
@@ -619,8 +662,7 @@ actor TelegramEngineAdapter {
                     try handle.synchronize(); try handle.close()
                 } catch { try? handle.close(); throw error }
             } else {
-                try await goStage(EngineRequest(op: "transferStart", action: "copy", src: src, dst: local,
-                                                srcPath: sourcePath, dstPath: "payload", replace: false), id: id, isStaging: true)
+                try await goStage(Self.uploadStagingRequest(request, into: local), id: id, isStaging: true)
             }
             try checkJob(id)
             let attributes = try FileManager.default.attributesOfItem(atPath: staged.path)
@@ -657,7 +699,8 @@ actor TelegramEngineAdapter {
             jobs[id]?.data.sourcePresent = true
             jobs[id]?.data.code = nil; jobs[id]?.data.error = nil
         } catch {
-            let failure = Self.failure(error)
+            let sending = request.dst?.kind == "telegram"
+            let failure = sending ? Self.sendFailure(error) : Self.failure(error)
             if failure.code == "protected", let music = request.telegramMusicDownload {
                 await music.source.retireProtected()
             }
@@ -666,7 +709,8 @@ actor TelegramEngineAdapter {
             jobs[id]?.data.code = unknown ? "send-unconfirmed" : failure.code
             jobs[id]?.data.error = unknown ? TelegramError.sendUnconfirmed.localizedDescription : failure.message
             jobs[id]?.data.sourcePresent = true
-            if unknown { jobs[id]?.data.destinationExists = nil }
+            if sending { jobs[id]?.data.destinationExists = failure.data?.destinationExists }
+            else if unknown { jobs[id]?.data.destinationExists = nil }
         }
         // goStage waits for cancellation to finish before returning; the Go
         // worker cannot still be writing into a directory removed here.
@@ -778,6 +822,17 @@ actor TelegramEngineAdapter {
         // A lost local staging result is not a lost Telegram response.
         if isStaging { return EngineFailure(code: "send-preparation-failed", message: "", data: nil) }
         return EngineFailure(code: "interrupted", message: "Couldn't confirm the staged copy's result. A temporary file was retained; check the destination before retrying.", data: nil)
+    }
+
+    /// Staging failures, pre-dispatch cancellations and explicit RPC refusals
+    /// prove no delivery. Never copy a staging file's status onto the chat.
+    nonisolated static func sendFailure(_ error: Error) -> EngineFailure {
+        var result = failure(error)
+        if ["send-unconfirmed", "unconfirmed", "interrupted"].contains(result.code) {
+            return failure(TelegramUploadFailure.unconfirmed)
+        }
+        result.data = EngineData(destinationExists: false)
+        return result
     }
 
     nonisolated static func failure(_ error: Error) -> EngineFailure {

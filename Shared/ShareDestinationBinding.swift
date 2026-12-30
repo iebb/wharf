@@ -34,14 +34,20 @@ extension SharedPlaces {
 }
 
 extension ShareDestination {
-    /// Structural checks only. A Files destination must also match the
-    /// directory behind the granted URL each time it is used.
+    // The device root is fixed, but its children are replaceable. Keep
+    // their identities separate from those of user-granted Files folders.
+    var directoryGrant: Data? {
+        location == .local ? Data("Wharf.device".utf8) : rootBinding
+    }
+
+    /// Structural checks only. Also verify directory identity at use time.
     func belongs(to root: ShareDestination) -> Bool {
         guard !isTelegram, chatTitle == nil, location == root.location, kind == root.kind,
               placeName == root.placeName, startFolder == root.startFolder,
               rootBinding == root.rootBinding, location == .local || rootBinding != nil,
               folders.allSatisfy({ NameRules.problem(for: $0) == nil }) else { return false }
         if case .folder = location, pickedDirectory == nil { return false }
+        if location == .local, path.isEmpty != (pickedDirectory == nil) { return false }
         return path.utf8.elementsEqual(folders.joined(separator: "/").utf8)
     }
 }

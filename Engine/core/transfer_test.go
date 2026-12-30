@@ -188,6 +188,41 @@ func TestLocalAdmissionChanges(t *testing.T) {
 	}
 }
 
+func TestLocalQueuedCopyIntoReplacedParent(t *testing.T) {
+	r := localRequest(t, "copy", false)
+	r.Dst.Root = filepath.Join(r.Dst.Root, "Drafts")
+	parked := filepath.Join(filepath.Dir(r.Dst.Root), "Archive")
+	if err := os.Mkdir(r.Dst.Root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	func() {
+		mutationMu.Lock()
+		defer mutationMu.Unlock()
+		id = startLocal(t, r)
+		if err := os.Rename(r.Dst.Root, parked); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(r.Dst.Root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if got := waitLocal(t, id); got["state"] != "failed" || got["code"] != "destination-changed" || got["bytes"] != 0.0 {
+		t.Fatalf("stale copy: %+v", got)
+	}
+	for _, dir := range []string{parked, r.Dst.Root} {
+		if items, err := os.ReadDir(dir); err != nil || len(items) != 0 {
+			t.Fatalf("unexpected write to %s: %v, %v", dir, items, err)
+		}
+	}
+	if got := waitLocal(t, startLocal(t, r)); got["state"] != "completed" {
+		t.Fatalf("fresh copy: %+v", got)
+	}
+	expectText(t, filepath.Join(r.Src.Root, "x"), "first")
+	expectText(t, filepath.Join(r.Dst.Root, "x"), "first")
+	expectClean(t, r.Dst.Root)
+}
+
 func TestLocalAfterCopy(t *testing.T) {
 	for _, scenario := range []string{"normal", "editSource", "swapSource", "sameSource", "editTarget", "swapTarget", "sameTarget", "copy", "cancel"} {
 		t.Run(scenario, func(t *testing.T) {

@@ -352,45 +352,24 @@ extension TelegramService {
                 }
                 throw TelegramError.sendUnconfirmed
             }
-            // Telegram may return the new message directly or its mapped ID.
-            func confirmed(_ messageID: Int32, date: Int32) -> TelegramMediaItem {
-                TelegramMediaItem(id: TelegramMediaID(folder: folder, messageID: messageID), kind: .document,
+            if self.isCurrent(owner) {
+                switch updates {
+                case let .updates(v): self.cachePeers(chats: v.chats, users: v.users)
+                case let .updatesCombined(v): self.cachePeers(chats: v.chats, users: v.users)
+                default: break
+                }
+            }
+            let protected = chat.isProtected || (self.isCurrent(owner) && self.chatCache[folder.peer.key]?.isProtected == true)
+            switch try UploadReply.check(updates, randomID: randomID, folder: folder, name: name, size: total, protected: protected) {
+            case let .message(message, reference):
+                guard self.isCurrent(owner) else { return reference.item }
+                self.noteProtectedMessage(message)
+                return self.remember(reference)
+            case let .assigned(messageID, date):
+                return TelegramMediaItem(id: TelegramMediaID(folder: folder, messageID: messageID), kind: .document,
                     fileName: name, originalName: name, size: total, mimeType: mimeType.isEmpty ? "application/octet-stream" : mimeType,
-                    date: Date(timeIntervalSince1970: TimeInterval(date)), hasThumbnail: false, isProtected: chat.isProtected)
+                    date: Date(timeIntervalSince1970: TimeInterval(date)), hasThumbnail: false, isProtected: protected)
             }
-            let raws: [TL.UpdateType]
-            var confirmationDate = Int32(Date().timeIntervalSince1970)
-            switch updates {
-            case let .updates(v):
-                raws = v.updates; confirmationDate = v.date
-                if self.isCurrent(owner) { self.cachePeers(chats: v.chats, users: v.users) }
-            case let .updatesCombined(v):
-                raws = v.updates; confirmationDate = v.date
-                if self.isCurrent(owner) { self.cachePeers(chats: v.chats, users: v.users) }
-            case let .updateShort(v): raws = [v.update]
-            case let .updateShortSentMessage(v): return confirmed(v.id, date: v.date)
-            default: throw TelegramError.sendUnconfirmed
-            }
-            for update in raws {
-                let raw: TL.MessageType?
-                switch update {
-                case let .updateNewMessage(v): raw = v.message
-                case let .updateNewChannelMessage(v): raw = v.message
-                default: raw = nil
-                }
-                guard let raw, case let .message(message) = raw, folder.peer.matches(message.peerId) else { continue }
-                if self.isCurrent(owner) { self.noteProtectedMessage(message) }
-                let protected = chat.isProtected || (self.isCurrent(owner) && self.chatCache[folder.peer.key]?.isProtected == true)
-                if let reference = Self.mapMedia(message, folder: folder, protected: protected) {
-                    return self.isCurrent(owner) ? self.remember(reference) : reference.item
-                }
-            }
-            for update in raws {
-                if case let .updateMessageID(v) = update, v.randomId == randomID {
-                    return confirmed(v.id, date: confirmationDate)
-                }
-            }
-            throw TelegramError.sendUnconfirmed
         }
         } catch {
             if !dispatched {
@@ -400,6 +379,65 @@ extension TelegramService {
             }
             if let rejection { throw TelegramUploadFailure.rejected(TelegramError.map(rejection) as? TelegramError ?? .network) }
             throw TelegramUploadFailure.unconfirmed
+        }
+    }
+
+    /// Reconcile the whole response before projecting a folder onto a message.
+    /// An ID assignment cannot override contradictory raw message evidence.
+    enum UploadReply {
+        typealias Update = TL.UpdateType
+        case assigned(Int32, date: Int32)
+        case message(TL.Message, MediaReference)
+
+        static func check(_ updates: TL.UpdatesType, randomID: Int64, folder: TelegramFolder,
+                          name: String, size: Int64, protected: Bool) throws -> Self {
+            let raws: [Update]
+            let date: Int32
+            switch updates {
+            case let .updates(v): raws = v.updates; date = v.date
+            case let .updatesCombined(v): raws = v.updates; date = v.date
+            case let .updateShort(v): raws = [v.update]; date = v.date
+            case let .updateShortSentMessage(v) where v.id > 0: return .assigned(v.id, date: v.date)
+            default: throw TelegramError.sendUnconfirmed
+            }
+            var assigned: Int32?
+            var otherAssignments = Set<Int32>()
+            var raw: TL.MessageType?
+            for update in raws {
+                switch update {
+                case let .updateMessageID(v):
+                    guard v.randomId == randomID else { otherAssignments.insert(v.id); continue }
+                    guard v.id > 0, assigned == nil || assigned == v.id else { throw TelegramError.sendUnconfirmed }
+                    assigned = v.id
+                case let .updateNewMessage(v):
+                    guard raw == nil else { throw TelegramError.sendUnconfirmed }
+                    raw = v.message
+                case let .updateNewChannelMessage(v):
+                    guard raw == nil else { throw TelegramError.sendUnconfirmed }
+                    raw = v.message
+                default: break
+                }
+            }
+            if let assigned, otherAssignments.contains(assigned) { throw TelegramError.sendUnconfirmed }
+            guard let raw else {
+                guard let assigned else { throw TelegramError.sendUnconfirmed }
+                return .assigned(assigned, date: date)
+            }
+            guard case let .message(message) = raw, message.id > 0, folder.peer.matches(message.peerId),
+                  assigned.map({ $0 == message.id }) ?? (otherAssignments.isEmpty && message.out) else {
+                throw TelegramError.sendUnconfirmed
+            }
+            if let topic = folder.topicID {
+                guard topic > 0, case let .messageReplyHeader(reply)? = message.replyTo, reply.forumTopic,
+                      reply.replyToPeerId.map({ folder.peer.matches($0) }) ?? true,
+                      (reply.replyToTopId ?? reply.replyToMsgId) == topic else { throw TelegramError.sendUnconfirmed }
+            } else if case let .messageReplyHeader(reply)? = message.replyTo, reply.forumTopic {
+                throw TelegramError.sendUnconfirmed
+            }
+            guard let reference = TelegramService.mapMedia(message, folder: folder, protected: protected),
+                  reference.item.size == size, let original = reference.item.originalName,
+                  original.utf8.elementsEqual(name.utf8) else { throw TelegramError.sendUnconfirmed }
+            return .message(message, reference)
         }
     }
 }

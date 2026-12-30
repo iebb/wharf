@@ -20,7 +20,7 @@ struct ShareImportTests {
     private func chat(writable: Bool = true) -> ShareDestination {
         var target = ShareDestination.top(.connection(UUID()), placeName: "Fake", kind: .telegram)
         target.path = "fake"
-        target.chat = .init(kind: .group, canSend: writable)
+        target.chat = .init(kind: .group, canSend: writable, accountID: 101)
         target.chatTitle = "Test Group"
         return target
     }
@@ -299,6 +299,74 @@ struct ShareImportTests {
         #expect(fake.saves == ["North/Report 2.pdf"])
     }
 
+    @Test func unreadableRecentRequiresFreshChoiceWithoutOverwritingHistory() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try makeFiles(["new.txt"])
+        let device = root.appending(path: "Device", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: device, withIntermediateDirectories: false)
+        let history = root.appending(path: ShareRecents.fileName)
+        let backend = EngineShareBackend(deviceName: "Device", loadPlaces: { SharedPlaces() },
+            readRecents: { ShareRecents.load(from: history) }, writeRecents: { _ in Issue.record("Overwrote unreadable history") },
+            localRoot: device)
+        let firstUse = try #require(backend.initialDestination())
+        #expect(firstUse.location == .local)
+        let unreadable = Data("[{\"unknownDestination\":true}]".utf8)
+        try unreadable.write(to: history)
+        let sheet = ShareSheetModel(backend: backend, items: items) { _ in }
+        #expect(sheet.destination == nil && !sheet.primaryEnabled && backend.recents().isEmpty)
+        sheet.primaryTapped()
+        try await settle(sheet)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: device.path).isEmpty)
+        sheet.choose(try #require(backend.places().locations.first?.destination))
+        sheet.primaryTapped()
+        try await settle(sheet)
+        #expect(sheet.session.receipts[items[0].id]?.destination == firstUse)
+        #expect(try Data(contentsOf: device.appending(path: "new.txt")) == Data("new.txt".utf8))
+        #expect(try Data(contentsOf: history) == unreadable)
+    }
+
+    @Test func changedChatOrOwnerDuringConfirmationCannotStage() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try makeFiles(["A"])
+        let original = chat()
+        var owner = original, other = original, renamed = original, readOnly = original
+        owner.chat?.accountID = 202
+        other.path = "other"
+        renamed.chatTitle = "New title"
+        readOnly.chat?.canSend = false
+        for changed in [owner, other, renamed, readOnly] {
+            let fake = FakeShareBackend()
+            fake.inbox = inbox
+            let sheet = ShareSheetModel(backend: fake, items: items) { _ in }
+            sheet.choose(original)
+            sheet.primaryTapped()
+            try #require(sheet.confirmSend)
+            fake.updatedChoice = changed
+            sheet.confirmTelegramSend()
+            #expect(!sheet.confirmSend && sheet.destination == nil && !sheet.primaryEnabled)
+            #expect(fake.handOffs.isEmpty && sheet.session.pending == [items[0].id])
+            #expect(!FileManager.default.fileExists(atPath: inbox.path))
+        }
+    }
+
+    @Test func stagingRequiresAPositiveOwnerAndATelegramConnection() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try makeFiles(["A"])
+        let valid = chat()
+        var missing = valid, zero = valid, negative = valid, local = valid, wrongKind = valid
+        missing.chat?.accountID = nil
+        zero.chat?.accountID = 0
+        negative.chat?.accountID = -1
+        local.location = .local
+        wrongKind.kind = .smb
+        for invalid in [missing, zero, negative, local, wrongKind] {
+            #expect(throws: EngineFailure.self) { try EngineShareBackend.stage(items, to: invalid, in: inbox) }
+            #expect(!FileManager.default.fileExists(atPath: inbox.path))
+        }
+        try EngineShareBackend.stage(items, to: valid, in: inbox)
+        #expect(ShareHandoff.records(in: inbox).map(\.destination) == [valid])
+    }
+
     @Test func canceledAndStaleConfirmationsCannotHandOff() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let fake = FakeShareBackend()
@@ -560,7 +628,9 @@ private final class FakeShareBackend: ShareBackend {
     var saves: [String] = []
     var handOffs: [[String]] = []
     var failHandoff = false
+    var updatedChoice: ShareDestination?
     var inbox: URL?
+    func currentChoice(_ destination: ShareDestination) -> ShareDestination? { updatedChoice ?? destination }
     var localDirectory: URL?
     func replacementDirectory(in destination: ShareDestination) -> URL? { localDirectory }
     func places() -> SharePlaceList { SharePlaceList() }

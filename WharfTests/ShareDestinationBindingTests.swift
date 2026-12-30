@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import Wharf
 
@@ -9,10 +10,14 @@ struct ShareDestinationBindingTests {
     /// Guest SMB never asks for a credential. The fake engine only records requests.
     @MainActor
     private final class Fixture {
-        var places = SharedPlaces(connections: [.init(connection: Connection(
+        private let published = Mutex(SharedPlaces(connections: [.init(connection: Connection(
             id: UUID(), name: "Archive A", service: .smb, address: "fake.invalid", user: "unused",
             share: "fixture-share", startFolder: "Root A", guest: true, usesPrivateKey: false,
-            hostKey: "", fingerprint: ""), needsApp: false)])
+            hostKey: "", fingerprint: ""), needsApp: false)]))
+        nonisolated var places: SharedPlaces {
+            get { published.withLock { $0 } }
+            set { published.withLock { $0 = newValue } }
+        }
         var history: [ShareDestination] = []
         var requests: [EngineRequest] = []
         var onCompletion: (() -> Void)?
@@ -47,9 +52,187 @@ struct ShareDestinationBindingTests {
 
     private func save(_ sheet: ShareSheetModel) async throws {
         sheet.primaryTapped()
-        let limit = ContinuousClock.now + .seconds(3)
-        while sheet.busy && ContinuousClock.now < limit { await Task.yield() }
+        try await settle(sheet)
         try #require(!sheet.busy)
+    }
+
+    private func settle(_ sheet: ShareSheetModel) async throws {
+        let limit = ContinuousClock.now + .seconds(8)
+        while sheet.busy && sheet.conflict == nil && ContinuousClock.now < limit { await Task.yield() }
+        try #require(!sheet.busy || sheet.conflict != nil)
+    }
+
+    @Test func deviceRecentCannotRedirectAnOpenSaveToANamesake() async throws {
+        try await deviceSwap(.open)
+    }
+
+    @Test func deviceSwapDuringKeepBothRequiresAFreshChoice() async throws {
+        try await deviceSwap(.keepBoth)
+    }
+
+    @Test func deviceSwapAtDispatchCannotRedirectAnUnusedName() async throws {
+        try await deviceSwap(.dispatch)
+    }
+
+    private enum Swap { case open, keepBoth, dispatch }
+
+    /// All listings and writes use the native local engine. Save once to create
+    /// a genuine recent, then replace Drafts at a controlled point in save two.
+    private func deviceSwap(_ timing: Swap) async throws {
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let device = root.appending(path: "Device", directoryHint: .isDirectory)
+        let drafts = device.appending(path: "Drafts", directoryHint: .isDirectory)
+        let archive = device.appending(path: "Archive", directoryHint: .isDirectory)
+        try fm.createDirectory(at: drafts, withIntermediateDirectories: true)
+        func swap() throws {
+            try fm.moveItem(at: drafts, to: archive)
+            try fm.createDirectory(at: drafts, withIntermediateDirectories: false)
+        }
+        var history: [ShareDestination] = []
+        var starts = 0
+        let backend = EngineShareBackend(deviceName: "On My iPhone", loadPlaces: { SharedPlaces() },
+            readRecents: { history }, writeRecents: { history = $0 }, localRoot: device, call: { request in
+                try #require([request.spec, request.src, request.dst].compactMap { $0 }.allSatisfy { $0.kind == "local" })
+                if request.op == "transferStart" {
+                    try #require(request.dst?.root == drafts.path)
+                    starts += 1
+                    if timing == .dispatch && starts == 2 { try swap() }
+                }
+                return try await EngineClient.callGo(request)
+            })
+        let place = try #require(backend.places().locations.first?.destination)
+        func pickDrafts() async throws -> ShareDestination {
+            let rows = try await backend.folders(in: place)
+            return try #require(rows.first { $0.destination.path == "Drafts" }?.destination)
+        }
+        let first = try file("original.txt")
+        let initial = ShareSheetModel(backend: backend, items: [first]) { _ in }
+        initial.choose(try await pickDrafts())
+        try await save(initial)
+        let original = try Data(contentsOf: drafts.appending(path: first.name))
+        try #require(original == Data(first.name.utf8))
+        history = try JSONDecoder().decode([ShareDestination].self, from: JSONEncoder().encode(history))
+        let recent = try #require(backend.recents().first)
+        var item = try file("new.txt")
+        if timing == .keepBoth { item.name = first.name }
+        let source = try #require(item.file)
+        let incoming = try Data(contentsOf: source)
+        let sheet = ShareSheetModel(backend: backend, items: [item]) { _ in }
+        try #require(sheet.destination == recent && sheet.primaryEnabled)
+        switch timing {
+        case .open:
+            try swap()
+            try await save(sheet)
+        case .keepBoth:
+            sheet.primaryTapped()
+            try await settle(sheet)
+            defer { if sheet.conflict != nil { sheet.answer(.cancel) } }
+            try #require(sheet.conflict?.canReplace == true)
+            try swap()
+            sheet.answer(.keepBoth)
+            try await settle(sheet)
+        case .dispatch:
+            try await save(sheet)
+        }
+        let unexpected = try fm.contentsOfDirectory(atPath: drafts.path)
+        #expect(unexpected == [], "Replacement Drafts must remain empty")
+        #expect(try fm.contentsOfDirectory(atPath: archive.path) == [first.name])
+        #expect(try Data(contentsOf: archive.appending(path: first.name)) == original)
+        #expect(try Data(contentsOf: source) == incoming)
+        #expect(starts == (timing == .dispatch ? 2 : 1))
+        #expect(sheet.destination == nil && sheet.session.pending == [item.id] && sheet.session.receipts.isEmpty)
+        #expect(backend.initialDestination() == nil && backend.recents().isEmpty)
+        #expect(backend.replacementDirectory(in: recent) == nil)
+        sheet.choose(recent) // Old Recent row still on screen after the rename.
+        #expect(sheet.destination == nil && !sheet.primaryEnabled)
+        try await save(sheet)
+        #expect(try fm.contentsOfDirectory(atPath: drafts.path).isEmpty)
+        let fresh = try await pickDrafts()
+        var legacy = fresh
+        legacy.pickedDirectory = nil
+        #expect(backend.currentChoice(legacy) == nil)
+        try #require(fresh != recent)
+        sheet.choose(fresh)
+        try await save(sheet)
+        #expect(sheet.session.receipts[item.id]?.destination == fresh && backend.initialDestination() == fresh)
+        #expect(try fm.contentsOfDirectory(atPath: drafts.path) == [item.name])
+        #expect(sheet.session.receipts.count == 1)
+        #expect(try Data(contentsOf: drafts.appending(path: item.name)) == incoming)
+        #expect(try fm.contentsOfDirectory(atPath: archive.path) == [first.name])
+        #expect(try Data(contentsOf: archive.appending(path: first.name)) == original)
+    }
+
+    @Test func queuedFilesRelinkCannotWriteThroughAnAccessibleOldGrant() async throws {
+        try await relinkFiles(betweenItems: false)
+    }
+
+    @Test func filesRelinkBetweenItemsKeepsOnlyTheFirstReceipt() async throws {
+        try await relinkFiles(betweenItems: true)
+    }
+
+    /// Keep both physical folders accessible. A reauthorization can change
+    /// just the published revision, leaving even the bookmark bytes unchanged.
+    private func relinkFiles(betweenItems: Bool) async throws {
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let old = root.appending(path: "Old", directoryHint: .isDirectory)
+        let new = root.appending(path: "New", directoryHint: .isDirectory)
+        for url in [old, new] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+        let grant = PickedFolder(id: UUID(), name: "Files", bookmark: Data("synthetic".utf8))
+        let location = LocationRef.folder(grant.id)
+        let publication = root.appending(path: SharedPlaces.fileName)
+        var resolved = old
+        func publish(_ url: URL) throws {
+            let snapshot = SharedPlaces(folders: [grant], revisions: [location: UUID()])
+            try JSONEncoder().encode(snapshot).write(to: publication, options: .atomic)
+            resolved = url
+        }
+        try publish(old)
+        var history: [ShareDestination] = []
+        var starts: [String] = []
+        let backend = EngineShareBackend(deviceName: "Device", loadPlaces: {
+            (try? JSONDecoder().decode(SharedPlaces.self, from: Data(contentsOf: publication))) ?? SharedPlaces()
+        }, readRecents: { history }, writeRecents: { history = $0 }, localRoot: root,
+        resolveFolder: { $0 == grant ? resolved : nil }, call: { request in
+            try #require([request.spec, request.src, request.dst].compactMap { $0 }.allSatisfy { $0.kind == "local" })
+            if request.op == "transferStart" {
+                let path = try #require(request.dst?.root)
+                try #require([old.path, new.path].contains(path))
+                starts.append(path)
+                if !betweenItems && resolved == old { try publish(new) }
+            }
+            let result = try await EngineClient.callGo(request)
+            if betweenItems && resolved == old && result.data?.state == "completed" { try publish(new) }
+            return result
+        })
+        let original = try #require(backend.places().locations.last?.destination)
+        let pending = try file("pending.txt")
+        let items = betweenItems ? [try file("first.txt"), pending] : [pending]
+        let sheet = ShareSheetModel(backend: backend, items: items) { _ in }
+        sheet.choose(original)
+        try #require(sheet.primaryEnabled)
+        try await save(sheet)
+        try #require(resolved == new)
+        #expect(starts == [old.path])
+        #expect(try fm.contentsOfDirectory(atPath: new.path).isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: old.path) == (betweenItems ? ["first.txt"] : []))
+        #expect(sheet.session.receipts.count == (betweenItems ? 1 : 0))
+        if betweenItems {
+            #expect(sheet.session.receipts[items[0].id]?.destination == original)
+            #expect(try Data(contentsOf: old.appending(path: "first.txt")) == Data("first.txt".utf8))
+        }
+        #expect(sheet.destination == nil && sheet.session.pending == [pending.id] && history.isEmpty)
+        #expect(backend.currentChoice(original) == nil)
+        let fresh = try #require(backend.places().locations.last?.destination)
+        try #require(fresh != original)
+        sheet.choose(fresh)
+        try await save(sheet)
+        #expect(starts == [old.path, new.path])
+        #expect(sheet.session.receipts[pending.id]?.destination == fresh)
+        #expect(try fm.contentsOfDirectory(atPath: new.path) == [pending.name])
+        #expect(try Data(contentsOf: new.appending(path: pending.name)) == Data(pending.name.utf8))
+        #expect(!fm.fileExists(atPath: old.appending(path: pending.name).path))
     }
 
     @Test func editRequiresFreshChoiceInsteadOfAnotherRecentAndReceiptMatchesActualRoot() async throws {

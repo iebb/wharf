@@ -91,11 +91,17 @@ func TestLocalDeleteRequiresConfirmedIdentity(t *testing.T) {
 		proof := req.ExpectedLocalDelete
 		stale := *proof
 		stale.ChangedNanoseconds ^= 1
-		invalid := []*localDeleteIdentity{nil, &stale}
+		incomplete := *proof
+		incomplete.Inode = 0
+		invalid := []*localDeleteIdentity{nil, &stale, &incomplete}
 		if dir {
 			missing, foreign := *proof, *proof
 			missing.DirectoryStamp, foreign.DirectoryStamp = "", "different-process"
 			invalid = append(invalid, &missing, &foreign)
+		} else {
+			stamped := *proof
+			stamped.DirectoryStamp = "folder"
+			invalid = append(invalid, &stamped)
 		}
 		for _, id := range invalid {
 			req.ExpectedLocalDelete = id
@@ -114,6 +120,23 @@ func TestLocalDeleteRequiresConfirmedIdentity(t *testing.T) {
 	}
 }
 
+// Exercise the player's upload verifier separately on the local fixture.
+// This must never require a Move fallback or access to a real provider.
+func checkLocalUpload(t *testing.T, ctx context.Context, files *localTransfer, dst spec, want string) {
+	t.Helper()
+	local, _, err := openFs(ctx, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := local.NewObject(ctx, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := classify(files.verifyUpload(ctx, sizeOnlyUpload{}, current), nil); code != want {
+		t.Fatalf("upload: got %q, want %q", code, want)
+	}
+}
+
 func TestLocalUploadMoveSameSizeChange(t *testing.T) {
 	for _, change := range []string{"edit", "replace"} {
 		t.Run(change, func(t *testing.T) {
@@ -121,24 +144,22 @@ func TestLocalUploadMoveSameSizeChange(t *testing.T) {
 			src, dst := filepath.Join(r.Src.Root, "x"), filepath.Join(r.Dst.Root, "x")
 			tr := &transfer{
 				id: t.Name(), action: r.Action, state: "waiting", ctx: context.Background(),
-				admission: admitLocal(*r.Src, spec{Kind: "synthetic"}, "x", "x"),
+				admission: admitLocal(*r.Src, *r.Dst, "x", "x"),
 			}
+			files := tr.admission
 			reads := 0
-			checkLocalDigest = func(name string) {
-				if name != src {
-					t.Fatalf("unexpected digest of %s", name)
-				}
+			watchMoveDigests(t, src, dst, func() {
 				reads++
 				if reads == 2 {
 					expectText(t, dst, "first")
 					editLocal(t, dst, "other", change == "replace") // preserve size and mtime
 				}
-			}
-			defer func() { checkLocalDigest = nil }()
+			})
 			runTransfer(tr, *r.Src, *r.Dst, "x", "x", false)
-			if reads != 2 || tr.state != "failed" || tr.code != "move-copy-unverified" || !tr.sourceKnown || !tr.sourceOK {
+			if reads != 2 || tr.state != "failed" || tr.code != "destination-changed" || !tr.sourceKnown || !tr.sourceOK {
 				t.Fatalf("reads=%d, state=%s/%s, source=%v/%v", reads, tr.state, tr.code, tr.sourceKnown, tr.sourceOK)
 			}
+			checkLocalUpload(t, tr.ctx, files, *r.Dst, "move-copy-unverified")
 			expectText(t, src, "first")
 			expectText(t, dst, "other")
 			expectClean(t, r.Dst.Root)
@@ -146,16 +167,16 @@ func TestLocalUploadMoveSameSizeChange(t *testing.T) {
 	}
 }
 
-// These also stop after publication, but before verifyUpload. Preserve the
-// original failure rather than reporting an unverified destination copy.
+// Preserve the precise post-publication failure. A missing local target is
+// a change to the admitted destination, not a new provider lookup.
 func TestLocalUploadMoveBeforeVerification(t *testing.T) {
-	for _, code := range []string{"source-changed", "notfound"} {
+	for _, code := range []string{"source-changed", "destination-changed"} {
 		t.Run(code, func(t *testing.T) {
 			r := localRequest(t, "move", false)
 			src, dst := filepath.Join(r.Src.Root, "x"), filepath.Join(r.Dst.Root, "x")
 			tr := &transfer{
 				id: t.Name(), action: r.Action, state: "waiting", ctx: context.Background(),
-				admission: admitLocal(*r.Src, spec{Kind: "synthetic"}, "x", "x"),
+				admission: admitLocal(*r.Src, *r.Dst, "x", "x"),
 			}
 			want := "first"
 			checkAfterCopy = func() {

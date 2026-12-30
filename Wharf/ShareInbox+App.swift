@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import WharfTelegram
 
@@ -9,30 +10,49 @@ enum ShareInbox {
     typealias SessionLookup = @MainActor (AppModel, Connection) async -> Int64?
     // Serialize access to each inbox, including while checking its session.
     private static var running: Set<URL> = []
+    private static var pending: [URL: @MainActor () async -> Void] = [:]
 
     static func process(_ model: AppModel, inbox suppliedInbox: URL? = nil,
-                        signedInUserID: SessionLookup = { await $0.telegramAccount($1)?.userID }) async {
-        guard let inbox = (suppliedInbox ?? model.shareInbox)?.standardizedFileURL,
-              running.insert(inbox).inserted else { return }
+                        signedInUserID: @escaping SessionLookup = { await $0.telegramAccount($1)?.userID }) async {
+        guard !Task.isCancelled, let inbox = (suppliedInbox ?? model.shareInbox)?.standardizedFileURL else { return }
+        guard running.insert(inbox).inserted else {
+            // A second activation can follow a new handoff while the first
+            // snapshot is suspended. One fresh pass covers all such arrivals.
+            pending[inbox] = { await scan(model, inbox: inbox, signedInUserID: signedInUserID) }
+            return
+        }
         defer { running.remove(inbox) }
+        await scan(model, inbox: inbox, signedInUserID: signedInUserID)
+        while let next = pending.removeValue(forKey: inbox) {
+            // Cancellation of the first activation doesn't cancel the next.
+            await Task { @MainActor in await next() }.value
+        }
+    }
+
+    private static func scan(_ model: AppModel, inbox: URL, signedInUserID: SessionLookup) async {
+        guard (try? inbox.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return }
         for var record in ShareHandoff.records(in: inbox) where accepts(record.destination, model: model) {
             for index in record.entries.indices where !record.entries[index].started {
                 guard !Task.isCancelled else { return }
+                let entry = record.entries[index]
+                guard entry.stopCode == nil, entry.stopCleared != true else { continue }
                 // Check each entry: a previous admission may have suspended
                 // across a reconnect. Cancellation during lookup isn't an attempt.
                 let destination = record.destination
+                let version = stagedVersion(entry, record: record, inbox: inbox, model: model)
                 let matches = await accountMatches(destination, model: model, signedInUserID: signedInUserID)
                 guard !Task.isCancelled else { return }
+                guard isCurrent(record, in: inbox) else { break }
                 record.entries[index].started = true
                 // Commit both fields atomically before dispatch or publishing a
                 // row. A crash in between must not turn a stop into a possible send.
                 let stop: EngineFailure?
                 if !matches { stop = accountNotVerified }
                 else if !destination.canSendFiles { stop = denied }
-                else { stop = nil }
+                else if let version, stagedVersion(entry, record: record, inbox: inbox, model: model) == version { stop = nil }
+                else { stop = preparationFailed }
                 record.entries[index].stopCode = stop?.code
                 guard (try? record.write(in: inbox)) != nil else { break }
-                let entry = record.entries[index]
                 // A missing or changed owner is terminal even if the old
                 // account later returns. Keep the source for manual recovery.
                 if let stop {
@@ -44,14 +64,16 @@ enum ShareInbox {
                                                   sourceDirectory: record.id.uuidString,
                                                   destination: destination.location, destinationDirectory: destination.path,
                                                   replace: false, destinationChat: destination.chatTitle,
-                                                  expectedTelegramAccountID: destination.chat?.accountID)
+                                                  expectedTelegramAccountID: destination.chat?.accountID,
+                                                  expectedCopySource: version)
                 } catch {
-                    if let failure = error as? EngineFailure, isDefiniteStop(failure.code) {
+                    let failure = admissionFailure(error)
+                    if failure.data?.destinationExists == false, isCurrent(record, in: inbox) {
                         record.entries[index].stopCode = failure.code
                         // If this fails, settlement retries before clearing the row.
                         try? record.write(in: inbox)
                     }
-                    model.noteShareFailure(name: entry.file, record: record, error: error)
+                    model.noteShareFailure(name: entry.file, record: record, error: failure)
                 }
             }
         }
@@ -60,7 +82,7 @@ enum ShareInbox {
         // current account for a previously attempted file.
         for record in ShareHandoff.records(in: inbox) where accepts(record.destination, model: model) {
             for entry in record.entries where entry.started && entry.stopCleared != true {
-                if receipt(for: entry, in: record, model: model) == nil {
+                if receiptIndex(for: entry, in: record, model: model) == nil {
                     model.noteShareFailure(name: entry.file, record: record, error: recoveryFailure(entry.stopCode))
                 }
             }
@@ -72,15 +94,35 @@ enum ShareInbox {
                                                             message: TelegramProblem(kind: .accountNotVerified).message(), data: nil)
 
     private static let denied = EngineFailure(code: "denied", message: TelegramProblem(kind: .readOnly).message(), data: nil)
+    private static let preparationFailed = EngineFailure(code: "send-preparation-failed",
+                                                         message: TelegramProblem(kind: .preparationFailed).message(), data: nil)
 
-    private static func isDefiniteStop(_ code: String) -> Bool {
-        code == accountNotVerified.code || code == "send-preparation-failed"
+    // Older rows carry no destination flag for these three definite stops.
+    // A canceled/failed row without such proof may still represent a send.
+    private static func stopCode(_ code: String, destinationExists: Bool?) -> String? {
+        guard destinationExists != true, !["unconfirmed", "send-unconfirmed", "interrupted"].contains(code),
+              destinationExists == false || [accountNotVerified.code, preparationFailed.code, denied.code].contains(code) else { return nil }
+        return code.isEmpty ? preparationFailed.code : code
+    }
+
+    private static func admissionFailure(_ error: Error) -> EngineFailure {
+        if error is CancellationError || error is TelegramUploadFailure {
+            return TelegramEngineAdapter.sendFailure(error)
+        }
+        // A malformed admission reply isn't proof that nothing started.
+        guard let failure = error as? EngineFailure else { return recoveryFailure(nil) }
+        if failure.code == "send-unconfirmed" { return TelegramEngineAdapter.failure(TelegramUploadFailure.unconfirmed) }
+        guard let code = stopCode(failure.code, destinationExists: failure.data?.destinationExists) else { return recoveryFailure(nil) }
+        return EngineFailure(code: code, message: failure.message, data: EngineData(destinationExists: false))
     }
 
     private static func recoveryFailure(_ code: String?) -> EngineFailure {
         if code == accountNotVerified.code { return accountNotVerified }
         if code == denied.code { return denied }
-        if code == "send-preparation-failed" { return EngineFailure(code: "send-preparation-failed", message: "", data: nil) }
+        if code == preparationFailed.code { return preparationFailed }
+        if let code, let stop = stopCode(code, destinationExists: false) {
+            return EngineFailure(code: stop, message: "", data: EngineData(destinationExists: false))
+        }
         return EngineFailure(code: "unconfirmed", message: TelegramProblem(kind: .unconfirmed).message(), data: nil)
     }
 
@@ -100,11 +142,29 @@ enum ShareInbox {
         !destination.kind.isSampleFixture && !model.isSampleFixture(destination.location)
     }
 
+    // A session check can suspend across a change of chat or a stop. Don't
+    // overwrite that choice with the snapshot from before the lookup.
+    private static func isCurrent(_ record: ShareHandoff, in inbox: URL) -> Bool {
+        let url = record.recordURL(in: inbox)
+        guard DownloadDestination.hasExactRegularFile(named: url.lastPathComponent, in: inbox),
+              let data = try? Data(contentsOf: url),
+              let current = try? JSONDecoder().decode(ShareHandoff.self, from: data) else { return false }
+        return current == record && current.destination.path.utf8.elementsEqual(record.destination.path.utf8)
+    }
+
+    private static func stagedVersion(_ entry: ShareHandoff.Entry, record: ShareHandoff, inbox: URL,
+                                      model: AppModel) -> LocalTransferVersion? {
+        // startTransfer resolves .shareInbox from the model, not a caller-supplied root.
+        guard model.shareInbox?.standardizedFileURL == inbox,
+              let folder = DownloadDestination.directoryURL(root: inbox, path: record.id.uuidString) else { return nil }
+        return DownloadDestination.replacementFile(named: entry.file, in: folder)
+    }
+
     /// Both recovery and cleanup need the exact send. A completed transfer
     /// from the same staged file to another chat is not its receipt.
-    private static func receipt(for entry: ShareHandoff.Entry, in record: ShareHandoff, model: AppModel) -> TransferJob? {
+    private static func receiptIndex(for entry: ShareHandoff.Entry, in record: ShareHandoff, model: AppModel) -> Int? {
         let path = record.id.uuidString + "/" + entry.file
-        return model.transfers.first {
+        return model.transfers.firstIndex {
             $0.action == "copy" && $0.source == .shareInbox && $0.sourcePath.utf8.elementsEqual(path.utf8)
                 && $0.destination == record.destination.location
                 && $0.destinationDirectory.utf8.elementsEqual(record.destination.path.utf8)
@@ -129,23 +189,35 @@ enum ShareInbox {
     /// Failed, cancelled, unknown and missing jobs keep their staged sources.
     @discardableResult
     static func removeFinished(_ model: AppModel, inbox: URL, clearingHistory: Bool = false) -> Bool {
-        let fm = FileManager.default
+        let root = Darwin.open(inbox.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard root >= 0 else { return false }
+        defer { Darwin.close(root) }
         var settled = true
         for var record in ShareHandoff.records(in: inbox) where accepts(record.destination, model: model) {
-            var finished: [ShareHandoff.Entry] = []
+            guard isCurrent(record, in: inbox) else { settled = false; continue }
+            var finished = IndexSet()
+            var sent: [(name: String, version: LocalTransferVersion)] = []
             var recordedStop = false
             for index in record.entries.indices {
                 let entry = record.entries[index]
                 guard entry.started, DownloadDestination.isComponent(entry.file) else { continue }
-                guard let job = receipt(for: entry, in: record, model: model) else { continue }
+                guard let row = receiptIndex(for: entry, in: record, model: model) else { continue }
+                let job = model.transfers[row]
                 if job.state == "completed" {
-                    finished.append(entry)
-                } else if job.state == "failed" {
+                    finished.insert(index)
+                    // Historical successes can settle without a source version,
+                    // but aren't proof that today's file was the one sent.
+                    if entry.stopCode == nil, entry.stopCleared != true, job.code.isEmpty,
+                       job.destinationExists != false, let version = job.sourceVersion {
+                        sent.append((entry.file, version))
+                    }
+                } else if job.state == "failed" || job.state == "canceled" {
                     // The adapter may detect a definite stop after admission.
                     // Persist it before clearing its only evidence. Unknown
                     // failures still need recovery as possible sends.
-                    if entry.stopCode == nil, isDefiniteStop(job.code) {
-                        record.entries[index].stopCode = job.code
+                    let code = job.state == "canceled" && job.code.isEmpty ? "canceled" : job.code
+                    if entry.stopCode == nil, let stop = stopCode(code, destinationExists: job.destinationExists) {
+                        record.entries[index].stopCode = stop
                         recordedStop = true
                     }
                     if clearingHistory, record.entries[index].stopCode != nil, entry.stopCleared != true {
@@ -155,20 +227,38 @@ enum ShareInbox {
                 }
             }
             guard recordedStop || !finished.isEmpty else { continue }
-            record.entries.removeAll { finished.contains($0) }
-            do {
-                if record.entries.isEmpty {
-                    try fm.removeItem(at: record.recordURL(in: inbox))
-                    try? fm.removeItem(at: record.folder(in: inbox))
-                } else {
-                    try record.write(in: inbox)
-                    if let folder = DownloadDestination.directoryURL(root: inbox, path: record.id.uuidString) {
-                        for entry in finished { try? fm.removeItem(at: folder.appendingPathComponent(entry.file)) }
-                    }
+            // Entry equality folds Unicode spellings; remove by the matched
+            // index instead, preserving every other entry and its stop state.
+            for index in finished.reversed() { record.entries.remove(at: index) }
+            if record.entries.isEmpty {
+                guard Darwin.unlinkat(root, record.recordURL(in: inbox).lastPathComponent, 0) == 0 else {
+                    settled = false
+                    continue
                 }
-            } catch {
+            } else if (try? record.write(in: inbox)) == nil {
                 settled = false
+                continue
             }
+
+            // Only unlink proven, unchanged regular files inside this UUID
+            // directory. A name that is now a directory must never be walked.
+            guard !sent.isEmpty, model.shareInbox?.standardizedFileURL == inbox.standardizedFileURL else { continue }
+            let folder = WharfOpenLocalChild(root, record.id.uuidString, O_RDONLY | O_DIRECTORY)
+            guard folder >= 0 else { continue }
+            defer { Darwin.close(folder) }
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: record.folder(in: inbox).path) else { continue }
+            var removed = false
+            for (name, version) in sent {
+                var info = stat()
+                guard !record.entries.contains(where: { $0.file.utf8.elementsEqual(name.utf8) }),
+                      names.contains(where: { $0.utf8.elementsEqual(name.utf8) }),
+                      Darwin.fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                      info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_nlink == 1,
+                      DownloadDestination.version(of: info) == version else { continue }
+                if Darwin.unlinkat(folder, name, 0) == 0 { removed = true }
+            }
+            // rmdir semantics: even an unlisted sibling keeps the folder alive.
+            if removed, record.entries.isEmpty { _ = Darwin.unlinkat(root, record.id.uuidString, AT_REMOVEDIR) }
         }
         return settled
     }
@@ -178,9 +268,9 @@ enum ShareInbox {
 extension AppModel {
     /// A hand-off that couldn't start (for example, signed out since) still
     /// shows in Transfers, so nothing disappears silently.
-    func noteShareFailure(name: String, record: ShareHandoff, error: Error) {
-        let failure = error as? EngineFailure
-        let stopped = failure?.code == ShareInbox.accountNotVerified.code
+    fileprivate func noteShareFailure(name: String, record: ShareHandoff, error failure: EngineFailure) {
+        let stopped = failure.code == ShareInbox.accountNotVerified.code
+        let uncertain = failure.code == "unconfirmed" || failure.code == "send-unconfirmed"
         transfers.insert(TransferJob(
             id: UUID().uuidString,
             action: "copy",
@@ -192,13 +282,13 @@ extension AppModel {
             destinationDirectory: record.destination.path,
             destinationName: name,
             destinationLabel: stopped ? String(localized: "Telegram") : title(for: record.destination.location),
-            state: "failed",
+            state: failure.code == "canceled" ? "canceled" : "failed",
             bytes: 0,
             total: nil,
-            message: stopped ? ShareInbox.accountNotVerified.message : (failure?.message ?? ""),
-            code: failure?.code ?? "other",
+            message: stopped ? ShareInbox.accountNotVerified.message : failure.message,
+            code: failure.code,
             sourcePresent: nil,
-            destinationExists: failure?.code == "unconfirmed" ? nil : false,
+            destinationExists: uncertain ? nil : false,
             newNames: [],
             replace: false,
             destinationChat: stopped ? nil : record.destination.chatTitle,

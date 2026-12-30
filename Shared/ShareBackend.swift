@@ -71,21 +71,21 @@ extension ShareBackend {
 @MainActor
 final class EngineShareBackend: ShareBackend {
     private var snapshot: SharedPlaces
-    private let loadPlaces: () -> SharedPlaces
-    private let readRecents: () -> [ShareDestination]
+    private let loadPlaces: @Sendable () -> SharedPlaces
+    private let readRecents: () -> [ShareDestination]?
     private let writeRecents: ([ShareDestination]) -> Void
     private let call: @MainActor (EngineRequest) async throws -> EngineResponse
     private let resolveFolder: (PickedFolder) -> URL?
     private let localRoot: URL?
-    private var granted: [PickedFolder: URL] = [:]
+    private var granted: [Data: URL] = [:]
     let deviceName: String
 
     convenience init(deviceName: String, snapshot: SharedPlaces) {
         self.init(deviceName: deviceName, loadPlaces: { snapshot })
     }
 
-    init(deviceName: String, loadPlaces: @escaping () -> SharedPlaces = SharedPlaces.load,
-         readRecents: @escaping () -> [ShareDestination] = ShareRecents.load,
+    init(deviceName: String, loadPlaces: @escaping @Sendable () -> SharedPlaces = SharedPlaces.load,
+         readRecents: @escaping () -> [ShareDestination]? = { ShareRecents.load() },
          writeRecents: @escaping ([ShareDestination]) -> Void = ShareRecents.save,
          localRoot: URL? = SharedContainer.localRoot,
          resolveFolder: @escaping (PickedFolder) -> URL? = EngineShareBackend.openFolder,
@@ -123,7 +123,7 @@ final class EngineShareBackend: ShareBackend {
             // Bind even a top-level choice when presented. Refreshing a recent
             // must never learn a replacement root or probe unrelated directories.
             if bindingRoots {
-                if let url = folderURL(folder), let grant = place.destination.rootBinding,
+                if let grant = place.destination.rootBinding, let url = folderURL(folder, grant: grant),
                    let binding = PickedDirectoryBinding.capture(root: url, directory: "", grant: grant) {
                     place.destination.pickedDirectory = binding
                 } else { place.unavailable = String(localized: "Access Needed") }
@@ -143,7 +143,8 @@ final class EngineShareBackend: ShareBackend {
     }
 
     func initialDestination() -> ShareDestination? {
-        guard let last = readRecents().first else { return .top(.local, placeName: deviceName, kind: .device) }
+        guard let history = readRecents() else { return nil }
+        guard let last = history.first else { return .top(.local, placeName: deviceName, kind: .device) }
         // A lost default must not silently select the second recent or the device.
         return currentChoice(last)
     }
@@ -154,7 +155,7 @@ final class EngineShareBackend: ShareBackend {
 
     func recents() -> [ShareDestination] {
         let available = places(bindingRoots: false)
-        return readRecents().compactMap { current($0, in: available) }
+        return (readRecents() ?? []).compactMap { current($0, in: available) }
     }
 
     private func current(_ recent: ShareDestination, in places: SharePlaceList) -> ShareDestination? {
@@ -164,7 +165,7 @@ final class EngineShareBackend: ShareBackend {
             var target = recent
             target.startFolder = place.destination.startFolder
             guard target.belongs(to: place.destination) else { return nil }
-            if case .folder(let id) = target.location, (try? pickedSpec(id, for: target)) == nil { return nil }
+            if target.pickedDirectory != nil, (try? directorySpec(for: target)) == nil { return nil }
             return target
         }
         // Recents can outlive a change of title or posting rights.
@@ -178,9 +179,9 @@ final class EngineShareBackend: ShareBackend {
 
     func remember(_ destination: ShareDestination) {
         let available = places(bindingRoots: false)
-        guard let target = current(destination, in: available) else { return }
-        let valid = readRecents().compactMap { current($0, in: available) }
-        writeRecents(ShareRecents.adding(target, to: valid))
+        guard let target = current(destination, in: available), let history = readRecents() else { return }
+        // Filter stale rows when shown, not when saving another destination.
+        writeRecents(ShareRecents.adding(target, to: history))
     }
 
     func folders(in destination: ShareDestination) async throws -> [ShareFolderEntry] {
@@ -193,8 +194,10 @@ final class EngineShareBackend: ShareBackend {
         // Bind the rows being presented, not whatever is at their paths when
         // Save Here is tapped. The parent can also change during the listing.
         let root: URL?
-        if case .folder(let id) = destination.location { root = try pickedSpec(id, for: destination).root }
-        else { root = nil }
+        switch destination.location {
+        case .local, .folder: root = try directorySpec(for: destination).root
+        case .connection, .shareInbox: root = nil
+        }
         return items.filter(\.isDir)
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             .compactMap { item in
@@ -202,7 +205,7 @@ final class EngineShareBackend: ShareBackend {
                 child.path = ConnectionSpec.joined(destination.path, item.name)
                 child.folders.append(item.name)
                 if let root {
-                    guard NameRules.problem(for: item.name) == nil, let grant = child.rootBinding,
+                    guard NameRules.problem(for: item.name) == nil, let grant = child.directoryGrant,
                           let binding = PickedDirectoryBinding.capture(root: root, directory: child.path, grant: grant) else { return nil }
                     child.pickedDirectory = binding
                 }
@@ -236,8 +239,7 @@ final class EngineShareBackend: ShareBackend {
     func replacementDirectory(in destination: ShareDestination) -> URL? {
         let base: URL?
         switch destination.location {
-        case .local: base = localRoot
-        case .folder(let id): base = try? pickedSpec(id, for: destination).root
+        case .local, .folder: base = try? directorySpec(for: destination).root
         case .connection, .shareInbox: return nil
         }
         func validFolder(_ url: URL) -> Bool {
@@ -347,11 +349,10 @@ final class EngineShareBackend: ShareBackend {
     }
 
     func handOff(_ items: [ShareItem], to destination: ShareDestination) throws {
-        snapshot = loadPlaces()
-        guard !destination.kind.isSampleFixture, case .connection(let id) = destination.location,
-              let owner = destination.chat?.accountID, owner == telegramAccountID(id), destination.canSendFiles,
-              let chat = snapshot.telegram[id]?.first(where: { $0.path == destination.path }),
-              chat.kind != .forum, chat.canSend != false else {
+        // Rebuild from the latest positive account, chat and posting rights,
+        // not just a matching route in the snapshot used for confirmation.
+        guard case .connection = destination.location, destination.kind == .telegram,
+              destination.canSendFiles, currentChoice(destination) == destination else {
             throw EngineFailure(code: "denied", message: "", data: nil)
         }
         guard let inbox = SharedContainer.inbox else { throw EngineFailure(code: "other", message: "", data: nil) }
@@ -359,7 +360,8 @@ final class EngineShareBackend: ShareBackend {
     }
 
     static func stage(_ items: [ShareItem], to destination: ShareDestination, in inbox: URL) throws {
-        guard destination.canSendFiles, !items.isEmpty else {
+        guard case .connection = destination.location, destination.kind == .telegram,
+              let owner = destination.chat?.accountID, owner > 0, destination.canSendFiles, !items.isEmpty else {
             throw EngineFailure(code: "denied", message: "", data: nil)
         }
         var record = ShareHandoff(id: UUID(), created: Date(), destination: destination, entries: [])
@@ -394,36 +396,50 @@ final class EngineShareBackend: ShareBackend {
         return url
     }
 
-    /// Keep grants for the extension lifetime, never reuse one for a new bookmark.
-    private func folderURL(_ folder: PickedFolder) -> URL? {
-        if let url = granted[folder] { return url }
+    /// A relink can publish the same bookmark with a new authorization revision.
+    private func folderURL(_ folder: PickedFolder, grant: Data) -> URL? {
+        if let url = granted[grant] { return url }
         guard let url = resolveFolder(folder), url.isFileURL else { return nil }
-        granted[folder] = url
+        granted[grant] = url
         return url
     }
 
-    private func pickedSpec(_ id: UUID, for destination: ShareDestination) throws -> (root: URL, spec: EngineSpec) {
-        snapshot = loadPlaces()
-        guard let folder = snapshot.folders.first(where: { $0.id == id }),
-              destination.belongs(to: snapshot.destination(for: folder)), let url = folderURL(folder),
-              let selected = destination.pickedDirectory, let grant = destination.rootBinding else {
+    private func directorySpec(for destination: ShareDestination) throws -> (root: URL, spec: EngineSpec) {
+        let url: URL
+        switch destination.location {
+        case .local:
+            guard let localRoot, destination.belongs(to: .top(.local, placeName: deviceName, kind: .device)) else {
+                throw ShareDestinationChanged()
+            }
+            // The fixed device root is also valid for older top-level recents.
+            if destination.path.isEmpty { return (localRoot, EngineSpec(kind: "local", root: localRoot.path)) }
+            url = localRoot
+        case .folder(let id):
+            snapshot = loadPlaces()
+            guard let folder = snapshot.folders.first(where: { $0.id == id }),
+                  destination.belongs(to: snapshot.destination(for: folder)), let grant = destination.rootBinding,
+                  let resolved = folderURL(folder, grant: grant) else { throw ShareDestinationChanged() }
+            url = resolved
+        case .connection, .shareInbox: throw ShareDestinationChanged()
+        }
+        guard let selected = destination.pickedDirectory, let grant = destination.directoryGrant else {
             throw ShareDestinationChanged()
         }
         let proof = PickedDirectoryProof(root: url, directory: destination.path, grant: grant,
                                          selected: selected, failure: ShareDestinationChanged())
-        let target = EngineSpec(kind: "local", root: appending(url, destination.path).path, pickedDestination: proof)
+        var target = EngineSpec(kind: "local", root: appending(url, destination.path).path, pickedDestination: proof)
         try proof.verify(target)
+        if case .folder(let id) = destination.location {
+            target.pickedDestination?.publishedFolder = (id, loadPlaces)
+        }
         return (url, target)
     }
 
     private func spec(_ destination: ShareDestination) throws -> EngineSpec {
         guard !destination.kind.isSampleFixture else { throw EngineFailure(code: "denied", message: "", data: nil) }
         switch destination.location {
-        case .local:
-            guard let root = localRoot else { throw EngineFailure(code: "notfound", message: "", data: nil) }
-            return EngineSpec(kind: "local", root: appending(root, destination.path).path)
-        case .folder(let id):
-            return try pickedSpec(id, for: destination).spec
+        case .local, .folder:
+            return try directorySpec(for: destination).spec
         case .connection(let id):
             snapshot = loadPlaces()
             guard let entry = connection(id), !entry.needsApp,

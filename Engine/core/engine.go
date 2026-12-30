@@ -104,6 +104,7 @@ type request struct {
 
 	ExpectedLocalDelete     *localDeleteIdentity `json:"expectedLocalDelete"`
 	ExpectedMoveFile        *approvedLocalFile   `json:"expectedMoveFile"`
+	ExpectedCopyFile        *approvedLocalFile   `json:"expectedCopyFile"`
 	ExpectedReplacementFile *approvedLocalFile   `json:"expectedReplacementFile"`
 
 	// Text editor reads and writes. Data is base64.
@@ -673,8 +674,16 @@ func transferStart(req request) string {
 	}
 	files := admitLocal(*req.Src, *req.Dst, srcPath, dstPath)
 	if (req.ExpectedMoveFile != nil && (req.Action != "move" || !req.ExpectedMoveFile.matches(files.src))) ||
+		(req.ExpectedCopyFile != nil && (req.Action != "copy" || !req.ExpectedCopyFile.matches(files.src))) ||
 		(req.ExpectedReplacementFile != nil && (!req.Replace || !req.ExpectedReplacementFile.matches(files.dst))) {
 		return fail("changed", "", nil)
+	}
+	if req.Action == "move" && !files.hasMoveEvidence() {
+		if files.err != nil {
+			code, msg := classify(files.err, nil)
+			return fail(code, msg, nil)
+		}
+		return fail("move-unavailable", errMoveUnavailable.Error(), nil)
 	}
 	idBytes := make([]byte, 8)
 	if _, err = rand.Read(idBytes); err != nil {
@@ -722,7 +731,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	if files == nil {
 		files = admitLocal(srcSpec, dstSpec, srcPath, dstPath)
 	}
-	if tr.action == "move" && files.err == nil && files.src.name == "" {
+	if tr.action == "move" && !files.hasMoveEvidence() {
 		finishErr(tr, nil, errMoveUnavailable)
 		return
 	}
@@ -794,18 +803,6 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 			before[path.Base(entry.Remote())] = true
 		}
 	}
-	// Hash an upload move before checking the remote name. A file created
-	// during the read must still trigger the ordinary no-Replace conflict.
-	// Leave missing or invalid endpoints to their existing checks below.
-	uploadMove := tr.action == "move" && files.src.name != "" && files.dst.name == ""
-	if uploadMove && files.err == nil && files.src.size >= 0 {
-		files.copied, err = files.src.digest(ctx, errSourceChanged)
-		if err != nil {
-			recordOutcome(tr, srcFs, dstFs, srcPath, dstPath, before)
-			finishWithoutWrite(secrets, err)
-			return
-		}
-	}
 	existed, _, destinationIsDir, statErr := objectInfo(ctx, dstFs, dstPath)
 	if statErr != nil {
 		finishWithoutWrite(secrets, statErr)
@@ -834,6 +831,10 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		return
 	}
 	total := srcObj.Size()
+	if tr.action == "move" && total != files.src.size {
+		finishWithoutWrite(secrets, errVerifyTransfer)
+		return
+	}
 	stats := accounting.Stats(ctx)
 	tr.mu.Lock()
 	tr.stats = stats
@@ -849,7 +850,7 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 	if files.dst.name != "" {
 		err = files.stage(ctx, dstFs, dstPath, srcObj, tr.action == "move")
 	} else {
-		dstObj, err = operations.Copy(ctx, dstFs, dstObj, dstPath, srcObj)
+		_, err = operations.Copy(ctx, dstFs, dstObj, dstPath, srcObj)
 	}
 	if err == nil && checkAfterCopy != nil {
 		checkAfterCopy()
@@ -878,16 +879,6 @@ func runTransfer(tr *transfer, srcSpec, dstSpec spec, srcPath, dstPath string, r
 		if err := files.verifyMove(ctx); err != nil {
 			finishWithoutWrite(secrets, err)
 			return
-		}
-		if files.dst.name == "" {
-			destination, verifyErr := dstFs.NewObject(ctx, dstPath)
-			if verifyErr == nil {
-				verifyErr = files.verifyUpload(ctx, dstObj, destination)
-			}
-			if verifyErr != nil {
-				finishWithoutWrite(secrets, verifyErr)
-				return
-			}
 		}
 		removed, err := localAncestors(files.src.name)
 		if err != nil {

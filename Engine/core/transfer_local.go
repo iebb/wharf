@@ -51,7 +51,7 @@ func inspectLocal(name string) (localFile, error) {
 	} else if err != nil {
 		return localFile{}, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Ino == 0 || st.Size < 0 {
 		return localFile{}, errVerifyTransfer
 	}
 	return localVersion(name, &st), nil
@@ -89,7 +89,7 @@ type approvedLocalFile struct {
 }
 
 func (v approvedLocalFile) matches(f localFile) bool {
-	return f.name != "" && f.size >= 0 && f.size == v.Size &&
+	return f.name != "" && f.size >= 0 && f.size == v.Size && v.Identity.DirectoryStamp == "" &&
 		f.device == uint64(v.Identity.Device) && f.ino == v.Identity.Inode &&
 		int64(f.ctime.Sec) == v.Identity.ChangedSeconds && int64(f.ctime.Nsec) == v.Identity.ChangedNanoseconds &&
 		int64(f.mtime.Sec) == v.ModifiedSeconds && int64(f.mtime.Nsec) == v.ModifiedNanoseconds
@@ -182,7 +182,7 @@ func (id *localDeleteIdentity) matches(sp spec, remote string, dir bool) bool {
 	}
 	name, err := localTargetName(sp, remote)
 	var st unix.Stat_t
-	if id == nil || err != nil || unix.Lstat(name, &st) != nil {
+	if id == nil || id.Inode == 0 || (!dir && id.DirectoryStamp != "") || err != nil || unix.Lstat(name, &st) != nil {
 		return false
 	}
 	kind := uint32(unix.S_IFREG)
@@ -231,7 +231,7 @@ func (f localFile) check(changed error) error {
 	return nil
 }
 
-// Tests can change the simulated remote while a local digest is in progress.
+// Tests can change the destination while a local digest is in progress.
 var checkLocalDigest func(name string)
 
 // Read a fresh descriptor, never a backend's cached hash. Bound both memory
@@ -278,7 +278,7 @@ type localTransfer struct {
 	src, dst  localFile
 	parent    os.FileInfo
 	err       error
-	copied    string // SHA-256 of the verified stage, or the local upload source
+	copied    string // SHA-256 of the verified stage
 	published changedDirectories
 }
 
@@ -293,6 +293,13 @@ func admitLocal(src, dst spec, srcPath, dstPath string) *localTransfer {
 		l.parent, l.err = os.Stat(filepath.Dir(l.dst.name))
 	}
 	return l
+}
+
+// A missing destination snapshot is not permission to use the upload path.
+// For a free name the selected parent directory is the destination proof.
+func (l *localTransfer) hasMoveEvidence() bool {
+	return l.err == nil && l.src.name != "" && l.src.ino != 0 && l.src.size >= 0 && l.dst.name != "" &&
+		((l.dst.size == -1 && l.parent != nil && l.parent.IsDir()) || (l.dst.size >= 0 && l.dst.ino != 0))
 }
 
 func (l *localTransfer) check() error {
@@ -429,19 +436,17 @@ func (l *localTransfer) verifyUpload(ctx context.Context, uploaded, current fs.O
 // A destination matching its own stage says nothing about which source
 // would be removed. Always require a fresh digest of the admitted source.
 func (l *localTransfer) verifyMove(ctx context.Context) error {
-	if l.src.name == "" {
+	if !l.hasMoveEvidence() || l.dst.size < 0 {
 		return errMoveUnavailable
 	}
-	if l.dst.name != "" {
-		sum, err := l.dst.digest(ctx, errDestinationChanged)
-		if err != nil {
-			return err
-		}
-		if sum != l.copied {
-			return errDestinationChanged
-		}
+	sum, err := l.dst.digest(ctx, errDestinationChanged)
+	if err != nil {
+		return err
 	}
-	sum, err := l.src.digest(ctx, errSourceChanged)
+	if sum != l.copied {
+		return errDestinationChanged
+	}
+	sum, err = l.src.digest(ctx, errSourceChanged)
 	if err != nil {
 		return err
 	}

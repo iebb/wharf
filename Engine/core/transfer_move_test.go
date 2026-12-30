@@ -99,18 +99,179 @@ func TestTransferMoveMissingEvidence(t *testing.T) {
 	// Even if a worker gets local specs, it must not downgrade a missing
 	// source identity/size to a comparison of the destination with itself.
 	r := localRequest(t, "move", false)
-	files := admitLocal(*r.Src, *r.Dst, "x", "x")
-	files.src = localFile{size: -1}
-	tr := &transfer{id: t.Name(), action: r.Action, state: "waiting", ctx: context.Background(), admission: files}
-	runTransfer(tr, *r.Src, *r.Dst, "x", "x", false)
-	if tr.state != "failed" || tr.code != "move-unavailable" || tr.bytes != 0 {
-		t.Fatalf("missing evidence: %s/%s, copied=%d", tr.state, tr.code, tr.bytes)
+	for _, missing := range []string{"source", "source-inode", "size", "destination", "destination-inode", "parent", "upload"} {
+		files := admitLocal(*r.Src, *r.Dst, "x", "x")
+		switch missing {
+		case "source":
+			files.src = localFile{size: -1}
+		case "source-inode":
+			files.src.ino = 0
+		case "size":
+			files.src.size = -1
+		case "destination":
+			files.dst = localFile{}
+		case "destination-inode":
+			files.dst.size = 0
+		case "parent":
+			files.parent = nil
+		case "upload":
+			// The old synthetic upload fixture must not bypass the Move guard.
+			files = admitLocal(*r.Src, spec{Kind: "synthetic"}, "x", "x")
+		}
+		tr := &transfer{id: t.Name(), action: r.Action, state: "waiting", ctx: context.Background(), admission: files}
+		runTransfer(tr, *r.Src, *r.Dst, "x", "x", false)
+		if tr.state != "failed" || tr.code != "move-unavailable" || tr.bytes != 0 {
+			t.Fatalf("missing %s: %s/%s, copied=%d", missing, tr.state, tr.code, tr.bytes)
+		}
 	}
 	expectText(t, filepath.Join(r.Src.Root, "x"), "first")
 	if _, err := os.Lstat(filepath.Join(r.Dst.Root, "x")); !os.IsNotExist(err) {
 		t.Fatalf("Move wrote destination: %v", err)
 	}
 	expectClean(t, r.Dst.Root)
+}
+
+func TestTransferMoveMissingEndpoint(t *testing.T) {
+	r := localRequest(t, "move", false)
+	for _, tc := range []struct{ src, dst, code string }{
+		{"missing", "x", "move-unavailable"},
+		{"x", "missing/x", "notfound"},
+	} {
+		r.SrcPath, r.DstPath = tc.src, tc.dst
+		got := decode(t, transferStart(r))
+		if got.OK || got.Code != tc.code || got.Data["id"] != nil {
+			t.Fatalf("expected %s without a job: %+v", tc.code, got)
+		}
+	}
+	expectText(t, filepath.Join(r.Src.Root, "x"), "first")
+	if entries, err := os.ReadDir(r.Dst.Root); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected destination contents: %v, %v", entries, err)
+	}
+}
+
+// Simulate the source backend observing a changed size between the worker's
+// local identity check and NewObject, without actually touching either file.
+type changedSizeFs struct{ fs.Fs }
+
+type changedSizeObject struct{ fs.Object }
+
+func (o changedSizeObject) Size() int64 { return o.Object.Size() + 1 }
+
+func (f changedSizeFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	obj, err := f.Fs.NewObject(ctx, remote)
+	if err != nil {
+		return nil, err
+	}
+	return changedSizeObject{obj}, nil
+}
+
+func TestLocalMoveSourceSizeMismatch(t *testing.T) {
+	r := localRequest(t, "move", true)
+	src, dst := filepath.Join(r.Src.Root, "x"), filepath.Join(r.Dst.Root, "x")
+	writeFile(t, dst, "older", 0o600)
+	open := openTransferFs
+	defer func() { openTransferFs = open }()
+	openTransferFs = func(ctx context.Context, sp spec) (fs.Fs, []string, error) {
+		f, secrets, err := open(ctx, sp)
+		if err == nil && sp.Root == r.Src.Root {
+			f = changedSizeFs{f}
+		}
+		return f, secrets, err
+	}
+	tr := &transfer{id: t.Name(), action: r.Action, state: "waiting", ctx: context.Background()}
+	runTransfer(tr, *r.Src, *r.Dst, "x", "x", true)
+	if tr.state != "failed" || tr.code != "verification-failed" || tr.bytes != 0 || tr.hasTotal {
+		t.Fatalf("size mismatch: %s/%s, copied=%d", tr.state, tr.code, tr.bytes)
+	}
+	expectText(t, src, "first")
+	expectText(t, dst, "older")
+	expectClean(t, r.Dst.Root)
+}
+
+func TestLocalMoveApprovedVersions(t *testing.T) {
+	for _, change := range []string{"stable", "source", "destination", "copy-target", "ctime", "mtime", "size", "source-stamp", "destination-stamp",
+		"copy-stable", "copy-swap", "copy-unverified", "copy-nonlocal", "copy-as-move"} {
+		t.Run(change, func(t *testing.T) {
+			r := localRequest(t, "move", true)
+			src, dst := filepath.Join(r.Src.Root, "x"), filepath.Join(r.Dst.Root, "x")
+			writeFile(t, dst, "older", 0o600)
+			approved := func(file string) map[string]any {
+				f, err := inspectLocal(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return map[string]any{
+					"identity": map[string]any{"device": int64(f.device), "inode": f.ino,
+						"changedSeconds": f.ctime.Sec, "changedNanoseconds": f.ctime.Nsec},
+					"size": f.size, "modifiedSeconds": f.mtime.Sec, "modifiedNanoseconds": f.mtime.Nsec,
+				}
+			}
+			selected, replaced := approved(src), approved(dst)
+			payload := map[string]any{"op": "transferStart", "action": "move", "replace": true,
+				"src": r.Src, "dst": r.Dst, "srcPath": "x", "dstPath": "x",
+				"expectedMoveFile": selected, "expectedReplacementFile": replaced}
+			wantSrc := "first"
+			switch change {
+			case "copy-stable", "copy-swap", "copy-unverified", "copy-nonlocal", "copy-as-move":
+				delete(payload, "expectedMoveFile")
+				payload["expectedCopyFile"] = selected
+				payload["action"] = "copy"
+				switch change {
+				case "copy-swap":
+					wantSrc = "other"
+					editLocal(t, src, wantSrc, true) // same size and mtime, new inode
+				case "copy-unverified":
+					delete(selected, "identity")
+				case "copy-nonlocal":
+					r.Src.Kind = "synthetic"
+				case "copy-as-move":
+					payload["action"] = "move"
+				}
+			case "source":
+				editLocal(t, src, "first", true)
+			case "destination", "copy-target":
+				if change == "copy-target" {
+					payload["action"] = "copy"
+					delete(payload, "expectedMoveFile")
+				}
+				editLocal(t, dst, "older", true)
+			case "ctime":
+				selected["identity"].(map[string]any)["changedNanoseconds"] = -1
+			case "mtime":
+				replaced["modifiedNanoseconds"] = -1
+			case "size":
+				selected["size"] = 4
+			case "source-stamp":
+				selected["identity"].(map[string]any)["directoryStamp"] = "folder"
+			case "destination-stamp":
+				replaced["identity"].(map[string]any)["directoryStamp"] = "folder"
+			}
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := decode(t, Call(string(body)))
+			id, _ := got.Data["id"].(string)
+			if change == "stable" || change == "copy-stable" {
+				if !got.OK || id == "" || waitLocal(t, id)["state"] != "completed" {
+					t.Fatalf("approved %s failed: %+v", payload["action"], got)
+				}
+				if change == "copy-stable" {
+					expectText(t, src, wantSrc)
+				} else if _, err := os.Lstat(src); !os.IsNotExist(err) {
+					t.Fatal("original not removed")
+				}
+				expectText(t, dst, "first")
+			} else {
+				if got.OK || got.Code != "changed" || id != "" {
+					t.Fatalf("stale approval admitted: %+v", got)
+				}
+				expectText(t, src, wantSrc)
+				expectText(t, dst, "older")
+			}
+			expectClean(t, r.Dst.Root)
+		})
+	}
 }
 
 func TestLocalMoveSourceRemoval(t *testing.T) {

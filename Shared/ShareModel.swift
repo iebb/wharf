@@ -42,7 +42,7 @@ struct ShareDestination: Codable, Hashable, Identifiable {
     var kind: PlaceKind
     /// Absent on legacy recents. Never infer a binding from a reused place ID.
     var rootBinding: Data?
-    /// Files choices require evidence captured while browsing the grant.
+    /// Files choices and device subfolders require evidence captured while browsing.
     var pickedDirectory: PickedDirectoryBinding?
     /// Display only, rebuilt from the bound connection rather than copied to recents.
     var startFolder: String?
@@ -91,7 +91,18 @@ enum ShareRecents {
         Array(([destination] + recents.filter { $0.id != destination.id }).prefix(limit))
     }
 
-    static func load() -> [ShareDestination] { SharedContainer.read([ShareDestination].self, name: fileName) ?? [] }
+    /// Only a missing file means first use. An unreadable or newer history
+    /// must not switch the destination to the device or be overwritten.
+    static func load(from file: URL? = SharedContainer.url?.appendingPathComponent(fileName)) -> [ShareDestination]? {
+        guard let file else { return nil }
+        do {
+            return try JSONDecoder().decode([ShareDestination].self, from: Data(contentsOf: file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        } catch {
+            return nil
+        }
+    }
     static func save(_ recents: [ShareDestination]) { SharedContainer.write(recents, name: fileName) }
 }
 

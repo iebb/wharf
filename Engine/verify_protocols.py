@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Drive the darwin Wharf engine against local, SFTP, and SMB fixtures."""
-import json, os, subprocess, sys, time, pathlib, select
+import json, os, subprocess, sys, time, pathlib, select, tempfile
 
 out_path, binary = sys.argv[1], sys.argv[2]
+local_only = "--local-only" in sys.argv[3:]
 report = {"checks": [], "notes": []}
 proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
@@ -26,6 +27,10 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + ((" — " + detail) if detail else ""), flush=True)
 
 def main():
+    with tempfile.TemporaryDirectory(prefix="wharf-protocols-") as directory:
+        run_checks(pathlib.Path(directory).resolve())
+
+def run_checks(root):
     ping = call({"op": "ping"})
     names = set(ping.get("data", {}).get("backends", []))
     check("phase 1 backends exposed", {"local", "sftp", "smb", "webdav", "s3", "ftp"} <= names, ",".join(sorted(names)))
@@ -35,10 +40,6 @@ def main():
     check("no background completion", ping.get("data", {}).get("backgroundCompletion") is False)
     check("range server capability advertised", ping.get("data", {}).get("rangeServer") is True)
 
-    root = pathlib.Path("Engine/out/local-root")
-    if root.exists():
-        subprocess.run(["rm", "-rf", str(root)], check=True)
-    root.mkdir(parents=True)
     (root / "note.txt").write_text("local note\n")
     local = {"kind": "local", "root": str(root.resolve())}
     listed = call({"op": "list", "spec": local, "path": ""})
@@ -161,6 +162,10 @@ def main():
     else:
         check("cancel ends without deleting source", source_remains, json.dumps(report["localCancel"]))
 
+    if local_only:
+        report["notes"].append("Local file checks only; server fixtures were not run.")
+        return write_report()
+
     sftp_base = {"kind": "sftp", "host": "127.0.0.1", "port": "2222", "user": "fixture", "pass": "fixture", "root": ""}
     untrusted = call({"op": "probe", "host": "127.0.0.1", "port": "2222"})
     check("sftp probe does not auto-trust", untrusted.get("ok") is False and untrusted.get("code") == "fingerprint", untrusted.get("code", ""))
@@ -274,6 +279,9 @@ def main():
     # The word fixture is a username too. Search the secret only.
     check("report has no secret", "wrong-password" not in blob and "nope" not in blob)
 
+    write_report()
+
+def write_report():
     pathlib.Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     pathlib.Path(out_path).write_text(json.dumps(report, indent=2) + "\n")
     failed = [c for c in report["checks"] if not c["ok"]]

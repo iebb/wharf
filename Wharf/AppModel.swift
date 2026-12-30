@@ -61,7 +61,7 @@ extension LocationRef {
     }
 
     func canVerifyMove(to destination: LocationRef) -> Bool {
-        usesLocalTransferEngine && destination.usesLocalTransferEngine
+        self != .shareInbox && destination != .shareInbox && usesLocalTransferEngine && destination.usesLocalTransferEngine
     }
 }
 
@@ -125,6 +125,17 @@ struct TransferJob: Identifiable, Codable, Equatable {
     /// An interrupted attempt can also have advanced beyond its last saved poll.
     var moveNotConfirmed: Bool {
         action == "move" && ["source-delete", "unconfirmed", "interrupted"].contains(code)
+    }
+
+    var stoppedMove: Bool {
+        action == "move" && (moveNotConfirmed || ["source-changed", "destination-changed", "verification-failed",
+                                                  "move-copy-unverified", "move-unavailable", "changed"].contains(code))
+    }
+
+    /// Earlier beta 24 understands this restriction, not all later stop codes.
+    var needsMoveRetryBarrier: Bool {
+        action == "move" && retryRestriction == nil && (isActive ||
+            ["interrupted", "move-unavailable", "move-copy-unverified", "changed"].contains(code))
     }
 
     func matchesRetrySource(_ current: LocalTransferVersion?) -> Bool {
@@ -408,6 +419,7 @@ enum FileText {
         case "exists": return String(localized: "An item with that name already exists here.")
         case "auth": return String(localized: "Check the sign-in details.")
         case "denied" where message == "Access could not be confirmed.": return message
+        case "changed" where moving: return String(localized: "Check both folders before trying again.")
         case "source-changed": return String(localized: "Choose the file again from its original location.")
         case "destination-changed": return String(localized: "Check the file in the destination folder before replacing it.")
         default:
@@ -526,6 +538,8 @@ final class AppModel: ObservableObject {
     }
     /// The history as last read from or written to transfers.json.
     private var savedTransfers: [TransferJob]?
+    private var transferArchive = TransferArchive()
+    private var unreadableFiles: Set<String> = []
     /// On once the app's window asks for it (`startTransferPolling`).
     private var transferPollingEnabled = false
     private var transferPoll: Task<Void, Never>?
@@ -574,7 +588,7 @@ final class AppModel: ObservableObject {
     // A historical connection UUID alone cannot authorize showing a chat name.
     // Keep this proof in memory only; a new login requires fresh confirmation.
     var sendSessions: [String: TelegramBrowseSession] = [:]
-    private var startingRetries: Set<String> = []
+    private var startingRetries: Set<TransferJob.Attempt> = []
     private var startingTargets: Set<TransferTarget> = []
     // A receipt pins three descriptors. Never persist it or infer one from history.
     private var lyricReplacements: [String: (started: Date, target: TransferTarget, action: String,
@@ -745,12 +759,15 @@ final class AppModel: ObservableObject {
         connections = savedConnections ?? []
         for connection in connections where connection.service == .email { EmailEngine.register(connection) }
         pickedFolders = read([PickedFolder].self, name: "folders.json") ?? []
-        let savedTransfers = read([TransferJob].self, name: "transfers.json")
-        self.savedTransfers = savedTransfers
+        transferArchive = TransferArchive()
+        savedTransfers = read("transfers.json") { try transferArchive.decode($0) }
         lyricReplacements.removeAll()
         transfers = savedTransfers ?? []
-        for i in transfers.indices where ["waiting", "copying", "moving"].contains(transfers[i].state) {
+        for i in transfers.indices where transfers[i].isActive || transfers[i].stoppedMove {
             transfers[i].state = "failed"
+            // Legacy receipts may claim success or cancellation alongside a
+            // removal error. Keep the error, never infer what survived by name.
+            if transfers[i].stoppedMove { continue }
             if transfers[i].action != "move", isTelegramSend(transfers[i]) {
                 transfers[i].code = "send-unconfirmed"
                 transfers[i].message = TelegramProblem(kind: .unconfirmed).message()
@@ -759,26 +776,35 @@ final class AppModel: ObservableObject {
                 transfers[i].message = "Wharf closed before the result was confirmed. Check both locations before retrying."
             }
         }
+        // Protect a pre-fix Move even if the user returns to the older beta
+        // before the window starts polling. Other recovery still saves on poll.
+        if savedTransfers?.contains(where: \.needsMoveRetryBarrier) == true { saveTransfers() }
     }
 
     func saveConnections() {
-        write(connections, name: "connections.json")
+        try? persist(connections, name: "connections.json")
         publishSharedPlaces()
     }
 
     func saveFolders() {
-        write(pickedFolders, name: "folders.json")
+        try? persist(pickedFolders, name: "folders.json")
         publishSharedPlaces()
     }
 
     /// Off while DEBUG samples fill the model, so they never reach the share sheet.
     var publishesSharedPlaces = true
-    private lazy var restoredShareRevisions = SharedPlaces.load().revisions ?? [:]
+    private lazy var restoredShareRevisions: [LocationRef: UUID]? = {
+        guard let url = SharedContainer.url?.appendingPathComponent(SharedPlaces.fileName) else { return nil }
+        do { return try JSONDecoder().decode(SharedPlaces.self, from: Data(contentsOf: url)).revisions ?? [:] }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [:] }
+        catch { return nil }
+    }()
 
     /// Refreshes what Save to Wharf may offer: saved places with secrets moved
     /// to the shared keychain group, and the Telegram chats listed so far.
     func publishSharedPlaces() {
-        guard publishesSharedPlaces else { return }
+        guard publishesSharedPlaces, let restoredShareRevisions,
+              !unreadableFiles.contains("connections.json"), !unreadableFiles.contains("folders.json") else { return }
         var places = SharedPlaces()
         places.connections = shareConnections.map { connection in
             var needsApp = connection.service == .sftp && connection.hostKey.isEmpty
@@ -857,7 +883,7 @@ final class AppModel: ObservableObject {
     }
 
     private func persistSampleChange(_ updated: [Connection]) throws {
-        try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("connections.json"), options: .atomic)
+        try persist(updated, name: "connections.json")
         connections = updated
     }
 
@@ -899,19 +925,24 @@ final class AppModel: ObservableObject {
     /// invalidation *before* changing the place, including for legacy history.
     /// The revision also covers starts awaiting their engine ID during the edit.
     private func invalidateRetries(at location: LocationRef) throws {
+        // A future build may still understand these attempts. Don't silently
+        // retarget one whose restriction we can't safely update.
+        guard !unreadableFiles.contains("transfers.json"), !transferArchive.opaqueLocations.contains(location) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         var updated = transfers
         for i in updated.indices where updated[i].source == location || updated[i].destination == location {
             if updated[i].retryRestriction == nil { updated[i].retryRestriction = .staleLocation }
         }
         if updated != transfers {
-            try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("transfers.json"), options: .atomic)
-            savedTransfers = updated
+            try persistTransfers(updated)
             transfers = updated
         }
         placeRevisions[location] = UUID()
     }
 
     func upsert(_ proposed: Connection, password: String?, keyPEM: String?, passphrase: String?, accessKey: String? = nil) throws {
+        guard !unreadableFiles.contains("connections.json") else { throw CocoaError(.fileReadCorruptFile) }
         guard !proposed.service.isSampleFixture, !isSampleFixture(.connection(proposed.id)) else {
             throw DropboxSample.unavailable()
         }
@@ -970,6 +1001,7 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func addFolder(url: URL, replacing id: UUID? = nil) throws -> PickedFolder {
+        guard !unreadableFiles.contains("folders.json") else { throw CocoaError(.fileReadCorruptFile) }
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
@@ -1061,6 +1093,13 @@ final class AppModel: ObservableObject {
                   acceptsMusicScope(renaming.item.musicScope, at: location) else { throw changed }
         }
         let spec = try spec(for: location, directory: folder)
+        if op == "delete", spec.kind == "local" {
+            try Task.checkCancellation()
+            guard let expectedLocalDelete, expectedLocalDelete.inode != 0,
+                  (isDir ? expectedLocalDelete.directoryStamp?.isEmpty == false : expectedLocalDelete.directoryStamp == nil) else {
+                throw EngineFailure(code: "changed", message: "", data: nil)
+            }
+        }
         // Only a successful mutation of this exact app-owned track can affect
         // its saved lyrics. Keep remote, linked and folder operations separate.
         var lyricChange: SyncedLyricsStore.LocalChange?
@@ -1221,7 +1260,11 @@ final class AppModel: ObservableObject {
 
     private func localSourceVersion(_ location: LocationRef, path: String) -> LocalTransferVersion? {
         switch location {
-        case .connection, .shareInbox: return nil
+        case .connection: return nil
+        case .shareInbox:
+            guard let shareInbox, DownloadDestination.isRelativePath(path),
+                  let folder = DownloadDestination.directoryURL(root: shareInbox, path: (path as NSString).deletingLastPathComponent) else { return nil }
+            return DownloadDestination.replacementFile(named: (path as NSString).lastPathComponent, in: folder)
         case .local, .folder:
             guard DownloadDestination.isRelativePath(path),
                   let directory = localTransferFolder(location, directory: (path as NSString).deletingLastPathComponent) else { return nil }
@@ -1263,15 +1306,22 @@ final class AppModel: ObservableObject {
     /// Use only while browsing or acting on this destination. History rows
     /// and status polling must not open Files locations to discover evidence.
     func pickedDirectoryBinding(_ location: LocationRef, directory: String) -> PickedDirectoryBinding? {
-        guard let scope = pickedDirectoryScope(location) else { return nil }
+        // Only the fixed device root is independent of a selected directory.
+        guard location != .local || !directory.isEmpty, let scope = pickedDirectoryScope(location) else { return nil }
         return PickedDirectoryBinding.capture(root: scope.root, directory: directory, grant: scope.grant)
     }
 
     private func pickedDirectoryScope(_ location: LocationRef) -> (root: URL, grant: Data)? {
+        if location == .local {
+            let device = ShareDestination.top(.local, placeName: deviceName, kind: .device)
+            guard let grant = device.directoryGrant else { return nil }
+            return (localRoot, grant)
+        }
         guard case .folder(let id) = location, let folder = pickedFolders.first(where: { $0.id == id }),
               let root = try? spec(for: location, directory: "").root else { return nil }
         let url = URL(fileURLWithPath: root, isDirectory: true)
-        let revision = placeRevisions[location] ?? (publishesSharedPlaces ? restoredShareRevisions[location] : nil)
+        guard !publishesSharedPlaces || restoredShareRevisions != nil else { return nil }
+        let revision = placeRevisions[location] ?? (publishesSharedPlaces ? restoredShareRevisions?[location] : nil)
         let places = SharedPlaces(revisions: revision.map { [location: $0] })
         guard let grant = places.destination(for: folder).rootBinding else { return nil }
         return (url, grant)
@@ -1286,16 +1336,27 @@ final class AppModel: ObservableObject {
                        approval: TransferReplacement? = nil, expectedMoveSource: DownloadFileIdentity? = nil,
                        expectedTelegramAccountID: Int64? = nil,
                        telegramDownloadSession: TelegramBrowseSession? = nil, telegramMusic: TelegramMusicDownload.Source? = nil,
-                       pickedDirectory: PickedDirectoryBinding? = nil) async throws {
+                       pickedDirectory: PickedDirectoryBinding? = nil, expectedCopySource: LocalTransferVersion? = nil) async throws {
         try Task.checkCancellation()
+        if expectedCopySource != nil, action != "copy" || !source.usesLocalTransferEngine {
+            throw EngineFailure(code: "changed", message: "", data: nil)
+        }
         if let prior {
-            guard canStartRetry(prior), prior.source == source, prior.sourcePath == sourcePath, prior.name == name,
-                  prior.intent == intent, prior.action == action, startingRetries.insert(prior.id).inserted else {
+            guard canStartRetry(prior), prior.source == source, let sourcePath,
+                  prior.sourcePath.utf8.elementsEqual(sourcePath.utf8), prior.name.utf8.elementsEqual(name.utf8),
+                  prior.intent == intent, prior.action == action, startingRetries.insert(prior.attempt).inserted else {
                 throw EngineFailure(code: "notfound", message: String(localized: "Open this file from its folder again."), data: nil)
             }
         }
-        defer { if let prior { startingRetries.remove(prior.id) } }
+        var restoreRetry = false
+        defer {
+            if let prior {
+                startingRetries.remove(prior.attempt)
+                if restoreRetry { saveTransfers() }
+            }
+        }
         let sourceRevision = placeRevisions[source], destinationRevision = placeRevisions[destination]
+        let sourceLabel = telegramMusic == nil ? title(for: source) : String(localized: "Telegram")
         let folderDigest = destinationFolderDigest(destination)
         let destinationLabel = title(for: destination)
         let sending = isTelegram(destination)
@@ -1408,23 +1469,46 @@ final class AppModel: ObservableObject {
             sourceVersion = localSourceVersion(source, path: originalPath)
             if action == "move" {
                 guard src.kind == "local", destinationSpec.kind == "local", !src.root.isEmpty, !destinationSpec.root.isEmpty,
-                      let identity = sourceVersion?.identity, expectedMoveSource == nil || expectedMoveSource == identity else {
+                      originalPath.utf8.elementsEqual(joined(sourceDirectory, name).utf8),
+                      let identity = sourceVersion?.identity, identity.inode != 0,
+                      expectedMoveSource == nil || expectedMoveSource == identity else {
                     throw Self.moveUnavailable
                 }
             }
             if let prior, !prior.matchesRetrySource(sourceVersion) {
                 throw EngineFailure(code: "notfound", message: String(localized: "Choose the file again from its original location."), data: nil)
             }
+            // An inbox handoff must bring its pre-lookup proof. A local Copy
+            // retry uses its saved proof, never a new occupant of the path.
+            let approvedCopy = expectedCopySource ?? (action == "copy" ? prior?.sourceVersion : nil)
+            if source == .shareInbox || approvedCopy != nil {
+                guard action == "copy", src.kind == "local", !src.root.isEmpty,
+                      originalPath.utf8.elementsEqual(joined(sourceDirectory, name).utf8),
+                      let approvedCopy, approvedCopy.identity.inode != 0, sourceVersion == approvedCopy else {
+                    throw EngineFailure(code: source == .shareInbox ? "send-preparation-failed" : "changed", message: "", data: nil)
+                }
+                sourceVersion = approvedCopy
+            }
             try Task.checkCancellation()
             let musicDownload = try telegramMusic.map {
                 try TelegramMusicDownload(source: $0, root: localRoot, path: destinationDirectory, name: actualName)
             }
             if case .folder = destination {
-                guard let pickedDirectory, folderDigest != nil, let scope = pickedDirectoryScope(destination) else { throw changed }
-                let proof = PickedDirectoryProof(root: scope.root, directory: destinationDirectory, grant: scope.grant,
+                guard pickedDirectory != nil, folderDigest != nil else { throw changed }
+            }
+            if let pickedDirectory {
+                guard destination != .local || !destinationDirectory.isEmpty,
+                      let scope = pickedDirectoryScope(destination) else { throw changed }
+                // Downloads use directoryURL's resolved device root. Keep the
+                // original selection through the final engine queue hop.
+                let root = intent == .download ? scope.root.resolvingSymlinksInPath() : scope.root
+                let proof = PickedDirectoryProof(root: root, directory: destinationDirectory, grant: scope.grant,
                                                  selected: pickedDirectory, failure: changed)
                 try proof.verify(destinationSpec)
                 destinationSpec.pickedDestination = proof
+                if case .folder(let id) = destination, publishesSharedPlaces {
+                    destinationSpec.pickedDestination?.publishedFolder = (id, { SharedPlaces.load() })
+                }
             }
             let request = EngineRequest(
                 op: "transferStart",
@@ -1439,19 +1523,29 @@ final class AppModel: ObservableObject {
                 telegramBrowseSession: telegramDownloadSession,
                 telegramMusicDownload: musicDownload,
                 expectedMoveFile: action == "move" ? sourceVersion : nil,
-                expectedReplacementFile: replace ? approval?.localFile : nil
+                expectedReplacementFile: replace ? approval?.localFile : nil,
+                expectedCopyFile: approvedCopy
             )
             // Count even starts suspended without an engine ID against the cap.
             if replace, destination == .local, let approval, lyricReplacements.count + startingTargets.count <= 8 {
                 lyricChange = LyricSyncSource.prepareReplacement(request, target: target, approval: approval,
                                                                  root: localRoot, in: LyricsCoordinator.shelf)
             }
+            // A queued Move can be accepted before this actor receives its ID.
+            // Fence the old attempt on disk too, until acceptance or refusal.
+            if action == "move", prior != nil {
+                try persistTransfers(transfers)
+                restoreRetry = true
+            }
+            try Task.checkCancellation()
             let response = try await transferStart(request)
             if action == "move", response.code == "move-unavailable" { throw Self.moveUnavailable }
-            if !response.ok || response.code?.isEmpty == false || response.error?.isEmpty == false { lyricChange = nil }
-            guard let startedID = response.data?.id else {
-                throw EngineFailure(code: "other", message: "", data: nil)
+            guard response.ok, response.code?.isEmpty != false, response.error?.isEmpty != false,
+                  let accepted = response.data, accepted.state != "failed", accepted.code?.isEmpty != false, accepted.error?.isEmpty != false,
+                  let startedID = accepted.id, !startedID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw EngineFailure(code: response.code ?? response.data?.code ?? "other", message: "", data: nil)
             }
+            restoreRetry = false
             id = startedID
             sampleBytes = nil
             installedSample = nil
@@ -1464,7 +1558,7 @@ final class AppModel: ObservableObject {
             // A music route contains a peer access hash. Its live lease and
             // exact route die with the attempt; history only needs the target.
             sourcePath: telegramMusic == nil ? originalPath : "",
-            sourceLabel: telegramMusic == nil ? title(for: source) : String(localized: "Telegram"),
+            sourceLabel: sourceLabel,
             destination: destination,
             destinationDirectory: destinationDirectory,
             destinationName: actualName,
@@ -1493,8 +1587,7 @@ final class AppModel: ObservableObject {
             job.savedFileIdentity = installedSample
             let updated = [job] + transfers
             do {
-                try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("transfers.json"), options: .atomic)
-                savedTransfers = updated
+                try persistTransfers(updated)
             } catch {
                 // The file is already committed. Do not roll back or publish a normal success row.
                 throw DropboxSampleDownloadIssue.historyUnavailable(localPath)
@@ -1515,7 +1608,7 @@ final class AppModel: ObservableObject {
         }
         // Only a successful admission consumes this Retry. A failed start
         // leaves the original available for a fresh conflict decision.
-        if let prior, let index = transfers.firstIndex(where: { $0.id == prior.id }) {
+        if let prior, let index = transfers.firstIndex(where: { $0.attempt == prior.attempt }), transfers[index].retryRestriction == nil {
             transfers[index].retryRestriction = .superseded
         }
         if let lyricChange, !Task.isCancelled, job.retryRestriction == nil, !id.isEmpty,
@@ -1523,7 +1616,7 @@ final class AppModel: ObservableObject {
             lyricReplacements[id] = (job.started, target, action, lyricChange)
         }
         transfers.insert(job, at: 0)
-        write(transfers, name: "transfers.json")
+        saveTransfers()
     }
 
     func refreshTransfers() async {
@@ -1562,9 +1655,7 @@ final class AppModel: ObservableObject {
             job.total = (data.hasTotal == true) ? data.total : nil
             job.message = data.error ?? ""
             job.code = data.code ?? ""
-            if job.moveNotConfirmed || (job.action == "move" && job.code == "move-unavailable") {
-                job.state = "failed"
-            }
+            if job.stoppedMove { job.state = "failed" }
             if job.code == "send-account-unverified" {
                 job.destinationChat = nil
                 job.destinationLabel = String(localized: "Telegram")
@@ -1592,7 +1683,7 @@ final class AppModel: ObservableObject {
                     noteWrite(job.destination, path: job.destinationDirectory, refused: true)
                 }
             }
-            job.sourcePresent = data.sourcePresent
+            job.sourcePresent = job.moveNotConfirmed ? nil : data.sourcePresent
             job.destinationExists = data.destinationExists
             job.newNames = data.newNames ?? []
             job.resumes = data.resumes ?? false
@@ -1635,7 +1726,7 @@ final class AppModel: ObservableObject {
         // Written as before, but only when the history differs from the file:
         // every state change (and progress) is saved, so load() still finds
         // any job that was running when Wharf closed.
-        if transfersNeedSaving { write(transfers, name: "transfers.json") }
+        if transfersNeedSaving { saveTransfers() }
         // Publish and persist the whole poll before suspending for shelf I/O.
         for (job, size) in completedReplacements {
             guard let receipt = lyricReplacements[job.id], receipt.started == job.started else { continue }
@@ -1767,12 +1858,24 @@ final class AppModel: ObservableObject {
     func canRetry(_ job: TransferJob) -> Bool {
         // An ordinary retry opens a new destination picker. The source must
         // support Move; the new target is gated again before admission.
-        guard job.retryRestriction == nil, ["failed", "canceled"].contains(job.state),
-              !job.moveNotConfirmed, job.action != "move" || job.source.usesLocalTransferEngine,
+        guard job.retryRestriction == nil, !startingRetries.contains(job.attempt), ["failed", "canceled"].contains(job.state),
+              !job.sourcePath.isEmpty, !job.name.isEmpty,
+              job.action == "copy" || (job.action == "move" && job.source.canVerifyMove(to: .local)),
               !["source-delete", "source-changed", "destination-changed", "verification-failed", "move-copy-unverified", "move-unavailable",
-                "send-unconfirmed", "unconfirmed"].contains(job.code), !isTelegramSend(job),
+                "send-unconfirmed", "unconfirmed", "download-unconfirmed", "changed"].contains(job.code), !isTelegramSend(job),
               allowsFolderRoute(job.source), allowsFolderRoute(job.destination), !isSampleHistory(job),
-              transfers.contains(job) else { return false }
+              transfers.contains(where: { $0 == job && $0.name.utf8.elementsEqual(job.name.utf8)
+                  && $0.sourcePath.utf8.elementsEqual(job.sourcePath.utf8) }) else { return false }
+        // A queued, non-replacing Telegram download may still choose a new
+        // local file under its original login (checked below). Never replay an
+        // interrupted Move, ordinary Copy, or possibly installed download.
+        if job.code == "interrupted" {
+            guard job.action == "copy", job.intent == .download, job.destination == .local, !job.replace,
+                  job.bytes == 0, job.destinationExists != true, isTelegram(job.source),
+                  DownloadDestination.isComponent(job.destinationName),
+                  let folder = DownloadDestination.directoryURL(root: localRoot, path: job.destinationDirectory),
+                  !DownloadDestination.entryExists(folder.appending(path: job.destinationName)) else { return false }
+        }
         if case .folder(let id) = job.source, !pickedFolders.contains(where: { $0.id == id }) { return false }
         guard job.matchesRetrySource(localSourceVersion(job.source, path: job.sourcePath)) else { return false }
         // Legacy Files sends used .local + a basename even though the bytes
@@ -1793,7 +1896,9 @@ final class AppModel: ObservableObject {
     /// local source. A same-named file must not become that attempt's source.
     func canStartRetry(_ job: TransferJob) -> Bool {
         switch job.source {
-        case .local, .folder: guard job.sourceVersion != nil else { return false }
+        case .local, .folder:
+            guard job.sourceVersion != nil, let leaf = job.sourcePath.split(separator: "/").last,
+                  leaf.utf8.elementsEqual(job.name.utf8) else { return false }
         case .connection, .shareInbox: break
         }
         return canRetry(job)
@@ -1807,7 +1912,7 @@ final class AppModel: ObservableObject {
         return plan
     }
 
-    func saveTransfers() { write(transfers, name: "transfers.json") }
+    func saveTransfers() { try? persistTransfers(transfers) }
 
     var hasFinishedTransfers: Bool {
         offlineCacheJob?.active == false || visibleTransfers.contains { !$0.isActive }
@@ -1822,7 +1927,7 @@ final class AppModel: ObservableObject {
         }
         let kept = Set(transfers.map(\.id))
         sendSessions = sendSessions.filter { kept.contains($0.key) }
-        write(transfers, name: "transfers.json")
+        saveTransfers()
     }
 
     // The pilot controls presentation, not persistence. Keep the saved record
@@ -1980,16 +2085,101 @@ final class AppModel: ObservableObject {
         return directory + "/" + name
     }
 
-    private func read<T: Decodable>(_ type: T.Type, name: String) -> T? {
-        let url = support.appendingPathComponent(name)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
+    /// Only a missing file means a fresh installation. Never replace a protected
+    /// or incompatible archive with an empty one on the next save.
+    private func read<T>(_ name: String, decode: (Data) throws -> T) -> T? {
+        unreadableFiles.remove(name)
+        do { return try decode(Data(contentsOf: support.appendingPathComponent(name))) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        catch { unreadableFiles.insert(name); return nil }
     }
 
-    private func write<T: Encodable>(_ value: T, name: String) {
-        let url = support.appendingPathComponent(name)
-        guard let data = try? JSONEncoder().encode(value) else { return }
-        guard (try? data.write(to: url, options: .atomic)) != nil else { return }
-        if name == "transfers.json", let jobs = value as? [TransferJob] { savedTransfers = jobs }
+    private func read<T: Decodable>(_ type: T.Type, name: String) -> T? {
+        read(name) { try JSONDecoder().decode(type, from: $0) }
+    }
+
+    private func persist<T: Encodable>(_ value: T, name: String) throws {
+        guard !unreadableFiles.contains(name) else { throw CocoaError(.fileReadCorruptFile) }
+        try JSONEncoder().encode(value).write(to: support.appendingPathComponent(name), options: .atomic)
+    }
+
+    private func persistTransfers(_ jobs: [TransferJob]) throws {
+        guard !unreadableFiles.contains("transfers.json") else { throw CocoaError(.fileReadCorruptFile) }
+        // Build 24 understands superseded, but can otherwise turn an active Move
+        // into a retryable interruption. Apply this only to the disk snapshot:
+        // a later definite cancellation can still permit a freshly checked Retry.
+        var snapshot = jobs
+        for i in jobs.indices where jobs[i].action == "move" && jobs[i].retryRestriction == nil {
+            if jobs[i].needsMoveRetryBarrier || startingRetries.contains(jobs[i].attempt) {
+                snapshot[i].retryRestriction = .superseded
+            }
+        }
+        let data = try transferArchive.encode(snapshot)
+        try data.write(to: support.appendingPathComponent("transfers.json"), options: .atomic)
+        savedTransfers = jobs
+    }
+}
+
+/// Keep transfers.json an array usable by earlier installations. A newer enum
+/// or damaged receipt must neither authorize an action nor erase its siblings.
+private struct TransferArchive {
+    private typealias Object = [String: Any]
+    private struct Row: Decodable {
+        let job: TransferJob?
+        init(from decoder: Decoder) throws { job = try? TransferJob(from: decoder) }
+    }
+
+    private var opaque: [(following: Int, value: Any)] = []
+    private(set) var opaqueLocations: Set<LocationRef> = []
+    private var extended: [TransferJob.Attempt: (original: Object, known: Object)] = [:]
+
+    mutating func decode(_ data: Data) throws -> [TransferJob] {
+        let decoder = JSONDecoder()
+        let decoded = try decoder.decode([Row].self, from: data).map(\.job)
+        guard let rows = try JSONSerialization.jsonObject(with: data) as? [Any], rows.count == decoded.count,
+              let known = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var jobs: [TransferJob] = []
+        for i in rows.indices {
+            guard let job = decoded[i], !job.id.isEmpty, ["move", "copy"].contains(job.action),
+                  job.isActive || ["completed", "failed", "canceled"].contains(job.state),
+                  let row = rows[i] as? Object, let fields = known[i] as? Object else {
+                opaque.append((rows.count - i - 1, rows[i]))
+                if let row = rows[i] as? Object {
+                    for key in ["source", "destination"] {
+                        if let place = row[key] as? Object, let encoded = try? JSONSerialization.data(withJSONObject: place),
+                           let location = try? decoder.decode(LocationRef.self, from: encoded) {
+                            opaqueLocations.insert(location)
+                        }
+                    }
+                }
+                continue
+            }
+            jobs.append(job)
+            if (row as NSDictionary) != (fields as NSDictionary) { extended[job.attempt] = (row, fields) }
+        }
+        return jobs
+    }
+
+    func encode(_ jobs: [TransferJob]) throws -> Data {
+        let data = try JSONEncoder().encode(jobs)
+        guard !opaque.isEmpty || !extended.isEmpty else { return data }
+        guard var rows = try JSONSerialization.jsonObject(with: data) as? [Any] else { throw CocoaError(.fileReadCorruptFile) }
+        for (i, job) in jobs.enumerated() {
+            guard let prior = extended[job.attempt], var row = rows[i] as? Object else { continue }
+            for (key, value) in prior.original {
+                // Restore unknown keys and unchanged nested proofs verbatim,
+                // but never resurrect a cleared or superseded known field.
+                if (prior.known[key] == nil && row[key] == nil) || (prior.known[key] as? NSDictionary)?.isEqual(row[key]) == true {
+                    row[key] = value
+                }
+            }
+            rows[i] = row
+        }
+        for (following, value) in opaque.reversed() {
+            rows.insert(value, at: max(0, rows.count - following))
+        }
+        return try JSONSerialization.data(withJSONObject: rows)
     }
 }

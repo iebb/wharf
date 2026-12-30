@@ -53,8 +53,16 @@ struct PickedDirectoryProof: Sendable {
     let grant: Data
     let selected: PickedDirectoryBinding
     let failure: any Error
+    // A share can wait on the engine queue while Wharf relinks the folder.
+    // Read only the publication here; never acquire a new grant at dispatch.
+    var publishedFolder: (id: UUID, load: @Sendable () -> SharedPlaces)?
 
     func verify(_ destination: EngineSpec) throws {
+        if let publishedFolder {
+            let places = publishedFolder.load()
+            guard let folder = places.folders.first(where: { $0.id == publishedFolder.id }),
+                  places.destination(for: folder).rootBinding == grant else { throw failure }
+        }
         var target = root
         for part in directory.split(separator: "/") {
             target.append(path: String(part), directoryHint: .isDirectory)

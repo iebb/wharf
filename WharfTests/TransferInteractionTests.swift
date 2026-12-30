@@ -114,6 +114,110 @@ struct TransferInteractionTests {
         #expect(batch.remaining == pending)
     }
 
+    @Test func openCopyPickerRejectsAReplacedServerRootUntilItIsChosenAgain() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        var server = Connection(id: UUID(), name: "Fixture", service: .smb, address: "fixture.invalid", port: nil,
+                                user: "", share: "test", startFolder: "Before", guest: true,
+                                usesPrivateKey: false, hostKey: "", fingerprint: "")
+        let location = LocationRef.connection(server.id)
+        model.connections = [server]
+        let move = TransferPlan(action: "move", name: "fixture.txt", source: .local, sourceDirectory: "")
+        #expect(move.moveUnavailable(at: location))
+        let copy = try #require(move.explicitCopyPlan())
+        let source = model.localRoot.appending(path: copy.name)
+        try Data([7]).write(to: source)
+        var requests: [EngineRequest] = []
+        model.transferStart = { request in
+            requests.append(request)
+            return EngineResponse(ok: true, data: EngineData(id: UUID().uuidString))
+        }
+        var batch = TransferBatch()
+        batch.choices = copy.files.map { .init(file: $0, destinationName: $0.name) }
+        let open = TransferPickerTarget(location, in: model)
+        try #require(open.isCurrent(in: model))
+        // Reinstall the same ID via upsert without touching a saved icon or credentials.
+        model.connections = []
+        #expect(!open.isCurrent(in: model))
+        server.startFolder = "After"
+        try model.upsert(server, password: nil, keyPEM: nil, passphrase: nil)
+        #expect(model.isWritableDestination(location))
+        #expect(!open.isCurrent(in: model))
+        let stale = batch.begin(from: copy.source, to: open, directory: "Drafts", selected: nil, in: model)
+        #expect(!stale && batch.choices.isEmpty && batch.remaining == nil && !batch.hasStarted)
+        #expect(model.transfers.isEmpty && requests.isEmpty)
+
+        let fresh = TransferPickerTarget(location, in: model)
+        batch.choices = copy.files.map { .init(file: $0, destinationName: $0.name) }
+        let admitted = batch.begin(from: copy.source, to: fresh, directory: "Drafts", selected: nil, in: model)
+        try #require(admitted)
+        try await model.startTransfer(action: copy.action, name: copy.name, source: copy.source, sourceDirectory: copy.sourceDirectory,
+                                      destination: fresh.location, destinationDirectory: "Drafts", replace: false)
+        #expect(requests.count == 1)
+        #expect(requests.first?.action == "copy" && requests.first?.dst?.root == "After/Drafts")
+        #expect(try Data(contentsOf: source) == Data([7]))
+    }
+
+    @Test(arguments: ["copy", "move"])
+    func onlyTheInitiatingPickerStaysMountedWhileRetryIsReserved(_ action: String) async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        var previous = job("failed")
+        previous.action = action
+        let source = model.localRoot.appending(path: previous.name)
+        try Data([1, 2]).write(to: source)
+        previous.sourceVersion = try #require(DownloadDestination.version(at: source))
+        let prior = previous
+        model.transfers = [prior]
+        let plan = try #require(model.retry(prior))
+        let revision = model.placeRevisions[prior.source]
+        try FileManager.default.createDirectory(at: model.localRoot.appending(path: "Drafts"), withIntermediateDirectories: true)
+        let selected = try #require(model.pickedDirectoryBinding(.local, directory: "Drafts"))
+        var calls = 0
+        model.transferStart = { [weak model] _ in
+            let model = try #require(model)
+            calls += 1
+            try #require(calls == 1)
+            await Task.yield()
+            // A redraw after reservation cannot enable another request, but
+            // the initiating sheet must still receive the failed-start result.
+            #expect(!model.canStartRetry(prior) && !plan.hasCurrentSource(in: model))
+            #expect(plan.canPresentPicker(in: model, sourceRevision: revision, pendingRetry: prior.attempt))
+            #expect(!plan.canPresentPicker(in: model, sourceRevision: revision, pendingRetry: nil))
+            #expect(!plan.canPresentPicker(in: model, sourceRevision: UUID(), pendingRetry: prior.attempt))
+            await #expect(throws: EngineFailure.self) {
+                try await model.startTransfer(action: action, name: prior.name, source: prior.source, sourceDirectory: "",
+                                              destination: .local, destinationDirectory: "", replace: false,
+                                              destinationName: "duplicate.txt", sourcePath: prior.sourcePath, retrying: prior)
+            }
+            return EngineResponse(ok: false, code: "exists")
+        }
+        await #expect(throws: EngineFailure.self) {
+            try await model.startTransfer(action: action, name: prior.name, source: prior.source, sourceDirectory: "",
+                                          destination: .local, destinationDirectory: "Drafts", replace: false,
+                                          sourcePath: prior.sourcePath, retrying: prior, pickedDirectory: selected)
+        }
+        #expect(calls == 1 && model.transfers == [prior])
+        #expect(plan.hasCurrentSource(in: model))
+        #expect(plan.canPresentPicker(in: model, sourceRevision: revision, pendingRetry: nil))
+        #expect(try Data(contentsOf: source) == Data([1, 2]))
+    }
+
+    @Test func pendingPresentationNeverRestoresAnUnverifiedDownloadOwner() {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let server = Connection(id: UUID(), name: "Fixture", service: .smb, address: "fixture.invalid", port: nil,
+                                user: "", share: "test", startFolder: "", guest: true,
+                                usesPrivateKey: false, hostKey: "", fingerprint: "")
+        model.connections = [server]
+        var prior = job("failed", id: "telegram-fixture")
+        prior.source = .connection(server.id)
+        prior.intent = .download
+        let plan = TransferPlan.retrying(prior)
+        #expect(model.allowsFolderRoute(prior.source))
+        #expect(!plan.canPresentPicker(in: model, sourceRevision: nil, pendingRetry: prior.attempt))
+    }
+
     @Test func changedSourceWhileRetryIsOpenRequiresReselectionAndNeverDispatches() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(isolatedRoot: root)

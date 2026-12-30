@@ -90,6 +90,8 @@ struct EngineRequest: Codable, Sendable {
     var expectedMoveFile: LocalTransferVersion? = nil
     #endif
     var expectedReplacementFile: LocalTransferVersion? = nil
+    /// An approved local Copy source must survive the native admission queue.
+    var expectedCopyFile: LocalTransferVersion? = nil
 
     enum CodingKeys: String, CodingKey {
         case op, spec, path, newPath, isDir, action, src, dst, srcPath, dstPath, replace, id
@@ -98,7 +100,7 @@ struct EngineRequest: Codable, Sendable {
         #if !WHARF_SHARE_EXTENSION
         case expectedLocalDelete, expectedMoveFile
         #endif
-        case expectedReplacementFile
+        case expectedReplacementFile, expectedCopyFile
     }
 }
 

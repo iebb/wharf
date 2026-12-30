@@ -4,11 +4,40 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-// Exercise the upload branch with a real local rclone filesystem standing
-// in for the remote. Only the source has a local admission/version check.
+// A verified local Move reads only the private stage, source, destination,
+// then source again. Keep the original upload assertions on source reads.
+func watchMoveDigests(t *testing.T, src, dst string, onSource func()) {
+	t.Helper()
+	reads := 0
+	checkLocalDigest = func(name string) {
+		reads++
+		switch reads {
+		case 1:
+			dir := filepath.Dir(name)
+			if filepath.Dir(dir) == filepath.Dir(dst) && strings.HasPrefix(filepath.Base(dir), ".wharf-") && filepath.Base(name) == "payload" {
+				return
+			}
+		case 2, 4:
+			if name == src {
+				onSource()
+				return
+			}
+		case 3:
+			if name == dst {
+				return
+			}
+		}
+		t.Fatalf("unexpected digest %d: %s", reads, name)
+	}
+	t.Cleanup(func() { checkLocalDigest = nil })
+}
+
+// Keep the upload race cases on a real local rclone filesystem. A Move now
+// requires the destination proof too; a blank endpoint must fail at admission.
 func TestLocalUploadMove(t *testing.T) {
 	for _, scenario := range []string{"normal", "removed", "resized", "created"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -18,13 +47,11 @@ func TestLocalUploadMove(t *testing.T) {
 			defer cancel()
 			tr := &transfer{
 				id: t.Name(), action: r.Action, state: "waiting", ctx: ctx, cancel: cancel,
-				admission: admitLocal(*r.Src, spec{Kind: "synthetic"}, "x", "x"),
+				admission: admitLocal(*r.Src, *r.Dst, "x", "x"),
 			}
+			files := tr.admission
 			reads := 0
-			checkLocalDigest = func(name string) {
-				if name != src {
-					t.Fatalf("unexpected local read: %s", name)
-				}
+			watchMoveDigests(t, src, dst, func() {
 				reads++
 				if reads == 1 && scenario == "created" {
 					writeFile(t, dst, "unrelated", 0o600)
@@ -40,8 +67,7 @@ func TestLocalUploadMove(t *testing.T) {
 						writeFile(t, dst, "replaced", 0o600)
 					}
 				}
-			}
-			defer func() { checkLocalDigest = nil }()
+			})
 			runTransfer(tr, *r.Src, *r.Dst, "x", "x", false)
 			t.Logf("state=%s code=%s source reads=%d", tr.state, tr.code, reads)
 			if scenario == "normal" {
@@ -49,14 +75,15 @@ func TestLocalUploadMove(t *testing.T) {
 					t.Fatal("unchanged upload did not move")
 				}
 				expectText(t, dst, "first")
+				checkLocalUpload(t, ctx, files, *r.Dst, "")
 				return
 			}
-			if tr.state != "failed" {
-				t.Error("move must fail when the remote changes")
+			if tr.state != "failed" || tr.code != "destination-changed" {
+				t.Error("move must fail when the destination changes")
 			}
 			if scenario == "created" {
-				if tr.code != "exists" || reads != 1 {
-					t.Error("must refuse the newly occupied name before upload")
+				if reads != 1 {
+					t.Error("must refuse the newly occupied name before publication")
 				}
 				expectText(t, dst, "unrelated")
 			} else if reads != 2 {

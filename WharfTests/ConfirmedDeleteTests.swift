@@ -36,6 +36,52 @@ struct ConfirmedDeleteTests {
         #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 
+    @Test func staleMenuAndBatchCannotAdoptAReplacementBeforeConfirmation() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let directory = model.localRoot
+        let source = FolderView.Source(route: FolderRoute(location: .local, path: ""))
+        let first = directory.appending(path: "first.txt")
+        let second = directory.appending(path: "second.txt")
+        try Data([1]).write(to: first)
+        try Data([2]).write(to: second)
+        let items = try await model.list(location: .local, path: "")
+        let a = try #require(items.first { $0.name == first.lastPathComponent })
+        let b = try #require(items.first { $0.name == second.lastPathComponent })
+        let rows = FolderView.Listing(request: UUID(), source: source, items: items, lyricsLinks: MusicLyricsLinks())
+        var selected = FolderSelection()
+        selected.toggle([a, b], directory: directory)
+        let single = try #require(FolderView.Deletion([b], in: rows, directory: directory))
+        let multiple = try #require(FolderView.Deletion([a, b], in: rows, directory: directory, selection: selected))
+        #expect(FolderView.Deletion([b], in: rows, directory: nil) == nil)
+        for menu in [single, multiple] {
+            #expect(menu.matches(rows, request: menu.originalRequest, directory: directory, selection: selected))
+            #expect(!menu.matches(rows, request: UUID(), directory: directory, selection: selected))
+        }
+
+        // No listing change or notification. Even with identical row metadata,
+        // the item under the menu is not the one that was originally offered.
+        try Data([3]).write(to: second, options: .atomic)
+        let fresh = try await model.list(location: .local, path: "")
+        let check = UUID()
+        let refreshed = FolderView.Listing(request: check, source: source, items: fresh, lyricsLinks: MusicLyricsLinks())
+        for menu in [single, multiple] {
+            #expect(!menu.matches(rows, request: menu.originalRequest, directory: directory, selection: selected))
+            #expect(!menu.matches(refreshed, request: check, directory: directory, selection: selected))
+        }
+        #expect(try Data(contentsOf: first) == Data([1]))
+        #expect(try Data(contentsOf: second) == Data([3]))
+
+        let current = try #require(fresh.first { $0.name == second.lastPathComponent })
+        let newMenu = try #require(FolderView.Deletion([current], in: refreshed, directory: directory))
+        try #require(newMenu.matches(refreshed, request: check, directory: directory, selection: FolderSelection()))
+        let proof = try #require(newMenu.snapshot.localIdentity(of: current))
+        try await model.mutate(op: "delete", location: .local, path: current.name, expectedLocalDelete: proof)
+        #expect(!FileManager.default.fileExists(atPath: second.path))
+        #expect(try Data(contentsOf: first) == Data([1]))
+    }
+
     @Test func oldArchiveConfirmationCannotPurgeANestedMove() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -54,12 +100,18 @@ struct ConfirmedDeleteTests {
         let archive = try #require(listing.first { $0.name == "Archive" && $0.isDir })
         let sibling = try #require(listing.first { $0.name == "Archive 2" && $0.isDir })
         var selection = FolderSelection()
-        selection.toggle([archive, sibling], directory: directory)
-        let pending = selection
-        try #require(pending.validates([archive, sibling], in: listing, directory: directory))
-        let original = try #require(pending.localIdentity(of: archive))
+        model.transferStart = { request in
+            // A parent Delete opened while the Move is already starting must
+            // not adopt the new descendant, even if its own row is unchanged.
+            try #require(request.action == "move" && request.dst?.root == output.path)
+            selection.toggle([archive, sibling], directory: directory)
+            try #require(selection.validates([archive, sibling], in: listing, directory: directory))
+            return try await EngineClient.callGo(request)
+        }
         try await model.startTransfer(action: "move", name: name, source: .local, sourceDirectory: "",
                                       destination: .local, destinationDirectory: "Archive/Output", replace: false)
+        let pending = selection
+        let original = try #require(pending.localIdentity(of: archive))
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while model.transfers.first?.isActive == true && ContinuousClock.now < deadline {
             await model.refreshTransfers()

@@ -44,6 +44,7 @@ struct TransferRetryTests {
         #expect(plans.flatMap(\.files).compactMap(\.path) == paths)
         var requested: [String] = []
         relaunched.transferStart = { request in
+            #expect(request.expectedCopyFile == nil)
             requested.append((request.src?.root ?? "") + "/" + (request.srcPath ?? ""))
             return EngineResponse(ok: true, data: EngineData(id: UUID().uuidString))
         }
@@ -267,6 +268,7 @@ struct TransferRetryTests {
         prior.replace = true
         var deleteFailure = job(action: "move")
         deleteFailure.code = "source-delete"
+        deleteFailure.sourceVersion = sourceVersion
         let completed = job("completed", action: "move")
         model.transfers = [prior, completed, deleteFailure]
         #expect(model.retry(completed) == nil)
@@ -326,6 +328,72 @@ struct TransferRetryTests {
         #expect(try Data(contentsOf: source) == Data("B".utf8))
     }
 
+    @Test(arguments: [true, false])
+    func nativeCopyRetryChecksTheApprovedSourceAfterSwiftValidation(swap: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let seed = AppModel(isolatedRoot: root)
+        let source = seed.localRoot.appending(path: name)
+        let destination = seed.localRoot.appending(path: "Copy.txt")
+        let parked = root.appending(path: "Original.txt")
+        let date = Date(timeIntervalSince1970: 1_750_000_000)
+        try Data("first".utf8).write(to: source)
+        try fm.setAttributes([.modificationDate: date], ofItemAtPath: source.path)
+        let selected = try #require(DownloadDestination.version(at: source))
+        var canceled = job("canceled")
+        canceled.sourceVersion = selected
+        seed.transfers = [canceled]
+        seed.saveTransfers()
+
+        let model = AppModel(isolatedRoot: root)
+        let prior = try #require(model.transfers.first)
+        let plan = try #require(model.retry(prior))
+        var dispatches = 0
+        model.transferStart = { request in
+            try #require(request.action == "copy" && request.src?.kind == "local" && request.dst?.kind == "local")
+            #expect(request.expectedCopyFile == selected && request.expectedMoveFile == nil)
+            if swap {
+                // Replace the selected inode with the same name, size and mtime
+                // after AppModel's last check, immediately before the Go bridge.
+                try fm.moveItem(at: source, to: parked)
+                try Data("other".utf8).write(to: source, options: .withoutOverwriting)
+                try fm.setAttributes([.modificationDate: date], ofItemAtPath: source.path)
+                let replacement = try #require(DownloadDestination.version(at: source))
+                try #require(replacement.identity.inode != selected.identity.inode && replacement.size == selected.size)
+                try #require(replacement.modifiedSeconds == selected.modifiedSeconds && replacement.modifiedNanoseconds == selected.modifiedNanoseconds)
+            }
+            dispatches += 1
+            return try await EngineClient.callGo(request)
+        }
+        do {
+            try await model.startTransfer(action: plan.action, name: plan.name, source: plan.source, sourceDirectory: plan.sourceDirectory,
+                                          destination: .local, destinationDirectory: "", replace: false, destinationName: "Copy.txt",
+                                          sourcePath: plan.files.first?.path, retrying: plan.retryJob)
+            #expect(!swap, "A replacement reached native Copy admission")
+        } catch let failure as EngineFailure {
+            #expect(swap && failure.code == "changed" && failure.data?.id == nil)
+        }
+        #expect(dispatches == 1)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while model.activeTransferCount > 0 && ContinuousClock.now < deadline {
+            await model.refreshTransfers()
+            if model.activeTransferCount > 0 { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        let restored = AppModel(isolatedRoot: root)
+        if swap {
+            #expect(model.transfers == [prior] && restored.transfers == [prior])
+            #expect(restored.retry(prior) == nil && !fm.fileExists(atPath: destination.path))
+            #expect(try Data(contentsOf: parked) == Data("first".utf8))
+            #expect(try Data(contentsOf: source) == Data("other".utf8))
+        } else {
+            let receipt = try #require(restored.transfers.first)
+            #expect(receipt.state == "completed" && receipt.sourceVersion == selected)
+            #expect(restored.transfers.last?.retryRestriction == .superseded)
+            #expect(try Data(contentsOf: source) == Data("first".utf8))
+            #expect(try Data(contentsOf: destination) == Data("first".utf8))
+        }
+    }
+
     @Test func verifiedLocalMoveCanRetryAfterRelaunchButNotAfterAnInPlaceEdit() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(isolatedRoot: root)
@@ -359,11 +427,106 @@ struct TransferRetryTests {
         #expect(!relaunched.canRetry(second))
     }
 
+    @Test func rejectedMoveAcceptanceRestoresOnlyTheOriginalRetry() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let file = model.localRoot.appending(path: name)
+        try Data("first".utf8).write(to: file)
+        var move = job("canceled", action: "move")
+        move.sourceVersion = try #require(DownloadDestination.version(at: file))
+        model.transfers = [move]
+        model.saveTransfers()
+        let rejected = [EngineResponse(ok: false, code: "denied", data: EngineData(id: "spurious")),
+                        EngineResponse(ok: true, error: "refused", data: EngineData(id: "error")),
+                        EngineResponse(ok: true, code: "changed", data: EngineData(id: "changed")),
+                        EngineResponse(ok: true, data: EngineData(id: "failure", state: "failed")),
+                        EngineResponse(ok: true), EngineResponse(ok: true, data: EngineData(id: "")),
+                        EngineResponse(ok: true, data: EngineData(id: "  "))]
+        var starts = 0
+        for reply in rejected {
+            model.transferStart = { request in
+                starts += 1
+                #expect(request.expectedMoveFile == move.sourceVersion)
+                // Simulate reopening while acceptance is still queued.
+                let pending = AppModel(isolatedRoot: root)
+                let saved = try #require(pending.transfers.first)
+                #expect(saved.retryRestriction == .superseded && pending.retry(saved) == nil)
+                return reply
+            }
+            await #expect(throws: EngineFailure.self) {
+                try await model.startTransfer(action: move.action, name: move.name, source: .local, sourceDirectory: "",
+                                              destination: .local, destinationDirectory: "Output", replace: false,
+                                              sourcePath: move.sourcePath, retrying: move)
+            }
+            #expect(model.transfers == [move] && model.canStartRetry(move))
+            let restored = AppModel(isolatedRoot: root)
+            let saved = try #require(restored.transfers.first)
+            #expect(restored.transfers.count == 1 && saved.id == move.id && restored.canStartRetry(saved))
+        }
+        #expect(starts == rejected.count)
+        #expect(try Data(contentsOf: file) == Data("first".utf8))
+    }
+
+    @Test(arguments: ["move", "copy"])
+    func retryRejectsCanonicallyEqualButDifferentSourceBytes(_ action: String) async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let selected = "caf\u{e9}.txt", other = "cafe\u{301}.txt"
+        try #require(selected == other && !selected.utf8.elementsEqual(other.utf8))
+        let file = model.localRoot.appending(path: selected)
+        try Data("first".utf8).write(to: file)
+        var prior = job(action: action)
+        prior.sourcePath = selected
+        prior.name = selected
+        prior.sourceVersion = try #require(DownloadDestination.version(at: file))
+        model.transfers = [prior]
+        try #require(model.canStartRetry(prior))
+        model.transferStart = { _ in Issue.record("Dispatched a different source"); return EngineResponse(ok: false) }
+        for (name, path) in [(selected, other), (other, selected)] {
+            await #expect(throws: EngineFailure.self) {
+                try await model.startTransfer(action: action, name: name, source: .local, sourceDirectory: "",
+                                              destination: .local, destinationDirectory: "Output", replace: false,
+                                              sourcePath: path, retrying: prior)
+            }
+        }
+        #expect(model.transfers == [prior] && model.canStartRetry(prior))
+        #expect(try Data(contentsOf: file) == Data("first".utf8))
+    }
+
+    @Test func uncertainResultsCannotOverrideTheMoveWarningOrAuthorizeRetry() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(isolatedRoot: root)
+        let file = model.localRoot.appending(path: name)
+        try Data("first".utf8).write(to: file)
+        let version = try #require(DownloadDestination.version(at: file))
+        for code in ["source-delete", "unconfirmed", "interrupted"] {
+            var active = job("moving", action: "move")
+            active.sourceVersion = version
+            model.transfers = [active]
+            model.transferStatus = { EngineData(id: $0, state: "completed", code: code, sourcePresent: true) }
+            await model.refreshTransfers()
+            for history in [model, AppModel(isolatedRoot: root)] {
+                let failed = try #require(history.transfers.first)
+                #expect(failed.state == "failed" && failed.sourcePresent == nil && !history.canStartRetry(failed))
+                #expect(TransferKind.move.outcome(failed)?.detail == "Check both folders to see whether the original was removed.")
+            }
+        }
+        for code in ["interrupted", "changed", "unconfirmed", "download-unconfirmed"] {
+            var copy = job()
+            copy.sourceVersion = version
+            copy.code = code
+            model.transfers = [copy]
+            #expect(model.retry(copy) == nil)
+        }
+    }
+
     @Test func unverifiedMoveHistoryAndRemoteReplacementAreNotOffered() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(isolatedRoot: root)
         let remote = connection(.sftp)
         model.connections = [remote]
+        #expect(!LocationRef.local.canVerifyMove(to: .shareInbox))
+        #expect(!LocationRef.shareInbox.canVerifyMove(to: .local))
         let legacy = job("canceled", action: "move")
         var serverMove = job(action: "move")
         serverMove.source = .connection(remote.id)
@@ -510,9 +673,13 @@ extension TransferRetryTests {
     @Test func pausedMoveExplainsWhichEndChangedAndDoesNotRepeatIt() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(isolatedRoot: root)
+        let source = model.localRoot.appending(path: name)
+        try Data("first".utf8).write(to: source)
+        let version = try #require(DownloadDestination.version(at: source))
         for (code, prefix) in [("source-changed", "The original changed"), ("destination-changed", "The file in the destination folder changed"), ("verification-failed", "Wharf couldn’t verify")] {
             var move = job(action: "move")
             move.code = code
+            move.sourceVersion = version
             model.transfers = [move]
             #expect(model.retry(move) == nil)
             let outcome = try #require(TransferKind.move.outcome(move))

@@ -500,7 +500,7 @@ struct LicencesView: View {
         // Keep the font and editor notices independent of the generated Go graph.
         let fonts = load("Poster-Licences") ?? load("DelaGothicOne-OFL").map { "Dela Gothic One\n\n" + $0 }
         let engine = load("ThirdPartyLicences") ?? fallbackNotice
-        let notices: [String?] = [fonts, engine, load("EditorLicences")]
+        let notices: [String?] = [fonts, load("TelegramLicences"), engine, load("EditorLicences")]
         return notices.compactMap { $0 }.joined(separator: "\n\n" + String(repeating: "=", count: 78) + "\n\n")
     }
 

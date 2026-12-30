@@ -257,6 +257,11 @@ final class ShareSheetModel: ObservableObject {
         cancelTelegramSend()
         guard let request, let destination, destination.canSendFiles, request.target == destination,
               request.items.map(\.id) == session.pending, !request.items.isEmpty else { return }
+        // The account, chat or its posting rights can change during confirmation.
+        guard backend.currentChoice(request.target) == request.target else {
+            self.destination = nil
+            return
+        }
         let ids = request.items.map(\.id)
         savedDestination = request.target
         do {

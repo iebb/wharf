@@ -1,3 +1,5 @@
+import Foundation
+import CryptoKit
 import Testing
 @testable import Wharf
 
@@ -18,6 +20,19 @@ struct LicenceSectionTests {
         let sections = LicencesView.sections(of: text)
         #expect(sections.map(\.count) == [4096, 4096, 1808])
         #expect(sections.joined().utf8.elementsEqual(text.utf8))
+    }
+
+    @Test func telegramAttributionsAreCompleteAndVisibleInSettings() throws {
+        let url = try #require(Bundle.main.url(forResource: "TelegramLicences", withExtension: "txt"))
+        let data = try Data(contentsOf: url)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        #expect(digest == "80bac33991720f9c90bea410c035b37b3d2d948640c0d446a8439236557c9a4a")
+        let notice = try #require(String(data: data, encoding: .utf8))
+        #expect(notice.contains("Telisten — BSD 3-Clause"))
+        #expect(notice.contains("Copyright (c) 2026, Kitta Ltd"))
+        #expect(notice.contains("swift-mtproto — 1.0.0"))
+        #expect(notice.contains("swift-nio-mtproto — 1.0.0"))
+        #expect(LicencesView.noticeSections.joined().contains(notice))
     }
 
     @Test func bundledNoticesAreVerbatimAndBounded() {
