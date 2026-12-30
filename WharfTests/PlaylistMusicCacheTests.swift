@@ -253,7 +253,15 @@ struct PlaylistMusicCacheTests {
 
         // Recreate the state just after incoming publication but before the
         // selected victim was removed. Recovery runs before playlist restore.
-        try FileManager.default.moveItem(at: backup, to: victim)
+        let committed = root.appending(path: "Private/entries/\(admitted.id.uuidString)")
+        let incomingBackup = root.appending(path: "PublishedBeforeCleanup")
+        try FileManager.default.copyItem(at: committed, to: incomingBackup)
+        try FileManager.default.copyItem(at: backup, to: victim)
+        // Even if the first successful read after an error is a non-trimming
+        // promotion, it cannot swallow the evidence and leave a generic overage.
+        #expect(throws: OfflinePlaybackStoreError.notCached) { try reopened.promoteTelegramCopy(admitted.id) }
+        #expect(reopened.entries == [idle, chosen] && reopened.usedBytes == reopened.limitBytes)
+        try FileManager.default.moveItem(at: incomingBackup, to: committed)
         let recovered = try library(knownChat: false)
         #expect(recovered.offlinePlayback.entries == [idle, chosen])
         #expect(recovered.offlinePlayback.usedBytes == full + chosen.byteCount)

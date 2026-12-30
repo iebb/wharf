@@ -872,7 +872,7 @@ final class OfflinePlaybackStore {
             visible.sort(by: Self.moreRecent)
             total = retiredBytes
             for entry in visible { try add(retainedSize(of: entry), to: &total) }
-            if trim && !failed && total - retiredBytes > limitBytes {
+            if !failed && total - retiredBytes > limitBytes {
                 // Pending bytes still count for admission and display, but will be reclaimed
                 // without evicting additional files. Trim what can go now before deferring pins.
                 var eventualTotal = total - retiredBytes
@@ -893,7 +893,10 @@ final class OfflinePlaybackStore {
                         if entry.supersededIDs?.contains(where: present.contains) == true { try retire(entry) }
                     }
                 }
-                let ordered = Self.evictionOrder(visible.filter { !evicted.contains($0.id) })
+                // The first readable refresh after an I/O error might be a
+                // promotion. Resolve incomplete publication before it can erase
+                // the rollback hint, but don't start ordinary LRU on admission.
+                let ordered = trim ? Self.evictionOrder(visible.filter { !evicted.contains($0.id) }) : []
                 // The store never publishes extras above the retained cap. An
                 // unexpected overage (e.g. an enlarged file found on relaunch)
                 // must not cost a playable song. Explicit limit reductions
