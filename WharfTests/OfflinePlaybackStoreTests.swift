@@ -23,10 +23,12 @@ struct OfflinePlaybackStoreTests {
         }
 
         func store() -> OfflinePlaybackStore {
-            OfflinePlaybackStore(root: root, defaults: defaults, clock: { self.now }, capacity: { _ in
+            let store = OfflinePlaybackStore(root: root, defaults: defaults, clock: { self.now }, capacity: { _ in
                 self.onCapacityCheck?()
                 return self.free
             })
+            store.playlistEntryIDs = { _ in [] } // This fixture has an empty library.
+            return store
         }
 
         func begin(_ store: OfflinePlaybackStore, _ scope: String, _ bytes: Int64?, name: String = "same.m4a") throws -> OfflinePlaybackReservation {
@@ -132,6 +134,28 @@ struct OfflinePlaybackStoreTests {
         lease.release()
         let replacement = try f.publish(store, f.telegramStage(store, "replacement"))
         #expect(f.store().entries == [replacement, manual, restored])
+    }
+
+    @Test func unavailablePlaylistsBlockOnlyDestructiveAutomaticReplacement() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let store = f.store()
+        store.setLimit(4)
+        var checks = 0
+        store.playlistEntryIDs = { _ in checks += 1; return nil }
+        let saved = try f.publish(store, f.telegramStage(store, "saved"))
+        #expect(checks == 0)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try f.telegramStage(store, "blocked") }
+        #expect(checks == 1 && store.entries == [saved])
+        store.playlistEntryIDs = { _ in [] }
+        let pending = try f.telegramStage(store, "pending")
+        store.playlistEntryIDs = { _ in checks += 1; return nil }
+        store.reportWritten(4, for: pending.id)
+        #expect(checks == 1)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try f.publish(store, pending) }
+        #expect(checks == 2 && store.entries == [saved] && !store.hasAdmittedWriter && !store.loadFailed)
+        let manual = try f.publish(store, f.telegramStage(store, "manual", automatic: false))
+        #expect(store.entries == [manual] && checks == 2)
     }
 
     @Test func publicationReplansAutomaticLRUAndNormalTrimsPreferAutomaticCopies() throws {

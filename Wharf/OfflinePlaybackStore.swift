@@ -171,6 +171,9 @@ final class OfflinePlaybackStore {
     // Only an enqueued playlist registers here. Reading storage controls
     // must not restore playlists or start any account checks.
     weak var playlistQueue: PlaylistMusicCache?
+    // Independent of the transfer queue: even a cold launch can have saved
+    // playlists. An absent or unavailable library is not an empty one.
+    @ObservationIgnored var playlistEntryIDs: @MainActor (OfflinePlaybackStore) -> Set<UUID>? = { _ in nil }
     var hasQueuedTransfers: Bool { playlistQueue?.hasQueuedWork == true }
     var hasPinnedPlayback: Bool { !pins.isEmpty }
 
@@ -337,6 +340,7 @@ final class OfflinePlaybackStore {
         var entry = entries[position]
         guard entry.isAutomaticTelegram else { return }
         entry.automaticTelegram = nil
+        entry.supersededIDs = nil // Automatic cleanup hints are never deliberate tombstones.
         guard let current = try snapshot(of: entry), let file = CachedMusicCompanionFile(in: entryDirectory(id)) else {
             throw OfflinePlaybackStoreError.notCached
         }
@@ -511,10 +515,17 @@ final class OfflinePlaybackStore {
             victims = try evictionPlan(used: used, incoming: verifiedBytes,
                                        allowEviction: writer.expectedBytes != nil, automaticOnly: entry.isAutomaticTelegram,
                                        replacing: prior)
-            if !prior.isEmpty { entry.supersededIDs = prior.map(\.id) }
+            // Automatic copies never replace their own scope. A surviving victim
+            // signals an interrupted cleanup, not authority to delete that UUID.
+            let superseded = entry.isAutomaticTelegram ? victims : prior
+            if !superseded.isEmpty { entry.supersededIDs = superseded.map(\.id) }
             retainedBytes = victims.reduce(used) { $0 - retainedSize(of: $1) } + verifiedBytes
             try moveExclusively(writer.reservation.file, to: payload(in: source, name: writer.name))
-            try writeIndex(entry, in: source)
+            do { try writeIndex(entry, in: source) }
+            catch OfflinePlaybackStoreError.storageUnavailable where entry.isAutomaticTelegram && !victims.isEmpty {
+                // An oversized victim list cannot fit the bounded index. Skip this fill.
+                throw OfflinePlaybackStoreError.insufficientRoom
+            }
             // Same volume, no clobber and no copy fallback. This rename is the commit point:
             // until it succeeds, no old playable entry is retired for this fill.
             try moveExclusively(source, to: destination)
@@ -783,10 +794,14 @@ final class OfflinePlaybackStore {
         var victims = prior
         for entry in prior where !isPinned(entry.id) { remaining -= retainedSize(of: entry) }
         if allowEviction && remaining > availableForOld {
+            // Recheck at publication: a playlist can commit while the stage is open.
+            guard let protected: Set<UUID> = automaticOnly ? playlistEntryIDs(self) : [] else {
+                throw OfflinePlaybackStoreError.insufficientRoom
+            }
             let replaced = Set(prior.map(\.id))
             for entry in Self.evictionOrder(entries, automaticOnly: automaticOnly) {
                 if remaining <= availableForOld { break }
-                if replaced.contains(entry.id) || isPinned(entry.id) { continue }
+                if replaced.contains(entry.id) || protected.contains(entry.id) || isPinned(entry.id) { continue }
                 victims.append(entry)
                 remaining -= retainedSize(of: entry)
             }
@@ -861,7 +876,24 @@ final class OfflinePlaybackStore {
                 // Pending bytes still count for admission and display, but will be reclaimed
                 // without evicting additional files. Trim what can go now before deferring pins.
                 var eventualTotal = total - retiredBytes
-                let ordered = Self.evictionOrder(visible)
+                func retire(_ entry: OfflinePlaybackEntry) throws {
+                    evicted.insert(entry.id)
+                    let size = retainedSize(of: entry)
+                    let remaining = try discard(entry.id)
+                    eventualTotal -= size
+                    total -= size
+                    try add(remaining, to: &total)
+                }
+                // A stop between the new directory rename and victim cleanup
+                // must not re-run LRU before playlists restore. Roll back only
+                // the incoming automatic copy, never an ID supplied by its index.
+                if !shrinking {
+                    let present = Set(visible.map(\.id))
+                    for entry in visible where eventualTotal > limitBytes && entry.isAutomaticTelegram && !isPinned(entry.id) {
+                        if entry.supersededIDs?.contains(where: present.contains) == true { try retire(entry) }
+                    }
+                }
+                let ordered = Self.evictionOrder(visible.filter { !evicted.contains($0.id) })
                 // The store never publishes extras above the retained cap. An
                 // unexpected overage (e.g. an enlarged file found on relaunch)
                 // must not cost a playable song. Explicit limit reductions
@@ -878,12 +910,7 @@ final class OfflinePlaybackStore {
                 }
                 for pinned in [false, true] {
                     for entry in ordered where eventualTotal > limitBytes && isPinned(entry.id) == pinned {
-                        evicted.insert(entry.id)
-                        let size = retainedSize(of: entry)
-                        let remaining = try discard(entry.id)
-                        eventualTotal -= size
-                        total -= size
-                        try add(remaining, to: &total)
+                        try retire(entry)
                     }
                 }
             }
@@ -935,7 +962,7 @@ final class OfflinePlaybackStore {
               entry.revision == entry.revision.lowercased(), entry.byteCount > 0,
               entry.musicInfo?.isValid != false else { return nil }
         // Even if the OS purged the new payload, its committed retirement stands.
-        if let prior = entry.supersededIDs { superseded[entry.scope, default: []].formUnion(prior) }
+        if !entry.isAutomaticTelegram, let prior = entry.supersededIDs { superseded[entry.scope, default: []].formUnion(prior) }
         let file = payload(in: directory, name: entry.name)
         guard try regularSize(at: file) == entry.byteCount else { return nil }
         // Reconciliation only stats the optional file. Hash and parse it

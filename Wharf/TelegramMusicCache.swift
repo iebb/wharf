@@ -454,6 +454,9 @@ private enum TelegramMusicStage {
 
     func arm(_ request: TelegramMusicSave, player: AVPlayer, sample: @escaping @MainActor () -> (Double, Double)?) {
         guard let model, enabled(in: model), self.request == nil, request.isCurrent(in: model) else { return }
+        // Start local restoration before a cold first play might need to reclaim space.
+        // Admission still skips replacement if the library cannot be verified in time.
+        _ = model.localPlaylists
         self.request = request
         self.sample = sample
         observation = player.observe(\.timeControlStatus, options: [.new]) { [weak self, epoch] _, change in

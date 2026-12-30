@@ -268,14 +268,11 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
     /// prefix checks the *current* owner, peer and message; the second proof
     /// binds that scope to the pinned document and revision. As for a manual
     /// save, the player hashes the leased payload before playback.
-    @MainActor func cachedEntry(in model: AppModel) -> OfflinePlaybackEntry? {
+    @MainActor func cacheIdentity(in model: AppModel) -> (prefix: String, matches: (OfflinePlaybackEntry) -> Bool)? {
         guard case .telegram(let message) = source, isCurrent(in: model),
-              let media = message.cacheMedia(in: model) else { return nil }
-        let store = model.offlinePlayback
-        guard store.limitBytes > 0, !store.loadFailed, !store.entries.isEmpty,
-              let owner = model.musicOwner(message.connection) else { return nil }
+              let media = message.cacheMedia(in: model), let owner = model.musicOwner(message.connection) else { return nil }
         let prefix = PlayedMusicPolicy.telegramMessagePrefix(owner: owner, media: media)
-        return store.entries.first { entry in
+        return (prefix, { entry in
             guard entry.mediaKind == .audio, entry.byteCount == message.size,
                   entry.scope.hasPrefix(prefix), entry.scope.utf8.count == prefix.utf8.count + 24,
                   entry.musicInfo?.duration != nil, let expected = cacheProof(scope: entry.scope) else { return false }
@@ -288,8 +285,16 @@ struct LocalPlaylistTrack: Identifiable, Codable, Equatable, Sendable {
                       entry.scope == PlayedMusicPolicy.telegramScope(owner: owner, media: media, revision: draftBinding.revision)
                 else { return false }
             }
-            return store.contains(scope: entry.scope, revision: entry.revision)
-        }
+            return true
+        })
+    }
+
+    @MainActor func cachedEntry(in model: AppModel) -> OfflinePlaybackEntry? {
+        guard isTelegram else { return nil }
+        let store = model.offlinePlayback
+        guard store.limitBytes > 0, !store.loadFailed, !store.entries.isEmpty,
+              let identity = cacheIdentity(in: model) else { return nil }
+        return store.entries.first { identity.matches($0) && store.contains(scope: $0.scope, revision: $0.revision) }
     }
 
     @MainActor func resolve(in model: AppModel) -> PlaylistQueueEntry? {

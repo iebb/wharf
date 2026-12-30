@@ -44,7 +44,26 @@ final class LocalPlaylistStore {
         self.model = model
         musicCache = PlaylistMusicCache(model: model)
         disk = PlaylistDisk(directory: support.appending(path: "LocalPlaylists", directoryHint: .isDirectory))
+        model.offlinePlayback.playlistEntryIDs = { [weak self] store in self?.cachedEntryIDs(in: store) }
         load()
+    }
+
+    /// The playlist can be durable even if promotion of its cache index failed
+    /// or never ran. Use the same exact recording proof as offline playback.
+    private func cachedEntryIDs(in store: OfflinePlaybackStore) -> Set<UUID>? {
+        guard let model, model.offlinePlayback === store, !model.musicOwnerRestoreDeferred,
+              !isRestoring, !isSaving, !loadFailed, pendingPurge.isEmpty else { return nil }
+        // Planning follows a fresh file reconciliation. Group by message, not
+        // title, and check only that message's 24-byte rendition suffixes.
+        let candidates = Dictionary(grouping: store.entries.filter(\.isAutomaticTelegram)) { String($0.scope.dropLast(24)) }
+        var ids = Set<UUID>()
+        for list in playlists {
+            for track in list.tracks where track.isTelegram {
+                guard let identity = track.cacheIdentity(in: model) else { return nil }
+                for entry in candidates[identity.prefix] ?? [] where identity.matches(entry) { ids.insert(entry.id) }
+            }
+        }
+        return ids
     }
 
     func retry() {

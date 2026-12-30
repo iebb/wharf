@@ -141,6 +141,137 @@ struct PlaylistMusicCacheTests {
         await cold.localPlaylists.waitForPersistence()
     }
 
+    @MainActor private struct AutomaticStage {
+        let store: OfflinePlaybackStore
+        let ticket: OfflinePlaybackReservation
+        let info: CachedMusicInfo
+
+        init(_ item: TelegramMediaItem, owner: String, in store: OfflinePlaybackStore) throws {
+            let revision = try #require(item.audio?.revisionKey)
+            let scope = PlayedMusicPolicy.telegramScope(owner: owner, media: item.id, revision: revision)
+            self.store = store
+            ticket = try store.begin(name: item.fileName, mediaKind: .audio, scope: scope,
+                                     revision: PlayedMusicPolicy.fingerprint([scope]), expectedBytes: item.size,
+                                     stageExtension: "m4a", automaticTelegram: true)
+            info = CachedMusicInfo(title: item.audio?.title, artist: item.audio?.artist, duration: 2, thumbnail: nil,
+                                   sourceVersion: PlaylistMusicCache.sourceVersion(scope: scope, media: item.id, revision: revision))
+        }
+
+        func publish(_ bytes: Data, companion: CachedMusicCompanion? = nil) throws -> OfflinePlaybackEntry {
+            defer { store.abort(ticket.id) }
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            try bytes.write(to: ticket.file)
+            return try store.finish(ticket.id, verifiedBytes: Int64(bytes.count), contentDigest: digest,
+                                    musicInfo: info, companion: companion)
+        }
+    }
+
+    @Test func interruptedPromotionProtectsExactPlaylistRecordingAtPublicationAndAfterRelaunch() async throws {
+        defer { clean() }
+        let model = try library(), lists = model.localPlaylists, store = model.offlinePlayback
+        let owner = try #require(model.musicOwner(id, create: true))
+        let bytes = try await tone(), original = item(bytes.count), incoming = item(bytes.count, message: 9)
+        let companion = CachedMusicCompanion(cover: nil, lyrics: "[00:00.00]Generated tone", source: .embedded)
+        let chosen = try AutomaticStage(original, owner: owner, in: store).publish(bytes, companion: companion)
+        let index = root.appending(path: "Private/entries/\(chosen.id.uuidString)/entry.json")
+        let automaticIndex = try Data(contentsOf: index)
+        let full = store.retainedSize(of: chosen)
+        try #require(chosen.isAutomaticTelegram && full > chosen.byteCount)
+        store.setLimit(full)
+        await lists.waitForPersistence()
+
+        // The writer has already budgeted for evicting this song when Add commits.
+        let waiting = try AutomaticStage(incoming, owner: owner, in: store)
+        let probe = MusicExportProbe(original, chat: chat, bytes: bytes)
+        lists.musicCache.exportService = probe
+        let playlist = try await lists.create(name: "Keep", adding: draft(original, in: model))
+        let saved = try #require(lists.playlists.first?.tracks.first)
+        try #require(store.entries.first?.isAutomaticTelegram == false)
+        // Recreate a stop between the durable playlist rename and the index rename.
+        try automaticIndex.write(to: index, options: .atomic)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try waiting.publish(bytes) }
+        #expect(!store.hasAdmittedWriter && !store.loadFailed && store.entries == [chosen])
+        #expect(!FileManager.default.fileExists(atPath: waiting.ticket.directory.path))
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try AutomaticStage(incoming, owner: owner, in: store) }
+
+        @MainActor func checkPlayback(in app: AppModel) async throws {
+            app.setIsolatedOffline(true)
+            let list = try #require(app.localPlaylists.playlists.first)
+            #expect(list.id == playlist && list.tracks == [saved])
+            let selection = try await app.localPlaylists.selection(list, startingAt: saved.id)
+            let row = try #require(selection.entries.first)
+            #expect(row.available(in: app) && row.file.telegramSource == nil && row.track.cachedEntry(in: app) == chosen)
+            let lease = try app.offlinePlayback.acquire(chosen.id)
+            defer { lease.release() }
+            let url = try lease.validatedURL()
+            #expect(try Data(contentsOf: url) == bytes)
+            #expect(await MusicPayload.matches(url: url, size: chosen.byteCount, digest: chosen.revision))
+            try await TelegramMusicSave.validate(url, duration: 2)
+            #expect(await app.offlinePlayback.companion(for: lease) == companion)
+        }
+        try await checkPlayback(in: model)
+
+        // A masked row after an unavailable owner check isn't proof of nonmembership.
+        let masked = try library(knownChat: false)
+        masked.isolatedPlaylistOwner = { _ in nil }
+        await masked.localPlaylists.waitForPersistence()
+        #expect(saved.cachedEntry(in: masked) == nil)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) {
+            try AutomaticStage(incoming, owner: owner, in: masked.offlinePlayback)
+        }
+
+        let changed = try library(knownChat: false)
+        await changed.localPlaylists.waitForPersistence()
+        var nonForum = chat
+        nonForum.isForum = false
+        changed.rememberTelegramChat(nonForum, connection: id)
+        try #require(saved.isCurrent(in: changed) && saved.cachedEntry(in: changed) == nil)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) {
+            try AutomaticStage(incoming, owner: owner, in: changed.offlinePlayback)
+        }
+
+        let cold = try library(knownChat: false), reopened = cold.offlinePlayback
+        cold.localPlaylists.musicCache.exportService = probe
+        #expect(cold.localPlaylists.isRestoring)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try AutomaticStage(incoming, owner: owner, in: reopened) }
+        await cold.localPlaylists.waitForPersistence()
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) { try AutomaticStage(incoming, owner: owner, in: reopened) }
+        #expect(reopened.usedBytes == full && !reopened.hasAdmittedWriter && !reopened.hasPinnedPlayback)
+
+        // Even matching title, message, document, length and bytes aren't a revision proof.
+        reopened.setLimit(full + chosen.byteCount)
+        let edited = item(bytes.count, revision: "different rendition")
+        let idle = try AutomaticStage(edited, owner: owner, in: reopened).publish(bytes)
+        try #require(reopened.entries.last == chosen && idle.musicInfo?.title == chosen.musicInfo?.title)
+        let victim = root.appending(path: "Private/entries/\(idle.id.uuidString)")
+        let backup = root.appending(path: "Interrupted")
+        try FileManager.default.copyItem(at: victim, to: backup)
+        let admitted = try AutomaticStage(incoming, owner: owner, in: reopened).publish(bytes)
+        #expect(reopened.entries == [admitted, chosen] && reopened.usedBytes == reopened.limitBytes)
+        #expect(throws: OfflinePlaybackStoreError.notCached) { try reopened.acquire(idle.id) }
+        try await checkPlayback(in: cold)
+
+        // Recreate the state just after incoming publication but before the
+        // selected victim was removed. Recovery runs before playlist restore.
+        try FileManager.default.moveItem(at: backup, to: victim)
+        let recovered = try library(knownChat: false)
+        #expect(recovered.offlinePlayback.entries == [idle, chosen])
+        #expect(recovered.offlinePlayback.usedBytes == full + chosen.byteCount)
+        await recovered.localPlaylists.waitForPersistence()
+        try await checkPlayback(in: recovered)
+
+        try FileManager.default.removeItem(at: root.appending(path: "Support/wharf-music-owner-\(id.uuidString)"))
+        let missingOwner = try library(knownChat: false)
+        await missingOwner.localPlaylists.waitForPersistence()
+        try #require(saved.isCurrent(in: missingOwner) && missingOwner.musicOwner(id) == nil)
+        #expect(throws: OfflinePlaybackStoreError.insufficientRoom) {
+            try AutomaticStage(incoming, owner: owner, in: missingOwner.offlinePlayback)
+        }
+        #expect(!lists.musicCache.hasPendingWork && !cold.localPlaylists.musicCache.hasPendingWork)
+        #expect(await probe.authorizations == 0)
+        #expect(await probe.offsets.isEmpty)
+    }
+
     @Test func olderManualExportNeedsExactLiveProofBeforeColdReuse() async throws {
         defer { clean() }
         let model = try library(), store = model.offlinePlayback
