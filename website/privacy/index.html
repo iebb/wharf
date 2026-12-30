@@ -15,11 +15,12 @@
 <header class="top"><div class="wrap"><a class="brand" href="/"><img src="/assets/icon-256.png" alt="" width="32" height="32">Wharf</a><nav aria-label="Main"><a href="/support/">Support</a><a href="/privacy/" aria-current="page">Privacy</a></nav></div></header>
 <main id="main" class="doc"><div class="wrap">
 <h1>Wharf Privacy Policy</h1>
-<p class="meta">Effective EFFECTIVE_DATE, for Wharf 1.0.3 and later</p>
+<p class="meta">Effective EFFECTIVE_DATE, for Wharf 1.0 and later</p>
+<p>Some sections describe features added in Wharf 1.0.3. They're marked “From Wharf 1.0.3” and don't apply to earlier versions.</p>
 <p class="lede">Wharf is a file explorer for iPhone and iPad, published by Kitta Ltd. This policy explains how Wharf handles information when you use the app and its Save to Wharf share extension.</p>
 
 <div class="summary">
-<p>Kitta Ltd does not collect or receive your files, passwords or usage data. Wharf has no accounts of its own, no analytics, no advertising and no tracking. Wharf talks to the servers and services you add. If you turn on online lyrics, Wharf can ask a lyrics service, LRCLIB by default, for lyrics. If you choose to download either optional model, Wharf gets its files from GitHub. Wharf contacts no one else on its own.</p>
+<p>Kitta Ltd does not collect or receive your files, passwords or usage data. Wharf has no accounts of its own, no analytics, no advertising and no tracking. Wharf talks to the servers and services you add. If you turn on online lyrics, Wharf can ask a lyrics service, LRCLIB by default, for lyrics. From Wharf 1.0.3, if you choose to download either optional model, Wharf gets its files from GitHub. Wharf contacts no one else on its own.</p>
 </div>
 
 <h2>What Wharf collects</h2>
@@ -46,11 +47,11 @@
 
 <h2>Lyrics</h2>
 <p>If you've turned on online lyrics and play a song, Wharf first looks for lyrics in the song file and in a lyrics file with the same name in the same folder. If neither has any, Wharf sends the lyrics service shown when you turn this on (by default LRCLIB, lrclib.net, a free lyrics service) the song's details that are available: its title, artist and album, as written in the file, and its length. If there's no exact match, Wharf may search again using the title and artist. It never sends the file name, its location, your servers or your accounts. The lyrics service and its hosting providers can see your device's IP address and that the request came from Wharf.</p>
-<p>Wharf keeps lyrics found this way only with a track in Music Cache or with lyrics you sync, as described under Music and lyrics on your device. If a cached track gets lyrics later, Wharf adds them to its cached copy. If you choose Copy, the text goes to the system clipboard.</p>
+<p>From Wharf 1.0.3, Wharf keeps lyrics found this way only with a track in Music Cache or with lyrics you sync, as described under Music and lyrics on your device. If a cached track gets lyrics later, Wharf adds them to its cached copy. If you choose Copy, the text goes to the system clipboard.</p>
 <p>This lookup is off unless you turn it on, in Settings › Music › Look Up Lyrics Online. Before it turns on, Wharf shows what will be sent and asks you to confirm. If you turn it off again, Wharf stops sending lookups straight away. It doesn't remove lyrics already kept with Music Cache tracks or synced lyrics. LRCLIB handles requests under its own practices.</p>
 
 <h2>Optional models</h2>
-<p>In Settings › Music you can download two optional models. Wharf shows each one's size and asks you to confirm first.</p>
+<p><em>From Wharf 1.0.3.</em> In Settings › Music you can download two optional models. Wharf shows each one's size and asks you to confirm first.</p>
 <ul>
 <li><strong>Lyric Sync Model (HyperSync)</strong>, about 395 MB, matches a song's lyrics to its vocals.</li>
 <li><strong>Japanese Readings</strong>, about 47 MB, suggests readings for Japanese words in lyrics. Download Model only installs it. Download and Turn On also turns on Suggest Japanese Readings.</li>
@@ -59,7 +60,8 @@
 <p>Turning off Suggest Japanese Readings hides suggested readings for all songs. It doesn't remove the installed model or change readings written in the lyrics. Suggested readings aren't saved. To delete a model, choose Remove Model under it.</p>
 
 <h2>Music and lyrics on your device</h2>
-<p><strong>Music Cache.</strong> Music Cache is on unless you set its limit to Off. With Cache as You Play, which is also on unless you turn it off, Wharf caches Telegram songs as you play them. After a few seconds of playback, Wharf can download a separate copy of an eligible Telegram song that isn't already cached. This extra download uses Wi-Fi only. Playing a song that's already cached doesn't download it again. Cache as You Play caches only MP3, M4A and FLAC songs that Telegram allows saving, and skips voice messages and protected content. If you leave Wharf or lock your device, Wharf cancels an unfinished automatic copy without stopping playback.</p>
+<p><em>From Wharf 1.0.3.</em></p>
+<p><strong>Music Cache.</strong> Music Cache is on unless you set its limit to Off. With Cache as You Play, which is also on unless you turn it off, Wharf caches Telegram songs as you play them. After a few seconds of playback, Wharf can download a separate copy of an eligible Telegram song that isn't already cached. This extra download uses Wi-Fi only. For offline playback, open the song in Cached Music. Opening it in Telegram may still use data, but Wharf won't download a second cache copy. Cache as You Play caches only MP3, M4A and FLAC songs that Telegram allows saving, and skips voice messages and protected content. If you leave Wharf or lock your device, Wharf cancels an unfinished automatic copy without stopping playback.</p>
 <p>You can also choose Cache for Offline Playback on a Telegram track, and adding a Telegram track to a playlist makes Wharf try to cache it. Songs cached as you play appear in Cached Music, not on Music's opening screen, and they aren't added to your playlists or history. A cached copy includes the track's file name, title, artist, length, cover and lyrics when available, and when it was added and last played. Wharf or iOS may remove cached tracks to free space.</p>
 <p>To make room for an automatic copy, Wharf can replace older automatic copies that aren't playing and that you haven't saved yourself or added to a playlist, starting with the one played longest ago.</p>
 <p>In Settings › Storage › Music Cache you can set the limit, turn off Cache as You Play, use Clear Music Cache, or turn caching off. To remove one track, open Cached Music and choose Remove from Cache. A track that's playing is removed once playback lets go of it. Turning off Cache as You Play stops new and unfinished automatic copies and keeps songs already cached. Setting the limit to Off clears the cache and stops all caching. These don't change your playlists, separate downloads or synced lyrics.</p>
@@ -76,7 +78,7 @@
 <li><strong>Transfer history</strong>, including file, source and destination names, so you can see, cancel and retry transfers.</li>
 <li><strong>Preferences</strong>, such as appearance, the view you chose for each folder, editor settings and recent Save to Wharf destinations.</li>
 </ul>
-<p>Music and video you play from a server are streamed as needed rather than saved, except Telegram songs in Music Cache, including ones cached as you play, described above. To send files to Telegram, Wharf makes temporary copies on your device and tries to remove each one once Telegram confirms the send. A copy from a send that stopped, or that Wharf couldn't confirm, can stay on your device, even after Clear Finished.</p><p>Your files in On My iPhone or On My iPad, including songs you download there, your connection details (without passwords and keys) and your preferences can be included in your device backup, as with other apps. Wharf leaves Music Cache, synced lyrics, downloaded models and its playlist and history lists out of backups.</p>
+<p>Music and video you play from a server are streamed as needed rather than saved, except, from Wharf 1.0.3, Telegram songs in Music Cache, described above. To send files to Telegram, Wharf makes temporary copies on your device and tries to remove each one once Telegram confirms the send. A copy from a send that stopped, or that Wharf couldn't confirm, can stay on your device, even after Clear Finished.</p><p>Your files in On My iPhone or On My iPad, including songs you download there, your connection details (without passwords and keys) and your preferences can be included in your device backup, as with other apps. From Wharf 1.0.3, Wharf leaves Music Cache, synced lyrics, downloaded models and its playlist and history lists out of backups.</p>
 
 <h2>Permissions</h2>
 <ul>
@@ -93,7 +95,7 @@
 <li>the servers and storage services you add, which handle it under their owners' practices;</li>
 <li>Telegram, if you add a Telegram connection;</li>
 <li>LRCLIB, or the lyrics service shown when you turn lookups on, only if you turn them on;</li>
-<li>GitHub, to download an optional model, only when you choose to.</li>
+<li>GitHub, from Wharf 1.0.3, to download an optional model, only when you choose to.</li>
 </ul>
 <p>Wharf includes open-source components, such as rclone for file connections and Runestone for the code editor. They run on your device and have no analytics, advertising or tracking in Wharf. Links you tap, such as Made with AirBuild, open in your browser, and the site you visit handles the request.</p>
 
